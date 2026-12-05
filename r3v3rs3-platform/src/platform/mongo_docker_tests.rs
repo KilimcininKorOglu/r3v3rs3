@@ -601,17 +601,21 @@ async fn a_standalone_mongodb_9_becomes_a_replica_set_on_the_docker_engine() -> 
     run.and(remove_apps(&platform).await)
 }
 
-/// Random text documents, about 80 MB, in batches that mongosh sends one at a time.
+/// Random text documents, about 5 MB, in batches that mongosh sends one at a time.
 const FILL: &str = "const f = db.getSiblingDB('app').f; \
-for (let b = 0; b < 40; b++) { \
-f.insertMany(Array.from({length: 10000}, () => ({x: Array.from({length: 16}, () => \
+for (let b = 0; b < 10; b++) { \
+f.insertMany(Array.from({length: 2500}, () => ({x: Array.from({length: 16}, () => \
 Math.random().toString(36).slice(2)).join('')}))); } \
 print(f.countDocuments())";
 
+/// The number of filler documents that `FILL` inserts.
+const FILLED: &str = "25000";
+
 /// A base backup and a recovery of a database larger than one transfer piece pass in bounded
 /// pieces: a server with hundreds of megabytes must not be held in the memory of the panel,
-/// which can be smaller than the database. The filler is random text, so the compressed base
-/// stays larger than one piece too.
+/// which can be smaller than the database. The test runtime moves pieces of a few hundred
+/// kilobytes, so the filler of a few megabytes spans many of them. The filler is random text,
+/// so the compressed base stays larger than one piece too.
 async fn recover_a_large_base(
     platform: &Arc<Platform>,
     bounded: &super::bounded_runtime::BoundedRuntime,
@@ -621,7 +625,7 @@ async fn recover_a_large_base(
     deploy(platform, db.id).await?;
     let filled = eval(platform, db.id, FILL).await?;
     ensure!(
-        filled == "400000",
+        filled == FILLED,
         "the database holds {filled} filler documents"
     );
     platform.archive_wal(db.id).await?;
@@ -637,6 +641,12 @@ async fn recover_a_large_base(
         violations.is_empty(),
         "whole transfers in memory: {violations:?}"
     );
+    ensure!(
+        bounded.full_reads() >= 2 && bounded.full_writes() >= 2,
+        "the base did not span several pieces: {} full reads, {} full writes",
+        bounded.full_reads(),
+        bounded.full_writes()
+    );
     Ok(())
 }
 
@@ -647,9 +657,10 @@ async fn mongodb_recovers_a_large_base_in_pieces_on_the_docker_engine() -> anyho
     let (command, _) = mpsc::channel(1);
     let (mut platform, _fake, _dir) = platform_with(&PlatformConfig::default(), command).await?;
     let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
-    let bounded = Arc::new(super::bounded_runtime::BoundedRuntime::new(Arc::new(
-        super::docker_runtime(&host)?,
-    )));
+    let bounded = Arc::new(super::bounded_runtime::BoundedRuntime::with_pieces(
+        Arc::new(super::docker_runtime(&host)?),
+        super::bounded_runtime::SMALL_PIECES,
+    ));
     platform.local = bounded.clone();
     platform.timing.health_timeout = Duration::from_secs(120);
     let platform = Arc::new(platform);

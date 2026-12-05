@@ -12,12 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The bytes of one read from a container.
-pub(super) const PIECE: u64 = 32 << 20;
-
-/// The bytes of one write into a container, below the upload limit of the runtime.
-pub(super) const UPLOAD_PIECE: usize = 8 << 20;
-
 /// The two calls a transfer makes into a container: run a shell script and write one file.
 #[async_trait::async_trait]
 trait Shell: Send + Sync {
@@ -69,7 +63,8 @@ pub(super) async fn fetch_to_file(
     dest: &Path,
 ) -> anyhow::Result<u64> {
     let shell = InContainer { runtime, container };
-    fetch_in_pieces(&shell, (path, offset), dest, PIECE).await
+    let piece = runtime.transfer_pieces().read;
+    fetch_in_pieces(&shell, (path, offset), dest, piece).await
 }
 
 async fn fetch_in_pieces(
@@ -112,7 +107,8 @@ pub(super) async fn push_file(
     remote: &str,
 ) -> anyhow::Result<()> {
     let shell = InContainer { runtime, container };
-    push_in_pieces(&shell, src, remote, UPLOAD_PIECE).await
+    let piece = runtime.transfer_pieces().write;
+    push_in_pieces(&shell, src, remote, piece).await
 }
 
 async fn push_in_pieces(
@@ -562,7 +558,8 @@ mod tests {
         let src = dir.path("big");
         let data = content(UPLOAD_LIMIT + 1);
         tokio::fs::write(&src, &data).await?;
-        push_in_pieces(&files, &src, "/big", UPLOAD_PIECE).await?;
+        let piece = crate::runtime::TransferPieces::default().write;
+        push_in_pieces(&files, &src, "/big", piece).await?;
         assert_eq!(files.get("/big"), Some(data));
         Ok(())
     }

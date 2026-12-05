@@ -38,8 +38,32 @@ impl PruneKeep {
     }
 }
 
+/// The bytes of one piece of a file transfer between a container and the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferPieces {
+    /// The bytes of one read from a container.
+    pub read: u64,
+    /// The bytes of one write into a container, below the upload limit of the runtime.
+    pub write: usize,
+}
+
+impl Default for TransferPieces {
+    fn default() -> Self {
+        Self {
+            read: 32 << 20,
+            write: 8 << 20,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait ContainerRuntime: Send + Sync {
+    /// The piece sizes of a file transfer on this runtime. Only a test runtime returns smaller
+    /// pieces, so a test moves a base in several pieces without a base of tens of megabytes.
+    fn transfer_pieces(&self) -> TransferPieces {
+        TransferPieces::default()
+    }
+
     /// The version of the container engine.
     async fn version(&self) -> anyhow::Result<String>;
 

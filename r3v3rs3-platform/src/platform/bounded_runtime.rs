@@ -4,35 +4,67 @@
 //! the archive and recovery paths run on it and fail on every recorded transfer, so a path that
 //! still moves a whole backup through memory fails its test.
 
-use crate::runtime::ContainerRuntime;
 use crate::runtime::docker::ExecHandle;
+use crate::runtime::{ContainerRuntime, TransferPieces};
 use r3v3rs3_api::container::{
     AppName, ContainerInfo, ContainerName, ContainerSpec, ContainerStats, ContainerSummary,
     ImageInfo, ImageRef, NetworkName, ProjectName, ResourceLimits,
 };
 use r3v3rs3_api::git::RelPath;
 use r3v3rs3_api::platform::{BuildKitConfig, FileEntry};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The largest command output that one read of `transfer::fetch_to_file` asks for, plus room
-/// for the frame headers of the exec stream.
-const READ_PIECE: usize = 32 * 1024 * 1024 + 64 * 1024;
+/// Room for the frame headers of the exec stream, on top of one read piece.
+const READ_HEADROOM: usize = 64 * 1024;
 
-/// The largest file that one write of `transfer::push_file` sends.
-const WRITE_PIECE: usize = 8 * 1024 * 1024;
+/// Piece sizes for the Docker tests of a large base: a few megabytes of data already pass in
+/// many pieces, where the production pieces would need a database of tens of megabytes.
+pub(super) const SMALL_PIECES: TransferPieces = TransferPieces {
+    read: 256 * 1024,
+    write: 128 * 1024,
+};
 
 pub(super) struct BoundedRuntime {
     inner: Arc<dyn ContainerRuntime>,
+    pieces: TransferPieces,
     violations: Mutex<Vec<String>>,
+    full_reads: AtomicUsize,
+    full_writes: AtomicUsize,
 }
 
 impl BoundedRuntime {
+    /// A runtime with the piece sizes of production.
     pub(super) fn new(inner: Arc<dyn ContainerRuntime>) -> Self {
+        Self::with_pieces(inner, TransferPieces::default())
+    }
+
+    /// A runtime whose transfers move in `pieces`, so a test that needs a database larger than
+    /// one piece needs only a database larger than these small pieces.
+    pub(super) fn with_pieces(inner: Arc<dyn ContainerRuntime>, pieces: TransferPieces) -> Self {
         Self {
             inner,
+            pieces,
             violations: Mutex::new(Vec::new()),
+            full_reads: AtomicUsize::new(0),
+            full_writes: AtomicUsize::new(0),
         }
+    }
+
+    /// The reads that returned a whole piece. A transfer that did not split a file has none.
+    pub(super) fn full_reads(&self) -> usize {
+        self.full_reads.load(Ordering::SeqCst)
+    }
+
+    /// The writes that sent a whole piece.
+    pub(super) fn full_writes(&self) -> usize {
+        self.full_writes.load(Ordering::SeqCst)
+    }
+
+    /// The largest command output that one read of `transfer::fetch_to_file` asks for.
+    fn read_limit(&self) -> usize {
+        self.pieces.read as usize + READ_HEADROOM
     }
 
     /// Every transfer that held more than one piece in memory.
@@ -53,6 +85,10 @@ impl BoundedRuntime {
 
 #[async_trait::async_trait]
 impl ContainerRuntime for BoundedRuntime {
+    fn transfer_pieces(&self) -> TransferPieces {
+        self.pieces
+    }
+
     async fn version(&self) -> anyhow::Result<String> {
         self.inner.version().await
     }
@@ -214,8 +250,11 @@ impl ContainerRuntime for BoundedRuntime {
     ) -> anyhow::Result<Vec<u8>> {
         let first = command.first().cloned().unwrap_or_default();
         let out = self.inner.exec_capture(name, command, env).await?;
-        if out.len() > READ_PIECE {
+        if out.len() > self.read_limit() {
             self.record(format!("{first} returned {} bytes", out.len()));
+        }
+        if out.len() as u64 == self.pieces.read {
+            self.full_reads.fetch_add(1, Ordering::SeqCst);
         }
         Ok(out)
     }
@@ -230,7 +269,7 @@ impl ContainerRuntime for BoundedRuntime {
 
     async fn download_file(&self, name: &ContainerName, path: &str) -> anyhow::Result<Vec<u8>> {
         let out = self.inner.download_file(name, path).await?;
-        if out.len() > READ_PIECE {
+        if out.len() > self.read_limit() {
             self.record(format!("download of {path}: {} bytes", out.len()));
         }
         Ok(out)
@@ -242,8 +281,11 @@ impl ContainerRuntime for BoundedRuntime {
         path: &str,
         bytes: Vec<u8>,
     ) -> anyhow::Result<()> {
-        if bytes.len() > WRITE_PIECE {
+        if bytes.len() > self.pieces.write {
             self.record(format!("upload of {path}: {} bytes", bytes.len()));
+        }
+        if bytes.len() == self.pieces.write {
+            self.full_writes.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.upload_file(name, path, bytes).await
     }
