@@ -1,0 +1,39 @@
+#!/bin/bash
+# r3v3rs3 pre-commit: runs the CI checks that match the staged files before a commit.
+# Install it with `make install-hooks`. Every check mirrors a job of .github/workflows/rust.yml.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+
+# staged_matches <extended regex>: succeeds when a staged path matches.
+staged_matches() {
+    printf '%s\n' "$staged" | grep -Eq "$1"
+}
+
+run() {
+    echo "pre-commit: $*"
+    "$@"
+}
+
+if staged_matches '\.rs$|(^|/)Cargo\.(toml|lock)$'; then
+    run cargo fmt --all --check
+    run make lint
+    run make complexity
+fi
+
+# The WebUI is built for wasm32, so the host clippy run above does not cover it. The API
+# crate is compiled into the WebUI as well.
+if staged_matches '^(r3v3rs3-webui|r3v3rs3-api)/|(^|/)Cargo\.(toml|lock)$'; then
+    run make lint-webui
+fi
+
+if staged_matches '^\.github/workflows/'; then
+    run make lint-workflows
+fi
+
+# The supply-chain policy reads the dependency graph and deny.toml only.
+if staged_matches '(^|/)Cargo\.(toml|lock)$|(^|/)deny\.toml$'; then
+    run make deny
+fi
