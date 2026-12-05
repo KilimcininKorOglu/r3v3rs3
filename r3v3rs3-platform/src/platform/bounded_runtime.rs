@@ -21,12 +21,12 @@ const READ_HEADROOM: usize = 64 * 1024;
 
 /// Piece sizes for the Docker tests of a large base: a few megabytes of data already pass in
 /// many pieces, where the production pieces would need a database of tens of megabytes.
-pub(super) const SMALL_PIECES: TransferPieces = TransferPieces {
+pub const SMALL_PIECES: TransferPieces = TransferPieces {
     read: 256 * 1024,
     write: 128 * 1024,
 };
 
-pub(super) struct BoundedRuntime {
+pub struct BoundedRuntime {
     inner: Arc<dyn ContainerRuntime>,
     pieces: TransferPieces,
     violations: Mutex<Vec<String>>,
@@ -36,13 +36,13 @@ pub(super) struct BoundedRuntime {
 
 impl BoundedRuntime {
     /// A runtime with the piece sizes of production.
-    pub(super) fn new(inner: Arc<dyn ContainerRuntime>) -> Self {
+    pub fn new(inner: Arc<dyn ContainerRuntime>) -> Self {
         Self::with_pieces(inner, TransferPieces::default())
     }
 
     /// A runtime whose transfers move in `pieces`, so a test that needs a database larger than
     /// one piece needs only a database larger than these small pieces.
-    pub(super) fn with_pieces(inner: Arc<dyn ContainerRuntime>, pieces: TransferPieces) -> Self {
+    pub fn with_pieces(inner: Arc<dyn ContainerRuntime>, pieces: TransferPieces) -> Self {
         Self {
             inner,
             pieces,
@@ -53,18 +53,18 @@ impl BoundedRuntime {
     }
 
     /// The reads that returned a whole piece. A transfer that did not split a file has none.
-    pub(super) fn full_reads(&self) -> usize {
+    pub fn full_reads(&self) -> usize {
         self.full_reads.load(Ordering::SeqCst)
     }
 
     /// The writes that sent a whole piece.
-    pub(super) fn full_writes(&self) -> usize {
+    pub fn full_writes(&self) -> usize {
         self.full_writes.load(Ordering::SeqCst)
     }
 
     /// Fails when the transfers did not pass in several whole pieces both ways, so a test that
     /// needs a base larger than one piece cannot pass on a base that fits in one.
-    pub(super) fn ensure_several_pieces(&self) -> anyhow::Result<()> {
+    pub fn ensure_several_pieces(&self) -> anyhow::Result<()> {
         let (reads, writes) = (self.full_reads(), self.full_writes());
         anyhow::ensure!(
             reads >= 2 && writes >= 2,
@@ -79,7 +79,7 @@ impl BoundedRuntime {
     }
 
     /// Every transfer that held more than one piece in memory.
-    pub(super) fn violations(&self) -> Vec<String> {
+    pub fn violations(&self) -> Vec<String> {
         self.violations
             .lock()
             .map(|list| list.clone())

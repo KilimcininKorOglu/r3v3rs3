@@ -101,7 +101,7 @@ pub(super) fn container_volumes(
 /// One base backup: a `pg_basebackup` tar archive of the data directory, or a dump of a MySQL
 /// or MariaDB server with the binary log coordinates of its snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct BaseBackup {
+pub struct BaseBackup {
     pub id: String,
     /// Unix milliseconds after the backup ended; a recovery can stop at this time or later.
     pub created_at: u64,

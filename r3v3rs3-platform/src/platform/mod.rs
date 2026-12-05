@@ -10,7 +10,7 @@ mod backup;
 mod binlog;
 #[cfg(test)]
 mod binlog_docker_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 mod bounded_runtime;
 mod build;
 mod compose;
@@ -19,8 +19,8 @@ pub mod database_env;
 mod db_access;
 pub mod deploy;
 pub mod disaster_recovery;
-#[cfg(test)]
-pub(crate) mod fake;
+#[cfg(any(test, feature = "test-util"))]
+pub mod fake;
 mod github_app;
 mod history;
 pub mod hooks;
@@ -52,6 +52,8 @@ pub mod tenant;
 #[cfg(test)]
 mod tenant_docker_tests;
 pub mod terminal;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util;
 mod transfer;
 pub mod volume_backup;
 #[cfg(test)]
@@ -1888,98 +1890,15 @@ async fn sync_running_limits(platform: &Platform, app: &AppEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r3v3rs3_api::platform::{AppSource, AppSpec, LOCAL_TARGET};
     use std::time::Duration;
 
-    pub(super) struct TempDir(pub(super) std::path::PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    pub(super) use super::test_util::{TempDir, platform_with, request};
 
     pub(super) async fn platform() -> anyhow::Result<(Arc<Platform>, TempDir)> {
         // These tests read no commands.
         let (command, _) = mpsc::channel(1);
         let (platform, _, dir) = platform_with(&PlatformConfig::default(), command).await?;
         Ok((Arc::new(platform), dir))
-    }
-
-    /// A platform on a runtime in memory, with short deployment durations.
-    pub(super) async fn platform_with(
-        platform: &PlatformConfig,
-        command: mpsc::Sender<ServerCommand>,
-    ) -> anyhow::Result<(Platform, Arc<fake::FakeRuntime>, TempDir)> {
-        let dir = TempDir(std::env::temp_dir().join(format!(
-            "r3v3rs3-platform-{}",
-            hex::encode(rand::random::<[u8; 8]>())
-        )));
-        std::fs::create_dir_all(&dir.0)?;
-        let config = AppConfig {
-            platform: PlatformConfig {
-                enabled: true,
-                ..platform.clone()
-            },
-            ..Default::default()
-        };
-        let mut platform = Platform::open(&config, &dir.0, command, None, None).await?;
-        let runtime = Arc::new(fake::FakeRuntime::default());
-        platform.local = runtime.clone();
-        platform.timing = deploy::Timing {
-            health_timeout: Duration::from_secs(2),
-            health_interval: Duration::from_millis(20),
-            probe_timeout: Duration::from_secs(1),
-            drain: Duration::ZERO,
-            stop_timeout: Duration::ZERO,
-            fast_checkpoint: false,
-        };
-        Ok((platform, runtime, dir))
-    }
-
-    pub(super) fn request(name: &str) -> AppRequest {
-        AppRequest {
-            name: name.parse().unwrap(),
-            target: LOCAL_TARGET.parse().unwrap(),
-            spec: AppSpec {
-                source: AppSource::Image {
-                    image: "nginx:1.27".parse().unwrap(),
-                },
-                port: 80,
-                domains: Vec::new(),
-                ports: Vec::new(),
-                health_check_path: None,
-                volumes: Vec::new(),
-                restart: Default::default(),
-                limits: Default::default(),
-                host_port: None,
-                database: None,
-                uses_database: None,
-                replica_of: None,
-                auto_deploy: false,
-                require_approval: false,
-                deploy_window: None,
-                tag_trigger: None,
-                watch_paths: Vec::new(),
-                host_ports: Vec::new(),
-                store_app_id: None,
-                targets: Vec::new(),
-                load_balancing: None,
-                alert_rules: None,
-                sticky: None,
-                git_config: None,
-                env_groups: Vec::new(),
-                preview: None,
-                preview_of: None,
-                buildkit: None,
-                bot_blocker: false,
-                grpc_web: false,
-                frame_protection: true,
-                project_id: None,
-                environment_id: None,
-                lifecycle_hooks: None,
-            },
-        }
     }
 
     fn env(key: &str, value: Option<&str>, secret: bool) -> EnvEntry {

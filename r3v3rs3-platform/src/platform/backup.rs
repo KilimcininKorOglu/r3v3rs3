@@ -1738,7 +1738,7 @@ async fn take_dump_to(
 
 /// The local connection string of a MongoDB container, with the user and the password
 /// percent-encoded into it.
-pub(super) fn mongodb_uri(user: &str, password: &str) -> anyhow::Result<String> {
+pub fn mongodb_uri(user: &str, password: &str) -> anyhow::Result<String> {
     let mut uri = url::Url::parse("mongodb://127.0.0.1:27017/?authSource=admin")?;
     uri.set_username(user)
         .map_err(|()| anyhow::anyhow!("the MongoDB user cannot go into a connection string"))?;
@@ -1964,8 +1964,8 @@ fn cluster_dump_line(line: &[u8], root: &[u8]) -> Vec<u8> {
 
 /// Restores a dump into a database container the way a restore of the platform does, for the
 /// tests on a Docker Engine.
-#[cfg(test)]
-pub(super) async fn restore_for_test(
+#[cfg(any(test, feature = "test-util"))]
+pub async fn restore_for_test(
     runtime: &Arc<dyn ContainerRuntime>,
     container: &ContainerName,
     info: &EngineInfo,
@@ -1986,8 +1986,8 @@ pub(super) async fn restore_for_test(
 }
 
 /// Takes the dump of a database container, for the tests on a Docker Engine.
-#[cfg(test)]
-pub(super) async fn dump_for_test(
+#[cfg(any(test, feature = "test-util"))]
+pub async fn dump_for_test(
     runtime: &Arc<dyn ContainerRuntime>,
     container: &ContainerName,
     info: &EngineInfo,
@@ -2597,7 +2597,7 @@ fn scheduled_slot_ms(schedule: &str, now_ms: i64) -> Option<i64> {
 }
 
 /// The gzipped content.
-pub(super) async fn gzip(content: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub async fn gzip(content: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut encoder = GzipEncoder::new(content);
     let mut compressed = Vec::new();
     encoder.read_to_end(&mut compressed).await?;
@@ -2607,10 +2607,10 @@ pub(super) async fn gzip(content: &[u8]) -> anyhow::Result<Vec<u8>> {
 /// A dump on the local disk, in a directory of its own under `parent`. The directory goes away
 /// with the value. The platform puts its dumps under the backup directory: a decompressed dump
 /// in a temporary directory on tmpfs would sit in memory again.
-pub(super) struct DumpFile {
+pub struct DumpFile {
     _scratch: super::transfer::Scratch,
     parent: std::path::PathBuf,
-    pub(super) path: std::path::PathBuf,
+    pub path: std::path::PathBuf,
 }
 
 impl DumpFile {
@@ -2647,7 +2647,7 @@ impl DumpFile {
     }
 
     /// A dump with the given content.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(super) async fn from_bytes(bytes: &[u8], parent: &std::path::Path) -> anyhow::Result<Self> {
         let dump = Self::new(parent).await?;
         tokio::fs::write(&dump.path, bytes).await?;

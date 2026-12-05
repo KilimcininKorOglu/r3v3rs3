@@ -126,7 +126,7 @@ pub struct TenantScript {
 
 /// The script that creates the user and the database of a tenant, or sets the password of an
 /// existing one. It runs again on every connection, so it repairs a dropped user.
-pub(crate) fn create_script(
+pub fn create_script(
     info: &EngineInfo,
     root_password: &str,
     tenant: &str,
@@ -169,7 +169,7 @@ pub fn drop_script(
 /// The script that gives the root account of a database a new password. The data of the
 /// server keeps the root password, so a new value of the password variable alone changes
 /// nothing.
-pub(crate) fn root_password_script(
+pub fn root_password_script(
     info: &EngineInfo,
     root_password: &str,
     password: &str,
@@ -290,7 +290,7 @@ fn script(info: &EngineInfo, root_password: &str, content: String) -> anyhow::Re
 }
 
 /// Uploads the script, runs it and removes it again, also after a failure.
-pub(super) async fn run_script(
+pub async fn run_script(
     runtime: &Arc<dyn ContainerRuntime>,
     container: &ContainerName,
     script: TenantScript,

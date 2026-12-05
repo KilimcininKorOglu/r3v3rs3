@@ -8,6 +8,11 @@ publish = false
 description = "The deployment platform of the r3v3rs3 server: apps, builds, the Docker runtime and the agent targets."
 authors = ["KilimcininKorOglu <k@keremgok.tr>"]
 
+[features]
+# The helpers, the test runtimes and the internals that the Docker tests in `tests/docker` use
+# from outside the crate. A release build leaves it off.
+test-util = ["r3v3rs3-core/test-util"]
+
 [dependencies]
 r3v3rs3-core.workspace = true
 anyhow.workspace = true
@@ -47,6 +52,7 @@ yamux.workspace = true
 
 [dev-dependencies]
 r3v3rs3-core = { workspace = true, features = ["test-util"] }
+r3v3rs3-platform = { workspace = true, features = ["test-util"] }
 mockito.workspace = true
 rsa.workspace = true
 x509-parser.workspace = true

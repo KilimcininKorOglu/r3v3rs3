@@ -21,10 +21,10 @@ const ARCHIVE_DIRS: [&str; 2] = ["wal", "base"];
 
 /// One archive timeline: its log files, its base backups and, for a history, the time of the
 /// switch that ended it.
-pub(super) struct Archive {
+pub struct Archive {
     pub(super) wal: PathBuf,
     pub(super) base: PathBuf,
-    pub(super) end: Option<u64>,
+    pub end: Option<u64>,
 }
 
 impl Archive {
@@ -40,7 +40,7 @@ impl Archive {
         bases_in(&self.base).await
     }
 
-    pub(super) async fn segments(&self) -> anyhow::Result<Vec<WalSegment>> {
+    pub async fn segments(&self) -> anyhow::Result<Vec<WalSegment>> {
         let mut segments = segments_in(&self.wal).await?;
         segments.retain(|s| s.native);
         Ok(segments)

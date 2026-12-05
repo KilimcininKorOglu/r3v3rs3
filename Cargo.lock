@@ -3429,6 +3429,7 @@ dependencies = [
  "percent-encoding",
  "r3v3rs3-api",
  "r3v3rs3-core",
+ "r3v3rs3-platform",
  "rand 0.10.2",
  "rcgen",
  "rsa",

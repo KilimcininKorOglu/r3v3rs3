@@ -55,8 +55,8 @@ const KEPT_INCR: &str = "/data/r3v3rs3-incr.kept";
 
 /// `redis-cli` arguments that a test runs against a database right before its in-place
 /// recovery stops it, one entry for each database.
-#[cfg(test)]
-pub(super) static WRITES_BEFORE_STOP: std::sync::LazyLock<
+#[cfg(any(test, feature = "test-util"))]
+pub static WRITES_BEFORE_STOP: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<ShortId, String>>,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -606,9 +606,9 @@ impl Platform {
         runtime: &Arc<dyn ContainerRuntime>,
         container: &ContainerName,
     ) -> anyhow::Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         self.write_before_stop(db_id).await?;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-util")))]
         let _ = db_id;
         runtime
             .stop_container(container, Duration::from_secs(60))
@@ -648,7 +648,7 @@ impl Platform {
     /// stops the database, as a client that writes between the last pull and the stop. It
     /// waits a second after the write, so the stop, and the end of the old history, lie in a
     /// later second than the write, which a recovery cut at whole seconds keeps.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     async fn write_before_stop(&self, db_id: ShortId) -> anyhow::Result<()> {
         let args = WRITES_BEFORE_STOP
             .lock()

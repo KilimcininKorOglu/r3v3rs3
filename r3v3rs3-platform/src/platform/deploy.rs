@@ -1575,7 +1575,7 @@ chown redis:redis \"$f\" && exec docker-entrypoint.sh redis-server --aclfile \"$
 /// container spec never holds it. PostgreSQL archives its WAL when `archive` is set: the
 /// archive volume belongs to root when Docker creates it, so the shell gives it to the
 /// `postgres` user before the entrypoint drops its rights.
-pub(crate) fn database_command(engine: Option<&str>, archive: bool) -> Option<Vec<String>> {
+pub fn database_command(engine: Option<&str>, archive: bool) -> Option<Vec<String>> {
     let script = match engine {
         Some("redis") if archive => super::aof::AOF_START,
         Some("redis") => REDIS_START,
