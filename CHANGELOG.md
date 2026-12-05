@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.9] - 2026-12-05
+
+### Added
+- The MCP endpoint accepts API tokens as bearer tokens, next to the OAuth 2.1 flow.
+- A repeated refresh token request inside a short window is answered with the first token pair, so a client that lost the response can continue instead of ending its session as a reused token.
+
+### Changed
+- The documentation has a guide for MCP and the command line client, and shows the MCP setup of Claude Code, Codex, OpenCode and agy.
+- The configuration page of the documentation is split into reference pages; the old page addresses redirect to them.
+- The install examples show no pinned version, so they install the latest release.
+- The `cookie`, `url` and `pin-project-lite` dependencies are updated.
+- The Docker tests of the database backups run as their own test binary, and the large-base tests use small transfer pieces. The release build holds none of the test support code.
+- The Rust CI jobs are cached with mr-boxington, the Docker tests run as three parallel partitions, and the pre-commit hook runs from the work tree with WebUI, workflow and dependency checks.
+
+### Fixed
+- The error of an API response timeout names the request.
+- The template macro no longer writes into the build output directory, which broke builds that share it.
+
 ## [3.8.0] - 2026-11-21
 
 ### Added
