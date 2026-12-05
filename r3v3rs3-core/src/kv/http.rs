@@ -184,9 +184,10 @@ impl ApiClient {
                 debug!(%err, "an API connection failed");
             }
         });
+        let target = format!("{} {}", request.method(), request.uri().path());
         let response = tokio::time::timeout(timeout, sender.send_request(request))
             .await
-            .map_err(|_| anyhow!("the response timed out"))??;
+            .map_err(|_| anyhow!("the response to {target} timed out"))??;
         let status = response.status();
         if !status.is_success() && !allowed.contains(&status) {
             let body = read_body(response).await.unwrap_or_default();
@@ -337,5 +338,53 @@ impl Lines {
                 self.buffer.extend_from_slice(&data);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_rustls::rustls::RootCertStore;
+
+    /// An operator who reads a timeout error must see which request stalled, because many
+    /// different API calls share one timeout.
+    #[tokio::test]
+    async fn a_response_timeout_names_the_method_and_the_path_of_the_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The server accepts the connection and never answers.
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(stream);
+        });
+        let config = ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let client = ApiClient::new(
+            vec![Endpoint::Tcp {
+                tls: false,
+                host: "127.0.0.1".to_string(),
+                port,
+            }],
+            Arc::new(config),
+        );
+        let request = client
+            .builder(Method::POST, "/containers/abc/start?detach=1")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+
+        let err = client
+            .send_with(request, Duration::from_millis(100), &[])
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("POST /containers/abc/start"), "{err}");
+        assert!(err.contains("timed out"), "{err}");
+        // The query string can carry a secret, so only the path is named.
+        assert!(!err.contains("detach"), "{err}");
+        server.abort();
     }
 }
