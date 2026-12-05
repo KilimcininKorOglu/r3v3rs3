@@ -298,7 +298,9 @@ ProtectHome=true
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
-ReadWritePaths=$CONFIG_DIR $LOG_DIR -$(docker_logs_dir)
+# The panel upgrade writes the new binary next to the running one and renames it over the
+# old one, so the directory of the binary must stay writable under ProtectSystem=strict.
+ReadWritePaths=$CONFIG_DIR $LOG_DIR $(dirname "$BIN") -$(docker_logs_dir)
 Environment=R3V3RS3_CONFIG_DIR=$CONFIG_DIR
 Environment=R3V3RS3_LOG_DIR=$LOG_DIR
 Environment=R3V3RS3_WEBUI=$webui
@@ -564,7 +566,9 @@ ProtectHome=true
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
-ReadWritePaths=$AGENT_DATA_DIR -$(docker_logs_dir)
+# The automatic upgrade of the agent writes the new binary next to the running one and
+# renames it over the old one, so the directory of the binary must stay writable.
+ReadWritePaths=$AGENT_DATA_DIR $(dirname "$AGENT_BIN") -$(docker_logs_dir)
 Environment=R3V3RS3_AGENT_MASTER=$master
 Environment=R3V3RS3_AGENT_DATA_DIR=$AGENT_DATA_DIR
 # Holds the enrollment token until the agent is enrolled.
