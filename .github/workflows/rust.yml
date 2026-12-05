@@ -32,22 +32,20 @@ jobs:
         # rustup reads rust-toolchain.toml, so every job builds with the pinned channel.
         run: rustup toolchain install
       - name: Cache
-        # The -v2 suffix drops the cache entries that were saved before the test profile
-        # env vars changed, whose artifacts never match the current fingerprints again.
-        # The env-vars list rotates the key automatically when a profile env changes.
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        # mbx restores the target directory of the last push to main and saves a new one only
+        # for pushes to main. The key follows the compiler and the commit; the suffix keeps
+        # the three jobs of this file on separate entries. Cargo commands start with mbx,
+        # because the action does not put the Cargo shim on the PATH.
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
-          shared-key: tests-v2
-          env-vars: |
-            RUSTC_.*
-            CARGO_INCREMENTAL
-            CARGO_PROFILE_.*
+          version: "2.0.0"
+          cache-key-suffix: tests
       - name: Install cargo-nextest
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: nextest
       - name: Run tests
-        run: cargo nextest run --all-features --locked --no-fail-fast
+        run: mbx nextest run --all-features --locked --no-fail-fast
 
   # The runner has a Docker Engine, so the ignored Docker runtime tests run against a real
   # one. They stay in their own job, so the two test sets run in parallel.
@@ -58,24 +56,21 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
-          shared-key: tests-v2
-          env-vars: |
-            RUSTC_.*
-            CARGO_INCREMENTAL
-            CARGO_PROFILE_.*
+          version: "2.0.0"
+          cache-key-suffix: docker
       - name: Install cargo-nextest
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: nextest
       - name: Run the Docker runtime tests
-        run: cargo nextest run --all-features --locked --no-fail-fast --run-ignored only -E '(binary(it) & (test(/^runtime_docker_test::/) | test(/^platform_deploy_test::/))) | test(on_the_docker_engine)'
+        run: mbx nextest run --all-features --locked --no-fail-fast --run-ignored only -E '(binary(it) & (test(/^runtime_docker_test::/) | test(/^platform_deploy_test::/))) | test(on_the_docker_engine)'
       # The TPROXY tests install an nftables table, a policy route and a network namespace,
       # so they run as root, one at a time, from the test binary the step above built.
       - name: Run the TPROXY range and transparent port tests
         run: |
-          bin=$(cargo test -p r3v3rs3 --test it --all-features --locked --no-run --message-format json \
+          bin=$(mbx test -p r3v3rs3 --test it --all-features --locked --no-run --message-format json \
             | jq -r 'select(.executable != null and .target.name == "it") | .executable' | tail -1)
           test -n "$bin"
           sudo sh r3v3rs3/tests/tproxy/run.sh "$bin"
@@ -88,17 +83,14 @@ jobs:
         # rustup reads rust-toolchain.toml, so every job builds with the pinned channel.
         run: rustup toolchain install
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
-          shared-key: clippy-v2
-          env-vars: |
-            RUSTC_.*
-            CARGO_INCREMENTAL
-            CARGO_PROFILE_.*
+          version: "2.0.0"
+          cache-key-suffix: lint
       - name: Check the formatting
         run: cargo fmt --all --check
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: mbx clippy --workspace --all-targets --all-features -- -D warnings
 
   complexity:
     runs-on: ubuntu-24.04
