@@ -1,4 +1,4 @@
-.PHONY: all build release webui webui-release test test-api test-server test-webui test-acme-pebble test-discovery-e2e test-runtime-docker test-tproxy lint lint-webui lint-workflows fmt fmt-check complexity check check-fast deny install-hooks run clean cdn-snapshot
+.PHONY: all build release webui webui-release test test-api test-server test-webui test-acme-pebble test-discovery-e2e test-runtime-docker test-tproxy lint lint-webui lint-workflows fmt fmt-check complexity check check-fast deny run clean cdn-snapshot
 
 CARGO ?= cargo
 TRUNK ?= trunk
@@ -101,14 +101,6 @@ check-fast:
 
 deny:
 	$(CARGO) deny check
-
-# Installs .githooks/pre-commit as the hook of this clone. A global core.hooksPath hides
-# .git/hooks from Git, so the hook that runs there must call the repository hook itself;
-# this target only copies the file and never changes the Git configuration.
-install-hooks:
-	hooks_dir="$$(git rev-parse --git-common-dir)/hooks" && \
-		cp .githooks/pre-commit "$$hooks_dir/pre-commit" && \
-		chmod 755 "$$hooks_dir/pre-commit"
 
 run:
 	$(CARGO) run --bin r3-server -- start
