@@ -49,9 +49,8 @@ pub async fn upgrade(
         .map_err(|err| log_upgrade_failure(&err, "the release archive could not be downloaded"))?;
     set_stage(&state, Some(UpgradeStage::Installing));
     if let Err(err) = self_upgrade::install(&release, &archive) {
-        error!(%err, "the server upgrade could not be installed");
         set_stage(&state, None);
-        return Err(Error::UpgradeFailed.into());
+        return Err(log_upgrade_failure(&err, "the server upgrade could not be installed").into());
     }
 
     set_stage(&state, Some(UpgradeStage::HandingOver));
@@ -69,10 +68,68 @@ pub async fn upgrade(
     Ok(Json(UpgradeStarted { tag: release.tag }))
 }
 
-/// Logs the cause of a failed upgrade step and maps it to the API error.
+/// Logs the cause of a failed upgrade step and maps it to the API error. The alternate format
+/// prints the whole chain, so the operating system error below the context stays in the log.
 fn log_upgrade_failure(err: &anyhow::Error, message: &str) -> Error {
-    error!(%err, "{message}");
+    error!(error = format!("{err:#}"), "{message}");
     Error::UpgradeFailed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl MakeWriter<'_> for Capture {
+        type Writer = Capture;
+
+        fn make_writer(&self) -> Capture {
+            self.clone()
+        }
+    }
+
+    /// Required behavior: the log of a failed upgrade names the operating system error. The
+    /// 3.8.9 panels logged only "failed to write the downloaded archive" for a read-only
+    /// file system, so the cause stayed hidden.
+    #[test]
+    fn a_failed_upgrade_step_logs_the_error_below_its_context() {
+        const EROFS: i32 = 30;
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        let err = anyhow::Error::new(std::io::Error::from_raw_os_error(EROFS))
+            .context("failed to write the downloaded archive");
+
+        let mapped = tracing::subscriber::with_default(subscriber, || {
+            log_upgrade_failure(&err, "the server upgrade could not be installed")
+        });
+
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(matches!(mapped, Error::UpgradeFailed));
+        assert!(
+            log.contains("failed to write the downloaded archive"),
+            "{log}"
+        );
+        assert!(log.contains(&format!("os error {EROFS}")), "{log}");
+    }
 }
 
 /// Returns the step of the upgrade that runs at the moment, for the upgrade dialog.
