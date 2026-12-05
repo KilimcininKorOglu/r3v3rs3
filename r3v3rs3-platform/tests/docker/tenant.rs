@@ -6,11 +6,13 @@
 //! `make test-runtime-docker` runs them. The images come from mirror.gcr.io, Google's cache
 //! of Docker Hub, so the CI runners stay below the Docker Hub pull rate limit.
 
-use super::tenant::{create_script, drop_script, root_password_script, run_script};
 use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::{ContainerName, ContainerSpec, EnvVar, ResourceLimits, RestartPolicy};
 use r3v3rs3_api::platform::EngineInfo;
+use r3v3rs3_platform::platform::tenant::{
+    create_script, drop_script, root_password_script, run_script,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;

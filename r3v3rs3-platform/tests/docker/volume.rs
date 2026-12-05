@@ -2,9 +2,9 @@
 //! without a shell and without `tar`, so the helper container does every step; a separate
 //! BusyBox container of the test writes and reads the volume.
 
-use super::Platform;
 use super::bounded_runtime::BoundedRuntime;
 use super::tests::{TempDir, platform_with, request};
+use super::{Platform, PlatformInternals};
 use anyhow::ensure;
 use r3v3rs3_api::container::{
     ContainerName, ContainerSpec, ResourceLimits, RestartPolicy, VolumeMount,
@@ -25,8 +25,8 @@ async fn bounded_platform() -> anyhow::Result<(Arc<Platform>, Arc<BoundedRuntime
     let (mut platform, _fake, dir) = platform_with(&PlatformConfig::default(), command).await?;
     let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
     let bounded = Arc::new(BoundedRuntime::new(Arc::new(super::docker_runtime(&host)?)));
-    platform.local = bounded.clone();
-    platform.timing.health_timeout = Duration::from_secs(120);
+    platform.set_local(bounded.clone());
+    platform.timing_mut().health_timeout = Duration::from_secs(120);
     Ok((Arc::new(platform), bounded, dir))
 }
 
@@ -69,7 +69,7 @@ async fn wait_serving(platform: &Arc<Platform>, id: ShortId) -> anyhow::Result<(
 /// Runs `script` in a BusyBox container of the test with the volume at `/v`, and returns
 /// its output.
 async fn in_volume(platform: &Arc<Platform>, volume: &str, script: &str) -> anyhow::Result<String> {
-    let runtime = platform.local.clone();
+    let runtime = platform.local_runtime();
     let name: ContainerName = format!("r3v3rs3-volcheck-{:08x}", rand::random::<u32>()).parse()?;
     let spec = ContainerSpec {
         name: name.clone(),
@@ -156,7 +156,7 @@ async fn restore_an_old_backup(platform: &Arc<Platform>, name: &str) -> anyhow::
     let volume = format!("{name}-vol");
     let backup = platform.create_volume_backup(app.id, &volume).await?;
     let dir = platform
-        .backup_dir
+        .backup_root()
         .join("volumes")
         .join(app.name.as_str())
         .join(&volume);

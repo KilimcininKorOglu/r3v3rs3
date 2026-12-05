@@ -6,8 +6,8 @@
 //! The tests need a Docker Engine (`DOCKER_HOST`, else `unix:///var/run/docker.sock`).
 //! `make test-runtime-docker` runs them.
 
-use super::Platform;
 use super::tests::{TempDir, platform_with, request};
+use super::{Platform, PlatformInternals};
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::{EnvVar, VolumeMount};
 use r3v3rs3_api::id::ShortId;
@@ -32,8 +32,8 @@ async fn docker_platform() -> anyhow::Result<(Arc<Platform>, TempDir)> {
     let (command, _) = mpsc::channel(1);
     let (mut platform, _fake, dir) = platform_with(&PlatformConfig::default(), command).await?;
     let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
-    platform.local = Arc::new(super::docker_runtime(&host)?);
-    platform.timing.health_timeout = Duration::from_secs(120);
+    platform.set_local(Arc::new(super::docker_runtime(&host)?));
+    platform.timing_mut().health_timeout = Duration::from_secs(120);
     Ok((Arc::new(platform), dir))
 }
 
@@ -318,7 +318,7 @@ async fn seed_plain_db(
 INSERT INTO app.t (i) VALUES (1)'"
     );
     let full = format!("mirror.gcr.io/library/{image}");
-    super::wal_docker_tests::plain_run(platform, name, (&full, &info.data_path), env, &script).await
+    super::wal::plain_run(platform, name, (&full, &info.data_path), env, &script).await
 }
 
 /// A MySQL or MariaDB that ran without the binary log keeps its data when the next deployment

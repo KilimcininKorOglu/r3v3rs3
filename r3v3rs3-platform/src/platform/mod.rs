@@ -8,8 +8,6 @@ mod aof;
 mod app_hooks;
 mod backup;
 mod binlog;
-#[cfg(test)]
-mod binlog_docker_tests;
 #[cfg(any(test, feature = "test-util"))]
 mod bounded_runtime;
 mod build;
@@ -28,8 +26,6 @@ pub mod image_check;
 mod lifecycle;
 mod metrics;
 mod mongo;
-#[cfg(test)]
-mod mongo_docker_tests;
 mod notices;
 pub mod oauth;
 mod oplog;
@@ -38,8 +34,6 @@ mod provider;
 pub mod proxy;
 pub mod prune;
 mod publish;
-#[cfg(test)]
-mod redis_docker_tests;
 pub mod registries;
 #[cfg(test)]
 mod remote_tests;
@@ -49,18 +43,12 @@ mod s3;
 pub mod scheduler;
 pub mod store;
 pub mod tenant;
-#[cfg(test)]
-mod tenant_docker_tests;
 pub mod terminal;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 mod transfer;
 pub mod volume_backup;
-#[cfg(test)]
-mod volume_docker_tests;
 mod wal;
-#[cfg(test)]
-mod wal_docker_tests;
 pub mod webhook;
 
 use crate::agent::compose::RemoteCompose;

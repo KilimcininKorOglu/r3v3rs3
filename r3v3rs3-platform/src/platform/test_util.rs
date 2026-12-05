@@ -109,6 +109,11 @@ impl Platform {
         self.local = runtime;
     }
 
+    /// The directory that holds the backups of the apps and of their volumes.
+    pub fn backup_root(&self) -> &Path {
+        &self.backup_dir
+    }
+
     /// The durations of a deployment, for a test that waits longer than the default.
     pub fn timing_mut(&mut self) -> &mut deploy::Timing {
         &mut self.timing

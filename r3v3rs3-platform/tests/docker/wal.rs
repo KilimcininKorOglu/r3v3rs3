@@ -6,8 +6,8 @@
 //! The tests need a Docker Engine (`DOCKER_HOST`, else `unix:///var/run/docker.sock`).
 //! `make test-runtime-docker` runs them.
 
-use super::Platform;
 use super::tests::{TempDir, platform_with, request};
+use super::{Platform, PlatformInternals};
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::{ContainerSpec, EnvVar, ResourceLimits, RestartPolicy, VolumeMount};
 use r3v3rs3_api::id::ShortId;
@@ -31,9 +31,9 @@ async fn docker_platform() -> anyhow::Result<(Arc<Platform>, TempDir)> {
     let (command, _) = mpsc::channel(1);
     let (mut platform, _fake, dir) = platform_with(&PlatformConfig::default(), command).await?;
     let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
-    platform.local = Arc::new(super::docker_runtime(&host)?);
-    platform.timing.health_timeout = Duration::from_secs(60);
-    platform.timing.fast_checkpoint = true;
+    platform.set_local(Arc::new(super::docker_runtime(&host)?));
+    platform.timing_mut().health_timeout = Duration::from_secs(60);
+    platform.timing_mut().fast_checkpoint = true;
     Ok((Arc::new(platform), dir))
 }
 
@@ -321,7 +321,7 @@ pub(super) async fn plain_run(
     env: Vec<EnvVar>,
     script: &str,
 ) -> anyhow::Result<()> {
-    let runtime = platform.local.clone();
+    let runtime = platform.local_runtime();
     let spec = plain_spec(name, (image, mount), env)?;
     let container = spec.name.clone();
     // A fresh Docker Engine, such as the one of CI, has no image yet.
@@ -443,9 +443,9 @@ async fn bounded_platform() -> anyhow::Result<(
         Arc::new(super::docker_runtime(&host)?),
         PIECES,
     ));
-    platform.local = bounded.clone();
-    platform.timing.health_timeout = Duration::from_secs(60);
-    platform.timing.fast_checkpoint = true;
+    platform.set_local(bounded.clone());
+    platform.timing_mut().health_timeout = Duration::from_secs(60);
+    platform.timing_mut().fast_checkpoint = true;
     Ok((Arc::new(platform), bounded, dir))
 }
 

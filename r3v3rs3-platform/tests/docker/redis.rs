@@ -7,8 +7,8 @@
 //! The tests need a Docker Engine (`DOCKER_HOST`, else `unix:///var/run/docker.sock`).
 //! `make test-runtime-docker` runs them.
 
-use super::Platform;
 use super::tests::{TempDir, platform_with, request};
+use super::{Platform, PlatformInternals};
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::{
     ContainerName, ContainerSpec, EnvVar, ResourceLimits, RestartPolicy, VolumeMount,
@@ -36,8 +36,8 @@ async fn docker_platform() -> anyhow::Result<(Arc<Platform>, TempDir)> {
     let (command, _) = mpsc::channel(1);
     let (mut platform, _fake, dir) = platform_with(&PlatformConfig::default(), command).await?;
     let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
-    platform.local = Arc::new(super::docker_runtime(&host)?);
-    platform.timing.health_timeout = Duration::from_secs(120);
+    platform.set_local(Arc::new(super::docker_runtime(&host)?));
+    platform.timing_mut().health_timeout = Duration::from_secs(120);
     Ok((Arc::new(platform), dir))
 }
 
@@ -387,7 +387,7 @@ fn plain_spec(container: &ContainerName, name: &str) -> anyhow::Result<Container
 
 /// Writes the key `old` with a plain Redis and saves it to `dump.rdb`.
 async fn plain_with_a_key(platform: &Arc<Platform>, name: &str) -> anyhow::Result<()> {
-    let runtime = platform.local.clone();
+    let runtime = platform.local_runtime();
     let container: ContainerName = format!("{name}-plain").parse()?;
     let spec = plain_spec(&container, name)?;
     // A fresh Docker Engine, such as the one of CI, has no image yet.
@@ -491,8 +491,8 @@ async fn redis_recovers_a_large_base_in_pieces_on_the_docker_engine() -> anyhow:
         Arc::new(super::docker_runtime(&host)?),
         super::bounded_runtime::SMALL_PIECES,
     ));
-    platform.local = bounded.clone();
-    platform.timing.health_timeout = Duration::from_secs(120);
+    platform.set_local(bounded.clone());
+    platform.timing_mut().health_timeout = Duration::from_secs(120);
     let platform = Arc::new(platform);
     let run = recover_a_large_base(&platform, &bounded, &name()).await;
     run.and(remove_apps(&platform).await)
