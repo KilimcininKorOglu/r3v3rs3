@@ -14,6 +14,10 @@ name: Warm release caches
 # The webui job also saves the built WebUI under the key of .github/scripts/webui-cache-key.sh.
 # The release restores it and does not build the WebUI, so its server builds start at once.
 # A push that changes a WebUI input runs this workflow, so the WebUI is ready before the tag.
+#
+# The cli job warms the command line client caches of the macOS, Windows and musl targets that
+# the warm job does not cover. Keep its matrix, toolchain setup and shared-key equal to the
+# binary-cli job of release.yml, or the release no longer finds these caches.
 
 on:
   schedule:
@@ -183,3 +187,60 @@ jobs:
             while IFS= read -r key; do
               gh cache delete "$key"
             done
+
+  # The command line client runs on macOS, Windows and static musl Linux too, and a tag run
+  # cannot restore the previous release's cache, so every release rebuilt these targets from
+  # scratch. This job compiles r3v3rs3-cli for each on main and saves its cache under the same
+  # shared-key as binary-cli in release.yml, so the tag run restores it. Keep the matrix, the
+  # toolchain setup and the shared-key equal to binary-cli, or the release no longer finds it.
+  cli:
+    name: Warm cli cache (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            zigbuild: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04
+            zigbuild: true
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            zigbuild: false
+          - target: aarch64-apple-darwin
+            os: macos-15
+            zigbuild: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            zigbuild: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Add the target
+        run: rustup target add "${{ matrix.target }}"
+      - name: Install cargo-binstall
+        if: matrix.zigbuild
+        uses: cargo-bins/cargo-binstall@b874e25ea559687bec77e281e9b271aa1367b624 # v1.23.0
+      - name: Install zig and cargo-zigbuild
+        if: matrix.zigbuild
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install ziglang==0.17.0
+          cargo binstall cargo-zigbuild@0.23.4 --locked --force -y
+      - name: Cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: release-${{ matrix.target }}-cli
+      - name: Build the command line client (native)
+        if: ${{ !matrix.zigbuild }}
+        run: cargo build --release --locked -p r3v3rs3-cli --target ${{ matrix.target }}
+      - name: Build the command line client (zigbuild)
+        if: matrix.zigbuild
+        run: cargo zigbuild --release --locked -p r3v3rs3-cli --target ${{ matrix.target }}
