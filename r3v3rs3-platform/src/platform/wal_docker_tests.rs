@@ -439,19 +439,28 @@ async fn bounded_platform() -> anyhow::Result<(
     let (command, _) = mpsc::channel(1);
     let (mut platform, _fake, dir) = platform_with(&PlatformConfig::default(), command).await?;
     let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
-    let bounded = Arc::new(super::bounded_runtime::BoundedRuntime::new(Arc::new(
-        super::docker_runtime(&host)?,
-    )));
+    let bounded = Arc::new(super::bounded_runtime::BoundedRuntime::with_pieces(
+        Arc::new(super::docker_runtime(&host)?),
+        PIECES,
+    ));
     platform.local = bounded.clone();
     platform.timing.health_timeout = Duration::from_secs(60);
     platform.timing.fast_checkpoint = true;
     Ok((Arc::new(platform), bounded, dir))
 }
 
+/// The transfer pieces of the large-base tests. A WAL segment is always 16 MiB, so smaller
+/// pieces would multiply the commands per segment, while a base of a few megabytes still spans
+/// several of these.
+const PIECES: crate::runtime::TransferPieces = crate::runtime::TransferPieces {
+    read: 2 << 20,
+    write: 1 << 20,
+};
+
 /// A base backup and a recovery of a database larger than one transfer piece pass in bounded
 /// pieces: a server with hundreds of megabytes must not be held in the memory of the panel,
-/// which can be smaller than the database. The filler is random text, so the compressed base
-/// stays larger than one piece too.
+/// which can be smaller than the database. The filler is random text of about 6 MB, so the
+/// compressed base stays larger than one piece too.
 async fn recover_a_large_base(
     platform: &Arc<Platform>,
     bounded: &super::bounded_runtime::BoundedRuntime,
@@ -459,7 +468,7 @@ async fn recover_a_large_base(
 ) -> anyhow::Result<()> {
     let db = running_postgres(platform, name, PG17).await?;
     let filler = "CREATE TABLE f AS SELECT md5(random()::text) || md5(random()::text) AS x \
-                  FROM generate_series(1, 800000)";
+                  FROM generate_series(1, 80000)";
     sql(platform, db.id, filler).await?;
     let table = "CREATE TABLE t (i int, at timestamptz DEFAULT clock_timestamp())";
     sql(platform, db.id, table).await?;
@@ -474,13 +483,13 @@ async fn recover_a_large_base(
     let branch = sql(platform, response.app.id, ROWS).await?;
     ensure!(branch == "1,2,3", "the branch holds the rows {branch}");
     let filled = sql(platform, response.app.id, "SELECT count(*) FROM f").await?;
-    ensure!(filled == "800000", "the branch holds {filled} filler rows");
+    ensure!(filled == "80000", "the branch holds {filled} filler rows");
     let violations = bounded.violations();
     ensure!(
         violations.is_empty(),
         "whole transfers in memory: {violations:?}"
     );
-    Ok(())
+    bounded.ensure_several_pieces()
 }
 
 /// A logical backup larger than one transfer piece is taken and restored in bounded pieces:
@@ -494,7 +503,7 @@ async fn back_up_and_restore_a_large_dump(
 ) -> anyhow::Result<()> {
     let db = running_postgres(platform, name, PG17).await?;
     let filler = "CREATE TABLE f AS SELECT md5(random()::text) || md5(random()::text) AS x \
-                  FROM generate_series(1, 800000)";
+                  FROM generate_series(1, 80000)";
     sql(platform, db.id, filler).await?;
     let backup = platform.run_backup(db.id).await?;
     // A download hands out the stored backup as its manifest records it.
@@ -510,13 +519,13 @@ async fn back_up_and_restore_a_large_dump(
     sql(platform, db.id, "DROP TABLE f").await?;
     platform.restore_backup(db.id, &backup.id).await?;
     let filled = sql(platform, db.id, "SELECT count(*) FROM f").await?;
-    ensure!(filled == "800000", "the restore holds {filled} filler rows");
+    ensure!(filled == "80000", "the restore holds {filled} filler rows");
     let violations = bounded.violations();
     ensure!(
         violations.is_empty(),
         "whole transfers in memory: {violations:?}"
     );
-    Ok(())
+    bounded.ensure_several_pieces()
 }
 
 #[tokio::test]
