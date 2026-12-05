@@ -48,9 +48,16 @@ jobs:
         run: mbx nextest run --all-features --locked --no-fail-fast
 
   # The runner has a Docker Engine, so the ignored Docker runtime tests run against a real
-  # one. They stay in their own job, so the two test sets run in parallel.
+  # one. They stay in their own job, so the two test sets run in parallel. The tests split into
+  # three nextest partitions that run on separate runners: the longest single test takes about
+  # 315 s, so more partitions would not shorten the job.
   test-docker:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    name: test-docker (${{ matrix.shard }}/3)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install Rust
@@ -59,18 +66,21 @@ jobs:
         uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           version: "2.0.0"
-          cache-key-suffix: docker
+          cache-key-suffix: docker-${{ matrix.shard }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: nextest
       - name: Run the Docker runtime tests
-        run: mbx nextest run --all-features --locked --no-fail-fast --run-ignored only -E '(binary(it) & (test(/^runtime_docker_test::/) | test(/^platform_deploy_test::/))) | test(on_the_docker_engine)'
+        run: mbx nextest run --all-features --locked --no-fail-fast --run-ignored only --partition count:${{ matrix.shard }}/3 -E '(binary(it) & (test(/^runtime_docker_test::/) | test(/^platform_deploy_test::/))) | test(on_the_docker_engine)'
       # The TPROXY tests install an nftables table, a policy route and a network namespace,
-      # so they run as root, one at a time, from the test binary the step above built.
+      # so they run as root, one at a time, from the test binary the step above built. They run
+      # in the first partition only. The workspace build has the same package and feature set
+      # as the nextest build, so this command compiles nothing again.
       - name: Run the TPROXY range and transparent port tests
+        if: matrix.shard == 1
         run: |
-          bin=$(mbx test -p r3v3rs3 --test it --all-features --locked --no-run --message-format json \
+          bin=$(mbx test --workspace --all-features --locked --no-run --message-format json \
             | jq -r 'select(.executable != null and .target.name == "it") | .executable' | tail -1)
           test -n "$bin"
           sudo sh r3v3rs3/tests/tproxy/run.sh "$bin"
