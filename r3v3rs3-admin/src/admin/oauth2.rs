@@ -46,6 +46,11 @@ const CODE_LIFETIME: Duration = Duration::from_secs(600);
 const ACCESS_TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
 /// The lifetime of a refresh token.
 const REFRESH_TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
+/// How long a rotated refresh token still returns the pair that its first use issued. A client
+/// that lost the response (a dropped connection, a crash before it stored the pair) retries with
+/// the old token; without this window the retry would look like a stolen token and end the
+/// session.
+const REFRESH_RETRY_WINDOW_SECS: u64 = 30;
 /// The scopes of an access token. `read` sees the state, `edit` also changes it.
 pub const SCOPES: [&str; 2] = ["read", "edit"];
 
@@ -293,10 +298,21 @@ pub struct McpAuthorizations {
     refresh: HashMap<String, String>,
     by_id: HashMap<String, String>,
     rotated_refresh: HashMap<String, (String, u64)>,
+    /// The pair that the first use of a rotated refresh token issued, for the retry window. Kept
+    /// in memory only: it holds plaintext tokens, so it is never persisted or logged.
+    recent_rotations: HashMap<String, RecentRotation>,
     /// The clients that registered themselves through RFC 7591.
     clients: HashMap<String, DynamicClientEntry>,
     csrf_tokens: HashMap<String, ConsentCsrf>,
     client_seq: u64,
+}
+
+/// The response of a refresh, kept for `REFRESH_RETRY_WINDOW_SECS`.
+struct RecentRotation {
+    issued: IssuedTokens,
+    /// The hash of the refresh token in `issued`, to check that the pair is still live.
+    refresh_hash: String,
+    rotated_at: u64,
 }
 
 /// The limit of the dynamically registered clients, like `MAX_GRANTS` for the tokens.
@@ -324,6 +340,7 @@ impl McpAuthorizations {
             refresh,
             by_id,
             rotated_refresh: HashMap::new(),
+            recent_rotations: HashMap::new(),
             clients,
             csrf_tokens: HashMap::new(),
             client_seq,
@@ -596,9 +613,45 @@ impl McpAuthorizations {
         Ok(())
     }
 
+    /// The pair that an earlier use of `ref_hash` issued, while a client may still be retrying
+    /// that use. It answers only when all three hold: the retry is inside the window, the pair is
+    /// still the live pair of its session (no later refresh, revoke or eviction replaced it),
+    /// and `allowed` still accepts the account. It mints and persists nothing.
+    fn replay_recent_rotation(
+        &mut self,
+        ref_hash: &str,
+        now: u64,
+        allowed: &impl Fn(&str, u64) -> bool,
+    ) -> Option<IssuedTokens> {
+        self.recent_rotations
+            .retain(|_, r| now.saturating_sub(r.rotated_at) <= REFRESH_RETRY_WINDOW_SECS);
+        let recent = self.recent_rotations.get(ref_hash)?;
+        let access = self.refresh.get(&recent.refresh_hash)?;
+        let grant = self.tokens.get(access)?;
+        if grant.refresh_expires_at <= now || !allowed(&grant.username, grant.created_at) {
+            return None;
+        }
+        Some(recent.issued.clone())
+    }
+
+    /// Keeps the response of a refresh for the retry window and drops the answers that expired.
+    fn remember_rotation(&mut self, ref_hash: String, issued: &IssuedTokens, now: u64) {
+        self.recent_rotations
+            .retain(|_, r| now.saturating_sub(r.rotated_at) <= REFRESH_RETRY_WINDOW_SECS);
+        self.recent_rotations.insert(
+            ref_hash,
+            RecentRotation {
+                issued: issued.clone(),
+                refresh_hash: hash_token(&issued.refresh_token),
+                rotated_at: now,
+            },
+        );
+    }
+
     /// Rotates the tokens of a refresh token: both tokens get fresh values and keep the consent
-    /// time. Revokes the entire token family if an already-rotated token is reused, or if
-    /// `allowed(username, consent time)` says the account changed after the consent.
+    /// time. A retry of the same token inside `REFRESH_RETRY_WINDOW_SECS` gets the pair that the
+    /// first use issued. Later, it revokes the entire token family as a reused token, as does an
+    /// `allowed(username, consent time)` that says the account changed after the consent.
     async fn refresh_tokens(
         &mut self,
         refresh_token: &str,
@@ -606,6 +659,9 @@ impl McpAuthorizations {
     ) -> Result<IssuedTokens, RefreshError> {
         let ref_hash = hash_token(refresh_token);
         let now = unix_now();
+        if let Some(issued) = self.replay_recent_rotation(&ref_hash, now, &allowed) {
+            return Ok(issued);
+        }
         self.check_token_reuse(&ref_hash, now).await?;
         let access = self
             .refresh
@@ -622,12 +678,14 @@ impl McpAuthorizations {
             return Err(RefreshError::Invalid);
         }
         let session_id = grant.id.clone();
-        self.rotated_refresh
-            .insert(ref_hash, (session_id.clone(), grant.refresh_expires_at));
+        self.rotated_refresh.insert(
+            ref_hash.clone(),
+            (session_id.clone(), grant.refresh_expires_at),
+        );
         if self.rotated_refresh.len() > 1000 {
             self.rotated_refresh.retain(|_, (_, exp)| *exp > now);
         }
-        Ok(self
+        let issued = self
             .issue_tokens_with_session(
                 Some(&session_id),
                 &grant.client_id,
@@ -635,7 +693,9 @@ impl McpAuthorizations {
                 &grant.username,
                 grant.created_at,
             )
-            .await)
+            .await;
+        self.remember_rotation(ref_hash, &issued, now);
+        Ok(issued)
     }
 
     /// Validates an access token and returns the client that it belongs to.
@@ -688,6 +748,8 @@ impl McpAuthorizations {
         let now = unix_now();
         self.csrf_tokens.retain(|_, csrf| csrf.expires_at > now);
         self.rotated_refresh.retain(|_, (_, exp)| *exp > now);
+        self.recent_rotations
+            .retain(|_, r| now.saturating_sub(r.rotated_at) <= REFRESH_RETRY_WINDOW_SECS);
         if self.codes.len() + self.tokens.len() < MAX_GRANTS {
             return;
         }
@@ -714,7 +776,7 @@ impl McpAuthorizations {
 }
 
 /// The body of a successful token response.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct IssuedTokens {
     access_token: String,
     token_type: &'static str,
@@ -1923,7 +1985,8 @@ mod tests {
         assert!(auth.verify(&t2.access_token).is_some());
         assert!(auth.verify(&t1.access_token).is_none());
 
-        // 3. Attacker attempts to reuse rotated R1
+        // 3. Attacker attempts to reuse rotated R1 after the retry window has passed
+        age_recent_rotation(&mut auth, &t1.refresh_token);
         let reuse_err = auth
             .refresh_tokens(&t1.refresh_token, |_, _| true)
             .await
@@ -1945,6 +2008,145 @@ mod tests {
             .await?;
         assert_eq!(count.0, 0);
 
+        Ok(())
+    }
+
+    /// Moves the recorded response of a refresh out of its retry window.
+    fn age_recent_rotation(auth: &mut McpAuthorizations, refresh_token: &str) {
+        let recent = auth
+            .recent_rotations
+            .get_mut(&hash_token(refresh_token))
+            .expect("the refresh was recorded");
+        recent.rotated_at -= REFRESH_RETRY_WINDOW_SECS + 1;
+    }
+
+    async fn count_tokens(dir: &TempDir) -> anyhow::Result<i64> {
+        let db_path = dir.0.join("tokens.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display())).await?;
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM mcp_tokens")
+            .fetch_one(&pool)
+            .await?;
+        Ok(count.0)
+    }
+
+    /// A store where the first pair (t1) was rotated once into the second pair (t2).
+    async fn rotated_once(
+        name: &str,
+    ) -> anyhow::Result<(TempDir, McpAuthorizations, IssuedTokens, IssuedTokens)> {
+        let dir = TempDir(std::env::temp_dir().join(format!("{name}-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir.0)?;
+        let mut auth = McpAuthorizations::open(&dir.0.join("tokens.db")).await?;
+        let t1 = auth.issue_tokens("client-1", "read", "alice").await;
+        let t2 = auth
+            .refresh_tokens(&t1.refresh_token, |_, _| true)
+            .await
+            .expect("rotation succeeds");
+        Ok((dir, auth, t1, t2))
+    }
+
+    // Requirement: a client that lost the response of a refresh retries with the old token. The
+    // retry inside the window must get the pair of the first response and mint nothing new.
+    #[tokio::test]
+    async fn refresh_retry_inside_the_window_returns_the_first_pair() -> anyhow::Result<()> {
+        let (dir, mut auth, t1, t2) = rotated_once("mcp-retry").await?;
+
+        let retry = auth
+            .refresh_tokens(&t1.refresh_token, |_, _| true)
+            .await
+            .expect("the retry succeeds");
+
+        assert_eq!(retry.access_token, t2.access_token);
+        assert_eq!(retry.refresh_token, t2.refresh_token);
+        assert!(auth.verify(&t2.access_token).is_some());
+        assert_eq!(count_tokens(&dir).await?, 1);
+        Ok(())
+    }
+
+    // Hostile input: a refresh token that never existed gets no pair, and the stored session
+    // stays as it was.
+    #[tokio::test]
+    async fn refresh_retry_refuses_a_forged_token() -> anyhow::Result<()> {
+        let (dir, mut auth, _t1, t2) = rotated_once("mcp-retry-forged").await?;
+
+        let err = auth
+            .refresh_tokens("forged-refresh-token", |_, _| true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, RefreshError::Invalid);
+        assert!(auth.verify(&t2.access_token).is_some());
+        assert_eq!(count_tokens(&dir).await?, 1);
+        Ok(())
+    }
+
+    // Requirement: the window is short. A retry after it is a reused token (OAuth 2.0 Security
+    // BCP, refresh token rotation): the session ends.
+    #[tokio::test]
+    async fn refresh_retry_after_the_window_ends_the_session() -> anyhow::Result<()> {
+        let (dir, mut auth, t1, t2) = rotated_once("mcp-retry-late").await?;
+        age_recent_rotation(&mut auth, &t1.refresh_token);
+
+        let err = auth
+            .refresh_tokens(&t1.refresh_token, |_, _| true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, RefreshError::Reused);
+        assert!(auth.verify(&t2.access_token).is_none());
+        assert_eq!(count_tokens(&dir).await?, 0);
+        Ok(())
+    }
+
+    // Requirement: an account that changed after the consent gets no pair, not even from a
+    // retry inside the window.
+    #[tokio::test]
+    async fn refresh_retry_refuses_an_account_that_changed() -> anyhow::Result<()> {
+        let (dir, mut auth, t1, t2) = rotated_once("mcp-retry-changed").await?;
+
+        let err = auth
+            .refresh_tokens(&t1.refresh_token, |_, _| false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, RefreshError::Reused);
+        assert!(auth.verify(&t2.access_token).is_none());
+        assert_eq!(count_tokens(&dir).await?, 0);
+        Ok(())
+    }
+
+    // Requirement: only the live pair of a session can be replayed. After a later refresh, a
+    // retry of the first token is a reused token.
+    #[tokio::test]
+    async fn refresh_retry_refuses_a_pair_that_was_rotated_again() -> anyhow::Result<()> {
+        let (dir, mut auth, t1, t2) = rotated_once("mcp-retry-rotated").await?;
+        let t3 = auth
+            .refresh_tokens(&t2.refresh_token, |_, _| true)
+            .await
+            .expect("second rotation succeeds");
+
+        let err = auth
+            .refresh_tokens(&t1.refresh_token, |_, _| true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, RefreshError::Reused);
+        assert!(auth.verify(&t3.access_token).is_none());
+        assert_eq!(count_tokens(&dir).await?, 0);
+        Ok(())
+    }
+
+    // Requirement: an administrator who revoked a session ends the retry as well.
+    #[tokio::test]
+    async fn refresh_retry_refuses_a_revoked_session() -> anyhow::Result<()> {
+        let (dir, mut auth, t1, t2) = rotated_once("mcp-retry-revoked").await?;
+        let session_id = auth.list_sessions(&[])[0].id.clone();
+        assert!(auth.revoke_session(&session_id).await);
+
+        let result = auth.refresh_tokens(&t1.refresh_token, |_, _| true).await;
+
+        assert!(result.is_err());
+        assert!(auth.verify(&t2.access_token).is_none());
+        assert_eq!(count_tokens(&dir).await?, 0);
         Ok(())
     }
 }

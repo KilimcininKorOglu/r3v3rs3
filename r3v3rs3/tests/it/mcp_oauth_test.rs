@@ -509,12 +509,30 @@ async fn assert_refresh_token_rotation(
     assert_ne!(rotated["refresh_token"], json!(refresh));
     assert_ne!(rotated["access_token"], json!(access));
 
+    // A client whose first response got lost retries the same token. Inside the retry window it
+    // must get the identical pair back, not a new one and not an error.
     let replayed = client
         .post(format!("http://{addr}/oauth/token"))
         .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh)])
         .send()
         .await?;
-    assert_eq!(replayed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(replayed.status(), StatusCode::OK);
+    let replayed: Value = replayed.json().await?;
+    assert_eq!(replayed["refresh_token"], rotated["refresh_token"]);
+    assert_eq!(replayed["access_token"], rotated["access_token"]);
+
+    // A token the server never issued is refused.
+    let forged = client
+        .post(format!("http://{addr}/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &format!("{refresh}x")),
+        ])
+        .send()
+        .await?;
+    assert_eq!(forged.status(), StatusCode::BAD_REQUEST);
+    let body: Value = forged.json().await?;
+    assert_eq!(body["error"], json!("invalid_grant"));
     Ok(())
 }
 
