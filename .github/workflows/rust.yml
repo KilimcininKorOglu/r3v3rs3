@@ -22,10 +22,6 @@ env:
   # Test binaries carry no debug info, so the target directory stays small and the cache
   # restores faster.
   CARGO_PROFILE_TEST_DEBUG: 0
-  # Setting this variable turns off the separate "-incremental" cache entry of mbx. CARGO_INCREMENTAL
-  # is 0 in every job, so that entry held 3.5 GB per job and pushed the release caches out of the
-  # 10 GB limit of the repository.
-  MBX_EAGER_INCREMENTAL: 0
 
 jobs:
   test:
@@ -36,21 +32,23 @@ jobs:
         # rustup reads rust-toolchain.toml, so every job builds with the pinned channel.
         run: rustup toolchain install
       - name: Cache
-        # mbx restores the target directory of the last push to main and saves a new one only
-        # for pushes to main. The key follows the compiler and the commit; the suffix keeps
-        # the build kinds on separate entries: "tests" holds the test build that the test job
-        # and the Docker partitions share, "lint" holds the clippy build. Cargo commands start
-        # with mbx, because the action does not put the Cargo shim on the PATH.
-        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+        # The test job and the three Docker partitions build the same test binaries, so they
+        # share one entry through shared-key instead of saving four copies. A pull request or a
+        # tag run only restores; a push to main saves a fresh target directory.
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          version: "2.0.0"
-          cache-key-suffix: tests
+          shared-key: tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: |
+            RUSTC_.*
+            CARGO_INCREMENTAL
+            CARGO_PROFILE_.*
       - name: Install cargo-nextest
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: nextest
       - name: Run tests
-        run: mbx nextest run --all-features --locked --no-fail-fast
+        run: cargo nextest run --all-features --locked --no-fail-fast
 
   # The runner has a Docker Engine, so the ignored Docker runtime tests run against a real
   # one. They stay in their own job, so the two test sets run in parallel. The tests split into
@@ -68,18 +66,22 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - name: Cache
-        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+        # The partitions build the same test binaries as the test job, so they share its entry
+        # instead of saving three more copies of it.
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          version: "2.0.0"
-          # The partitions build the same test binaries as the test job, so they share its entry
-          # instead of saving three more copies of it.
-          cache-key-suffix: tests
+          shared-key: tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: |
+            RUSTC_.*
+            CARGO_INCREMENTAL
+            CARGO_PROFILE_.*
       - name: Install cargo-nextest
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: nextest
       - name: Run the Docker runtime tests
-        run: mbx nextest run --all-features --locked --no-fail-fast --run-ignored only --partition count:${{ matrix.shard }}/3 -E '(binary(it) & (test(/^runtime_docker_test::/) | test(/^platform_deploy_test::/))) | binary(docker) | (binary_id(=r3v3rs3-platform) & test(on_the_docker_engine))'
+        run: cargo nextest run --all-features --locked --no-fail-fast --run-ignored only --partition count:${{ matrix.shard }}/3 -E '(binary(it) & (test(/^runtime_docker_test::/) | test(/^platform_deploy_test::/))) | binary(docker) | (binary_id(=r3v3rs3-platform) & test(on_the_docker_engine))'
       # The TPROXY tests install an nftables table, a policy route and a network namespace,
       # so they run as root, one at a time, from the test binary the step above built. They run
       # in the first partition only. The workspace build has the same package and feature set
@@ -87,7 +89,7 @@ jobs:
       - name: Run the TPROXY range and transparent port tests
         if: matrix.shard == 1
         run: |
-          bin=$(mbx test --workspace --all-features --locked --no-run --message-format json \
+          bin=$(cargo test --workspace --all-features --locked --no-run --message-format json \
             | jq -r 'select(.executable != null and .target.name == "it") | .executable' | tail -1)
           test -n "$bin"
           sudo sh r3v3rs3/tests/tproxy/run.sh "$bin"
@@ -100,14 +102,18 @@ jobs:
         # rustup reads rust-toolchain.toml, so every job builds with the pinned channel.
         run: rustup toolchain install
       - name: Cache
-        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          version: "2.0.0"
-          cache-key-suffix: lint
+          shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: |
+            RUSTC_.*
+            CARGO_INCREMENTAL
+            CARGO_PROFILE_.*
       - name: Check the formatting
         run: cargo fmt --all --check
       - name: Run clippy
-        run: mbx clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   complexity:
     runs-on: ubuntu-24.04
