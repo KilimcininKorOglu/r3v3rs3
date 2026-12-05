@@ -641,13 +641,7 @@ async fn recover_a_large_base(
         violations.is_empty(),
         "whole transfers in memory: {violations:?}"
     );
-    ensure!(
-        bounded.full_reads() >= 2 && bounded.full_writes() >= 2,
-        "the base did not span several pieces: {} full reads, {} full writes",
-        bounded.full_reads(),
-        bounded.full_writes()
-    );
-    Ok(())
+    bounded.ensure_several_pieces()
 }
 
 #[tokio::test]

@@ -445,8 +445,9 @@ async fn back_up_a_large_dataset(platform: &Arc<Platform>, name: &str) -> anyhow
 
 /// A base backup and a recovery of a database larger than one transfer piece pass in bounded
 /// pieces: a server with hundreds of megabytes must not be held in the memory of the panel,
-/// which can be smaller than the database. Random data keeps the base larger than one piece
-/// after compression too.
+/// which can be smaller than the database. The test runtime moves pieces of a few hundred
+/// kilobytes, so about 4 MB of data spans many of them. Random data keeps the base larger than
+/// one piece after compression too.
 async fn recover_a_large_base(
     platform: &Arc<Platform>,
     bounded: &super::bounded_runtime::BoundedRuntime,
@@ -455,7 +456,7 @@ async fn recover_a_large_base(
     let db = add_db(platform, name).await?;
     deploy(platform, db.id).await?;
     let (_, container, runtime) = platform.database_container(db.id).await?;
-    let fill = "for i in $(seq 1 13); do head -c 4194304 /dev/urandom | base64 -w 0 \
+    let fill = "for i in $(seq 1 12); do head -c 262144 /dev/urandom | base64 -w 0 \
 | redis-cli -x SET k$i > /dev/null || exit 1; done";
     let command = vec!["sh".into(), "-c".into(), fill.into()];
     let env = vec![format!("REDISCLI_AUTH={PASSWORD}")];
@@ -476,7 +477,7 @@ async fn recover_a_large_base(
         violations.is_empty(),
         "whole transfers in memory: {violations:?}"
     );
-    Ok(())
+    bounded.ensure_several_pieces()
 }
 
 #[tokio::test]
@@ -486,9 +487,10 @@ async fn redis_recovers_a_large_base_in_pieces_on_the_docker_engine() -> anyhow:
     let (command, _) = mpsc::channel(1);
     let (mut platform, _fake, _dir) = platform_with(&PlatformConfig::default(), command).await?;
     let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
-    let bounded = Arc::new(super::bounded_runtime::BoundedRuntime::new(Arc::new(
-        super::docker_runtime(&host)?,
-    )));
+    let bounded = Arc::new(super::bounded_runtime::BoundedRuntime::with_pieces(
+        Arc::new(super::docker_runtime(&host)?),
+        super::bounded_runtime::SMALL_PIECES,
+    ));
     platform.local = bounded.clone();
     platform.timing.health_timeout = Duration::from_secs(120);
     let platform = Arc::new(platform);

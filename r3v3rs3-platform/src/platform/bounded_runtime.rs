@@ -62,6 +62,17 @@ impl BoundedRuntime {
         self.full_writes.load(Ordering::SeqCst)
     }
 
+    /// Fails when the transfers did not pass in several whole pieces both ways, so a test that
+    /// needs a base larger than one piece cannot pass on a base that fits in one.
+    pub(super) fn ensure_several_pieces(&self) -> anyhow::Result<()> {
+        let (reads, writes) = (self.full_reads(), self.full_writes());
+        anyhow::ensure!(
+            reads >= 2 && writes >= 2,
+            "the base did not span several pieces: {reads} full reads, {writes} full writes"
+        );
+        Ok(())
+    }
+
     /// The largest command output that one read of `transfer::fetch_to_file` asks for.
     fn read_limit(&self) -> usize {
         self.pieces.read as usize + READ_HEADROOM
