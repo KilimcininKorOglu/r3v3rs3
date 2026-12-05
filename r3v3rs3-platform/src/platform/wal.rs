@@ -480,6 +480,7 @@ impl Platform {
             runtime,
             info,
             password,
+            fast_checkpoint: self.timing.fast_checkpoint,
         })
     }
 
@@ -1063,6 +1064,14 @@ struct PgSession {
     runtime: Arc<dyn ContainerRuntime>,
     info: EngineInfo,
     password: String,
+    fast_checkpoint: bool,
+}
+
+/// The shell script that writes the base backup archive into `BASE_REMOTE`. The checkpoint
+/// before the copy is spread over minutes unless `fast_checkpoint` asks for an immediate one.
+fn basebackup_script(user: &str, fast_checkpoint: bool) -> String {
+    let checkpoint = if fast_checkpoint { " -c fast" } else { "" };
+    format!("pg_basebackup -D - -Ft -X none{checkpoint} -U '{user}' > {BASE_REMOTE}")
 }
 
 impl PgSession {
@@ -1110,10 +1119,7 @@ impl PgSession {
     /// file `dest`. The archive goes into a file in the container first and leaves it in
     /// bounded pieces, so a base of any size passes.
     async fn basebackup_to(&self, dest: &Path) -> anyhow::Result<()> {
-        let script = format!(
-            "pg_basebackup -D - -Ft -X none -U '{}' > {BASE_REMOTE}",
-            self.info.user
-        );
+        let script = basebackup_script(&self.info.user, self.fast_checkpoint);
         let command = vec!["sh".to_string(), "-c".to_string(), script];
         let env = vec![format!("PGPASSWORD={}", self.password)];
         let written = self
@@ -1311,6 +1317,7 @@ impl Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::deploy::Timing;
 
     fn segment(filename: &str, end_time: u64) -> WalSegment {
         WalSegment {
@@ -1519,5 +1526,18 @@ mod tests {
         let mut mysql = spec.clone();
         mysql.database = Some("mysql".into());
         assert_eq!(container_volumes(app, &mysql, true).unwrap(), mysql.volumes);
+    }
+
+    /// A live server keeps the spread checkpoint of `pg_basebackup` (PostgreSQL documents `-c
+    /// spread` as the default, so that the backup does not burst the I/O); only a caller that
+    /// asks for it gets the immediate one.
+    #[test]
+    fn a_base_backup_asks_for_a_fast_checkpoint_only_on_request() {
+        let spread = basebackup_script("postgres", false);
+        assert!(!spread.contains("-c "), "{spread}");
+        let fast = basebackup_script("postgres", true);
+        assert!(fast.contains(" -c fast "), "{fast}");
+        assert_eq!(fast.replace(" -c fast", ""), spread);
+        assert!(!Timing::default().fast_checkpoint);
     }
 }

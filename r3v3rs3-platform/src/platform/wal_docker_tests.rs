@@ -33,6 +33,7 @@ async fn docker_platform() -> anyhow::Result<(Arc<Platform>, TempDir)> {
     let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
     platform.local = Arc::new(super::docker_runtime(&host)?);
     platform.timing.health_timeout = Duration::from_secs(60);
+    platform.timing.fast_checkpoint = true;
     Ok((Arc::new(platform), dir))
 }
 
@@ -443,6 +444,7 @@ async fn bounded_platform() -> anyhow::Result<(
     )));
     platform.local = bounded.clone();
     platform.timing.health_timeout = Duration::from_secs(60);
+    platform.timing.fast_checkpoint = true;
     Ok((Arc::new(platform), bounded, dir))
 }
 

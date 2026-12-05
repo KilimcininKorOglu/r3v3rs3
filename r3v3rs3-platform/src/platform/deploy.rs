@@ -53,6 +53,10 @@ pub struct Timing {
     pub drain: Duration,
     /// The time that a stopping container has before Docker kills it.
     pub stop_timeout: Duration,
+    /// Whether a PostgreSQL base backup asks for an immediate checkpoint. The default spreads the
+    /// checkpoint over minutes, which keeps the I/O of a live server flat. Tests set it so a
+    /// base backup does not wait for that spread.
+    pub fast_checkpoint: bool,
 }
 
 impl Default for Timing {
@@ -63,6 +67,7 @@ impl Default for Timing {
             probe_timeout: Duration::from_secs(5),
             drain: Duration::from_secs(10),
             stop_timeout: Duration::from_secs(10),
+            fast_checkpoint: false,
         }
     }
 }

@@ -1932,6 +1932,7 @@ mod tests {
             probe_timeout: Duration::from_secs(1),
             drain: Duration::ZERO,
             stop_timeout: Duration::ZERO,
+            fast_checkpoint: false,
         };
         Ok((platform, runtime, dir))
     }
