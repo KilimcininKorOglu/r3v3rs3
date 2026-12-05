@@ -72,7 +72,7 @@ jobs:
         with:
           tool: nextest
       - name: Run the Docker runtime tests
-        run: mbx nextest run --all-features --locked --no-fail-fast --run-ignored only --partition count:${{ matrix.shard }}/3 -E '(binary(it) & (test(/^runtime_docker_test::/) | test(/^platform_deploy_test::/))) | test(on_the_docker_engine)'
+        run: mbx nextest run --all-features --locked --no-fail-fast --run-ignored only --partition count:${{ matrix.shard }}/3 -E '(binary(it) & (test(/^runtime_docker_test::/) | test(/^platform_deploy_test::/))) | binary(docker) | (binary_id(=r3v3rs3-platform) & test(on_the_docker_engine))'
       # The TPROXY tests install an nftables table, a policy route and a network namespace,
       # so they run as root, one at a time, from the test binary the step above built. They run
       # in the first partition only. The workspace build has the same package and feature set

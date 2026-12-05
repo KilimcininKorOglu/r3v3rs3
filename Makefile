@@ -59,6 +59,7 @@ test-discovery-e2e:
 # remove their containers, networks and images.
 test-runtime-docker:
 	CARGO_INCREMENTAL=0 $(CARGO) test -p r3v3rs3 --test it -- --ignored runtime_docker_test:: platform_deploy_test::
+	CARGO_INCREMENTAL=0 $(CARGO) test -p r3v3rs3-platform --test docker -- --ignored
 	CARGO_INCREMENTAL=0 $(CARGO) test -p r3v3rs3-platform --lib on_the_docker_engine -- --ignored
 
 # Runs the TPROXY range port tests as root in a privileged Linux container, because they install
