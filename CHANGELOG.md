@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.0] - 2026-12-05
+
+### Fixed
+- The panel and agent self-upgrade can replace their own binary again: the systemd units grant write access to the install directory, so an upgrade no longer fails with "failed to write the downloaded archive".
+- A failed server upgrade logs the underlying cause, not only the step that failed.
+
+### Changed
+- The Rust CI jobs cache with Swatinem/rust-cache again, and the release caches of the macOS, Windows and musl command line client are warmed on main so a release does not rebuild them from scratch.
+
 ## [3.8.9] - 2026-12-05
 
 ### Added
