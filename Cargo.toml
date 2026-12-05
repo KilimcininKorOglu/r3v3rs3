@@ -121,7 +121,8 @@ rustls = { version = "0.23.46", default-features = false, features = [
     "logging",
 ] }
 rustls-native-certs = "0.8.0"
-sailfish = "0.11.7"
+# `hermetic` stops the template macro from writing into OUT_DIR, which mbx shares read-only.
+sailfish = { version = "0.11.7", features = ["hermetic"] }
 serde = { version = "1.0.171", features = ["rc"] }
 serde_default = "0.2.0"
 serde_derive = "1.0.171"
