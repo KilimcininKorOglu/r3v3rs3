@@ -33,7 +33,7 @@ use hyper::{
     },
     http::{
         HeaderValue,
-        uri::{Parts, PathAndQuery, Scheme},
+        uri::{Authority, Parts, PathAndQuery, Scheme},
     },
     service::service_fn,
 };
@@ -1173,7 +1173,12 @@ fn get_secure_uri(
     if !is_valid_secure_redirect_host(host_clean, router, local) {
         anyhow::bail!("unrecognized host for secure redirect");
     }
-    parts.authority = Some(host_str.parse()?);
+    // Another virtual host of a proxy with a main domain goes to the main domain in one redirect.
+    let authority = match router.canonical_domain_of(host_clean) {
+        Some(canonical) => format!("{canonical}{}", &host_str[host_only.len()..]),
+        None => host_str.to_string(),
+    };
+    parts.authority = Some(authority.parse()?);
     parts.scheme = Some(Scheme::HTTPS);
     Ok(Uri::from_parts(parts)?)
 }
@@ -1568,7 +1573,8 @@ fn request_host<B>(
         .or_else(|| sni.map(str::to_string))
 }
 
-/// The redirect response of the request: the HTTPS upgrade first, then the redirect rules.
+/// The redirect response of the request: the redirect to the main domain first, then the HTTPS
+/// upgrade, then the redirect rules.
 fn redirect_of<B>(
     route: &FilteredRoute,
     req: &Request<B>,
@@ -1576,8 +1582,84 @@ fn redirect_of<B>(
     request_host: Option<&str>,
     proto: &str,
 ) -> Option<Response<Full<Bytes>>> {
-    upgrade_redirect(route, req, header_host, proto)
+    canonical_redirect(route, req, request_host, proto)
+        .or_else(|| upgrade_redirect(route, req, header_host, proto))
         .or_else(|| redirect::redirect_rule(&route.redirects, request_host, req))
+}
+
+/// Answers a request for another virtual host of the proxy with `301` to the same path and query
+/// on the main domain. A plain HTTP request that the route upgrades goes straight to the HTTPS
+/// port, so the client follows one redirect. Any other request keeps its scheme and the port that
+/// the client used, which the same listener serves.
+fn canonical_redirect<B>(
+    route: &FilteredRoute,
+    req: &Request<B>,
+    request_host: Option<&str>,
+    proto: &str,
+) -> Option<Response<Full<Bytes>>> {
+    let canonical = route.canonical_domain.as_deref()?;
+    // The router picked the route by `request_host`, and a proxy with a main domain has virtual
+    // hosts, so the host is one of them.
+    if request_host?.eq_ignore_ascii_case(canonical) {
+        return None;
+    }
+    let path = req
+        .uri()
+        .path_and_query()
+        .filter(|path| path.as_str().starts_with('/'))?;
+    let origin = canonical_origin(route, req, canonical, proto)?;
+    Response::builder()
+        .status(301)
+        .header(LOCATION, format!("{origin}{path}"))
+        .body(Full::new(Bytes::new()))
+        .ok()
+}
+
+/// The scheme and the authority of the redirect to the main domain, or `None` when the port that
+/// the client sent is not a port number.
+fn canonical_origin<B>(
+    route: &FilteredRoute,
+    req: &Request<B>,
+    canonical: &str,
+    proto: &str,
+) -> Option<String> {
+    let upgrades = proto == "http" && route.upgrade_insecure;
+    if let (true, Some(port)) = (upgrades, route.https_port) {
+        return Some(origin("https", canonical, Some(port)));
+    }
+    let scheme = if proto == "http" { "http" } else { "https" };
+    Some(origin(scheme, canonical, client_port(req)?))
+}
+
+/// The port that the client sent in `Host`, or in the URI authority of a request without `Host`:
+/// `Some(None)` without a port or with an empty port (RFC 3986 3.2.3), `None` for a port that is
+/// not a port number from 1 to 65535.
+fn client_port<B>(req: &Request<B>) -> Option<Option<u16>> {
+    let authority = request_authority(req)?;
+    let port = authority.as_str()[authority.host().len()..]
+        .get(1..)
+        .unwrap_or_default();
+    if port.is_empty() {
+        return Some(None);
+    }
+    port.parse::<u16>().ok().filter(|port| *port != 0).map(Some)
+}
+
+/// The authority of `Host`, or the URI authority of a request without `Host` (HTTP/2 and HTTP/3).
+fn request_authority<B>(req: &Request<B>) -> Option<Authority> {
+    match req.headers().get(HOST) {
+        Some(value) => value.to_str().ok()?.parse::<Authority>().ok(),
+        None => req.uri().authority().cloned(),
+    }
+}
+
+/// `scheme://host`, with the port unless it is the default port of the scheme.
+fn origin(scheme: &str, host: &str, port: Option<u16>) -> String {
+    let default = if scheme == "http" { 80 } else { 443 };
+    match port {
+        Some(port) if port != default => format!("{scheme}://{host}:{port}"),
+        _ => format!("{scheme}://{host}"),
+    }
 }
 
 /// Authenticates the request. A sign-in page, a redirect or a rejection ends the routing, and a

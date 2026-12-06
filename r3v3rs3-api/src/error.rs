@@ -455,6 +455,9 @@ pub enum Error {
     #[error("a route cannot have both servers and a fixed response")]
     RouteResponseConflict,
 
+    #[error("the main domain must be a DNS name that is one of the virtual hosts: {domain}")]
+    InvalidCanonicalDomain { domain: String },
+
     #[error(
         "fixed response status must be 200, 400, 403, 404, 410, 429, 451, 500, 502 or 503: {status}"
     )]

@@ -76,6 +76,28 @@ curl -X POST http://localhost:8080/api/proxies/dry-run \
 
 "Automatically Redirect HTTP to HTTPS" (`upgrade_insecure`, default `true`) answers a plain HTTP request with `301` to the same host and path on the HTTPS port of the proxy. A proxy without an HTTPS port does not redirect.
 
+## Main Domain
+
+`canonical_domain` of an HTTP / HTTPS proxy names its main domain. A request for another virtual host of the proxy, for example `www.example.com`, gets `301` to the same path and query on the main domain, so search engines index one address. The value must be one of the `vhosts` of the proxy, written as a DNS name. A name that matches only through a wildcard or a regex virtual host, a wildcard and an IP address are rejected.
+
+The redirect always goes to an address that the proxy serves:
+
+- A plain HTTP request that `upgrade_insecure` redirects goes straight to the main domain on the HTTPS port of the proxy, in one redirect. `http://www.example.com/a?b=1` goes to `https://example.com/a?b=1`, or to `https://example.com:8443/a?b=1` when the HTTPS port is 8443.
+- Any other request keeps its scheme and the port that the client used. A proxy without an HTTPS port sends `http://www.example.com:8080/a` to `http://example.com:8080/a`.
+- A plain HTTP request sent to the HTTPS port also goes to the main domain in one redirect.
+
+The main domain itself, a host that is not a virtual host of the proxy and a `Host` header with an invalid port are not redirected. Every other name of a wildcard virtual host, such as `shop.example.com` next to `*.example.com`, is redirected. The redirect runs after maintenance mode, the client IP filter and the rate limit, and before the HTTPS redirect, the redirect rules and authentication. The certificate of the proxy must still cover the other virtual hosts, because the TLS handshake comes before the redirect. A proxy from service discovery that names a main domain outside its virtual hosts serves every host without the redirect, and r3v3rs3 logs a warning.
+
+The WebUI proxy form has no field for the main domain: set it through the API, the CLI, MCP or a discovery label. The form keeps a stored value when you save. To remove the virtual host that is the main domain, clear `canonical_domain` first.
+
+```toml
+[my-site]
+protocol = "http"
+vhosts = ["example.com", "www.example.com"]
+canonical_domain = "example.com"
+routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:3000/" }] }]
+```
+
 ## Path Rewrite
 
 By default, r3v3rs3 removes the route path from the request path and adds the rest to the path of the server URL. For example, a route with `path = "/api"` and the server `http://api:8080/v1/` sends `GET /api/users` to `http://api:8080/v1/users`. The `rewrite` table of a route changes the path in this order:
@@ -105,7 +127,7 @@ routes = [
 - `target` is the `Location` header of the response. `${1}` or `${name}` inserts a capture group.
 - `status` is `301`, `302` (default), `307` or `308`.
 
-The first matching rule answers. r3v3rs3 applies the client IP filter, the rate limit and the HTTPS redirect of `upgrade_insecure` before the rules, and authentication after the rules. A target that does not form a valid header value does not match, and r3v3rs3 logs a warning. r3v3rs3 rejects another status, and a target that is empty or that contains a control character.
+The first matching rule answers. r3v3rs3 applies the client IP filter, the rate limit, the redirect to the main domain and the HTTPS redirect of `upgrade_insecure` before the rules, and authentication after the rules. A target that does not form a valid header value does not match, and r3v3rs3 logs a warning. r3v3rs3 rejects another status, and a target that is empty or that contains a control character.
 
 In the WebUI, write one rule on each line as `status regex target`. There, the regex and the target cannot contain spaces. Use `\s` in the regex and `%20` in the target.
 
@@ -127,7 +149,7 @@ A route of an HTTP / HTTPS proxy can answer every request itself with `response`
 - `type = "redirect"` answers with a redirect to `target`. `status` is `301`, `302` (default), `307` or `308`. `preserve_path` (default `true`) appends the path and the query of the request to `target`, so `GET /a?b=1` goes to `https://example.com/a?b=1`.
 - `type = "status"` answers with `status` and an optional plain text `body` of at most 4096 bytes. `status` is `200`, `400`, `403`, `404`, `410`, `429`, `451`, `500`, `502` or `503`.
 
-r3v3rs3 applies the client IP filter, the rate limit, the HTTPS redirect of `upgrade_insecure`, the redirect rules and authentication before the fixed response. r3v3rs3 rejects a route with both `servers` and `response`, and an invalid target, status or body.
+r3v3rs3 applies the client IP filter, the rate limit, the redirect to the main domain, the HTTPS redirect of `upgrade_insecure`, the redirect rules and authentication before the fixed response. r3v3rs3 rejects a route with both `servers` and `response`, and an invalid target, status or body.
 
 In the WebUI, select the type of each route. The new proxy page offers the "Redirection host" and "404 host" templates. Service discovery labels set the same fields, e.g. `r3v3rs3.http.old.routes.0.response.type=redirect` and `r3v3rs3.http.old.routes.0.response.target=https://example.com`. A route with `response` gets no default server from the container port.
 

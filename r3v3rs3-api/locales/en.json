@@ -673,6 +673,7 @@
   "error.invalid_redirect_rule": "Invalid redirect rule: {rule}. Write the status, the regex and the target, separated by spaces.",
   "error.invalid_redirect_status": "Redirect status must be 301, 302, 307 or 308: {status}",
   "error.invalid_redirect_target": "Redirect target cannot be empty or contain a control character: {target}",
+  "error.invalid_canonical_domain": "The main domain must be a DNS name that is one of the domains of the proxy: {domain}",
   "error.invalid_retry_attempts": "Retry attempts must be a whole number from 1 to 10.",
   "error.invalid_http_limits": "The {name} limit must be a whole number from {min} to {max}.",
   "error.invalid_display_timezone": "Unknown display time zone: {timezone}",

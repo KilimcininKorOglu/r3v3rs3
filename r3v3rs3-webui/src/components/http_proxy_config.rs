@@ -12,6 +12,7 @@ use r3v3rs3_api::policy::{AuthPolicy, IpFilter};
 use r3v3rs3_api::proxy::HttpProxy;
 use r3v3rs3_api::redirect::RedirectRule;
 use r3v3rs3_api::security_headers::{SecurityProfile, apply_profile_to_rules};
+use r3v3rs3_api::subject_name::SubjectName;
 use std::collections::HashMap;
 use yew::prelude::*;
 
@@ -54,6 +55,8 @@ pub struct ProxyForm {
     pub max_body_size: String,
     /// One redirect rule on each line.
     pub redirects: String,
+    /// The main domain has no control on this form; it is kept so that saving the form keeps it.
+    pub canonical_domain: Option<SubjectName>,
     pub maintenance: MaintenanceForm,
     pub error_page_theme: Option<ShortId>,
     pub error_pages: Vec<ErrorPageForm>,
@@ -100,6 +103,7 @@ impl ProxyForm {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("\n"),
+            canonical_domain: proxy.canonical_domain.clone(),
             maintenance: MaintenanceForm::new(&proxy.maintenance),
             error_page_theme: proxy.error_page_theme,
             error_pages: proxy
@@ -472,6 +476,7 @@ pub fn get_proxy(
         sticky,
         max_body_size,
         redirects,
+        canonical_domain: form.canonical_domain.clone(),
         maintenance,
         error_page_theme: form.error_page_theme,
         error_pages,
@@ -997,5 +1002,33 @@ mod tests {
         let mut errors = HashMap::new();
         let _ = parse_concurrency_limit(Locale::En, &invalid, "test", &mut errors);
         assert!(errors.contains_key("test"));
+    }
+
+    /// The form has no control for the main domain, so saving a proxy must keep the stored
+    /// value instead of removing the redirect.
+    #[test]
+    fn saving_the_form_keeps_the_main_domain() {
+        let proxy = HttpProxy {
+            vhosts: vec![
+                "example.com".parse().unwrap(),
+                "www.example.com".parse().unwrap(),
+            ],
+            routes: vec![Route {
+                servers: vec![Server::new("http://127.0.0.1:3000/".parse().unwrap())],
+                ..Default::default()
+            }],
+            canonical_domain: Some("example.com".parse().unwrap()),
+            ..Default::default()
+        };
+        let routes = proxy.routes.iter().map(RouteForm::new).collect::<Vec<_>>();
+        let saved = get_proxy(
+            Locale::En,
+            &ProxyForm::new(&proxy),
+            &routes,
+            &UpstreamForm::new(proxy.load_balancing, &proxy.health_check),
+            &CircuitBreakerForm::new(&proxy.circuit_breaker),
+        )
+        .unwrap();
+        assert_eq!(saved.canonical_domain, proxy.canonical_domain);
     }
 }

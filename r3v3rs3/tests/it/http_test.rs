@@ -144,6 +144,7 @@ async fn http_proxy() -> anyhow::Result<()> {
                     access_list: None,
                     max_body_size: 0,
                     redirects: Vec::new(),
+                    canonical_domain: None,
                     client_cert: None,
                     maintenance: Default::default(),
                     error_page_theme: None,
@@ -312,6 +313,7 @@ async fn http_proxy_upgrade_insecure() -> anyhow::Result<()> {
                     redirects: vec![
                         RedirectRule::parse_line("302 .* https://other.test/").unwrap(),
                     ],
+                    canonical_domain: None,
                     client_cert: None,
                     maintenance: Default::default(),
                     error_page_theme: None,
@@ -411,6 +413,7 @@ async fn http_proxy_dns_error() -> anyhow::Result<()> {
                     access_list: None,
                     max_body_size: 0,
                     redirects: Vec::new(),
+                    canonical_domain: None,
                     client_cert: None,
                     maintenance: Default::default(),
                     error_page_theme: None,

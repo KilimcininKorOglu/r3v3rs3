@@ -10,6 +10,7 @@ use crate::policy::{AuthPolicy, ConcurrencyLimit, IpFilter, RateLimit};
 use crate::proxy_protocol::ProxyProtocolVersion;
 use crate::redirect::RedirectRule;
 use crate::rewrite::PathRewrite;
+use crate::subject_name::SubjectName;
 use crate::upstream::{
     CircuitBreaker, DEFAULT_WEIGHT, HealthCheck, LoadBalancing, RetryPolicy, SrvStatus,
     StickyCookie, UpstreamHealth, UpstreamTimeouts, default_connect_timeout,
@@ -133,6 +134,7 @@ fn validate_http_features(http: &HttpProxy) -> Result<(), Error> {
     http.compression.validate()?;
     http.cache.validate()?;
     http.stream_priority.validate()?;
+    validate_canonical_domain(http)?;
     http.headers.validate()
 }
 
@@ -198,6 +200,32 @@ fn validate_access_lists(http: &HttpProxy) -> Result<(), Error> {
         return Err(Error::AccessListConflict);
     }
     Ok(())
+}
+
+/// Rejects a main domain that is not a DNS name or that is not, ignoring case, the name of one of
+/// the virtual hosts of the proxy: the redirect would leave the proxy or loop.
+fn validate_canonical_domain(http: &HttpProxy) -> Result<(), Error> {
+    let Some(domain) = &http.canonical_domain else {
+        return Ok(());
+    };
+    let listed = match domain {
+        SubjectName::DnsName(name) => http.vhosts.iter().any(|vhost| is_dns_vhost(vhost, name)),
+        _ => false,
+    };
+    if listed {
+        return Ok(());
+    }
+    Err(Error::InvalidCanonicalDomain {
+        domain: domain.to_string(),
+    })
+}
+
+/// Whether the virtual host is the DNS name `name`, ignoring case.
+fn is_dns_vhost(vhost: &VirtualHost, name: &str) -> bool {
+    matches!(
+        vhost,
+        VirtualHost::SubjectName(SubjectName::DnsName(host)) if host.eq_ignore_ascii_case(name)
+    )
 }
 
 /// Rejects a route with both servers and a fixed response, and an invalid fixed response. A route
@@ -362,6 +390,11 @@ pub struct HttpProxy {
     /// Redirects that answer the matching requests before authentication.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirects: Vec<RedirectRule>,
+    /// The main domain of the proxy: one of its virtual host names. A request for another
+    /// virtual host of the proxy gets `301` to the same path and query on this domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, example = "example.com")]
+    pub canonical_domain: Option<SubjectName>,
     /// Maintenance mode returns an immediate maintenance response (default 503) without
     /// forwarding to upstreams, preserving all upstream configuration.
     #[serde(default, skip_serializing_if = "MaintenanceConfig::is_disabled")]
@@ -404,6 +437,12 @@ impl HttpProxy {
 
     pub fn validate_upstream(&self) -> Result<(), Error> {
         validate_http_upstream(self)
+    }
+
+    /// Rejects a main domain that is not the DNS name of one of the virtual hosts. Discovered
+    /// proxies skip `validate_upstream`, so the router checks it again.
+    pub fn validate_canonical_domain(&self) -> Result<(), Error> {
+        validate_canonical_domain(self)
     }
 }
 

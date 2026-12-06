@@ -76,6 +76,28 @@ curl -X POST http://localhost:8080/api/proxies/dry-run \
 
 "HTTP'yi Otomatik Olarak HTTPS'e Yönlendir" (`upgrade_insecure`, varsayılan `true`) düz HTTP isteğine `301` ile yanıt verir ve istemciyi aynı host ile yolun proxy'nin HTTPS portundaki adresine yönlendirir. HTTPS portu olmayan proxy yönlendirme yapmaz.
 
+## Ana alan adı
+
+HTTP / HTTPS proxy'sinin `canonical_domain` değeri ana alan adını belirler. Proxy'nin başka bir virtual host'una gelen istek, örneğin `www.example.com`, `301` ile ana alan adındaki aynı yola ve sorguya yönlendirilir. Böylece arama motorları tek bir adresi dizine ekler. Değer, proxy'nin `vhosts` listesindeki bir DNS adı olmalıdır. r3v3rs3 yalnızca bir wildcard veya regex virtual host üzerinden eşleşen adı reddeder. Wildcard değeri ve IP adresini de reddeder.
+
+Yönlendirme her zaman proxy'nin hizmet verdiği bir adrese gider:
+
+- `upgrade_insecure` ile yönlendirilen düz HTTP isteği tek yönlendirmeyle doğrudan proxy'nin HTTPS portundaki ana alan adına gider. `http://www.example.com/a?b=1` isteği `https://example.com/a?b=1` adresine gider. HTTPS portu 8443 ise `https://example.com:8443/a?b=1` adresine gider.
+- Diğer istekler şemalarını ve istemcinin kullandığı portu korur. HTTPS portu olmayan proxy, `http://www.example.com:8080/a` isteğini `http://example.com:8080/a` adresine gönderir.
+- HTTPS portuna gönderilen düz HTTP isteği de tek yönlendirmeyle ana alan adına gider.
+
+Ana alan adının kendisine, proxy'nin virtual host'u olmayan bir host'a ve geçersiz port içeren `Host` header'ına gelen istekler yönlendirilmez. Wildcard virtual host'un kapsadığı diğer adlar yönlendirilir, örneğin `*.example.com` yanındaki `shop.example.com`. Yönlendirme bakım modundan, istemci IP filtresinden ve rate limit'ten sonra çalışır. HTTPS yönlendirmesinden, yönlendirme kurallarından ve kimlik doğrulamadan önce çalışır. TLS el sıkışması yönlendirmeden önce gerçekleşir. Bu yüzden proxy'nin sertifikası diğer virtual host'ları da kapsamalıdır. Servis keşfinden gelen ve virtual host'ları dışında bir ana alan adı belirten proxy her host'a yönlendirme yapmadan hizmet verir. r3v3rs3 bu durumda bir uyarı log'u yazar.
+
+WebUI'daki proxy formunda ana alan adı alanı yoktur. Değeri API, CLI, MCP veya bir servis keşfi etiketiyle ayarlayın. Form, kaydettiğinizde kayıtlı değeri korur. Ana alan adı olan virtual host'u kaldırmak için önce `canonical_domain` değerini temizleyin.
+
+```toml
+[my-site]
+protocol = "http"
+vhosts = ["example.com", "www.example.com"]
+canonical_domain = "example.com"
+routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:3000/" }] }]
+```
+
 ## Yol yeniden yazma
 
 r3v3rs3 varsayılan olarak route'un yolunu isteğin yolundan kaldırır ve kalan kısmı sunucu URL'sinin yoluna ekler. Örneğin `path = "/api"` değerli bir route ve `http://api:8080/v1/` sunucusu için `GET /api/users` isteği `http://api:8080/v1/users` adresine gider. Route'un `rewrite` tablosu yolu şu sırayla değiştirir:
@@ -105,7 +127,7 @@ HTTP / HTTPS proxy'sinin `redirects` değeri isteğe bir yönlendirme ile yanıt
 - `target` yanıtın `Location` header'ıdır. `${1}` veya `${name}` bir capture group ekler.
 - `status` değeri `301`, `302` (varsayılan), `307` veya `308` olabilir.
 
-Eşleşen ilk kural yanıt verir. r3v3rs3 istemci IP filtresini, rate limit'i ve `upgrade_insecure` HTTPS yönlendirmesini kurallardan önce uygular. Kimlik doğrulamayı ise kurallardan sonra uygular. Geçerli bir header değeri oluşturmayan hedef eşleşme sayılmaz ve r3v3rs3 bir uyarı log'u yazar. r3v3rs3 başka bir durum kodunu reddeder. Boş olan veya kontrol karakteri içeren hedef değerini de reddeder.
+Eşleşen ilk kural yanıt verir. r3v3rs3 istemci IP filtresini, rate limit'i, ana alan adı yönlendirmesini ve `upgrade_insecure` HTTPS yönlendirmesini kurallardan önce uygular. Kimlik doğrulamayı ise kurallardan sonra uygular. Geçerli bir header değeri oluşturmayan hedef eşleşme sayılmaz ve r3v3rs3 bir uyarı log'u yazar. r3v3rs3 başka bir durum kodunu reddeder. Boş olan veya kontrol karakteri içeren hedef değerini de reddeder.
 
 WebUI'da her satıra bir kuralı `status regex target` biçiminde yazın. Orada regex ve hedef boşluk içeremez. Regex içinde `\s`, hedef içinde `%20` kullanın.
 
@@ -127,7 +149,7 @@ HTTP / HTTPS proxy'sindeki bir route, isteği `servers` değerine göndermek yer
 - `type = "redirect"` değeri `target` adresine bir yönlendirme ile yanıt verir. `status` değeri `301`, `302` (varsayılan), `307` veya `308` olabilir. `preserve_path` (varsayılan `true`) isteğin yolunu ve sorgusunu `target` sonuna ekler. Bu durumda `GET /a?b=1` isteği `https://example.com/a?b=1` adresine gider.
 - `type = "status"` değeri `status` ile ve isteğe bağlı düz metin `body` ile yanıt verir. `body` en fazla 4096 byte olabilir. `status` değeri `200`, `400`, `403`, `404`, `410`, `429`, `451`, `500`, `502` veya `503` olabilir.
 
-r3v3rs3; istemci IP filtresini, rate limit'i, `upgrade_insecure` HTTPS yönlendirmesini, yönlendirme kurallarını ve kimlik doğrulamayı sabit yanıttan önce uygular. r3v3rs3 hem `servers` hem `response` içeren route'u reddeder. Geçersiz hedef, durum kodu veya gövde değerini de reddeder.
+r3v3rs3; istemci IP filtresini, rate limit'i, ana alan adı yönlendirmesini, `upgrade_insecure` HTTPS yönlendirmesini, yönlendirme kurallarını ve kimlik doğrulamayı sabit yanıttan önce uygular. r3v3rs3 hem `servers` hem `response` içeren route'u reddeder. Geçersiz hedef, durum kodu veya gövde değerini de reddeder.
 
 WebUI'da her route için route türünü seçin. Yeni proxy sayfası "Yönlendirme host'u" ve "404 host'u" şablonlarını sunar. Servis keşfi etiketleri aynı alanları ayarlar, örneğin `r3v3rs3.http.old.routes.0.response.type=redirect` ve `r3v3rs3.http.old.routes.0.response.target=https://example.com`. `response` içeren route, container portundan varsayılan sunucu almaz.
 

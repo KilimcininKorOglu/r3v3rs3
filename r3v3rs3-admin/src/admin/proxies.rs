@@ -390,6 +390,9 @@ pub async fn dry_run(
 pub(crate) fn simulate_dry_run(req: ProxyDryRunRequest) -> ProxyDryRunResult {
     let (host, path, query) = parse_test_url(&req.url);
     let dummy_req = build_dummy_request(&path, query.as_deref(), req.method.as_deref());
+    if let Some(canonical_res) = check_canonical(&req.proxy, &req.url, host.as_deref()) {
+        return canonical_res;
+    }
     if let Some(redirect_res) = check_redirects(&req.proxy.redirects, host.as_deref(), &dummy_req) {
         return redirect_res;
     }
@@ -419,16 +422,22 @@ pub(crate) fn simulate_dry_run(req: ProxyDryRunRequest) -> ProxyDryRunResult {
     }
 }
 
-fn parse_test_url(url_str: &str) -> (Option<String>, String, Option<String>) {
+/// The test URL as an absolute URL: a path gets the host `localhost`, and a URL without a scheme
+/// gets `http`.
+fn test_url(url_str: &str) -> Option<url::Url> {
     let url_str = url_str.trim();
-    let parsed = if url_str.starts_with("http://") || url_str.starts_with("https://") {
+    if url_str.starts_with("http://") || url_str.starts_with("https://") {
         url::Url::parse(url_str).ok()
     } else if url_str.starts_with('/') {
         url::Url::parse(&format!("http://localhost{}", url_str)).ok()
     } else {
         url::Url::parse(&format!("http://{}", url_str)).ok()
-    };
-    if let Some(u) = parsed {
+    }
+}
+
+fn parse_test_url(url_str: &str) -> (Option<String>, String, Option<String>) {
+    let url_str = url_str.trim();
+    if let Some(u) = test_url(url_str) {
         let is_implicit = url_str.starts_with('/') && u.host_str() == Some("localhost");
         let host = if is_implicit {
             None
@@ -458,6 +467,36 @@ fn build_dummy_request(path: &str, query: Option<&str>, method: Option<&str>) ->
     builder
         .body(())
         .unwrap_or_else(|_| Request::get("/").body(()).unwrap())
+}
+
+/// The redirect to the main domain of a test URL on another virtual host of the proxy. The dry
+/// run keeps the scheme and the port of the URL; the server sends a plain HTTP request that the
+/// proxy upgrades to its HTTPS port instead.
+fn check_canonical(
+    proxy: &HttpProxy,
+    url_str: &str,
+    host: Option<&str>,
+) -> Option<ProxyDryRunResult> {
+    let canonical = proxy.canonical_domain.as_ref()?.to_string();
+    let host = host?;
+    if host.eq_ignore_ascii_case(&canonical) || !proxy.vhosts.iter().any(|vhost| vhost.test(host)) {
+        return None;
+    }
+    let mut location = test_url(url_str)?;
+    location.set_host(Some(&canonical)).ok()?;
+    let location = location.to_string();
+    Some(ProxyDryRunResult {
+        matched: true,
+        route_index: None,
+        route_path: None,
+        upstream_url: None,
+        upstream_servers: Vec::new(),
+        redirect_url: Some(location.clone()),
+        redirect_status: Some(301),
+        disallowed_by_ip: false,
+        auth_required: None,
+        explanation: format!("Redirects to the main domain {canonical} (301 -> {location})"),
+    })
 }
 
 fn check_redirects(
@@ -743,5 +782,50 @@ mod tests {
             res.redirect_url.as_deref(),
             Some("https://example.com/new/docs")
         );
+    }
+
+    fn canonical_dry_run(url: &str) -> ProxyDryRunResult {
+        let proxy = HttpProxy {
+            vhosts: vec![
+                "example.com".parse().unwrap(),
+                "www.example.com".parse().unwrap(),
+            ],
+            canonical_domain: Some("example.com".parse().unwrap()),
+            routes: vec![Route {
+                path: "/".to_string(),
+                servers: vec![Server::new("http://backend:8080".parse().unwrap())],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        simulate_dry_run(ProxyDryRunRequest {
+            proxy,
+            url: url.to_string(),
+            method: Some("GET".to_string()),
+            client_ip: None,
+        })
+    }
+
+    /// The required behavior: a request for another virtual host gets 301 (RFC 9110 15.4.2) to
+    /// the same scheme, port, path and query on the main domain; the main domain itself reaches
+    /// the route, and a URL without a host is not redirected.
+    #[test]
+    fn dry_run_redirects_another_virtual_host_to_the_main_domain() {
+        let alias = canonical_dry_run("https://www.example.com:8443/docs?page=2");
+        assert_eq!(alias.redirect_status, Some(301));
+        assert_eq!(
+            alias.redirect_url.as_deref(),
+            Some("https://example.com:8443/docs?page=2")
+        );
+        assert_eq!(alias.route_index, None);
+
+        for url in ["https://example.com/docs", "https://EXAMPLE.com/docs"] {
+            let res = canonical_dry_run(url);
+            assert_eq!(res.redirect_status, None, "{url}");
+            assert_eq!(res.route_index, Some(0), "{url}");
+        }
+        for url in ["/docs", "https://evil.test/docs"] {
+            assert_eq!(canonical_dry_run(url).redirect_status, None, "{url}");
+        }
     }
 }

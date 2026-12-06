@@ -27,6 +27,7 @@ mod auth_session_test;
 mod body_limit_test;
 mod bot_blocker_test;
 mod cache_test;
+mod canonical_domain_test;
 mod cert_delete_test;
 mod client_ip_test;
 mod compose_env_generator_test;

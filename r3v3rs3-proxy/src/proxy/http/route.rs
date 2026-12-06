@@ -24,6 +24,7 @@ use r3v3rs3_api::{
     },
 };
 use std::{str::FromStr, sync::Arc};
+use tracing::warn;
 use url::{Host, Url};
 
 #[derive(Default, Debug)]
@@ -51,6 +52,8 @@ impl Router {
         {
             let (tls_client_config, _) = upstream.get(http.client_cert, http.timeouts.connect);
             let proxy_upstream = ProxyUpstream::new(&http, registries.geoip.clone());
+            // Before the fields of `http` move: the check reads the virtual hosts.
+            let canonical_domain = canonical_domain_of(&http, id);
             let client_ip = Arc::new(ClientIpResolver::new(&http.client_ip));
             let proxy_ip_filter = Arc::new(http.ip_filter);
             let proxy_rate_limiter = registries.limiters.limiter((id, None), http.rate_limit);
@@ -124,6 +127,7 @@ impl Router {
                     quic_port,
                     upgrade_insecure: http.upgrade_insecure,
                     redirects: redirects.clone(),
+                    canonical_domain: canonical_domain.clone(),
                     client_ip: client_ip.clone(),
                     ip_filter,
                     rate_limiter,
@@ -147,6 +151,17 @@ impl Router {
             }
         }
         Self { routes }
+    }
+
+    /// The main domain of the first route whose virtual host matches `host`, unless `host` is the
+    /// main domain itself.
+    pub fn canonical_domain_of(&self, host: &str) -> Option<&str> {
+        let route = self
+            .routes
+            .iter()
+            .find(|route| route.filter.matches_host(Some(host)))?;
+        let canonical = route.canonical_domain.as_deref()?;
+        (!canonical.eq_ignore_ascii_case(host)).then_some(canonical)
     }
 
     /// Returns true if the first route matching the host disables software branding.
@@ -194,6 +209,17 @@ impl Router {
             .iter()
             .any(|r| r.filter.vhosts.iter().any(|vhost| vhost.test(host)))
     }
+}
+
+/// The main domain of the proxy. A discovered proxy skips the API validation, so a main domain
+/// that is not one of its virtual host names is dropped here: the redirect would leave the proxy.
+fn canonical_domain_of(http: &HttpProxy, id: ShortId) -> Option<Arc<str>> {
+    let domain = http.canonical_domain.as_ref()?;
+    if let Err(err) = http.validate_canonical_domain() {
+        warn!(proxy = %id, %err, "the main domain of the proxy is ignored");
+        return None;
+    }
+    Some(Arc::from(domain.to_string()))
 }
 
 fn resolve_route_limiters(
@@ -388,6 +414,8 @@ pub struct FilteredRoute {
     pub upgrade_insecure: bool,
     /// The redirect rules of the proxy. Every route of the proxy shares them.
     pub redirects: Arc<[RedirectRule]>,
+    /// The main domain of the proxy. Every route of the proxy shares it.
+    pub canonical_domain: Option<Arc<str>>,
     pub client_ip: Arc<ClientIpResolver>,
     pub ip_filter: Arc<IpFilter>,
     pub rate_limiter: Option<Arc<ClientRateLimiter>>,

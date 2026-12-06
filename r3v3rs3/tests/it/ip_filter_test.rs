@@ -45,6 +45,7 @@ fn proxy(routes: Vec<Route>, ip_filter: IpFilter, client_ip: ClientIpConfig) -> 
         access_list: None,
         max_body_size: 0,
         redirects: Vec::new(),
+        canonical_domain: None,
         client_cert: None,
         maintenance: Default::default(),
         error_page_theme: None,

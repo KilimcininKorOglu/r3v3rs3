@@ -372,6 +372,7 @@ mod tests {
             Error::InvalidRedirectTarget { target: text() },
             Error::InvalidMirrorPercent { percent: 0 },
             Error::RouteResponseConflict,
+            Error::InvalidCanonicalDomain { domain: text() },
             Error::InvalidFixedStatus { status: 418 },
             Error::FixedBodyTooLarge { max: 4096 },
             Error::CertFieldTooLarge { max: 1024 },
