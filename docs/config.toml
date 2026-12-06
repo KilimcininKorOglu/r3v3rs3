@@ -12,8 +12,6 @@ compile_sass = true
 # Whether to build a search index to be used later on by a JavaScript library
 build_search_index = true
 
-theme = "juice"
-
 [markdown]
 # Whether to do syntax highlighting
 # Theme can be customised by setting the `highlight_theme` variable to a theme supported by Zola
@@ -29,9 +27,17 @@ tagline = "A reverse proxy server with a built-in WebUI for TCP, UDP, TLS, HTTP,
 getting_started = "Getting Started"
 overview = "Overview"
 description = "A reverse proxy server with a built-in WebUI for TCP, UDP, TLS, HTTP, WebSocket and HTTP/3, and a deployment platform that runs your apps behind it, written in Rust."
-theme_by = "Zola theme by"
 previous = "Previous"
 next = "Next"
+skip = "Skip to content"
+main_menu = "Main menu"
+section_label = "Section"
+page_label = "Page"
+number = "No."
+pages = "Pages"
+on_this_page = "On this page"
+license = "License"
+screenshot_alt = "The Ports page of the r3v3rs3 WebUI"
 
 [languages.tr]
 title = "r3v3rs3: Reverse everything."
@@ -47,15 +53,23 @@ tagline = "WebUI ile birlikte gelen ve TCP, UDP, TLS, HTTP, WebSocket ve HTTP/3 
 getting_started = "Başlarken"
 overview = "Genel Bakış"
 description = "Rust ile yazılmış, WebUI ile birlikte gelen ve TCP, UDP, TLS, HTTP, WebSocket ve HTTP/3 destekleyen bir reverse proxy sunucusu. Uygulamalarınızı arkasında çalıştıran bir deployment platformu da içerir."
-theme_by = "Zola teması:"
 previous = "Önceki"
 next = "Sonraki"
+skip = "İçeriğe geç"
+main_menu = "Ana menü"
+section_label = "Bölüm"
+page_label = "Sayfa"
+number = "No."
+pages = "Sayfalar"
+on_this_page = "Bu sayfada"
+license = "Lisans"
+screenshot_alt = "r3v3rs3 WebUI'sinde Portlar sayfası"
 
 [extra]
-
-juice_logo_name = ""
-juice_logo_path = "logo.svg"
-juice_extra_menu = [
+logo_path = "logo.svg"
+# The order of the sections in the menu and the page list: both sections have the same weight
+sections = ["tutorials", "reference"]
+menu = [
     { title = "GitHub", link = "https://github.com/KilimcininKorOglu/r3v3rs3"}
 ]
 repository_url = "https://github.com/KilimcininKorOglu/r3v3rs3"

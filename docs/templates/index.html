@@ -1,97 +1,8 @@
-{% import "_macros.html" as macros %}
-{% extends "juice/templates/index.html" %}
+{#- The home page of a language: the name and slogan on the manifest strip, the tagline, the
+    first step and the WebUI screenshot, then the overview with the cargo list beside it. -#}
+{% extends "base.html" %}
 
-{% block header %}
-<header class="pos-absolute" style="background-color: transparent">
-    {{ macros::render_header(config=config, lang=lang, translations=section.translations) }}
-</header>
-
-<div class="hero">
-    {% block hero %}
-    <section class="text-center">
-        <h1 class="heading-text">
-            <span class="r3v3rs3-name">r3v3rs3:</span> {{ trans(key="heading", lang=lang) }}
-        </h1>
-        <h3 class="title-text">
-            {{ trans(key="tagline", lang=lang) }}
-        </h3>
-        <img class="hero-image" style="width: 70%" src="{{ get_url(path="screenshot.png") }}" alt="">
-    </section>
-
-    <div class="explore-more text" onclick="document.getElementById('features').scrollIntoView({behavior: 'smooth'})">
-        {{ trans(key="getting_started", lang=lang) }} ⤵︎
-    </div>
-    <style>
-        .heading-text {
-            font-size: 50px;
-            line-height: 65px;
-        }
-
-        .hero section {
-            padding: 0 5rem;
-        }
-
-        .r3v3rs3-name {
-            color: var(--primary-color);
-            background-color: var(--primary-text-color);
-            padding: 0.2rem 0.5rem;
-            border-radius: 0.5rem;
-        }
-
-        @media screen and (max-width: 640px) {
-            .hero section {
-                padding: 0;
-            }
-
-            .hero-image {
-                display: none
-            }
-        }
-
-        .hero-image {
-            border: 1px solid var(--primary-text-color);
-            border-radius: 12px;
-        }
-    </style>
-    {% endblock hero %}
-</div>
-{% endblock header %}
-
-{% block content %}
-<div id="features" class="heading-text">{{ trans(key="overview", lang=lang) }}</div>
-{{ section.content | safe }}
-{% endblock content %}
-
-{% block favicon %}
-<link rel="apple-touch-icon" sizes="180x180" href="{{ get_url(path="apple-touch-icon.png") }}">
-<link rel="icon" type="image/png" sizes="32x32" href="{{ get_url(path="favicon-32x32.png") }}">
-<link rel="icon" type="image/png" sizes="16x16" href="{{ get_url(path="favicon-16x16.png") }}">
-<meta name="msapplication-TileColor" content="#ffc40d">
-<meta name="theme-color" content="#ffffff">
-<meta name="description" content="{{ trans(key="description", lang=lang) }}">
-<meta property="og:url" content="{{ current_url | safe }}">
-<meta property="og:type" content="website">
-<meta property="og:title" content="{{ config.title }}">
-<meta property="og:description" content="{{ trans(key="description", lang=lang) }}">
-<meta property="og:image"
-    content="https://repository-images.githubusercontent.com/619484425/70ac8b2b-6a44-4bb6-bb0c-f80ca00987d8">
-{% endblock favicon %}
-
-{% block fonts %}
-<link rel="stylesheet" href="{{ get_url(path="fonts/merriweather-sans/merriweather-sans.css") }}">
-{% endblock fonts %}
-
-{% block head %}
-<link rel="stylesheet" href="{{ get_url(path="r3v3rs3.css") }}">
-<link rel="canonical" href="{{ current_url | safe }}">
-{#- The same page in the other language. Both a page and a section carry the translations. -#}
-{% if page is defined %}{% set translations = page.translations %}
-{% elif section is defined %}{% set translations = section.translations %}
-{% else %}{% set translations = [] %}{% endif %}
-{% for translation in translations %}
-{% if translation.lang %}{% set code = translation.lang %}{% else %}{% set code = config.default_language %}{% endif %}
-<link rel="alternate" hreflang="{{ code }}" href="{{ translation.permalink | safe }}">
-{% endfor %}
+{% block structured_data %}
 {#- A description of the software for the crawlers that read structured data. Every field below is
     shown on this site or in the linked package registries. -#}
 {% if section is defined and section.relative_path is starting_with("_index") %}
@@ -127,16 +38,38 @@
 }
 </script>
 {% endif %}
-{% endblock head %}
+{% endblock structured_data %}
 
-{#- The juice theme puts a placeholder text and a third-party ad script in the sidebar. This site
-    uses no sidebar, so the block stays empty. -#}
-{% block sidebar %}{% endblock sidebar %}
+{% block strip %}
+<div class="strip strip-home">
+    <h1 class="strip-home-title"><span class="strip-home-name">r3v3rs3</span> <span class="strip-home-slogan">{{ trans(key="heading", lang=lang) }}</span></h1>
+</div>
+{% endblock strip %}
 
-{% block footer %}
-<footer>
-    <small class="subtext">
-        {{ trans(key="theme_by", lang=lang) }} <a href="https://huhu.io">Huhu.io</a> © 2021
-    </small>
-</footer>
-{% endblock footer %}
+{% block main %}
+{% if lang == config.default_language %}{% set suffix = ".md" %}{% else %}{% set suffix = "." ~ lang ~ ".md" %}{% endif %}
+{% set start = get_page(path="tutorials/getting-started" ~ suffix) %}
+{% set reference = get_section(path="reference/_index" ~ suffix) %}
+<main id="content">
+    <section class="home-hero">
+        <p class="home-tagline">{{ trans(key="tagline", lang=lang) }}</p>
+        <div class="home-actions">
+            <a class="button button-primary" href="{{ start.permalink | safe }}">{{ trans(key="getting_started", lang=lang) }}{{ macros::icon(name="arrow-right") }}</a>
+            <a class="button" href="{{ reference.permalink | safe }}">{{ reference.title }}</a>
+        </div>
+        <img class="home-shot" src="{{ get_url(path="screenshot.png") }}" alt="{{ trans(key="screenshot_alt", lang=lang) }}" width="2058" height="655">
+    </section>
+    <div class="docs docs-home">
+        <aside class="cargo" aria-label="{{ trans(key="pages", lang=lang) }}">
+            {{ macros::cargo(config=config, lang=lang, current_url=current_url) }}
+        </aside>
+        <div class="docs-main">
+            <h2 class="doc-title" id="overview">{{ trans(key="overview", lang=lang) }}</h2>
+            <div class="prose">
+                {{ section.content | safe }}
+            </div>
+        </div>
+        <aside class="docs-toc">{{ macros::toc(lang=lang, toc=section.toc) }}</aside>
+    </div>
+</main>
+{% endblock main %}

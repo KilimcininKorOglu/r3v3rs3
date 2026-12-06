@@ -1,31 +1,25 @@
-{% import "_macros.html" as macros %}
-{% extends "juice/templates/page.html" %}
+{% extends "docs.html" %}
 
-{% block header %}
-<header class="box-shadow">
-    {{ macros::render_header(config=config, lang=lang, translations=page.translations) }}
-</header>
-{% endblock header %}
+{% block title %}{{ page.title }} | {{ super() }} {% endblock title %}
 
-{#- The page content, then links to the pages before and after it in the order of the section
-    weights, so a reader can go through a section page by page. -#}
+{#- The section of the page and the position of the page in it, for the manifest strip. -#}
+{% block strip %}
+{% set parent = get_section(path=page.ancestors | last) %}
+{% set_global position = 0 %}
+{% for p in parent.pages %}{% if p.relative_path == page.relative_path %}{% set_global position = loop.index %}{% endif %}{% endfor %}
+{% set number = position | as_str %}
+{% if position < 10 %}{% set number = "0" ~ number %}{% endif %}
+{% set prefix = parent.title | truncate(length=3, end="") %}
+{% set code = prefix ~ " " ~ number %}
+{{ macros::strip(lang=lang, section_title=parent.title, page_title=page.title, code=code) }}
+{% endblock strip %}
+
 {% block content %}
-<div class="heading-text">{{ page.description }}</div>
-{{ page.content | safe }}
-{% if page.lower or page.higher %}
-<nav class="page-nav">
-    {% if page.lower %}
-    <a class="page-nav-prev" href="{{ page.lower.permalink | safe }}">
-        <span class="page-nav-label">← {{ trans(key="previous", lang=lang) }}</span>
-        <span class="page-nav-title">{{ page.lower.title }}</span>
-    </a>
-    {% endif %}
-    {% if page.higher %}
-    <a class="page-nav-next" href="{{ page.higher.permalink | safe }}">
-        <span class="page-nav-label">{{ trans(key="next", lang=lang) }} →</span>
-        <span class="page-nav-title">{{ page.higher.title }}</span>
-    </a>
-    {% endif %}
-</nav>
-{% endif %}
+<h1 class="doc-title">{{ page.description | default(value=page.title) }}</h1>
+<div class="prose">
+    {{ page.content | safe }}
+</div>
+{{ macros::page_nav(lang=lang, lower=page.lower, higher=page.higher) }}
 {% endblock content %}
+
+{% block toc %}{{ macros::toc(lang=lang, toc=page.toc) }}{% endblock toc %}
