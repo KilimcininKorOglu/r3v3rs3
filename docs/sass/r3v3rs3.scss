@@ -541,15 +541,32 @@ img {
 }
 
 .doc-lead {
-  max-width: 60ch;
   margin: 0 0 8px;
   color: var(--muted);
   font-size: 20px;
   line-height: 1.5;
 }
 
+/* Code blocks and tables use the whole column; running text stops at 34em, about 74 characters of
+   the body face (ch is the width of a zero and lets about 87 characters through). */
 .prose {
   max-width: 72ch;
+}
+
+.prose > p,
+.prose > ul,
+.prose > ol,
+.prose > dl,
+.prose > blockquote,
+.doc-lead {
+  max-width: 34em;
+}
+
+.prose p,
+.prose li,
+.doc-lead,
+.home-tagline {
+  text-wrap: pretty;
 }
 
 .prose > :first-child {
