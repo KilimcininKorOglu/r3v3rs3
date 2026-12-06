@@ -1218,11 +1218,26 @@ pre {
 }
 
 @media (max-width: 560px) {
-  .masthead-name,
-  .strip-code,
   .search-open-label,
   .search-open kbd {
     display: none;
+  }
+
+  /* Section and code share the first row; the page title takes its own row, so no cell gets so
+     narrow that a word breaks. */
+  .strip {
+    flex-wrap: wrap;
+  }
+
+  .strip-page {
+    order: 3;
+    flex-basis: 100%;
+    border-top: 2px solid var(--brand-ink);
+    border-right: 0;
+  }
+
+  .strip-value {
+    overflow-wrap: normal;
   }
 
   .search {
