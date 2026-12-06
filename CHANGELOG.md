@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.1] - 2026-12-06
+
+### Added
+- An HTTP proxy can name a main domain (`canonical_domain`), one of its virtual hosts. A request for another virtual host gets a single 301 to the same path and query on the main domain: plain HTTP that the proxy upgrades goes straight to its HTTPS port, and any other request keeps its scheme and the port the client used, so the redirect works on any port layout. The API rejects a main domain that is not one of the virtual hosts, and the dry run shows the redirect.
+- A platform app can name a main domain, one of its domains, and the generated proxy redirects the other domains of the app to it, for example `www.example.com` to `example.com`. The app form offers the domains of the app in a **Main domain** select, and a pull request preview does not take the main domain of its parent.
+
 ## [3.9.0] - 2026-12-05
 
 ### Fixed
