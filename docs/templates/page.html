@@ -15,7 +15,10 @@
 {% endblock strip %}
 
 {% block content %}
+{% set parent = get_section(path=page.ancestors | last) %}
+{{ macros::crumb(config=config, lang=lang, section=parent, page_slug=page.slug) }}
 <h1 class="doc-title">{{ page.description | default(value=page.title) }}</h1>
+{{ macros::toc_drawer(lang=lang, toc=page.toc) }}
 <div class="prose">
     {{ page.content | safe }}
 </div>

@@ -65,6 +65,7 @@
         </aside>
         <div class="docs-main">
             <h2 class="doc-title" id="overview">{{ trans(key="overview", lang=lang) }}</h2>
+            {{ macros::toc_drawer(lang=lang, toc=section.toc) }}
             <div class="prose">
                 {{ section.content | safe }}
             </div>

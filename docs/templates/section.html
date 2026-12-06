@@ -11,7 +11,9 @@
 {% endblock strip %}
 
 {% block content %}
+{{ macros::crumb(config=config, lang=lang, section=section, page_slug="") }}
 <p class="doc-lead">{{ section.description }}</p>
+{{ macros::toc_drawer(lang=lang, toc=section.toc) }}
 <div class="prose">
     {{ section.content | safe }}
 </div>

@@ -514,7 +514,7 @@ img {
   color: var(--ink);
 }
 
-/* The reader's place is flagged with a solid square, not a colour. */
+/* The reader's place is marked by a thick ink rule along the whole item, not by a colour. */
 .toc a.is-current {
   color: var(--ink);
   font-weight: 700;
@@ -524,13 +524,75 @@ img {
   content: "";
   position: absolute;
   left: 0;
-  top: 0.65em;
-  width: 8px;
-  height: 8px;
+  top: 2px;
+  bottom: 2px;
+  width: 4px;
   background: var(--ink);
 }
 
+/* The headings list as a drawer, shown only where the right column is hidden. */
+.toc-drawer {
+  display: none;
+  max-width: 34em;
+  margin: 0 0 32px;
+  border: 2px solid var(--ink);
+  background: var(--surface);
+}
+
+.toc-drawer summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  color: var(--ink);
+  font: 800 17px/1.2 var(--display);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  cursor: pointer;
+  list-style: none;
+}
+
+.toc-drawer summary::-webkit-details-marker {
+  display: none;
+}
+
+.toc-drawer[open] summary {
+  border-bottom: 1px solid var(--rule);
+}
+
+.toc-drawer .toc {
+  padding: 12px 16px 16px;
+}
+
+.toc-drawer .toc-title {
+  display: none;
+}
+
 /* Reading column */
+
+.crumb {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 0 0 14px;
+  color: var(--muted);
+  font: 13px/1.4 var(--mono);
+}
+
+.crumb a {
+  color: var(--muted);
+  text-decoration: underline 1px var(--rule);
+  text-underline-offset: 3px;
+}
+
+.crumb a:hover {
+  color: var(--ink);
+  text-decoration-color: var(--ink);
+}
+
+.crumb [aria-current="page"] {
+  color: var(--ink);
+}
 
 .doc-title {
   max-width: 24ch;
@@ -1124,6 +1186,10 @@ pre {
 @media (max-width: 1180px) {
   .docs {
     grid-template-columns: 248px minmax(0, 1fr);
+  }
+
+  .toc-drawer {
+    display: block;
   }
 
   .docs-toc {

@@ -102,6 +102,31 @@
 {% endfor %}
 {% endmacro cargo %}
 
+{#- The route of the page in mono type above its title: the site, the section, the page. -#}
+{% macro crumb(config, lang, section, page_slug) %}
+{% set root = get_section(path=self::root_path(config=config, lang=lang)) %}
+<nav class="crumb" aria-label="{{ trans(key="location", lang=lang) }}">
+    <a href="{{ root.permalink | safe }}">r3v3rs3</a><span aria-hidden="true">/</span>
+    {% if page_slug %}
+    <a href="{{ section.permalink | safe }}">{{ section.components | last }}</a><span aria-hidden="true">/</span>
+    <span aria-current="page">{{ page_slug }}</span>
+    {% else %}
+    <span aria-current="page">{{ section.components | last }}</span>
+    {% endif %}
+</nav>
+{% endmacro crumb %}
+
+{#- The headings list as a drawer at the top of the reading column, for screens without the right
+    column. -#}
+{% macro toc_drawer(lang, toc) %}
+{% if toc | length > 0 %}
+<details class="toc-drawer">
+    <summary>{{ self::icon(name="menu") }}{{ trans(key="on_this_page", lang=lang) }}</summary>
+    {{ self::toc(lang=lang, toc=toc) }}
+</details>
+{% endif %}
+{% endmacro toc_drawer %}
+
 {#- The headings of the current page, with one level of children. -#}
 {% macro toc(lang, toc) %}
 {% if toc | length > 0 %}
