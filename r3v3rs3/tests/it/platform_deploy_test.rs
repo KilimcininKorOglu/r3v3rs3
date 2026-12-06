@@ -576,7 +576,33 @@ async fn wait_for_answer(ctx: &Context, expected: &str) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    bail!("the proxy did not answer {expected}: {last}")
+    let seen = diagnose_proxy(ctx).await;
+    bail!("the proxy did not answer {expected}: {last}\n{seen}")
+}
+
+/// What the test server saw when its proxy port did not answer, to tell the causes of the same
+/// 502 apart: its own port state (another process can hold the port that `alloc_tcp_port`
+/// returned), the proxies it serves, and the containers of its apps.
+async fn diagnose_proxy(ctx: &Context) -> String {
+    let ports = call(ctx, Method::GET, "/api/ports", None).await;
+    let proxies = call(ctx, Method::GET, "/api/proxies", None).await;
+    let apps = call(ctx, Method::GET, "/api/apps", None).await;
+    let mut containers = Vec::new();
+    for id in apps.iter().flat_map(app_ids) {
+        containers.push((id.clone(), containers_of(&id).await));
+    }
+    format!("ports: {ports:?}\nproxies: {proxies:?}\napps: {apps:?}\ncontainers: {containers:?}")
+}
+
+fn app_ids(apps: &Value) -> Vec<String> {
+    let list = apps.as_array().map(Vec::as_slice).unwrap_or_default();
+    list.iter()
+        .filter_map(|app| app["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+async fn containers_of(id: &str) -> anyhow::Result<Vec<r3v3rs3_api::container::ContainerSummary>> {
+    runtime()?.list_containers(&id.parse()?).await
 }
 
 /// Sends a request to the app every 50 ms and records every answer that is not 200.
