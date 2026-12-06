@@ -49,6 +49,10 @@ search_loading = "Loading…"
 search_empty = "No page matches."
 search_error = "The search data could not be loaded."
 close = "Close"
+theme = "Theme"
+theme_light = "Light theme"
+theme_dark = "Dark theme"
+theme_system = "System theme"
 
 [languages.tr]
 title = "r3v3rs3: Reverse everything."
@@ -80,6 +84,10 @@ search_loading = "Yükleniyor…"
 search_empty = "Eşleşen sayfa yok."
 search_error = "Arama verisi yüklenemedi."
 close = "Kapat"
+theme = "Tema"
+theme_light = "Açık tema"
+theme_dark = "Koyu tema"
+theme_system = "Sistem teması"
 
 [extra]
 logo_path = "logo.svg"

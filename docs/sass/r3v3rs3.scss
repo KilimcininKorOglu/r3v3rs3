@@ -38,11 +38,11 @@
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
-:root {
-  --yellow: #FED43F;
+/* Colour roles. `--brand-ink` is the ink of the masthead and of every mark on yellow, the same in
+   both themes. `--ink` is the strongest foreground (titles, rules, borders) and turns light in the
+   dark theme. `--solid` and `--on-solid` fill the current page and the primary button. */
+@mixin light-theme {
   --ink: #141414;
-  --on-ink: #F5F6F7;
-  --on-ink-muted: #C9CED3;
   --ground: #F5F6F7;
   --surface: #FFFFFF;
   --text: #1F2429;
@@ -51,18 +51,67 @@
   --hover: #E6E9EC;
   --code-inline: #E3E7EB;
   --code-bg: #0E1114;
-  --code-text: #E6E9EC;
   --link-line: #A88400;
   --note: #FFF4CC;
   --focus: #141414;
+  --solid: #141414;
+  --on-solid: #FED43F;
+  --head-bg: #141414;
+  --head-fg: #F5F6F7;
+  --masthead: #141414;
+  --masthead-line: #141414;
+  --shadow: rgba(20, 20, 20, 0.14);
+  color-scheme: light;
+}
+
+@mixin dark-theme {
+  --ink: #EEF1F3;
+  --ground: #0E1114;
+  --surface: #161A1F;
+  --text: #D5DBE0;
+  --muted: #9AA4AE;
+  --rule: #2A3038;
+  --hover: #1E242B;
+  --code-inline: #222930;
+  --code-bg: #07090B;
+  --link-line: #FED43F;
+  --note: #2B2512;
+  --focus: #FED43F;
+  --solid: #FED43F;
+  --on-solid: #141414;
+  --head-bg: #222930;
+  --head-fg: #EEF1F3;
+  --masthead: #07090B;
+  --masthead-line: #2A3038;
+  --shadow: rgba(0, 0, 0, 0.5);
+  color-scheme: dark;
+}
+
+:root {
+  --yellow: #FED43F;
+  --brand-ink: #141414;
+  --on-ink: #F5F6F7;
+  --on-ink-muted: #C9CED3;
+  --code-text: #E6E9EC;
 
   --display: "Barlow Condensed", "Arial Narrow", sans-serif;
   --body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-  color-scheme: light;
-  accent-color: var(--ink);
+  @include light-theme;
+  accent-color: var(--solid);
   scrollbar-color: var(--muted) var(--ground);
+}
+
+/* With no choice saved, the theme follows the system; a saved choice sets data-theme. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    @include dark-theme;
+  }
+}
+
+:root[data-theme="dark"] {
+  @include dark-theme;
 }
 
 *,
@@ -87,7 +136,7 @@ body {
 
 ::selection {
   background: var(--yellow);
-  color: var(--ink);
+  color: var(--brand-ink);
 }
 
 img {
@@ -111,7 +160,7 @@ img {
   z-index: 100;
   padding: 8px 14px;
   background: var(--yellow);
-  color: var(--ink);
+  color: var(--brand-ink);
   font-weight: 700;
 }
 
@@ -127,7 +176,8 @@ img {
   gap: 28px;
   min-height: 56px;
   padding: 0 24px;
-  background: var(--ink);
+  background: var(--masthead);
+  border-bottom: 1px solid var(--masthead-line);
   color: var(--on-ink);
   --focus: var(--yellow);
 }
@@ -220,7 +270,7 @@ img {
   list-style: none;
   background: var(--surface);
   border: 2px solid var(--ink);
-  box-shadow: 0 10px 24px rgba(20, 20, 20, 0.18);
+  box-shadow: 0 10px 24px var(--shadow);
 }
 
 .lang-menu li a {
@@ -239,12 +289,44 @@ img {
 }
 
 .lang-menu li a[aria-current="true"] {
-  background: var(--ink);
-  color: var(--yellow);
+  background: var(--solid);
+  color: var(--on-solid);
 }
 
 .lang-menu li img {
   outline-color: var(--rule);
+}
+
+/* Theme switch: three buttons, the chosen one filled. */
+.theme-switch {
+  display: inline-flex;
+  border: 1px solid #3A4048;
+}
+
+.theme-switch button {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--on-ink-muted);
+  cursor: pointer;
+  transition: color 0.15s ease-out, background-color 0.15s ease-out;
+}
+
+.theme-switch button + button {
+  border-left: 1px solid #3A4048;
+}
+
+.theme-switch button:hover {
+  color: var(--on-ink);
+}
+
+.theme-switch button[aria-pressed="true"] {
+  background: var(--yellow);
+  color: var(--brand-ink);
 }
 
 /* Manifest strip */
@@ -253,8 +335,9 @@ img {
   display: flex;
   align-items: stretch;
   background: var(--yellow);
-  color: var(--ink);
-  border-bottom: 3px solid var(--ink);
+  color: var(--brand-ink);
+  border-bottom: 3px solid var(--brand-ink);
+  --focus: var(--brand-ink);
 }
 
 .strip-cell {
@@ -263,7 +346,7 @@ img {
   justify-content: center;
   min-width: 0;
   padding: 10px 28px;
-  border-right: 2px solid var(--ink);
+  border-right: 2px solid var(--brand-ink);
 }
 
 .strip-label {
@@ -282,7 +365,7 @@ img {
 .strip-code {
   margin-left: auto;
   border-right: 0;
-  border-left: 2px solid var(--ink);
+  border-left: 2px solid var(--brand-ink);
 }
 
 .strip-code .strip-value {
@@ -365,14 +448,14 @@ img {
 
 .cargo-section.is-current,
 .cargo-list a.is-current {
-  background: var(--ink);
-  color: var(--yellow);
+  background: var(--solid);
+  color: var(--on-solid);
   font-weight: 600;
   --focus: var(--yellow);
 }
 
 .cargo-list a.is-current .cargo-no {
-  color: var(--yellow);
+  color: var(--on-solid);
 }
 
 .cargo-drawer {
@@ -534,7 +617,8 @@ img {
 
 .prose a:hover {
   background: var(--yellow);
-  text-decoration-color: var(--ink);
+  color: var(--brand-ink);
+  text-decoration-color: var(--brand-ink);
 }
 
 .prose strong {
@@ -607,7 +691,7 @@ pre {
   margin: -16px -18px 14px;
   padding: 3px 18px;
   background: var(--yellow);
-  color: var(--ink);
+  color: var(--brand-ink);
   font: 700 11px/1.6 var(--mono);
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -630,8 +714,8 @@ pre {
 
 .prose th {
   padding: 8px 12px;
-  background: var(--ink);
-  color: var(--on-ink);
+  background: var(--head-bg);
+  color: var(--head-fg);
   font: 700 12px/1.4 var(--mono);
   letter-spacing: 0.06em;
   text-align: left;
@@ -672,6 +756,7 @@ pre {
 
 .page-nav a:hover {
   background: var(--yellow);
+  color: var(--brand-ink);
 }
 
 .page-nav-label {
@@ -685,7 +770,7 @@ pre {
 }
 
 .page-nav a:hover .page-nav-label {
-  color: var(--ink);
+  color: var(--brand-ink);
 }
 
 .page-nav-title {
@@ -716,18 +801,20 @@ pre {
 }
 
 .button:hover {
-  background: var(--ink);
-  color: var(--yellow);
+  background: var(--solid);
+  color: var(--on-solid);
 }
 
 .button-primary {
-  background: var(--ink);
-  color: var(--yellow);
+  border-color: var(--solid);
+  background: var(--solid);
+  color: var(--on-solid);
 }
 
 .button-primary:hover {
+  border-color: var(--ink);
   background: var(--yellow);
-  color: var(--ink);
+  color: var(--brand-ink);
 }
 
 /* Home */
@@ -762,9 +849,9 @@ pre {
   display: block;
   width: 100%;
   margin-top: 12px;
-  background: var(--surface);
+  background: #FFFFFF;
   border: 2px solid var(--ink);
-  box-shadow: 0 18px 40px rgba(20, 20, 20, 0.12);
+  box-shadow: 0 18px 40px var(--shadow);
 }
 
 .docs-home {
@@ -774,7 +861,8 @@ pre {
 /* Footer */
 
 .site-footer {
-  background: var(--ink);
+  background: var(--masthead);
+  border-top: 1px solid var(--masthead-line);
   color: var(--on-ink-muted);
   --focus: var(--yellow);
 }
@@ -858,7 +946,7 @@ pre {
   border: 2px solid var(--ink);
   background: var(--surface);
   color: var(--text);
-  box-shadow: 0 24px 60px rgba(20, 20, 20, 0.28);
+  box-shadow: 0 24px 60px var(--shadow);
 }
 
 .search[open] {
@@ -876,22 +964,23 @@ pre {
   gap: 12px;
   padding: 12px 12px 12px 18px;
   background: var(--yellow);
-  color: var(--ink);
-  border-bottom: 2px solid var(--ink);
+  color: var(--brand-ink);
+  border-bottom: 2px solid var(--brand-ink);
+  --focus: var(--brand-ink);
 }
 
 .search-bar input {
   flex: 1;
   min-width: 0;
   padding: 10px 12px;
-  border: 2px solid var(--ink);
+  border: 2px solid var(--brand-ink);
   background: var(--surface);
   color: var(--text);
   font: 17px/1.3 var(--body);
 }
 
 .search-bar input:focus-visible {
-  outline: 3px solid var(--ink);
+  outline: 3px solid var(--brand-ink);
   outline-offset: 0;
 }
 
@@ -900,14 +989,14 @@ pre {
   place-items: center;
   width: 40px;
   height: 40px;
-  border: 2px solid var(--ink);
+  border: 2px solid var(--brand-ink);
   background: transparent;
-  color: var(--ink);
+  color: var(--brand-ink);
   cursor: pointer;
 }
 
 .search-close:hover {
-  background: var(--ink);
+  background: var(--brand-ink);
   color: var(--yellow);
 }
 
@@ -961,7 +1050,7 @@ pre {
 
 .search-result-text mark {
   background: var(--yellow);
-  color: var(--ink);
+  color: var(--brand-ink);
 }
 
 /* Narrow screens */
@@ -1022,8 +1111,9 @@ pre {
   }
 
   .masthead {
-    gap: 16px;
-    padding: 0 16px;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    padding: 10px 16px;
   }
 
   .masthead-nav {

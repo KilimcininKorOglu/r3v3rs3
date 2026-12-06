@@ -26,6 +26,12 @@
         <button class="search-open" type="button" aria-haspopup="dialog" aria-keyshortcuts="/">
             {{ self::icon(name="search") }}<span class="search-open-label">{{ trans(key="search", lang=lang) }}</span><kbd>/</kbd>
         </button>
+        <div class="theme-switch" role="group" aria-label="{{ trans(key="theme", lang=lang) }}">
+            {% for choice in ["light", "dark", "system"] %}
+            {% set label = trans(key="theme_" ~ choice, lang=lang) %}
+            <button type="button" data-choice="{{ choice }}" aria-pressed="false" title="{{ label }}" aria-label="{{ label }}">{{ self::icon(name="theme-" ~ choice) }}</button>
+            {% endfor %}
+        </div>
         {{ self::language_menu(config=config, lang=lang, translations=translations) }}
     </div>
 </header>
@@ -147,6 +153,9 @@
 {% elif name == "menu" %}<path d="M3 6h18M3 12h18M3 18h18"/>
 {% elif name == "search" %}<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/>
 {% elif name == "close" %}<path d="M5 5l14 14M19 5L5 19"/>
+{% elif name == "theme-light" %}<circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>
+{% elif name == "theme-dark" %}<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>
+{% elif name == "theme-system" %}<rect x="3" y="4" width="18" height="12"/><path d="M8 20h8M12 16v4"/>
 {% endif %}
 </svg>
 {% endmacro icon %}
