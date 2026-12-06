@@ -53,6 +53,9 @@ theme = "Theme"
 theme_light = "Light theme"
 theme_dark = "Dark theme"
 theme_system = "System theme"
+copy = "Copy"
+copied = "Copied"
+copy_failed = "Copy failed"
 
 [languages.tr]
 title = "r3v3rs3: Reverse everything."
@@ -88,6 +91,9 @@ theme = "Tema"
 theme_light = "Açık tema"
 theme_dark = "Koyu tema"
 theme_system = "Sistem teması"
+copy = "Kopyala"
+copied = "Kopyalandı"
+copy_failed = "Kopyalanamadı"
 
 [extra]
 logo_path = "logo.svg"

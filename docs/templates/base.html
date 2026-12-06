@@ -56,6 +56,10 @@
         <ul id="search-results" class="search-results"></ul>
     </dialog>
     <script src="{{ get_url(path="search.js") }}" defer></script>
+    <script src="{{ get_url(path="copy.js") }}" defer
+        data-copy="{{ trans(key="copy", lang=lang) }}"
+        data-copied="{{ trans(key="copied", lang=lang) }}"
+        data-failed="{{ trans(key="copy_failed", lang=lang) }}"></script>
     {% block scripts %}{% endblock scripts %}
 </body>
 

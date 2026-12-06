@@ -701,6 +701,47 @@ pre {
   font-size: inherit;
 }
 
+.code-block {
+  position: relative;
+  margin: 1.4em 0;
+}
+
+.code-block > pre {
+  margin: 0;
+}
+
+/* Without the language band the button needs its own row, or it covers the first line. */
+.code-block > pre:not([data-lang]) {
+  padding-top: 34px;
+}
+
+/* An ink tab in the corner: on the yellow language band, or on the code ground below it. */
+.copy-button {
+  position: absolute;
+  top: 0;
+  right: 0;
+  padding: 3px 12px;
+  border: 0;
+  border-left: 1px solid #3A4048;
+  border-bottom: 1px solid #3A4048;
+  background: var(--brand-ink);
+  color: var(--yellow);
+  font: 700 11px/1.6 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  cursor: pointer;
+  --focus: var(--yellow);
+}
+
+.copy-button:hover {
+  color: var(--on-ink);
+}
+
+.copy-button[data-state="failed"] {
+  background: #8A1C1C;
+  color: #FFFFFF;
+}
+
 .prose table {
   display: block;
   max-width: 100%;
