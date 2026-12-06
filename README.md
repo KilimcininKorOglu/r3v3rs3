@@ -21,6 +21,7 @@ A reverse proxy server with a built-in WebUI for TCP, UDP, TLS, HTTP, WebSocket 
 - Partial HTTP/3 support: incoming QUIC connections only, with an `alt-svc` header so browsers learn the QUIC port. Upstream connections use HTTP/2 or HTTP/1.1, and WebTransport is not supported
 - Routing by host name (exact, wildcard or regex) and path. The longest matching path wins across every proxy of a port, so the order of the proxies and routes does not change the result
 - Path rewrite (strip prefix, regex replacement, add prefix), redirect rules and fixed responses: a redirection host, a status host and 404 host templates
+- A main domain per HTTP proxy: a request for another virtual host of the proxy gets a single 301 to the same path and query on the main domain
 - A route can replace the settings of its proxy: timeouts, retries, rate limit, IP filter, authentication, header rules and body size
 - Load balancing with round robin (smooth weighted), random, first healthy server and client IP hash, and weights from 0 to 65535 for draining a server
 - Active and passive health checks, gRPC health checks via `grpc.health.v1.Health`, a circuit breaker with a half-open trial, sticky sessions with an HMAC-signed cookie, retries with idempotent-method rules and a body replay limit, and traffic mirroring with a percentage
@@ -77,7 +78,7 @@ A reverse proxy server with a built-in WebUI for TCP, UDP, TLS, HTTP, WebSocket 
 - Blue-green deployments that switch the proxy only after the new container passes its health check, and rollback to an earlier deployment
 - A web terminal into the running container of an app, for admins, over a WebSocket from the panel
 - A file manager for the volumes of an app in the panel, for admins: list, download, upload, edit and delete
-- r3v3rs3 routes the domains of the apps itself and orders their certificates through ACME
+- r3v3rs3 routes the domains of the apps itself, orders their certificates through ACME, redirects the other domains of an app to its main domain, and compresses the text responses of the apps with zstd, br or gzip
 - Encrypted environment variables, the deployments and the container log of every app in the WebUI and the admin API
 - Git provider connections: a GitHub App that r3v3rs3 creates from a manifest, also on GitHub Enterprise Server, and OAuth apps for GitLab and Gitea. A connection lists the repositories and branches, clones private repositories and installs the push webhook
 - Push webhooks from GitHub, GitLab, Gitea, Forgejo or a generic HMAC sender start a deployment
@@ -106,7 +107,7 @@ r3v3rs3 runs on Linux. Release binaries are available for x86_64 (amd64) and aar
 curl -fsSL https://raw.githubusercontent.com/KilimcininKorOglu/r3v3rs3/main/install.sh | sudo bash
 ```
 
-The script asks for the admin WebUI address. The default is `127.0.0.1:46492`. To install a specific release or to skip the question, pass the options:
+The script asks for the admin WebUI address. The default is `127.0.0.1:46492`. `--webui` skips the question, and `--version` installs a specific release instead of the latest one:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KilimcininKorOglu/r3v3rs3/main/install.sh | sudo bash -s -- --webui 0.0.0.0:46492
