@@ -59,6 +59,7 @@ theme_system = "System theme"
 copy = "Copy"
 copied = "Copied"
 copy_failed = "Selected, press {keys}"
+location = "Location"
 
 [languages.tr]
 title = "r3v3rs3: Reverse everything."
@@ -97,6 +98,7 @@ theme_system = "Sistem teması"
 copy = "Kopyala"
 copied = "Kopyalandı"
 copy_failed = "Seçildi, {keys} ile kopyalayın"
+location = "Konum"
 
 [extra]
 logo_path = "logo.svg"
