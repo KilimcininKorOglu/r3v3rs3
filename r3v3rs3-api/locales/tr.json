@@ -2125,6 +2125,8 @@
   "apps.grpc_web_hint": "Bu uygulamaya bağlanan tarayıcı gRPC istemcileri için gRPC-Web dönüştürme desteğini etkinleştirir.",
   "apps.frame_protection": "Frame Koruması / Clickjacking Engelleme",
   "apps.frame_protection_hint": "Harici sitelerde iframe içine almayı engellemek için SAMEORIGIN ve frame-ancestors 'self' uygular. Harici iframe gömülmesine izin vermek için işareti kaldırın.",
+  "apps.compression": "Sıkıştırma",
+  "apps.compression_hint": "Proxy metin yanıtlarını zstd, br veya gzip ile sıkıştırır. Uygulamanın ayrıca sıkıştırma yapması gerekmez.",
   "apps.lifecycle_hooks_title": "Dağıtım Yaşam Döngüsü Kancaları (Lifecycle Hooks)",
   "apps.lifecycle_hooks_hint": "Dağıtım öncesinde veya sonrasında veritabanı geçişi veya önbellek ısıtma komutlarını otomatik çalıştırın.",
   "apps.pre_deploy_cmd": "Dağıtım Öncesi Kancası (Örn: Veritabanı Geçişi / Migration)",

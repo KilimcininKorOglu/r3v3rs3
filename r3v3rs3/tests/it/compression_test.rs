@@ -1,10 +1,20 @@
+use anyhow::Context as _;
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZstdDecoder};
+use axum::extract::State;
+use axum::response::IntoResponse;
+use bytes::Bytes;
 use r3v3rs3_api::{
     compression::{Compression, CompressionAlgorithm},
     proxy::HttpProxy,
 };
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, ETAG, VARY};
-use tokio::io::AsyncReadExt;
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap, VARY, VIA,
+};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 use crate::common;
 use common::{
@@ -374,4 +384,157 @@ async fn request_with_dictionary(
     assert!(vary_items.contains(&"Available-Dictionary"));
     assert!(vary_items.contains(&"Accept-Encoding"));
     Ok(api_resp)
+}
+
+/// The upstream server of an app behind the proxy, which answers with plain bodies, as nginx
+/// with `gzip_proxied off` does for a request that carries `Via`. It keeps the headers of the
+/// last `/page` request and the sender of the body that `/live` streams.
+#[derive(Clone, Default)]
+struct PlainUpstream {
+    seen: Arc<Mutex<Option<HeaderMap>>>,
+    live: Arc<Mutex<Option<LiveSender>>>,
+}
+
+/// Sends the next part of the body that `/live` streams.
+type LiveSender = mpsc::Sender<Result<Bytes, Infallible>>;
+
+const LIVE_FIRST: &str = "<p>the first part of the page</p>";
+const LIVE_REST: &str = "<p>the rest of the page</p>";
+
+fn app_page() -> String {
+    "<p>r3v3rs3 app page</p>".repeat(100)
+}
+
+async fn plain_page(
+    State(upstream): State<PlainUpstream>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    *upstream.seen.lock().expect("the headers lock") = Some(headers);
+    (
+        [(CONTENT_TYPE, "text/html; charset=utf-8"), (ETAG, "\"v1\"")],
+        app_page(),
+    )
+}
+
+/// Sends the first part at once and the rest only when the test sends it.
+async fn live_page(State(upstream): State<PlainUpstream>) -> impl IntoResponse {
+    let (sender, receiver) = mpsc::channel(4);
+    sender
+        .try_send(Ok(Bytes::from_static(LIVE_FIRST.as_bytes())))
+        .expect("an empty channel");
+    *upstream.live.lock().expect("the sender lock") = Some(sender);
+    let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
+    (
+        [(CONTENT_TYPE, "text/html; charset=utf-8")],
+        axum::body::Body::from_stream(stream),
+    )
+}
+
+/// RFC 9110 section 7.6.3: the proxy sends `Via` to the upstream server, and nginx with
+/// `gzip_proxied off` then answers with a plain body. The proxy of a platform app compresses
+/// that body itself (section 8.4), adds `Vary: Accept-Encoding` (section 12.5.5) and weakens the
+/// ETag (section 8.8.3). It forwards the end-to-end `Accept-Encoding` header (section 7.6.1), and
+/// a body of unknown length reaches the client as it arrives, not when it ends.
+#[tokio::test]
+async fn an_app_proxy_compresses_the_plain_body_of_its_upstream() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let upstream = PlainUpstream::default();
+    let router = axum::Router::new()
+        .route("/page", axum::routing::get(plain_page))
+        .route("/live", axum::routing::get(live_page))
+        .with_state(upstream.clone());
+    let url = common::serve_http_upstream(router).await?;
+    // The compression that the platform gives every app (`app_compression`).
+    let proxy = HttpProxy {
+        vhosts: vec!["localhost".parse()?],
+        routes: vec![http_route("/", url.as_str(), None)],
+        upgrade_insecure: false,
+        compression: Compression {
+            algorithms: vec![
+                CompressionAlgorithm::Zstd,
+                CompressionAlgorithm::Brotli,
+                CompressionAlgorithm::Gzip,
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let config = TestStorage::builder()
+        .ports(vec![http_port_entry("apps", &port)])
+        .proxies(vec![http_proxy_entry("app", "apps", proxy)])
+        .build();
+    with_server(config, |_| async move {
+        let client = reqwest::Client::builder().no_gzip().no_brotli().build()?;
+        check_plain_page(&client, &port, &upstream).await?;
+        check_live_page(&client, &port, &upstream).await
+    })
+    .await
+}
+
+async fn check_plain_page(
+    client: &reqwest::Client,
+    port: &TestPort,
+    upstream: &PlainUpstream,
+) -> anyhow::Result<()> {
+    let resp = get_encoded(client, port, "/page", "gzip").await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(encoding(&resp), Some("gzip"));
+    assert_eq!(resp.headers()[VARY], "Accept-Encoding");
+    assert_eq!(resp.headers()[ETAG], "W/\"v1\"");
+    assert_eq!(decode("gzip", &resp.bytes().await?).await?, app_page());
+    let seen = upstream
+        .seen
+        .lock()
+        .expect("the headers lock")
+        .clone()
+        .context("the upstream got no request")?;
+    assert_eq!(seen[ACCEPT_ENCODING], "gzip");
+    assert!(seen.contains_key(VIA), "{seen:?}");
+    Ok(())
+}
+
+async fn check_live_page(
+    client: &reqwest::Client,
+    port: &TestPort,
+    upstream: &PlainUpstream,
+) -> anyhow::Result<()> {
+    let mut resp = get_encoded(client, port, "/live", "gzip").await?;
+    assert_eq!(encoding(&resp), Some("gzip"));
+    let mut decoder = async_compression::tokio::write::GzipDecoder::new(Vec::new());
+    read_until(&mut resp, &mut decoder, LIVE_FIRST).await?;
+    let sender = upstream
+        .live
+        .lock()
+        .expect("the sender lock")
+        .take()
+        .context("the upstream did not stream")?;
+    sender
+        .send(Ok(Bytes::from_static(LIVE_REST.as_bytes())))
+        .await?;
+    drop(sender);
+    while let Some(chunk) = resp.chunk().await? {
+        decoder.write_all(&chunk).await?;
+    }
+    decoder.shutdown().await?;
+    let body = String::from_utf8(decoder.into_inner())?;
+    assert_eq!(body, format!("{LIVE_FIRST}{LIVE_REST}"));
+    Ok(())
+}
+
+/// Reads the response until the decoded body is `expected`. The upstream sends nothing more
+/// before this returns, so a proxy that holds the body back runs into the timeout.
+async fn read_until(
+    resp: &mut reqwest::Response,
+    decoder: &mut async_compression::tokio::write::GzipDecoder<Vec<u8>>,
+    expected: &str,
+) -> anyhow::Result<()> {
+    while decoder.get_ref().as_slice() != expected.as_bytes() {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), resp.chunk())
+            .await
+            .context("the proxy held back the first part of the body")??
+            .context("the body ended before its first part")?;
+        decoder.write_all(&chunk).await?;
+        decoder.flush().await?;
+    }
+    Ok(())
 }

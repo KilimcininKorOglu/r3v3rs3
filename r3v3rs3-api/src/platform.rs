@@ -1281,6 +1281,11 @@ pub struct AppSpec {
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub frame_protection: bool,
 
+    /// When true (default), the generated proxy compresses text responses with zstd, br or
+    /// gzip, so the app needs no compression of its own behind the proxy.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub compression: bool,
+
     /// Optional deployment lifecycle hooks (pre-deploy migration, post-deploy cache warmup, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_hooks: Option<DeploymentLifecycleHooks>,
@@ -2930,6 +2935,26 @@ mod tests {
             "database": "postgres",
         }))
         .unwrap()
+    }
+
+    /// The requirement: compression is on by default, so an app saved before the field existed
+    /// compresses after an upgrade, and an app that turned it off stays off after a reload.
+    #[test]
+    fn an_app_compresses_unless_it_turned_compression_off() {
+        let saved = serde_json::from_value::<AppSpec>(json!({
+            "source": {"type": "image", "image": "nginx:1.27"},
+            "port": 80,
+        }))
+        .unwrap();
+        assert!(saved.compression);
+        let off = AppSpec {
+            compression: false,
+            ..saved
+        };
+        let stored = serde_json::to_value(&off).unwrap();
+        assert_eq!(stored["compression"], json!(false));
+        let reloaded: AppSpec = serde_json::from_value(stored).unwrap();
+        assert!(!reloaded.compression);
     }
 
     #[test]

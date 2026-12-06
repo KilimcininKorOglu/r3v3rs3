@@ -3,6 +3,7 @@
 //! The platform sends them again after each start.
 
 use crate::discovery::{DiscoveredProxy, DiscoverySnapshot, ProxyDefinition};
+use r3v3rs3_api::compression::{Compression, CompressionAlgorithm};
 use r3v3rs3_api::container::ContainerName;
 use r3v3rs3_api::discovery::{DiscoveryIssue, DiscoveryProvider, DiscoverySource, DiscoveryState};
 use r3v3rs3_api::header_rules::HeaderRules;
@@ -142,6 +143,23 @@ fn app_http(spec: &AppSpec, servers: Vec<Server>) -> HttpProxy {
         } else {
             HeaderRules::default()
         },
+        compression: app_compression(spec),
+        ..Default::default()
+    }
+}
+
+/// The proxy compresses the responses of the app itself: an upstream server such as nginx with
+/// `gzip_proxied off` does not compress a request that carries the `Via` header of the proxy.
+fn app_compression(spec: &AppSpec) -> Compression {
+    if !spec.compression {
+        return Compression::default();
+    }
+    Compression {
+        algorithms: vec![
+            CompressionAlgorithm::Zstd,
+            CompressionAlgorithm::Brotli,
+            CompressionAlgorithm::Gzip,
+        ],
         ..Default::default()
     }
 }
@@ -242,6 +260,7 @@ pub fn error_snapshot(error: String) -> DiscoverySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use r3v3rs3_api::platform::AppSource;
 
     fn spec(domains: &[&str]) -> AppSpec {
@@ -280,6 +299,7 @@ mod tests {
             bot_blocker: false,
             grpc_web: false,
             frame_protection: true,
+            compression: true,
             project_id: None,
             environment_id: None,
             lifecycle_hooks: None,
@@ -467,6 +487,44 @@ mod tests {
             panic!("an HTTP proxy");
         };
         assert_eq!(http2.headers, HeaderRules::default());
+        Ok(())
+    }
+
+    /// The HTTP settings of the proxy of a running app with `spec`.
+    fn running_http(spec: &AppSpec) -> anyhow::Result<HttpProxy> {
+        let app = LiveApp {
+            id: "abc-def".parse()?,
+            name: "shop",
+            spec,
+            host_ports: vec![HostServer::from(49153)],
+        };
+        let proxy = app_proxy(&app, &PlatformConfig::default())?.context("a proxy")?;
+        match proxy.definition.kind {
+            ProxyKind::Http(http) => Ok(*http),
+            other => anyhow::bail!("not an HTTP proxy: {other:?}"),
+        }
+    }
+
+    /// The requirement: an app compresses by default, because an upstream server such as nginx
+    /// with `gzip_proxied off` does not compress a request that carries the `Via` header of the
+    /// proxy. An app that turns compression off gets the responses of its server unchanged.
+    #[test]
+    fn an_app_proxy_compresses_unless_the_app_turned_it_off() -> anyhow::Result<()> {
+        let on = running_http(&spec(&["shop.example.com"]))?;
+        assert_eq!(
+            on.compression.algorithms,
+            [
+                CompressionAlgorithm::Zstd,
+                CompressionAlgorithm::Brotli,
+                CompressionAlgorithm::Gzip
+            ]
+        );
+        assert!(on.compression.compresses_type("text/html; charset=utf-8"));
+        let off = AppSpec {
+            compression: false,
+            ..spec(&["shop.example.com"])
+        };
+        assert!(running_http(&off)?.compression.is_disabled());
         Ok(())
     }
 

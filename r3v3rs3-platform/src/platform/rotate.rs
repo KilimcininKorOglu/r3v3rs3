@@ -491,6 +491,7 @@ mod tests {
             bot_blocker: false,
             grpc_web: false,
             frame_protection: true,
+            compression: true,
             project_id: None,
             environment_id: None,
             lifecycle_hooks: None,

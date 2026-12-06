@@ -1131,6 +1131,7 @@ fn create_database_spec(
         bot_blocker: false,
         grpc_web: false,
         frame_protection: false,
+        compression: true,
         uses_database: None,
         replica_of: None,
         auto_deploy: false,

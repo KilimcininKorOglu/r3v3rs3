@@ -134,6 +134,7 @@ pub struct AppForm {
     pub bot_blocker: bool,
     pub grpc_web: bool,
     pub frame_protection: bool,
+    pub compression: bool,
     pub project_id: Option<String>,
     pub environment_id: Option<String>,
     pub pre_deploy: String,
@@ -202,6 +203,7 @@ impl Default for AppForm {
             bot_blocker: false,
             grpc_web: false,
             frame_protection: true,
+            compression: true,
             project_id: None,
             environment_id: None,
             pre_deploy: String::new(),
@@ -380,6 +382,7 @@ impl AppForm {
             bot_blocker: spec.bot_blocker,
             grpc_web: spec.grpc_web,
             frame_protection: spec.frame_protection,
+            compression: spec.compression,
             project_id: spec.project_id.map(|id| id.to_string()),
             environment_id: spec.environment_id.map(|id| id.to_string()),
             pre_deploy: spec
@@ -525,6 +528,7 @@ impl AppForm {
             bot_blocker: self.bot_blocker,
             grpc_web: self.grpc_web,
             frame_protection: self.frame_protection,
+            compression: self.compression,
             project_id: self.project_id.as_deref().and_then(|id| id.parse().ok()),
             environment_id: self
                 .environment_id
@@ -971,6 +975,7 @@ pub fn fields_view(
             { bot_blocker_view(locale, form) }
             { grpc_web_view(locale, form) }
             { frame_protection_view(locale, form) }
+            { compression_view(locale, form) }
         </>
     }
 }
@@ -1150,6 +1155,27 @@ fn frame_protection_view(locale: Locale, form: &UseStateHandle<AppForm>) -> Html
                 <span class={LABEL_CLASS}>{locale.t("apps.frame_protection")}</span>
             </label>
             <p class={HINT_CLASS}>{locale.t("apps.frame_protection_hint")}</p>
+        </div>
+    }
+}
+
+fn compression_view(locale: Locale, form: &UseStateHandle<AppForm>) -> Html {
+    let form_handle = form.clone();
+    let checked = form.compression;
+    let onchange = Callback::from(move |e: Event| {
+        if let Some(target) = e.target_dyn_into::<HtmlInputElement>() {
+            let mut updated = (*form_handle).clone();
+            updated.compression = target.checked();
+            form_handle.set(updated);
+        }
+    });
+    html! {
+        <div class="mt-4">
+            <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" checked={checked} {onchange} class="w-4 h-4 text-blue-600 bg-neutral-100 border-neutral-300 rounded focus:ring-blue-500 dark:focus:ring-blue-600 dark:ring-offset-neutral-800 focus:ring-2 dark:bg-neutral-700 dark:border-neutral-600" />
+                <span class={LABEL_CLASS}>{locale.t("apps.compression")}</span>
+            </label>
+            <p class={HINT_CLASS}>{locale.t("apps.compression_hint")}</p>
         </div>
     }
 }
@@ -1934,6 +1960,37 @@ mod tests {
             removed.parse(Locale::En).unwrap().spec.canonical_domain,
             None
         );
+    }
+
+    /// The requirement: a new app compresses its responses, and an edit keeps the choice of the
+    /// app, so turning compression off survives a save.
+    #[test]
+    fn the_form_keeps_the_compression_choice_of_the_app() {
+        assert!(image_form().parse(Locale::En).unwrap().spec.compression);
+        let request = AppForm {
+            compression: false,
+            ..image_form()
+        }
+        .parse(Locale::En)
+        .unwrap();
+        assert!(!request.spec.compression);
+        let entry = AppEntry {
+            id: "abc-def".parse().unwrap(),
+            name: request.name,
+            target: request.target,
+            spec: request.spec,
+            git_token_set: false,
+            webhook_secret_set: false,
+            hook: None,
+            update: None,
+            catalog_update: None,
+            stopped: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let edited = AppForm::edit(&entry);
+        assert!(!edited.compression);
+        assert!(!edited.parse(Locale::En).unwrap().spec.compression);
     }
 
     /// The requirement (Golden Rule 6): every option of a dynamic select has a unique `key`, so a

@@ -1447,6 +1447,7 @@ fn build_store_app_request(
         bot_blocker: false,
         grpc_web: false,
         frame_protection: true,
+        compression: true,
         project_id: None,
         environment_id: None,
         lifecycle_hooks: None,
@@ -3230,7 +3231,7 @@ impl McpServer {
 
     /// Create a new PaaS application.
     #[tool(
-        description = "Create an app on the deployment platform without starting it. `app` is the body of POST /api/apps: `name`, `target` (`local` for the Docker engine of this server, or an agent target id from `list_targets`) and `spec` with `source` ({\"type\": \"image\", \"image\": \"nginx:1.27\"}, {\"type\": \"git\", \"repository\": \"https://...\", \"branch\": \"main\"} or {\"type\": \"compose\", ...}), the container `port`, `domains` and the listener `ports` that route to it. The optional `canonical_domain`, one of `domains`, redirects the other domains with 301 to it. Returns the new app with its id. Set environment variables with `update_app_env`, then start it with `deploy_app`. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Create an app on the deployment platform without starting it. `app` is the body of POST /api/apps: `name`, `target` (`local` for the Docker engine of this server, or an agent target id from `list_targets`) and `spec` with `source` ({\"type\": \"image\", \"image\": \"nginx:1.27\"}, {\"type\": \"git\", \"repository\": \"https://...\", \"branch\": \"main\"} or {\"type\": \"compose\", ...}), the container `port`, `domains` and the listener `ports` that route to it. The optional `canonical_domain`, one of `domains`, redirects the other domains with 301 to it. `compression` (default true) makes the proxy compress text responses with zstd, br or gzip; set it to false to pass the responses of the app unchanged. Returns the new app with its id. Set environment variables with `update_app_env`, then start it with `deploy_app`. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn create_app(
         &self,
