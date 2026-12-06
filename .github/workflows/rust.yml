@@ -1,10 +1,14 @@
 name: Rust
 
 on:
+  # A push or pull request that changes only these paths changes no code, so it runs no tests.
+  # The list equals the non-code paths of changes_no_code in .github/scripts/release-test-gate.sh.
   push:
     branches: [main]
+    paths-ignore: ['docs/**', 'README.md', 'CHANGELOG.md']
   pull_request:
     branches: [main]
+    paths-ignore: ['docs/**', 'README.md', 'CHANGELOG.md']
   # release.yml runs the tests when no green Rust run of the tag's commit or its parent exists.
   workflow_call:
 
