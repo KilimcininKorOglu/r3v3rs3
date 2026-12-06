@@ -1558,6 +1558,7 @@ fn build_store_spec(
         source,
         port: store_app.port,
         domains,
+        canonical_domain: None,
         ports: Vec::new(),
         health_check_path: store_app.health_check_path,
         volumes: Vec::new(),

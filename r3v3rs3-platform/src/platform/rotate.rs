@@ -462,6 +462,7 @@ mod tests {
             },
             port,
             domains: Vec::new(),
+            canonical_domain: None,
             ports: Vec::new(),
             health_check_path: None,
             volumes: Vec::new(),

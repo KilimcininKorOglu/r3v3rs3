@@ -352,6 +352,7 @@ fn replica_app_request(
             },
             port: info.container_port,
             domains: Vec::new(),
+            canonical_domain: None,
             ports: Vec::new(),
             health_check_path: None,
             volumes: vec![VolumeMount {
@@ -610,6 +611,7 @@ fn app_request(
             },
             port: info.container_port,
             domains: Vec::new(),
+            canonical_domain: None,
             ports: Vec::new(),
             health_check_path: None,
             volumes: vec![VolumeMount {

@@ -1443,6 +1443,7 @@ mod tests {
                 },
                 port: 80,
                 domains: vec!["shop.example.com".parse().unwrap()],
+                canonical_domain: None,
                 ports: Vec::new(),
                 health_check_path: None,
                 volumes: Vec::new(),

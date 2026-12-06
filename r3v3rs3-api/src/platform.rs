@@ -1138,6 +1138,12 @@ pub struct AppSpec {
     #[schema(value_type = Vec<String>, example = json!(["app.example.com"]))]
     pub domains: Vec<SubjectName>,
 
+    /// The main domain of the app: one of `domains`. A request for another domain of the app
+    /// gets `301` to the same path and query on this domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, example = "app.example.com")]
+    pub canonical_domain: Option<SubjectName>,
+
     /// The names or the ids of the ports that serve this app. Empty means the ports of
     /// `proxy_ports` in the `[platform]` section, or every HTTP and HTTPS port when that
     /// list is also empty.
@@ -1643,7 +1649,20 @@ impl AppSpec {
                 return Err(invalid(&format!("the domain {domain} is listed twice")));
             }
         }
-        Ok(())
+        self.validate_canonical_domain(&seen)
+    }
+
+    /// The main domain must be one of the domains of the app: the redirect would leave the app.
+    fn validate_canonical_domain(&self, domains: &HashSet<String>) -> Result<(), Error> {
+        match &self.canonical_domain {
+            Some(SubjectName::DnsName(name)) if domains.contains(&name.to_ascii_lowercase()) => {
+                Ok(())
+            }
+            Some(domain) => Err(Error::InvalidCanonicalDomain {
+                domain: domain.to_string(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// The Compose file sets the volumes, the restart policy and the limits of its services.

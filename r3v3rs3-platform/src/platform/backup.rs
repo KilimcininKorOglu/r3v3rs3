@@ -1116,6 +1116,7 @@ fn create_database_spec(
         },
         port: info.container_port,
         domains: Vec::new(),
+        canonical_domain: None,
         ports: Vec::new(),
         health_check_path: None,
         volumes: vec![r3v3rs3_api::container::VolumeMount {

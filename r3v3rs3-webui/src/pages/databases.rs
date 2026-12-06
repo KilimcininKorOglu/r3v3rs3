@@ -12,6 +12,7 @@ use crate::components::action_button::{ActionIconButton, ActionVariant};
 use crate::components::button::{Button, ButtonKind, ButtonSize, button_class};
 use crate::components::data_list::{Column, Row, list_card};
 use crate::components::modal::{Modal, ModalSize};
+use crate::components::select_value::use_select_value;
 use crate::i18n::use_locale;
 use crate::store::SessionStore;
 use gloo_net::http::Request;
@@ -648,21 +649,6 @@ fn use_add_fields() -> AddFields {
         swap_mb: use_state(String::new),
         cpus: use_state(String::new),
     }
-}
-
-/// Keeps the value of a select element equal to `value` after its options change.
-#[hook]
-fn use_select_value(value: String, options: usize) -> NodeRef {
-    let node = use_node_ref();
-    {
-        let node = node.clone();
-        use_effect_with((value, options), move |(val, _)| {
-            if let Some(el) = node.cast::<web_sys::HtmlSelectElement>() {
-                el.set_value(val);
-            }
-        });
-    }
-    node
 }
 
 #[function_component(AddForm)]

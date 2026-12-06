@@ -1418,6 +1418,7 @@ fn build_store_app_request(
         source,
         port: store_app.port,
         domains,
+        canonical_domain: None,
         ports: params.ports.clone().unwrap_or_default(),
         health_check_path: store_app.health_check_path.clone(),
         volumes: Vec::new(),
@@ -3229,7 +3230,7 @@ impl McpServer {
 
     /// Create a new PaaS application.
     #[tool(
-        description = "Create an app on the deployment platform without starting it. `app` is the body of POST /api/apps: `name`, `target` (`local` for the Docker engine of this server, or an agent target id from `list_targets`) and `spec` with `source` ({\"type\": \"image\", \"image\": \"nginx:1.27\"}, {\"type\": \"git\", \"repository\": \"https://...\", \"branch\": \"main\"} or {\"type\": \"compose\", ...}), the container `port`, `domains` and the listener `ports` that route to it. Returns the new app with its id. Set environment variables with `update_app_env`, then start it with `deploy_app`. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Create an app on the deployment platform without starting it. `app` is the body of POST /api/apps: `name`, `target` (`local` for the Docker engine of this server, or an agent target id from `list_targets`) and `spec` with `source` ({\"type\": \"image\", \"image\": \"nginx:1.27\"}, {\"type\": \"git\", \"repository\": \"https://...\", \"branch\": \"main\"} or {\"type\": \"compose\", ...}), the container `port`, `domains` and the listener `ports` that route to it. The optional `canonical_domain`, one of `domains`, redirects the other domains with 301 to it. Returns the new app with its id. Set environment variables with `update_app_env`, then start it with `deploy_app`. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn create_app(
         &self,
@@ -3250,7 +3251,7 @@ impl McpServer {
 
     /// Update an application's specification.
     #[tool(
-        description = "Replace the name, the target and the whole spec of an app (`id`, `app` in the form of POST /api/apps). Start from `get_app`, because fields you leave out fall back to their defaults. The running containers change only at the next deployment; call `deploy_app` to apply the change. Returns the updated app. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Replace the name, the target and the whole spec of an app (`id`, `app` in the form of POST /api/apps). Start from `get_app`, because fields you leave out fall back to their defaults; `canonical_domain` must stay one of `domains`. The running containers change only at the next deployment; call `deploy_app` to apply the change. Returns the updated app. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn update_app(
         &self,

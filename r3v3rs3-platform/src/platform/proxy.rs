@@ -124,6 +124,9 @@ fn app_http(spec: &AppSpec, servers: Vec<Server>) -> HttpProxy {
             .cloned()
             .map(VirtualHost::SubjectName)
             .collect(),
+        // The other domains stay virtual hosts, so their certificates and TLS handshakes keep
+        // working before the proxy redirects them.
+        canonical_domain: spec.canonical_domain.clone(),
         routes: vec![Route {
             servers,
             ..Default::default()
@@ -248,6 +251,7 @@ mod tests {
             },
             port: 80,
             domains: domains.iter().map(|d| d.parse().unwrap()).collect(),
+            canonical_domain: None,
             ports: Vec::new(),
             health_check_path: None,
             volumes: Vec::new(),
@@ -463,6 +467,39 @@ mod tests {
             panic!("an HTTP proxy");
         };
         assert_eq!(http2.headers, HeaderRules::default());
+        Ok(())
+    }
+
+    /// The requirement: the other domains of an app redirect to its main domain, so the proxy
+    /// carries the main domain and still serves every domain (for their certificates), whether
+    /// the app runs or is stopped.
+    #[test]
+    fn an_app_proxy_redirects_to_the_main_domain_of_the_app() -> anyhow::Result<()> {
+        let mut shop_spec = spec(&["shop.example.com", "www.shop.example.com"]);
+        shop_spec.canonical_domain = Some("shop.example.com".parse()?);
+        let app = LiveApp {
+            id: "abc-def".parse()?,
+            name: "shop",
+            spec: &shop_spec,
+            host_ports: vec![HostServer::from(49153)],
+        };
+        let config = PlatformConfig::default();
+        let running = app_proxy(&app, &config)?.expect("a proxy");
+        let stopped = stopped_app_proxy(app.id, "shop", &shop_spec, &config).expect("a proxy");
+        for proxy in [running, stopped] {
+            let ProxyKind::Http(http) = &proxy.definition.kind else {
+                panic!("an HTTP proxy");
+            };
+            let main = http.canonical_domain.as_ref().map(ToString::to_string);
+            assert_eq!(main.as_deref(), Some("shop.example.com"));
+            let vhosts = http
+                .vhosts
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            assert_eq!(vhosts, ["shop.example.com", "www.shop.example.com"]);
+            http.validate_canonical_domain()?;
+        }
         Ok(())
     }
 }

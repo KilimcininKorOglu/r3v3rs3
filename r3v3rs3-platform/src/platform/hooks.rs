@@ -836,6 +836,8 @@ fn preview_app_spec(parent: &AppEntry, pr: &PrPayload, domain: SubjectName) -> A
         }
     }
     spec.domains = vec![domain];
+    // The preview serves only its own domain; the main domain of the parent is not one of them.
+    spec.canonical_domain = None;
     spec.host_port = None;
     spec.tag_trigger = None;
     spec.auto_deploy = false;
@@ -1681,6 +1683,40 @@ mod tests {
         });
         let custom_domain = derive_preview_domain(&custom_parent, 99).unwrap();
         assert_eq!(custom_domain.to_string(), "preview-99-parent-app.test.org");
+    }
+
+    /// The requirement: a preview serves only its own domain, so it must not redirect it to the
+    /// main domain of the production app.
+    #[test]
+    fn a_preview_does_not_take_the_main_domain_of_its_parent() -> anyhow::Result<()> {
+        let mut request = git_request("parent-app");
+        request.spec.domains = vec!["app.example.com".parse()?, "www.app.example.com".parse()?];
+        request.spec.canonical_domain = Some("app.example.com".parse()?);
+        let parent = AppEntry {
+            id: "p1".parse()?,
+            name: request.name,
+            target: request.target,
+            spec: request.spec,
+            git_token_set: false,
+            webhook_secret_set: false,
+            hook: None,
+            update: None,
+            catalog_update: None,
+            stopped: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let pr = PrPayload {
+            action: PrAction::Opened,
+            number: 7,
+            branch: "feature".into(),
+            commit: None,
+        };
+        let spec = preview_app_spec(&parent, &pr, "pr-7.app.example.com".parse()?);
+        assert_eq!(spec.domains, ["pr-7.app.example.com".parse()?]);
+        assert_eq!(spec.canonical_domain, None);
+        spec.validate()?;
+        Ok(())
     }
 
     async fn wait_deployments(platform: &Platform, id: ShortId) -> anyhow::Result<()> {

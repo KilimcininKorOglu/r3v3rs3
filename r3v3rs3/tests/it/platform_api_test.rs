@@ -79,6 +79,57 @@ fn app(name: &str, target: &str) -> Value {
     })
 }
 
+/// An app with two domains and the main domain `main`.
+fn app_with_main_domain(main: &str) -> Value {
+    let mut body = app("shop", "local");
+    body["spec"]["domains"] = json!(["shop.example.com", "www.shop.example.com"]);
+    body["spec"]["canonical_domain"] = json!(main);
+    body
+}
+
+/// The requirement: the main domain must be one of the domains of the app, or the redirect
+/// would send the visitors to a host the app does not serve. A refused request stores nothing.
+#[tokio::test]
+async fn the_main_domain_of_an_app_must_be_one_of_its_domains() -> anyhow::Result<()> {
+    let dir = TempDir::new("platform-main-domain")?;
+    let mut config = AppConfig::default();
+    config.platform.enabled = true;
+    let storage = TestStorage::builder()
+        .config(config)
+        .account("admin", "admin-secret", Role::Admin, None)
+        .build();
+    with_admin(&dir.0, storage, check_main_domain).await
+}
+
+async fn check_main_domain(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, "admin", "admin-secret").await?;
+    for hostile in ["evil.example.com", "*.shop.example.com", "192.0.2.1"] {
+        let body = Some(app_with_main_domain(hostile));
+        let (status, text) = send(addr, Method::POST, APPS, &admin, body).await?;
+        assert_eq!(status, 400, "{hostile}: {text}");
+        assert!(
+            text.contains("invalid_canonical_domain"),
+            "{hostile}: {text}"
+        );
+    }
+    assert_eq!(get(addr, APPS, &admin).await?, json!([]));
+
+    // A domain matches without regard to case (RFC 4343).
+    let body = Some(app_with_main_domain("WWW.shop.example.com"));
+    let (status, text) = send(addr, Method::POST, APPS, &admin, body).await?;
+    assert_eq!(status, 200, "{text}");
+    let created: Value = serde_json::from_str(&text)?;
+    let item = format!("{APPS}/{}", created["id"].as_str().unwrap_or_default());
+
+    let body = Some(app_with_main_domain("evil.example.com"));
+    let (status, text) = send(addr, Method::PUT, &item, &admin, body).await?;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("invalid_canonical_domain"), "{text}");
+    let stored = get(addr, &item, &admin).await?;
+    assert_eq!(stored["spec"], created["spec"]);
+    Ok(())
+}
+
 async fn get(addr: SocketAddr, path: &str, cookie: &str) -> anyhow::Result<Value> {
     let (status, body) = send(addr, Method::GET, path, cookie, None).await?;
     anyhow::ensure!(status == 200, "{path}: {status} {body}");

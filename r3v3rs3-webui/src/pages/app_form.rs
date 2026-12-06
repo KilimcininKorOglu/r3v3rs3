@@ -5,6 +5,7 @@ use super::app_repository::RepositoryPicker;
 use super::resource_page::text_input;
 use crate::components::compose_editor::ComposeEditor;
 use crate::components::domain_ssl_status::DomainCertCoverage;
+use crate::components::select_value::use_select_value;
 use crate::components::tabs::{TabItem, Tabs};
 use r3v3rs3_api::container::{ResourceLimits, RestartPolicy, VolumeMount};
 use r3v3rs3_api::error::Error;
@@ -19,6 +20,7 @@ use r3v3rs3_api::platform::{
 };
 use r3v3rs3_api::port::PortEntry;
 use r3v3rs3_api::store::StoreApp;
+use r3v3rs3_api::subject_name::SubjectName;
 use r3v3rs3_api::upstream::{DEFAULT_STICKY_COOKIE_NAME, StickyCookie};
 use std::str::FromStr;
 use std::time::Duration;
@@ -80,6 +82,8 @@ pub struct AppForm {
     pub port: String,
     /// One domain on each line.
     pub domains: String,
+    /// The main domain, one of `domains`; empty for none.
+    pub canonical_domain: String,
     /// The ids of the ports that serve the app, as the checkboxes select them.
     pub ports: Vec<String>,
     /// One extra port name or id on each line, beyond the port list.
@@ -154,6 +158,7 @@ impl Default for AppForm {
             service: String::new(),
             port: String::new(),
             domains: String::new(),
+            canonical_domain: String::new(),
             ports: Vec::new(),
             custom_ports: String::new(),
             health_check_path: String::new(),
@@ -245,6 +250,11 @@ impl AppForm {
             target: app.target.to_string(),
             port: spec.port.to_string(),
             domains: lines(spec.domains.iter()),
+            canonical_domain: spec
+                .canonical_domain
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
             ports: spec.ports.clone(),
             custom_ports: String::new(),
             health_check_path: spec.health_check_path.clone().unwrap_or_default(),
@@ -463,14 +473,26 @@ impl AppForm {
             .collect()
     }
 
+    /// The domains and the selected main domain. A main domain that is no longer one of the
+    /// domains is not saved, because the select shows no option for it.
+    fn domains(&self, locale: Locale) -> Result<(Vec<SubjectName>, Option<SubjectName>), String> {
+        let domains = parse_lines(locale, &self.domains, parse)?;
+        if !is_listed_domain(&self.domains, &self.canonical_domain) {
+            return Ok((domains, None));
+        }
+        Ok((domains, Some(parse(locale, &self.canonical_domain)?)))
+    }
+
     fn build_spec(&self, locale: Locale) -> Result<AppSpec, String> {
         let (volumes, restart, limits) = self.container_settings(locale)?;
         let (targets, load_balancing) = self.parse_replica_settings(locale)?;
+        let (domains, canonical_domain) = self.domains(locale)?;
         let alert_rules = self.parse_alert_rules()?;
         Ok(AppSpec {
             source: self.source(locale)?,
             port: self.port(locale)?,
-            domains: parse_lines(locale, &self.domains, parse)?,
+            domains,
+            canonical_domain,
             ports: self.spec_ports(locale)?,
             health_check_path: non_empty(&self.health_check_path).map(str::to_string),
             volumes,
@@ -833,6 +855,14 @@ fn parse_cpus(locale: Locale, value: &str) -> Result<u64, String> {
     }
 }
 
+/// Whether `domain` is one of the lines of `domains`, ignoring case; an empty value is not.
+fn is_listed_domain(domains: &str, domain: &str) -> bool {
+    !domain.is_empty()
+        && split_domains(domains)
+            .iter()
+            .any(|line| line.eq_ignore_ascii_case(domain))
+}
+
 fn split_domains(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -926,6 +956,7 @@ pub fn fields_view(
             { text_field(locale, form, "apps.port", Some("apps.port_hint"), |f| &mut f.port) }
             { text_area(locale, form, "apps.domains", "apps.domains_hint", |f| &mut f.domains) }
             <DomainCertCoverage domains={split_domains(&form.domains)} />
+            { canonical_domain_select(locale, form) }
             { ports_view(locale, form, options.ports) }
             { text_field(locale, form, "apps.health_check_path", Some("apps.health_check_path_hint"), |f| &mut f.health_check_path) }
             { text_field(locale, form, "apps.host_ports", Some("apps.host_ports_hint"), |f| &mut f.host_ports) }
@@ -1120,6 +1151,81 @@ fn frame_protection_view(locale: Locale, form: &UseStateHandle<AppForm>) -> Html
             </label>
             <p class={HINT_CLASS}>{locale.t("apps.frame_protection_hint")}</p>
         </div>
+    }
+}
+
+/// The select of the main domain of the form.
+fn canonical_domain_select(locale: Locale, form: &UseStateHandle<AppForm>) -> Html {
+    let listed = is_listed_domain(&form.domains, &form.canonical_domain);
+    let value = if listed {
+        form.canonical_domain.clone()
+    } else {
+        String::new()
+    };
+    let onchange = {
+        let form = form.clone();
+        Callback::from(move |value: String| {
+            let mut updated = (*form).clone();
+            updated.canonical_domain = value;
+            form.set(updated);
+        })
+    };
+    html! {
+        <MainDomainSelect {locale} domains={main_domain_options(&form.domains)} {value} {onchange} />
+    }
+}
+
+/// The domains that the main domain select offers: each line once, ignoring case, because two
+/// options with the same `key` break Yew's reconciliation.
+fn main_domain_options(domains: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    split_domains(domains)
+        .into_iter()
+        .filter(|domain| seen.insert(domain.to_ascii_lowercase()))
+        .collect()
+}
+
+#[derive(Properties, PartialEq)]
+struct MainDomainSelectProps {
+    locale: Locale,
+    domains: Vec<String>,
+    /// The selected domain, or empty for none.
+    value: String,
+    onchange: Callback<String>,
+}
+
+/// One option for each domain, selected through a `NodeRef` so that a changed option list
+/// keeps the chosen domain.
+#[function_component(MainDomainSelect)]
+fn main_domain_select(props: &MainDomainSelectProps) -> Html {
+    let node = use_select_value(props.value.clone(), props.domains.len());
+    let options = props
+        .domains
+        .iter()
+        .map(|domain| {
+            let selected = domain.eq_ignore_ascii_case(&props.value);
+            html! { <option key={domain.clone()} value={domain.clone()} {selected}>{domain.clone()}</option> }
+        })
+        .collect::<Html>();
+    let onchange = {
+        let onchange = props.onchange.clone();
+        Callback::from(move |event: Event| {
+            let select: HtmlSelectElement = event.target_unchecked_into();
+            onchange.emit(select.value());
+        })
+    };
+    let locale = props.locale;
+    html! {
+        <>
+            <label class={LABEL_CLASS}>{locale.t("apps.canonical_domain")}</label>
+            <select ref={node} class={INPUT_CLASS} {onchange}>
+                <option key="" value="" selected={props.value.is_empty()}>
+                    {locale.t("apps.canonical_domain_none")}
+                </option>
+                { options }
+            </select>
+            <p class={HINT_CLASS}>{locale.t("apps.canonical_domain_hint")}</p>
+        </>
     }
 }
 
@@ -1783,6 +1889,61 @@ mod tests {
                 }
             })
         );
+    }
+
+    /// The requirement: the main domain is chosen from the domains of the form, an edit keeps it,
+    /// and a value that is no longer one of the domains is not saved.
+    #[test]
+    fn the_main_domain_is_one_of_the_domains_of_the_form() {
+        let form = AppForm {
+            canonical_domain: "www.example.com".into(),
+            ..image_form()
+        };
+        let request = form.parse(Locale::En).unwrap();
+        let main = request
+            .spec
+            .canonical_domain
+            .as_ref()
+            .map(ToString::to_string);
+        assert_eq!(main.as_deref(), Some("www.example.com"));
+
+        let entry = AppEntry {
+            id: "abc-def".parse().unwrap(),
+            name: request.name,
+            target: request.target,
+            spec: request.spec,
+            git_token_set: false,
+            webhook_secret_set: false,
+            hook: None,
+            update: None,
+            catalog_update: None,
+            stopped: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let edited = AppForm::edit(&entry);
+        assert_eq!(edited.canonical_domain, "www.example.com");
+        let saved = edited.parse(Locale::En).unwrap();
+        assert_eq!(saved.spec.canonical_domain, entry.spec.canonical_domain);
+
+        let removed = AppForm {
+            domains: "shop.example.com".into(),
+            ..edited
+        };
+        assert_eq!(
+            removed.parse(Locale::En).unwrap().spec.canonical_domain,
+            None
+        );
+    }
+
+    /// The requirement (Golden Rule 6): every option of a dynamic select has a unique `key`, so a
+    /// domain typed twice, in any case, is offered once.
+    #[test]
+    fn the_main_domain_select_offers_each_domain_once() {
+        let options = main_domain_options(
+            "shop.example.com\nWWW.example.com\n\nwww.example.com\nshop.example.com ",
+        );
+        assert_eq!(options, ["shop.example.com", "WWW.example.com"]);
     }
 
     #[test]

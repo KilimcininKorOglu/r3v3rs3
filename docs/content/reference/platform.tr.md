@@ -101,6 +101,7 @@ Bir uygulama bir image'ı, container'ın dinlediği portu ve uygulamaya yönlene
 
 - `target` değeri, r3v3rs3 sunucusunun Docker Engine'i olan `local` veya bir [agent hedefinin](#agent-hedefleri) id'sidir. Bir uygulamanın hedefi ilk deployment'tan sonra değişmez: bir değişiklik `409 app_target_fixed` yanıtını alır.
 - `domains` DNS adlarıdır. Wildcard veya IP adresi kabul edilmez, çünkü her alan adı ACME'den bir sertifika alır.
+- `canonical_domain` (isteğe bağlı) uygulamanın ana alan adıdır ve `domains` listesinden biri olmalıdır. Uygulamanın başka bir alan adına gelen istek, ana alan adındaki aynı yol ve sorguya tek yönlendirmeyle `301` alır. Ayrıntılar [Ana alan adı](@/reference/proxies.tr.md#ana-alan-adi) bölümündedir. Diğer alan adları sertifikalarını korur. Bir pull request'in preview deployment'ı bu değeri almaz. Uygulama formundaki **Ana alan adı** alanı formdaki alan adlarını listeler. Artık bu listede olmayan bir değer kaydedilmez.
 - `ports`, uygulamayı sunan portların adları veya id'leridir. Uygulama formundaki **Portlar** ve **Ek Portlar** alanları bunları seçer. `ports` değeri boşsa uygulama `proxy_ports` portlarını alır; o ayar da boşsa tüm HTTP ve HTTPS portlarını alır.
 - `health_check_path`, uygulama hazır olduğunda `2xx` veya `3xx` döndüren bir HTTP yoludur. Bu değer yoksa deployment, port bir bağlantıyı kabul edip açık tutana kadar bekler.
 - `volumes` adlandırılmış Docker volume'larını bağlar. `"read_only": true` volume'u salt okunur bağlar. Host üzerindeki bir yol bağlanamaz.

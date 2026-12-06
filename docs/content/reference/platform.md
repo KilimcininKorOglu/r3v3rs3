@@ -101,6 +101,7 @@ An app names an image, the port that the container listens on and the domains th
 
 - `target` is `local`, the Docker Engine of the r3v3rs3 server, or the id of an [agent target](#agent-targets). The target of an app cannot change after its first deployment: a change answers `409 app_target_fixed`.
 - `domains` are DNS names. A wildcard or an IP address is not accepted, because each domain gets a certificate from ACME.
+- `canonical_domain` (optional) is the main domain of the app and must be one of `domains`. A request for another domain of the app gets `301` to the same path and query on the main domain, in one redirect, as described in [Main Domain](@/reference/proxies.md#main-domain). The other domains keep their certificates. A preview deployment of a pull request does not take this value. The **Main domain** field of the app form lists the domains of the form; a value that is no longer one of them is not saved.
 - `ports` are the names or the ids of the ports that serve the app, as the **Ports** and **Extra Ports** fields of the app form select them. An app without `ports` takes the ports of `proxy_ports`, or every HTTP and HTTPS port when that setting is also empty.
 - `health_check_path` is an HTTP path that answers `2xx` or `3xx` when the app is ready. Without it a deployment waits until the port accepts a connection and keeps it open.
 - `volumes` mounts named Docker volumes, and `"read_only": true` mounts one read-only. A host path cannot be mounted.
