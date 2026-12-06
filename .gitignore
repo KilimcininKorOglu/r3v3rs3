@@ -14,6 +14,11 @@ minisign.key
 /r3v3rs3-apps/
 plan.md
 
+# Design notes and working files of the impeccable skill
+/PRODUCT.md
+/DESIGN.md
+/.impeccable/
+
 # The commit of the cached library crates, written by .github/scripts/workspace-cache.sh
 /.workspace-cache/
 
