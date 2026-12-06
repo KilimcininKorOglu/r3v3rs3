@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.2] - 2026-12-06
+
+### Added
+- The proxy of a platform app compresses its text responses with zstd, br or gzip (`compression` in the app spec, on by default). The proxy sends `Via` to the app, and a server such as nginx with the default `gzip_proxied off` does not compress such a request, so pages of apps reached the clients uncompressed. A compressed response carries `Vary: Accept-Encoding` and a weak ETag, and a response that the app already compressed passes unchanged. The app form has a **Compression** checkbox.
+
+### Changed
+- Existing apps start to compress after the upgrade without a new deployment. A change of the setting takes effect at the next deployment of the app, as the `update_app` tool description and the platform reference now say.
+- A deployed app that does not answer in the Docker tests now shows the ports, proxies, apps and containers the server holds.
+
 ## [3.9.1] - 2026-12-06
 
 ### Added
