@@ -12,6 +12,11 @@ compile_sass = true
 # Whether to build a search index to be used later on by a JavaScript library
 build_search_index = true
 
+# search_index.<lang>.json holds every page whole (url, title, description, body); static/search.js
+# reads it. Unlike the elasticlunr format, it works for Turkish too.
+[search]
+index_format = "fuse_json"
+
 [markdown]
 # Whether to do syntax highlighting
 # Theme can be customised by setting the `highlight_theme` variable to a theme supported by Zola
@@ -38,11 +43,16 @@ pages = "Pages"
 on_this_page = "On this page"
 license = "License"
 screenshot_alt = "The Ports page of the r3v3rs3 WebUI"
+search = "Search"
+search_placeholder = "Search all pages"
+search_loading = "Loading…"
+search_empty = "No page matches."
+search_error = "The search data could not be loaded."
+close = "Close"
 
 [languages.tr]
 title = "r3v3rs3: Reverse everything."
-# The search index does not support Turkish, and the theme has no search
-build_search_index = false
+build_search_index = true
 
 [languages.tr.translations]
 language_name = "Türkçe"
@@ -64,6 +74,12 @@ pages = "Sayfalar"
 on_this_page = "Bu sayfada"
 license = "Lisans"
 screenshot_alt = "r3v3rs3 WebUI'sinde Portlar sayfası"
+search = "Ara"
+search_placeholder = "Bütün sayfalarda ara"
+search_loading = "Yükleniyor…"
+search_empty = "Eşleşen sayfa yok."
+search_error = "Arama verisi yüklenemedi."
+close = "Kapat"
 
 [extra]
 logo_path = "logo.svg"

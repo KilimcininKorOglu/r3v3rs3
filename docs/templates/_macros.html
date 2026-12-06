@@ -23,6 +23,9 @@
         {% endfor %}
     </nav>
     <div class="masthead-tools">
+        <button class="search-open" type="button" aria-haspopup="dialog" aria-keyshortcuts="/">
+            {{ self::icon(name="search") }}<span class="search-open-label">{{ trans(key="search", lang=lang) }}</span><kbd>/</kbd>
+        </button>
         {{ self::language_menu(config=config, lang=lang, translations=translations) }}
     </div>
 </header>
@@ -142,6 +145,8 @@
 {% if name == "arrow-left" %}<path d="M20 12H5M11 6l-6 6 6 6"/>
 {% elif name == "arrow-right" %}<path d="M4 12h15M13 6l6 6-6 6"/>
 {% elif name == "menu" %}<path d="M3 6h18M3 12h18M3 18h18"/>
+{% elif name == "search" %}<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/>
+{% elif name == "close" %}<path d="M5 5l14 14M19 5L5 19"/>
 {% endif %}
 </svg>
 {% endmacro icon %}

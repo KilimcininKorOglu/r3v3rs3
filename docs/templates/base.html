@@ -39,6 +39,21 @@
     {% block strip %}{% endblock strip %}
     {% block main %}{% endblock main %}
     {{ macros::footer(config=config, lang=lang) }}
+    <dialog id="search" class="search" aria-label="{{ trans(key="search", lang=lang) }}"
+        data-lang="{{ lang }}"
+        data-index="{{ get_url(path="search_index." ~ lang ~ ".json") }}"
+        data-loading="{{ trans(key="search_loading", lang=lang) }}"
+        data-empty="{{ trans(key="search_empty", lang=lang) }}"
+        data-error="{{ trans(key="search_error", lang=lang) }}">
+        <form class="search-bar" method="dialog">
+            {{ macros::icon(name="search") }}
+            <input type="search" name="q" placeholder="{{ trans(key="search_placeholder", lang=lang) }}" aria-label="{{ trans(key="search_placeholder", lang=lang) }}" aria-controls="search-results" autocomplete="off" spellcheck="false" maxlength="200">
+            <button class="search-close" type="button" aria-label="{{ trans(key="close", lang=lang) }}">{{ macros::icon(name="close") }}</button>
+        </form>
+        <p class="search-status" role="status" aria-live="polite"></p>
+        <ul id="search-results" class="search-results"></ul>
+    </dialog>
+    <script src="{{ get_url(path="search.js") }}" defer></script>
     {% block scripts %}{% endblock scripts %}
 </body>
 
