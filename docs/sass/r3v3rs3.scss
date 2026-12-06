@@ -313,7 +313,8 @@ img {
   background: transparent;
   color: var(--on-ink-muted);
   cursor: pointer;
-  transition: color 0.15s ease-out, background-color 0.15s ease-out;
+  /* No background transition: the pressed state is set after load and must not fade in. */
+  transition: color 0.15s ease-out;
 }
 
 .theme-switch button + button {
