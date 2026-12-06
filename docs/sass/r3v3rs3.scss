@@ -672,13 +672,13 @@ pre {
   overflow-wrap: anywhere;
 }
 
-/* Zola writes the highlight colours into a style attribute; the block keeps their token colours
-   on the site's own code ground. */
+/* The token colours come from syntax-theme.css; the block keeps them on the site's own code
+   ground. */
 .prose pre {
   margin: 1.4em 0;
   padding: 16px 18px;
   overflow-x: auto;
-  background-color: var(--code-bg) !important;
+  background-color: var(--code-bg);
   color: var(--code-text);
   font-size: 13.5px;
   line-height: 1.6;
@@ -699,6 +699,13 @@ pre {
 
 .prose pre code {
   font-size: inherit;
+}
+
+/* The theme's comment grey (#65737E) reaches only 3.9:1 on the code ground; this one reaches 5.2:1
+   (WCAG AA asks for 4.5:1) and stays dimmer than the code text. */
+.prose .z-comment,
+.prose .z-punctuation.z-definition.z-comment {
+  color: #7C8894;
 }
 
 .code-block {
