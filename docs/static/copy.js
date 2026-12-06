@@ -5,6 +5,8 @@
     "use strict";
     const labels = document.currentScript.dataset;
     const RESET_AFTER = 2000;
+    // A failed copy selects the code, so the label names the keys that copy a selection.
+    const COPY_KEYS = /Macintosh|iPhone|iPad/.test(navigator.userAgent) ? "⌘C" : "Ctrl+C";
 
     function attach(pre) {
         const wrapper = document.createElement("div");
@@ -29,17 +31,23 @@
             }, RESET_AFTER);
         }
 
+        // The reader can still copy by hand: the code is selected and the label says how.
+        function fail(code) {
+            window.getSelection().selectAllChildren(code);
+            show(labels.failed.replace("{keys}", COPY_KEYS), "failed");
+        }
+
         button.addEventListener("click", function () {
             const code = pre.querySelector("code") || pre;
             // The Clipboard API exists only in a secure context; without it the copy fails visibly.
             if (!navigator.clipboard) {
-                show(labels.failed, "failed");
+                fail(code);
                 return;
             }
             navigator.clipboard.writeText(code.innerText).then(
                 function () { show(labels.copied, "copied"); },
                 function (error) {
-                    show(labels.failed, "failed");
+                    fail(code);
                     console.error(error);
                 },
             );

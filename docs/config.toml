@@ -58,7 +58,7 @@ theme_dark = "Dark theme"
 theme_system = "System theme"
 copy = "Copy"
 copied = "Copied"
-copy_failed = "Copy failed"
+copy_failed = "Selected, press {keys}"
 
 [languages.tr]
 title = "r3v3rs3: Reverse everything."
@@ -96,7 +96,7 @@ theme_dark = "Koyu tema"
 theme_system = "Sistem teması"
 copy = "Kopyala"
 copied = "Kopyalandı"
-copy_failed = "Kopyalanamadı"
+copy_failed = "Seçildi, {keys} ile kopyalayın"
 
 [extra]
 logo_path = "logo.svg"
