@@ -225,6 +225,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Wait for the macOS archives
+        # `make release-macos` builds them on a Mac and uploads them to the draft (see binary-cli).
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: >-
+          .github/scripts/wait-for-assets.sh "$GITHUB_REF_NAME" 3600
+          r3-aarch64-apple-darwin.tar.gz r3-x86_64-apple-darwin.tar.gz
       - name: Install minisign
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - name: Write the signing key
@@ -265,8 +273,11 @@ jobs:
             shred -u /tmp/minisign.key 2>/dev/null || rm -f /tmp/minisign.key
           fi
 
-  # The command line client also runs on macOS, Windows, and static musl Linux systems.
+  # The command line client also runs on Windows and static musl Linux systems.
   # Because it embeds no WebUI, all of these builds run in parallel immediately without waiting for webui.
+  # The two macOS archives are not built here: GitHub's macOS runners often stay unassigned for
+  # 15 minutes and a cancelled job deleted the whole draft, so `make release-macos` builds them on
+  # a Mac and uploads them to the draft, and the sign job waits for them.
   binary-cli:
     name: Upload Release Assets (r3v3rs3-cli, ${{ matrix.target }})
     if: always() && (needs.release.result == 'success' || needs.release.result == 'skipped')
@@ -283,14 +294,6 @@ jobs:
             os: ubuntu-24.04
             archive: tar.gz
             zigbuild: true
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            archive: tar.gz
-            zigbuild: false
-          - target: aarch64-apple-darwin
-            os: macos-15
-            archive: tar.gz
-            zigbuild: false
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             archive: zip

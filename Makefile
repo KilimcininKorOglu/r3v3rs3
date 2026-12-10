@@ -1,4 +1,4 @@
-.PHONY: all build release webui webui-release test test-api test-server test-webui test-acme-pebble test-discovery-e2e test-runtime-docker test-tproxy lint lint-webui lint-workflows fmt fmt-check complexity check check-fast deny run clean cdn-snapshot
+.PHONY: all build release release-macos webui webui-release test test-api test-server test-webui test-acme-pebble test-discovery-e2e test-runtime-docker test-tproxy lint lint-webui lint-workflows fmt fmt-check complexity check check-fast deny run clean cdn-snapshot
 
 CARGO ?= cargo
 TRUNK ?= trunk
@@ -19,6 +19,13 @@ build:
 
 release: webui-release
 	$(CARGO) build --bin r3-server --release
+
+# Builds the two macOS archives of the command line client on this Mac from the tag on HEAD and
+# uploads them to the draft release, which release.yml signs and publishes. MODE=build or
+# MODE=upload runs one half; TAG=vX.Y.Z names another tag.
+MODE ?= all
+release-macos:
+	.github/scripts/release-macos.sh $(MODE)
 
 webui:
 	cd $(WEBUI_DIR) && $(TRUNK) build

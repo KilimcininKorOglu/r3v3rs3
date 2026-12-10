@@ -188,7 +188,8 @@ jobs:
               gh cache delete "$key"
             done
 
-  # The command line client runs on macOS, Windows and static musl Linux too, and a tag run
+  # The command line client runs on Windows and static musl Linux too (the macOS archives are
+  # built on a Mac with `make release-macos`, see release.yml), and a tag run
   # cannot restore the previous release's cache, so every release rebuilt these targets from
   # scratch. This job compiles r3v3rs3-cli for each on main and saves its cache under the same
   # shared-key as binary-cli in release.yml, so the tag run restores it. Keep the matrix, the
@@ -205,12 +206,6 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04
             zigbuild: true
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            zigbuild: false
-          - target: aarch64-apple-darwin
-            os: macos-15
-            zigbuild: false
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             zigbuild: false
