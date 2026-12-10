@@ -18,6 +18,130 @@ run() {
     "$@"
 }
 
+failed=0
+
+fail() {
+    echo "pre-commit: $*" >&2
+    failed=1
+}
+
+# added_lines <path>...: the lines the commit adds to these paths, without the "+" prefix.
+# The checks read the lines from a variable, never through a pipe into `grep -q`: with
+# pipefail, the early exit of `grep -q` can stop the writer with SIGPIPE and hide a match.
+added_lines() {
+    git diff --cached -U0 --no-color -- "$@" | sed -n '/^+++ /d; s/^+//p'
+}
+
+# A test file that its main.rs does not declare with a `mod` line is silently not compiled.
+check_test_module() {
+    local file=$1 main=$2 name
+    name=$(basename "$file" .rs)
+    if ! grep -Eq "^[[:space:]]*(pub )?mod $name;" <<<"$(git show ":$main")"; then
+        fail "$file has no 'mod $name;' line in $main, so it is not compiled"
+    fi
+}
+
+check_test_modules() {
+    local file
+    while IFS= read -r file; do
+        case $file in
+        r3v3rs3/tests/it/*/*) ;;
+        r3v3rs3/tests/it/*_test.rs) check_test_module "$file" r3v3rs3/tests/it/main.rs ;;
+        r3v3rs3-platform/tests/docker/main.rs) ;;
+        r3v3rs3-platform/tests/docker/*/*) ;;
+        r3v3rs3-platform/tests/docker/*.rs) check_test_module "$file" r3v3rs3-platform/tests/docker/main.rs ;;
+        esac
+    done <<<"$staged"
+}
+
+# Every documentation page changes together with its Turkish twin (`*.tr.md`).
+check_doc_twins() {
+    local changed file twin
+    changed=$(git diff --cached --name-only --diff-filter=ACMRD -- 'docs/content/*.md')
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        case $file in
+        *.tr.md) twin=${file%.tr.md}.md ;;
+        *) twin=${file%.md}.tr.md ;;
+        esac
+        if ! grep -Fxq "$twin" <<<"$changed"; then
+            fail "$file changes without its twin $twin"
+        fi
+    done <<<"$changed"
+}
+
+locale_keys() {
+    git show ":r3v3rs3-api/locales/$1.json" | jq -r '[paths(scalars) | map(tostring) | join(".")] | sort[]'
+}
+
+# The English and the Turkish locale hold the same keys.
+check_locale_keys() {
+    local diff
+    staged_matches '^r3v3rs3-api/locales/(en|tr)\.json$' || return 0
+    if ! diff=$(diff <(locale_keys en) <(locale_keys tr)); then
+        fail "the keys of en.json and tr.json differ (< en only, > tr only):"
+        grep -E '^[<>]' <<<"$diff" >&2
+    fi
+}
+
+# Browser state lives in cookies, and dialogs go through the WebUI dialog module.
+check_browser_apis() {
+    local rust='local_storage|session_storage|indexed_db|(alert|confirm|prompt)_with_message'
+    local web='localStorage|sessionStorage|indexedDB|window\.(alert|confirm|prompt)|(^|[^.[:alnum:]_])(alert|confirm|prompt)\('
+    if grep -Eq "$rust" <<<"$(added_lines 'r3v3rs3-webui/src/*.rs')"; then
+        fail "the WebUI adds browser storage or a browser dialog; use cookies and dialog.rs"
+    fi
+    if grep -Eq "$web" <<<"$(added_lines 'r3v3rs3-webui/*.html' 'r3v3rs3-webui/*.js' \
+        'docs/static/*' 'docs/templates/*' 'r3v3rs3/templates/*')"; then
+        fail "a page adds browser storage or a browser dialog; use cookies"
+    fi
+}
+
+# Every GitHub Action is pinned to a full commit SHA.
+check_action_pins() {
+    local unpinned
+    unpinned=$(added_lines '.github/workflows/*' '.github/actions/*' |
+        grep -E '^[[:space:]]*(-[[:space:]]*)?uses:' | grep -Ev 'uses:[[:space:]]*\./' |
+        grep -Ev '@[0-9a-f]{40}([[:space:]]|$)' || true)
+    if [ -n "$unpinned" ]; then
+        fail "an action is not pinned to a full commit SHA:"
+        printf '%s\n' "$unpinned" >&2
+    fi
+}
+
+# The library crates keep the version 0.0.0 and read the release version at run time.
+check_library_version() {
+    if grep -Fq 'env!("CARGO_PKG_VERSION")' <<<"$(added_lines r3v3rs3-core r3v3rs3-proxy \
+        r3v3rs3-platform r3v3rs3-server r3v3rs3-admin)"; then
+        fail 'a library crate uses env!("CARGO_PKG_VERSION"); use crate::release::version()'
+    fi
+}
+
+# The project ships no Dockerfile and no Compose file; only test fixtures under r3v3rs3/tests.
+check_container_files() {
+    local file
+    while IFS= read -r file; do
+        case $file in
+        r3v3rs3/tests/*) continue ;;
+        esac
+        if grep -Eiq '(^|/)(dockerfile[^/]*|containerfile[^/]*|[^/]*\.dockerfile|[^/]*compose[^/]*\.ya?ml)$' \
+            <<<"$file"; then
+            fail "$file adds a Dockerfile or a Compose file; the project ships neither"
+        fi
+    done < <(git diff --cached --name-only --diff-filter=A)
+}
+
+check_test_modules
+check_doc_twins
+check_locale_keys
+check_browser_apis
+check_action_pins
+check_library_version
+check_container_files
+if [ "$failed" -ne 0 ]; then
+    exit 1
+fi
+
 if staged_matches '\.rs$|(^|/)Cargo\.(toml|lock)$'; then
     run cargo fmt --all --check
     run make lint
