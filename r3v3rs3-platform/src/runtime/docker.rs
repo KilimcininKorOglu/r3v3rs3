@@ -997,6 +997,11 @@ impl ContainerRuntime for DockerRuntime {
         Ok(found.map(|image| ImageInfo {
             id: image.id,
             repo_digests: image.repo_digests.unwrap_or_default(),
+            volumes: image
+                .config
+                .and_then(|config| config.volumes)
+                .map(|volumes| volumes.into_keys().collect())
+                .unwrap_or_default(),
         }))
     }
 
@@ -1701,6 +1706,17 @@ struct InspectImage {
     id: String,
     #[serde(default)]
     repo_digests: Option<Vec<String>>,
+    #[serde(default)]
+    config: Option<InspectImageConfig>,
+}
+
+/// The `Config` of an image; Docker writes `Volumes` as a map of paths to empty objects, or
+/// `null` when the image declares none.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectImageConfig {
+    #[serde(default)]
+    volumes: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Deserialize)]

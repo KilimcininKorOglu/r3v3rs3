@@ -2638,7 +2638,8 @@ pub struct DeploymentEntry {
     /// The Unix time in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
-    /// The reason of a failure.
+    /// The reason of a failure, or a warning that starts with `warning:` on a deployment that
+    /// did not fail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }

@@ -538,6 +538,10 @@ pub struct ImageInfo {
     pub id: String,
     /// The digests of the image, for example `nginx@sha256:…`. A pulled image has at least one.
     pub repo_digests: Vec<String>,
+    /// The paths that the image declares as `VOLUME`, as the image writes them. An agent of an
+    /// older release sends none.
+    #[serde(default)]
+    pub volumes: Vec<String>,
 }
 
 /// The resource usage of one container at one moment. The network counters are cumulative

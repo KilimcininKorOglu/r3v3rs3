@@ -968,6 +968,17 @@ impl PlatformStore {
         Ok(())
     }
 
+    /// Sets the message of a deployment that has not failed, such as a warning; a failure
+    /// replaces it with its reason.
+    pub async fn set_message(&self, id: ShortId, message: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE deployments SET message = ? WHERE id = ?")
+            .bind(message)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_commit_sha(&self, id: ShortId, sha: &str) -> anyhow::Result<()> {
         sqlx::query("UPDATE deployments SET commit_sha = ? WHERE id = ?")
             .bind(sha)

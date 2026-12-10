@@ -836,6 +836,7 @@ async fn check_volume_removal(
     runtime
         .build_image(archive, &"Dockerfile".parse()?, tag, None)
         .await?;
+    check_image_volumes(runtime, tag).await?;
     let spec = volume_spec(names, tag.clone(), named)?;
     runtime.create_container(&spec).await?;
     let unmounted = anonymous.insert(mount_name(&names.container, UNMOUNTED_PATH).await?);
@@ -844,6 +845,18 @@ async fn check_volume_removal(
         .await?;
     runtime.remove_container(&names.container).await?;
     check_volumes_left(runtime, &spec, named, unmounted).await
+}
+
+/// Checks that the inspect result names the `VOLUME` path of the image, because the deployment
+/// warning reads the paths from it.
+async fn check_image_volumes(runtime: &DockerRuntime, tag: &ImageRef) -> anyhow::Result<()> {
+    let info = runtime.inspect_image(tag).await?.context("image")?;
+    ensure!(
+        info.volumes == [UNMOUNTED_PATH],
+        "the image declares {:?}, not {UNMOUNTED_PATH}",
+        info.volumes
+    );
+    Ok(())
 }
 
 /// Checks that the anonymous volume is gone and that a new container of the same spec reads the

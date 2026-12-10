@@ -25,6 +25,8 @@ pub const DIGEST: &str = "sha256:0123456789abcdef";
 pub struct FakeState {
     pub containers: BTreeMap<String, ContainerInfo>,
     pub images: BTreeMap<String, ImageInfo>,
+    /// The `VOLUME` paths of every pulled or built image.
+    pub image_volumes: Vec<String>,
     pub networks: BTreeSet<String>,
     /// Every call fails.
     pub broken: bool,
@@ -381,6 +383,7 @@ impl ContainerRuntime for FakeRuntime {
         let info = ImageInfo {
             id: DIGEST.into(),
             repo_digests: vec![digest.clone()],
+            volumes: state.image_volumes.clone(),
         };
         state.images.insert(image.to_string(), info.clone());
         state.images.insert(digest, info);
@@ -412,6 +415,7 @@ impl ContainerRuntime for FakeRuntime {
         let info = ImageInfo {
             id: id.clone(),
             repo_digests: Vec::new(),
+            volumes: state.image_volumes.clone(),
         };
         state.images.insert(tag.to_string(), info.clone());
         state.images.insert(id.clone(), info);

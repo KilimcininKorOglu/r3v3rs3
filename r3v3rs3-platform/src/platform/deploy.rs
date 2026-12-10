@@ -15,7 +15,7 @@ use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, anyhow, bail};
 use r3v3rs3_api::container::{
     APP_LABEL, AppName, ContainerName, ContainerSpec, EnvVar, ImageInfo, ImageRef, NetworkName,
-    RestartPolicy,
+    RestartPolicy, VolumeMount,
 };
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::git::GitRef;
@@ -701,6 +701,7 @@ impl Platform {
     async fn start_container(&self, job: &Job) -> anyhow::Result<ContainerName> {
         let digest = self.prepare_image(job).await?;
         self.store.set_image_digest(job.deployment, &digest).await?;
+        self.warn_unmounted_volumes(job, &digest).await?;
         self.run_pre_deploy_hook(job, &digest).await?;
         let name = proxy::container_name(job.app, job.deployment)?;
         let targets = job.spec.targets_or_default(job.app_target);
@@ -834,6 +835,29 @@ impl Platform {
             }
             JobImage::Compose(_) => bail!("a Compose deployment has no image of its own"),
         }
+    }
+
+    /// Writes a warning into the deployment for every path that the image declares as
+    /// `VOLUME` and the app does not mount. Docker gives such a path a new anonymous volume in
+    /// every container, so its data does not reach the next deployment. A database app is
+    /// left out: the platform mounts its data directory itself.
+    async fn warn_unmounted_volumes(&self, job: &Job, digest: &str) -> anyhow::Result<()> {
+        if job.spec.database.is_some() {
+            return Ok(());
+        }
+        let Some(info) = job.backend.runtime.inspect_image(&digest.parse()?).await? else {
+            return Ok(());
+        };
+        let paths = unmounted_volumes(&info.volumes, &job.spec.volumes);
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let message = format!(
+            "warning: the image declares {} as VOLUME without a mounted volume; data written \
+             there is lost on the next deployment",
+            paths.join(", ")
+        );
+        self.store.set_message(job.deployment, &message).await
     }
 
     /// The present image of a pinned reference, which needs no pull.
@@ -1466,6 +1490,22 @@ async fn ensure_shared_network(runtime: &dyn ContainerRuntime) -> anyhow::Result
         .ensure_network(&network, &SHARED_NETWORK.parse()?)
         .await?;
     Ok(network)
+}
+
+/// The `VOLUME` paths of an image that no mount of the app covers, in the image's order. Docker
+/// treats `/data/` and `/data` as one path, but a mount on a parent path does not cover a
+/// `VOLUME` on a child path: Docker still gives the child an anonymous volume.
+fn unmounted_volumes(declared: &[String], mounts: &[VolumeMount]) -> Vec<String> {
+    let trim = |path: &str| path.trim_end_matches('/').to_owned();
+    declared
+        .iter()
+        .map(|path| trim(path))
+        .filter(|path| {
+            !mounts
+                .iter()
+                .any(|mount| trim(mount.target.as_str()) == *path)
+        })
+        .collect()
 }
 
 /// The network of an app before the shared network. A removed app still removes it.
@@ -3045,6 +3085,74 @@ mod tests {
         assert_eq!(info.labels[APP_LABEL], setup.app.id.to_string());
         assert_eq!(info.labels[DEPLOYMENT_LABEL], second.id.to_string());
         assert!(state.networks.contains(SHARED_NETWORK));
+        Ok(())
+    }
+
+    fn mount(target: &str) -> anyhow::Result<VolumeMount> {
+        Ok(VolumeMount {
+            volume: "shop-data".parse()?,
+            target: target.parse()?,
+            read_only: false,
+        })
+    }
+
+    /// Docker behavior, measured on the Docker Engine: an image `VOLUME /scratch/` gets no
+    /// anonymous volume when `/scratch` is mounted, while a mount on `/var/lib/postgresql`
+    /// still leaves an anonymous volume on the `VOLUME /var/lib/postgresql/data` below it.
+    #[test]
+    fn only_a_mount_on_the_same_path_covers_an_image_volume() -> anyhow::Result<()> {
+        let declared = [
+            "/scratch/".to_owned(),
+            "/var/lib/postgresql/data".to_owned(),
+            "/cache".to_owned(),
+        ];
+        let mounts = [mount("/scratch")?, mount("/var/lib/postgresql")?];
+        assert_eq!(
+            unmounted_volumes(&declared, &mounts),
+            ["/var/lib/postgresql/data", "/cache"]
+        );
+        assert!(unmounted_volumes(&[], &mounts).is_empty());
+        Ok(())
+    }
+
+    /// The data of an image `VOLUME` path without a mount stays in the anonymous volume of the
+    /// old container, which goes with it, so the user must learn it on the deployment that
+    /// starts such a container: the deployment message names the path. A mounted path and a
+    /// database app, whose data directory the platform mounts, get no warning.
+    #[tokio::test]
+    async fn a_deployment_names_the_image_volumes_without_a_mount() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        setup.runtime.state().image_volumes = vec!["/data".into(), "/cache/".into()];
+        let warned = deploy(&setup).await?;
+        assert_eq!(warned.status, DeploymentStatus::Running);
+        let message = warned.message.context("message")?;
+        assert!(message.contains("/data, /cache"), "{message}");
+
+        let mut covered = request("covered");
+        covered.spec.volumes = vec![mount("/data")?, mount("/cache")?];
+        let covered = setup.platform.add_app(covered, 1).await?;
+        let entry = setup
+            .platform
+            .deploy(covered.id, "alice", DeploymentTrigger::Manual)
+            .await?;
+        let entry = settled(&setup.platform, &[covered.id], entry.id).await?;
+        assert_eq!(entry.status, DeploymentStatus::Running);
+        assert_eq!(entry.message, None);
+        Ok(())
+    }
+
+    /// The platform mounts the data directory of a database itself, and the anonymous volumes
+    /// of a database image (the `/data/configdb` of MongoDB) hold no data of the app.
+    #[tokio::test]
+    async fn a_database_deployment_gets_no_volume_warning() -> anyhow::Result<()> {
+        catalog();
+        let (platform, runtime, _dir) = setup_platform().await?;
+        runtime.state().image_volumes = vec!["/data/configdb".into()];
+        let (db, _) = running_database(&platform, (None, None)).await?;
+        let deployments = platform.deployments(db.id).await?;
+        let entry = deployments.first().context("deployment")?;
+        assert_eq!(entry.status, DeploymentStatus::Running);
+        assert_eq!(entry.message, None);
         Ok(())
     }
 
