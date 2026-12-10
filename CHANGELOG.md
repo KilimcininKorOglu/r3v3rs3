@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.3] - 2026-12-10
+
+### Added
+- A deployment warns about every path that its image declares as `VOLUME` and the app does not mount: such a path gets a new, empty anonymous volume in every container, so its data does not reach the next deployment. The deployment message names the paths with the prefix "warning:", in the panel, the CLI and MCP. Database apps get no warning, because the platform mounts their data directory.
+- The documentation site has its own theme with a list of every page, the headings of the page, a search in both languages, a light, dark and system theme switch, and a copy button on every code block.
+
+### Fixed
+- Removing a container also removes its anonymous volumes, so a deployment of an image that declares a `VOLUME` no longer leaves one volume on the disk each time. Named volumes and their data stay.
+- serde_json moves to 1.0.157 past RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and serde to 1.0.230 because 1.0.229 was yanked.
+
+### Changed
+- The Docker tests of the database backups remove the named volumes of their apps, so a test run no longer leaves volumes on the engine.
+- The pre-commit hook checks the project rules on the staged files: test module lines, the Turkish twin of a docs page, equal locale keys, no browser storage or browser dialogs, actions pinned to a commit SHA, no `CARGO_PKG_VERSION` in a library crate, and no new Dockerfile or Compose file.
+- A push that changes only docs, `README.md` or `CHANGELOG.md` no longer runs the Rust workflow, and the daily release cache warm-up no longer stops when a changed file was deleted.
+
 ## [3.9.2] - 2026-12-06
 
 ### Added
