@@ -33,8 +33,12 @@ restore() {
     changed=$(git diff --name-only "$cached" HEAD --)
     git ls-files -z | xargs -0 touch -c -t "$OLD_TIME" --
     if [[ -n $changed ]]; then
+        # A deleted path has nothing to touch. An `if` keeps its false test out of the loop's
+        # status, which `set -e` and `pipefail` would turn into a silent exit.
         printf '%s\n' "$changed" | while IFS= read -r file; do
-            [[ -e $file ]] && touch -c -- "$file"
+            if [[ -e $file ]]; then
+                touch -c -- "$file"
+            fi
         done
     fi
     echo "cached crates of $cached; changed files since then:"
