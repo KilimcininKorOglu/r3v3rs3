@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.4] - 2026-12-10
+
+### Changed
+- The two macOS command line archives (`r3-x86_64-apple-darwin.tar.gz`, `r3-aarch64-apple-darwin.tar.gz`) are built on a Mac and uploaded to the draft release, because GitHub's macOS runners often stayed unassigned and the cancelled job deleted the whole draft. The release workflow waits for them and signs the checksums of every archive as before. The archive names and the minimum macOS versions stay the same.
+
 ## [3.9.3] - 2026-12-10
 
 ### Added
