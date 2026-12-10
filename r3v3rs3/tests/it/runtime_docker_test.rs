@@ -11,7 +11,7 @@ use r3v3rs3::runtime::ContainerRuntime;
 use r3v3rs3::runtime::docker::{DockerCli, DockerRuntime};
 use r3v3rs3_api::container::{
     APP_LABEL, AppName, ContainerName, ContainerSpec, EnvVar, ImageRef, NetworkName, ProjectName,
-    ResourceLimits, RestartPolicy,
+    ResourceLimits, RestartPolicy, VolumeMount,
 };
 use r3v3rs3_api::discovery::Endpoint;
 use r3v3rs3_api::platform::BuildKitConfig;
@@ -797,4 +797,143 @@ async fn prune_stopped_containers(
         "the container of a stopped app was deleted"
     );
     Ok(())
+}
+
+/// The path that the test image declares as a `VOLUME` and the spec does not mount.
+const UNMOUNTED_PATH: &str = "/scratch";
+
+/// A path that an image declares as a `VOLUME` and the spec does not mount gets an anonymous
+/// volume, a new one for every container. Removing the container must remove it as well
+/// (`DELETE /containers/{id}?v=true` of the Docker Engine API), or every deployment leaves one
+/// behind on the disk. A named volume of the spec holds the data of the app: it must stay, with
+/// its files, for the next container.
+#[tokio::test]
+#[ignore = "needs a Docker Engine; run with make test-runtime-docker"]
+async fn removing_a_container_removes_its_anonymous_volumes_and_keeps_the_named_ones()
+-> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let names = Names::new()?;
+    let tag: ImageRef = format!("r3v3rs3/rt-volume:{:08x}", rand::random::<u32>()).parse()?;
+    let named = format!("{}-data", names.app);
+    let mut anonymous = None;
+    let result = check_volume_removal(&runtime, &names, &tag, &named, &mut anonymous).await;
+    let cleanup = clean_volume_test(&runtime, &names, &tag, [Some(named), anonymous]).await;
+    result?;
+    cleanup
+}
+
+/// Builds the image with the unmounted `VOLUME`, creates a container that also mounts a named
+/// volume, writes a file into the named volume, removes the container and checks the volumes.
+async fn check_volume_removal(
+    runtime: &DockerRuntime,
+    names: &Names,
+    tag: &ImageRef,
+    named: &str,
+    anonymous: &mut Option<String>,
+) -> anyhow::Result<()> {
+    let dockerfile = format!("FROM {IMAGE}\nVOLUME {UNMOUNTED_PATH}\n");
+    let archive = context("Dockerfile", &dockerfile)?;
+    runtime
+        .build_image(archive, &"Dockerfile".parse()?, tag, None)
+        .await?;
+    let spec = volume_spec(names, tag.clone(), named)?;
+    runtime.create_container(&spec).await?;
+    let unmounted = anonymous.insert(mount_name(&names.container, UNMOUNTED_PATH).await?);
+    runtime
+        .upload_file(&names.container, "/data/kept.txt", b"kept".to_vec())
+        .await?;
+    runtime.remove_container(&names.container).await?;
+    check_volumes_left(runtime, &spec, named, unmounted).await
+}
+
+/// Checks that the anonymous volume is gone and that a new container of the same spec reads the
+/// file of the named volume.
+async fn check_volumes_left(
+    runtime: &DockerRuntime,
+    spec: &ContainerSpec,
+    named: &str,
+    anonymous: &str,
+) -> anyhow::Result<()> {
+    ensure!(
+        !volume_exists(anonymous).await?,
+        "the anonymous volume {anonymous} stayed after the container was removed"
+    );
+    ensure!(
+        volume_exists(named).await?,
+        "the named volume {named} was removed with the container"
+    );
+    runtime.create_container(spec).await?;
+    let kept = runtime.download_file(&spec.name, "/data/kept.txt").await?;
+    ensure_eq!(kept, b"kept".to_vec());
+    Ok(())
+}
+
+/// The spec of a stopped container without a network that mounts the named volume at `/data`.
+fn volume_spec(names: &Names, image: ImageRef, named: &str) -> anyhow::Result<ContainerSpec> {
+    let mut spec = spec(names, image)?;
+    spec.network = None;
+    spec.publish = None;
+    spec.volumes = vec![VolumeMount {
+        volume: named.parse()?,
+        target: "/data".parse()?,
+        read_only: false,
+    }];
+    Ok(spec)
+}
+
+/// Removes the container, the volumes that still exist and the image of the volume test.
+async fn clean_volume_test(
+    runtime: &DockerRuntime,
+    names: &Names,
+    tag: &ImageRef,
+    volumes: [Option<String>; 2],
+) -> anyhow::Result<()> {
+    runtime.remove_container(&names.container).await?;
+    for volume in volumes.iter().flatten() {
+        if volume_exists(volume).await? {
+            docker_ok(&["volume", "rm", volume]).await?;
+        }
+    }
+    runtime.remove_image(tag).await
+}
+
+/// The name of the volume that the container mounts at the destination.
+async fn mount_name(container: &ContainerName, destination: &str) -> anyhow::Result<String> {
+    let format = format!(
+        "{{{{range .Mounts}}}}{{{{if eq .Destination \"{destination}\"}}}}{{{{.Name}}}}{{{{end}}}}{{{{end}}}}"
+    );
+    let name = docker_ok(&[
+        "container",
+        "inspect",
+        "--format",
+        &format,
+        &container.to_string(),
+    ])
+    .await?
+    .trim()
+    .to_string();
+    ensure!(!name.is_empty(), "no volume is mounted at {destination}");
+    Ok(name)
+}
+
+/// Whether a volume of exactly this name exists.
+async fn volume_exists(name: &str) -> anyhow::Result<bool> {
+    let filter = format!("name=^{name}$");
+    let listed = docker_ok(&["volume", "ls", "--quiet", "--filter", &filter]).await?;
+    Ok(listed.lines().any(|line| line == name))
+}
+
+/// Runs the `docker` binary and returns its output, or an error when it fails.
+async fn docker_ok(args: &[&str]) -> anyhow::Result<String> {
+    let output = tokio::process::Command::new("docker")
+        .args(args)
+        .output()
+        .await?;
+    ensure!(
+        output.status.success(),
+        "docker {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?)
 }

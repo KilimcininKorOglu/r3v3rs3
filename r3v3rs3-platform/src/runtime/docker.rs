@@ -1164,7 +1164,10 @@ impl ContainerRuntime for DockerRuntime {
         let Some(found) = self.find_container(name).await? else {
             return Ok(());
         };
-        let path = format!("/containers/{}?force=true", found.id);
+        // `v=true` also removes the anonymous volumes of the container: a path that the image
+        // declares as a `VOLUME` and the spec does not mount gets a new, empty one in every
+        // container, so keeping it only fills the disk. Named volumes stay.
+        let path = format!("/containers/{}?force=true&v=true", found.id);
         self.call(Method::DELETE, &path, None, &[StatusCode::NOT_FOUND])
             .await?;
         Ok(())

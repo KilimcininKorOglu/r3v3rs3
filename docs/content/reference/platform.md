@@ -104,7 +104,7 @@ An app names an image, the port that the container listens on and the domains th
 - `canonical_domain` (optional) is the main domain of the app and must be one of `domains`. A request for another domain of the app gets `301` to the same path and query on the main domain, in one redirect, as described in [Main Domain](@/reference/proxies.md#main-domain). The other domains keep their certificates. A preview deployment of a pull request does not take this value. The **Main domain** field of the app form lists the domains of the form; a value that is no longer one of them is not saved.
 - `ports` are the names or the ids of the ports that serve the app, as the **Ports** and **Extra Ports** fields of the app form select them. An app without `ports` takes the ports of `proxy_ports`, or every HTTP and HTTPS port when that setting is also empty.
 - `health_check_path` is an HTTP path that answers `2xx` or `3xx` when the app is ready. Without it a deployment waits until the port accepts a connection and keeps it open.
-- `volumes` mounts named Docker volumes, and `"read_only": true` mounts one read-only. A host path cannot be mounted.
+- `volumes` mounts named Docker volumes, and `"read_only": true` mounts one read-only. A host path cannot be mounted. A path that the image declares as a `VOLUME` and no entry of `volumes` mounts at exactly that path gets an anonymous volume: every new container starts with an empty one, and r3v3rs3 deletes it together with the container that a deployment replaces. Mount every path that keeps data with a named volume.
 - `restart` is `no`, `on-failure`, `unless-stopped` (the default) or `always`.
 - `auto_deploy` (optional, default `false`) enables automatic deployment when a newer image tag or updated digest is detected in the container registry.
 - `bot_blocker` (optional, default `false`) enables automated AI scraper and bot protection for the app's proxy routes.
@@ -766,7 +766,7 @@ An app without a domain gets no proxy. A running deployment whose container is m
 
 ## Deleting an App
 
-`DELETE /api/apps/{id}` stops and removes the containers, the network and the built images of the app, removes its proxy, and deletes its environment variables and its deployments. The named volumes stay. For a Compose app it runs `docker compose down`, removes the images that the project built and deletes its checkout. The volumes of the Compose project stay.
+`DELETE /api/apps/{id}` stops and removes the containers, the network and the built images of the app, removes its proxy, and deletes its environment variables and its deployments. The named volumes stay; the anonymous volumes of the containers are deleted with them. For a Compose app it runs `docker compose down`, removes the images that the project built and deletes its checkout. The volumes of the Compose project stay.
 
 ## Agent Targets
 

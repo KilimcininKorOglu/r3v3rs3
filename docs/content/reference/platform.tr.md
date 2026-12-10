@@ -104,7 +104,7 @@ Bir uygulama bir image'ı, container'ın dinlediği portu ve uygulamaya yönlene
 - `canonical_domain` (isteğe bağlı) uygulamanın ana alan adıdır ve `domains` listesinden biri olmalıdır. Uygulamanın başka bir alan adına gelen istek, ana alan adındaki aynı yol ve sorguya tek yönlendirmeyle `301` alır. Ayrıntılar [Ana alan adı](@/reference/proxies.tr.md#ana-alan-adi) bölümündedir. Diğer alan adları sertifikalarını korur. Bir pull request'in preview deployment'ı bu değeri almaz. Uygulama formundaki **Ana alan adı** alanı formdaki alan adlarını listeler. Artık bu listede olmayan bir değer kaydedilmez.
 - `ports`, uygulamayı sunan portların adları veya id'leridir. Uygulama formundaki **Portlar** ve **Ek Portlar** alanları bunları seçer. `ports` değeri boşsa uygulama `proxy_ports` portlarını alır; o ayar da boşsa tüm HTTP ve HTTPS portlarını alır.
 - `health_check_path`, uygulama hazır olduğunda `2xx` veya `3xx` döndüren bir HTTP yoludur. Bu değer yoksa deployment, port bir bağlantıyı kabul edip açık tutana kadar bekler.
-- `volumes` adlandırılmış Docker volume'larını bağlar. `"read_only": true` volume'u salt okunur bağlar. Host üzerindeki bir yol bağlanamaz.
+- `volumes` adlandırılmış Docker volume'larını bağlar. `"read_only": true` volume'u salt okunur bağlar. Host üzerindeki bir yol bağlanamaz. Image'ın `VOLUME` olarak tanımladığı ve `volumes` içindeki hiçbir girdinin tam olarak o yola bağlamadığı bir yol isimsiz bir volume alır: her yeni container bu yolu boş bir volume ile başlatır ve r3v3rs3 bu volume'u deployment'ın yerini aldığı container ile birlikte siler. Veri tutan her yolu adlandırılmış bir volume ile bağlayın.
 - `restart` değeri `no`, `on-failure`, `unless-stopped` (varsayılan) veya `always` olur.
 - `auto_deploy` (isteğe bağlı, varsayılan `false`), container registry'de yeni bir image tag'i veya güncellenmiş digest tespit edildiğinde otomatik deployment'ı etkinleştirir.
 - `bot_blocker` (isteğe bağlı, varsayılan `false`), uygulamanın proxy route'ları için otomatik yapay zeka kazıyıcı ve bot korumasını etkinleştirir.
@@ -766,7 +766,7 @@ Alan adı olmayan bir uygulama proxy almaz. Container'ı olmayan veya durmuş ol
 
 ## Uygulamayı silme
 
-`DELETE /api/apps/{id}` uygulamanın container'larını, ağını ve build edilmiş image'larını durdurup siler, proxy'sini kaldırır, ortam değişkenlerini ve deployment'larını siler. Adlandırılmış volume'lar kalır. Compose uygulamasında `docker compose down` çalıştırır, projenin build ettiği image'ları ve checkout'u siler. Compose projesinin volume'ları kalır.
+`DELETE /api/apps/{id}` uygulamanın container'larını, ağını ve build edilmiş image'larını durdurup siler, proxy'sini kaldırır, ortam değişkenlerini ve deployment'larını siler. Adlandırılmış volume'lar kalır. Container'ların isimsiz volume'ları container'larla birlikte silinir. Compose uygulamasında `docker compose down` çalıştırır, projenin build ettiği image'ları ve checkout'u siler. Compose projesinin volume'ları kalır.
 
 ## Agent hedefleri
 
