@@ -7,7 +7,7 @@
 //! `make test-runtime-docker` runs them.
 
 use super::tests::{TempDir, platform_with, request};
-use super::{Platform, PlatformInternals};
+use super::{Platform, PlatformInternals, remove_apps};
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::{ContainerSpec, EnvVar, ResourceLimits, RestartPolicy, VolumeMount};
 use r3v3rs3_api::id::ShortId;
@@ -421,13 +421,6 @@ async fn a_postgres_18_without_the_archive_keeps_its_data_on_the_docker_engine()
     let name = format!("pitr{}", hex::encode(rand::random::<[u8; 3]>()));
     let run = convert(&platform, &name, "18-alpine").await;
     run.and(remove_apps(&platform).await)
-}
-
-async fn remove_apps(platform: &Arc<Platform>) -> anyhow::Result<()> {
-    for app in platform.store.apps().await? {
-        platform.delete_app(app.id).await?;
-    }
-    Ok(())
 }
 
 /// A platform whose runtime records every transfer that holds more than one piece in memory.

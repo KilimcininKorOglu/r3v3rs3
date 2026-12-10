@@ -4,7 +4,7 @@
 
 use super::bounded_runtime::BoundedRuntime;
 use super::tests::{TempDir, platform_with, request};
-use super::{Platform, PlatformInternals};
+use super::{Platform, PlatformInternals, remove_apps};
 use anyhow::ensure;
 use r3v3rs3_api::container::{
     ContainerName, ContainerSpec, ResourceLimits, RestartPolicy, VolumeMount,
@@ -243,13 +243,6 @@ fn body(
         .map(|piece| Ok(bytes::Bytes::copy_from_slice(piece)))
         .collect();
     futures::stream::iter(pieces)
-}
-
-async fn remove_apps(platform: &Arc<Platform>) -> anyhow::Result<()> {
-    for app in platform.apps().await? {
-        platform.delete_app(app.id).await?;
-    }
-    Ok(())
 }
 
 fn unique(prefix: &str) -> String {

@@ -7,7 +7,7 @@
 //! `make test-runtime-docker` runs them.
 
 use super::tests::{TempDir, platform_with, request};
-use super::{Platform, PlatformInternals};
+use super::{Platform, PlatformInternals, remove_apps};
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::{EnvVar, VolumeMount};
 use r3v3rs3_api::id::ShortId;
@@ -368,13 +368,6 @@ async fn a_mysql_without_the_binary_log_keeps_its_data_on_the_docker_engine() ->
     let (platform, _dir) = docker_platform().await?;
     let run = convert(&platform, &name(), ("mysql", "mysql:9")).await;
     run.and(remove_apps(&platform).await)
-}
-
-async fn remove_apps(platform: &Arc<Platform>) -> anyhow::Result<()> {
-    for app in platform.store.apps().await? {
-        platform.delete_app(app.id).await?;
-    }
-    Ok(())
 }
 
 fn name() -> String {

@@ -8,7 +8,7 @@
 
 use super::backup::mongodb_uri;
 use super::tests::{TempDir, platform_with, request};
-use super::{Platform, PlatformInternals};
+use super::{Platform, PlatformInternals, remove_apps};
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::{
     ContainerName, ContainerSpec, EnvVar, ResourceLimits, RestartPolicy, VolumeMount,
@@ -569,13 +569,6 @@ async fn mongodb_puts_its_data_back_when_the_replay_fails_on_the_docker_engine()
     let (platform, _dir) = docker_platform().await?;
     let run = roll_back_a_failed_replay(&platform, &name()).await;
     run.and(remove_apps(&platform).await)
-}
-
-async fn remove_apps(platform: &Arc<Platform>) -> anyhow::Result<()> {
-    for app in platform.store.apps().await? {
-        platform.delete_app(app.id).await?;
-    }
-    Ok(())
 }
 
 fn name() -> String {

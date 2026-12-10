@@ -535,6 +535,19 @@ pub async fn resize_exec(client: &ApiClient, id: &str, cols: u16, rows: u16) -> 
 }
 
 impl DockerRuntime {
+    /// Removes a named volume; a volume that does not exist is no error. Only the tests remove
+    /// volumes: the platform keeps the named volumes of a deleted app.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn remove_volume(
+        &self,
+        name: &r3v3rs3_api::container::VolumeName,
+    ) -> anyhow::Result<()> {
+        let path = format!("/volumes/{name}");
+        self.call(Method::DELETE, &path, None, &[StatusCode::NOT_FOUND])
+            .await?;
+        Ok(())
+    }
+
     /// The volume, build cache and log steps of a prune.
     async fn prune_storage(
         &self,

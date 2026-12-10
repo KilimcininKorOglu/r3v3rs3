@@ -18,6 +18,27 @@ pub use r3v3rs3_platform::platform::docker_runtime;
 pub use r3v3rs3_platform::platform::test_util::PlatformInternals;
 pub use r3v3rs3_platform::{clock, runtime};
 
+use r3v3rs3_api::container::VolumeName;
+use std::sync::Arc;
+
+/// Deletes every app of the platform together with its named volumes: the volumes of its spec
+/// and the archive volume `r3v3rs3-wal-<id>` of a PostgreSQL database. The platform keeps the
+/// named volumes of a deleted app, so without this every run leaves its volumes on the engine.
+pub async fn remove_apps(platform: &Arc<Platform>) -> anyhow::Result<()> {
+    let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
+    let docker = docker_runtime(&host)?;
+    for app in platform.apps().await? {
+        let mut volumes: Vec<VolumeName> =
+            app.spec.volumes.iter().map(|m| m.volume.clone()).collect();
+        volumes.push(format!("r3v3rs3-wal-{}", app.id).parse()?);
+        platform.delete_app(app.id).await?;
+        for volume in &volumes {
+            docker.remove_volume(volume).await?;
+        }
+    }
+    Ok(())
+}
+
 pub mod aof {
     pub use r3v3rs3_platform::platform::test_util::WRITES_BEFORE_STOP;
 }

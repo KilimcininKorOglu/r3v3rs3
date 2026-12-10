@@ -8,7 +8,7 @@
 //! `make test-runtime-docker` runs them.
 
 use super::tests::{TempDir, platform_with, request};
-use super::{Platform, PlatformInternals};
+use super::{Platform, PlatformInternals, remove_apps};
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::{
     ContainerName, ContainerSpec, EnvVar, ResourceLimits, RestartPolicy, VolumeMount,
@@ -729,13 +729,6 @@ async fn redis_backs_up_a_dataset_over_64_mib_on_the_docker_engine() -> anyhow::
     let (platform, _dir) = docker_platform().await?;
     let run = back_up_a_large_dataset(&platform, &name()).await;
     run.and(remove_apps(&platform).await)
-}
-
-async fn remove_apps(platform: &Arc<Platform>) -> anyhow::Result<()> {
-    for app in platform.store.apps().await? {
-        platform.delete_app(app.id).await?;
-    }
-    Ok(())
 }
 
 fn name() -> String {
