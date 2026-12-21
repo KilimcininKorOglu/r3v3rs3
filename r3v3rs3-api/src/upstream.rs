@@ -33,9 +33,9 @@ pub struct UpstreamTimeouts {
     #[schemars(with = "String")]
     pub connect: Duration,
 
-    /// Time limit from the start of the request until the response headers arrive, including a
-    /// new connection. `0s` disables the limit. The response body and upgraded connections have
-    /// no limit.
+    /// Time limit from the end of the request body until the response headers arrive, and the
+    /// time that the request body may go without a new part. `0s` disables both limits. The
+    /// response body and upgraded connections have no limit.
     #[serde(default = "default_request_timeout", with = "crate::duration")]
     #[schema(value_type = String, example = "60s")]
     #[schemars(with = "String")]

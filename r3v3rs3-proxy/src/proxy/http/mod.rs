@@ -64,6 +64,7 @@ use tracing::{Instrument, Level, Span, debug, error, info, span};
 pub mod affinity;
 pub mod auth;
 mod body_limit;
+mod body_progress;
 mod byte_count;
 use byte_count::ByteCountBody;
 pub(crate) mod bot;

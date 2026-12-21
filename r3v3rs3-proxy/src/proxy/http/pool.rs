@@ -34,6 +34,7 @@ use url::Url;
 
 use super::affinity::{Affinity, CookieSlot};
 use super::body_limit::BodyLimit;
+use super::body_progress::BodyProgress;
 use super::client_ip::ProxiedClient;
 use super::mirror::Mirror;
 use super::rewrite::Rewrite;
@@ -239,8 +240,9 @@ impl ConnectionPool {
         Ok(res.status())
     }
 
-    /// Sends the request. `request_timeout` limits the time until the response headers arrive,
-    /// and `Duration::ZERO` disables the limit.
+    /// Sends the request. `request_timeout` limits the time from the end of the request body
+    /// until the response headers arrive, and the time that the body may go without a frame.
+    /// `Duration::ZERO` disables both limits.
     async fn send(
         &self,
         mut req: Request<ProxyBody>,
@@ -268,6 +270,7 @@ impl ConnectionPool {
         // version, and an HTTP/2 connection ignores the request version.
         *req.version_mut() = hyper::Version::HTTP_11;
 
+        let (mut req, body) = BodyProgress::apply(req);
         let pinned = upgrading_req
             .is_none()
             .then(|| self.pin_kept_host(&mut req))
@@ -276,7 +279,7 @@ impl ConnectionPool {
             Some(client) => client.request(req),
             None => self.client_for(&req, upgrading_req.is_some()).request(req),
         };
-        let res = response_headers(sending, request_timeout)
+        let res = response_headers(sending, request_timeout, &body)
             .await?
             .map(|body| BoxBody::new(body.map_err(Into::into)));
 
@@ -400,22 +403,62 @@ impl SendError {
     }
 }
 
-/// Waits for the response headers. A request timeout or a connect timeout becomes
-/// [`ProxyError::UpstreamTimeout`].
+/// Waits for the response headers. The request timeout starts when the request body ends, so
+/// the time of a long upload does not count. A body that goes without a frame for the request
+/// timeout fails with [`BodyProgress::stall_error`]. A request timeout or a connect timeout
+/// becomes [`ProxyError::UpstreamTimeout`].
 async fn response_headers<F, B>(
     sending: F,
     request_timeout: Duration,
+    body: &BodyProgress,
 ) -> Result<Response<B>, SendError>
 where
     F: Future<Output = Result<Response<B>, hyper_util::client::legacy::Error>>,
 {
-    let result = if request_timeout.is_zero() {
-        sending.await
-    } else {
-        tokio::time::timeout(request_timeout, sending)
-            .await
-            .map_err(|_| SendError::other(ProxyError::UpstreamTimeout))?
-    };
+    if request_timeout.is_zero() {
+        return sent(sending.await);
+    }
+    tokio::pin!(sending);
+    if let Some(result) = while_body_sends(sending.as_mut(), request_timeout, body).await {
+        return result;
+    }
+    let result = tokio::time::timeout(request_timeout, sending)
+        .await
+        .map_err(|_| SendError::other(ProxyError::UpstreamTimeout))?;
+    sent(result)
+}
+
+/// Waits while the request body is sent. Returns the result when the response headers arrive
+/// first or when the body goes without a frame for `limit`, and `None` when the body ends.
+async fn while_body_sends<F, B>(
+    mut sending: Pin<&mut F>,
+    limit: Duration,
+    body: &BodyProgress,
+) -> Option<Result<Response<B>, SendError>>
+where
+    F: Future<Output = Result<Response<B>, hyper_util::client::legacy::Error>>,
+{
+    while !body.is_done() {
+        let deadline = body.deadline(limit);
+        tokio::select! {
+            biased;
+            result = sending.as_mut() => return Some(sent(result)),
+            () = body.finished() => return None,
+            () = tokio::time::sleep_until(deadline) => {
+                if body.deadline(limit) <= tokio::time::Instant::now() {
+                    return Some(Err(SendError::other(body.stall_error())));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The result of the upstream request. A timeout of the connection becomes
+/// [`ProxyError::UpstreamTimeout`].
+fn sent<B>(
+    result: Result<Response<B>, hyper_util::client::legacy::Error>,
+) -> Result<Response<B>, SendError> {
     result.map_err(|err| SendError {
         connect: err.is_connect(),
         error: if is_timeout(&err) {
@@ -789,6 +832,9 @@ fn record_response_permit(
             None
         }
         Ok(_) => Some(permit.success_keep()),
+        // The client stopped sending the body: the permit ends without a result, so the server
+        // does not count it as its failure.
+        Err(err) if is_request_timeout(&err.error) => None,
         Err(err) => {
             permit.failure(&format!("{:#}", err.error));
             None
@@ -873,15 +919,27 @@ fn finish(
     route: Option<&str>,
 ) -> Result<Response<ProxyBody>, anyhow::Error> {
     let result = result.map_err(|err| err.error);
-    if let Err(err) = &result {
-        error!("{err:#}");
-        crate::stats::count_upstream_error_with_kind(
-            proxy,
-            route,
-            classify_upstream_error(err.as_ref()),
-        );
+    match &result {
+        Err(err) if is_request_timeout(err) => warn!("{err:#}"),
+        Err(err) => {
+            error!("{err:#}");
+            crate::stats::count_upstream_error_with_kind(
+                proxy,
+                route,
+                classify_upstream_error(err.as_ref()),
+            );
+        }
+        Ok(_) => {}
     }
     result
+}
+
+/// True when the client did not send the request body in time.
+fn is_request_timeout(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<ProxyError>(),
+        Some(ProxyError::RequestTimeout)
+    )
 }
 
 fn classify_upstream_error(
@@ -1309,6 +1367,9 @@ mod tests {
 
         let timeout = SendError::other(ProxyError::UpstreamTimeout);
         assert_eq!(retry_reason(&Err(timeout)), Some(RetryOn::Timeout));
+        // A client that stops sending the body is not a failure of the server.
+        let client_timeout = SendError::other(ProxyError::RequestTimeout);
+        assert_eq!(retry_reason(&Err(client_timeout)), None);
         let refused = SendError {
             error: anyhow::anyhow!("connection refused"),
             connect: true,

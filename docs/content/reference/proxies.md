@@ -238,13 +238,13 @@ Instead of defining custom HTML pages repeatedly per proxy, r3v3rs3 provides a c
 
 Error page templates support dynamic runtime variable substitution. Before returning an error page to the client, r3v3rs3 replaces the following tokens:
 
-| Variable | Description | Example |
-|---|---|---|
-| `{{status}}` | HTTP status code | `502` |
-| `{{message}}` | Standard status phrase or error description | `Bad Gateway` |
-| `{{request_id}}` | Unique tracing identifier for the request | `184f9a0b123` |
-| `{{host}}` | Requested Host header or server name | `app.example.com` |
-| `{{client_ip}}` | Client remote IP address (or trusted CDN proxy IP) | `203.0.113.195` |
+| Variable         | Description                                        | Example           |
+|------------------|----------------------------------------------------|-------------------|
+| `{{status}}`     | HTTP status code                                   | `502`             |
+| `{{message}}`    | Standard status phrase or error description        | `Bad Gateway`     |
+| `{{request_id}}` | Unique tracing identifier for the request          | `184f9a0b123`     |
+| `{{host}}`       | Requested Host header or server name               | `app.example.com` |
+| `{{client_ip}}`  | Client remote IP address (or trusted CDN proxy IP) | `203.0.113.195`   |
 
 ## UDP Sessions
 
@@ -259,11 +259,11 @@ A session closes when no packet passes in either direction for `session_idle_tim
 r3v3rs3 limits the time that it waits for an upstream server. A timeout is a duration such as `500ms`, `10s` or `1m`.
 
 - `timeouts.connect` of an HTTP / HTTPS proxy and `connect_timeout` of a TCP / TCP over TLS proxy limit the DNS lookup, the TCP connection and the TLS handshake of a new upstream connection. The default is `10s`.
-- `timeouts.request` of an HTTP / HTTPS proxy limits the time from the start of a request until the response headers arrive, including a new connection. The default is `60s`, and `0s` disables the limit. The response body, WebSocket and other upgraded connections have no limit. A route that points at the WebUI address of r3v3rs3 itself has no request limit either: the panel runs in the same process, and a backup, a restore or another long job of the panel answers when it ends.
+- `timeouts.request` of an HTTP / HTTPS proxy limits the time from the end of the request body until the response headers arrive. For a request without a body, the time starts with the request and includes a new connection. While the body is sent, the same value limits the time without a new part of the body: a client that stops sending receives 408 Request Timeout, and when the upstream server stops reading the body, the client receives 504 Gateway Timeout. So an upload whose body keeps moving has no total time limit, and `max_body_size` limits its size. The default is `60s`, and `0s` disables both limits. The response body, WebSocket and other upgraded connections have no limit. A route that points at the WebUI address of r3v3rs3 itself has no request limit either: the panel runs in the same process, and a backup, a restore or another long job of the panel answers when it ends.
 - A route can replace the proxy timeouts with its own `timeouts`. A value that the route does not set uses its default, not the proxy value.
 - `session_idle_timeout` of a UDP proxy closes an idle client session. See "UDP Sessions".
 
-When a timeout expires, an HTTP client receives 504 Gateway Timeout, and a TCP client connection closes. r3v3rs3 rejects a connect timeout or a session idle timeout of zero.
+When a timeout expires, an HTTP client receives 504 Gateway Timeout, or 408 Request Timeout when the client stopped sending the request body, and a TCP client connection closes. r3v3rs3 rejects a connect timeout or a session idle timeout of zero.
 
 ```toml
 [my-app]

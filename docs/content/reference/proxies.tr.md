@@ -238,13 +238,13 @@ Proxy düzeyinde her seferinde ayrı ayrı HTML sayfaları girmek yerine r3v3rs3
 
 Hata sayfası şablonları çalışma zamanında dinamik değişken değişimini destekler. İstemciye hata sayfası yanıtı gönderilmeden önce r3v3rs3 aşağıdaki belirteçleri otomatik olarak doldurur:
 
-| Değişken | Açıklama | Örnek |
-|---|---|---|
-| `{{status}}` | HTTP durum kodu | `502` |
-| `{{message}}` | Standart durum ifadesi veya hata açıklaması | `Bad Gateway` |
-| `{{request_id}}` | İstek için benzersiz izleme (tracing) kimliği | `184f9a0b123` |
-| `{{host}}` | İstenen Host başlığı veya sunucu adı | `app.example.com` |
-| `{{client_ip}}` | İstemci IP adresi (veya güvenilen CDN proxy IP'si) | `203.0.113.195` |
+| Değişken         | Açıklama                                           | Örnek             |
+|------------------|----------------------------------------------------|-------------------|
+| `{{status}}`     | HTTP durum kodu                                    | `502`             |
+| `{{message}}`    | Standart durum ifadesi veya hata açıklaması        | `Bad Gateway`     |
+| `{{request_id}}` | İstek için benzersiz izleme (tracing) kimliği      | `184f9a0b123`     |
+| `{{host}}`       | İstenen Host başlığı veya sunucu adı               | `app.example.com` |
+| `{{client_ip}}`  | İstemci IP adresi (veya güvenilen CDN proxy IP'si) | `203.0.113.195`   |
 
 ## UDP oturumları
 
@@ -259,11 +259,11 @@ UDP proxy her istemci adresi için ayrı bir oturum açar. Her oturumun upstream
 r3v3rs3 upstream sunucuyu sınırlı bir süre bekler. Timeout değerlerini `500ms`, `10s` veya `1m` gibi yazın.
 
 - HTTP / HTTPS proxy'sinde `timeouts.connect`, TCP / TLS üzerinden TCP proxy'sinde `connect_timeout` değeri yeni bir upstream bağlantısının DNS sorgusunu, TCP bağlantısını ve TLS handshake'ini sınırlar. Varsayılan değer `10s`'dir.
-- HTTP / HTTPS proxy'sinde `timeouts.request` değeri, istek başladıktan yanıt header'ları gelene kadar geçen süreyi sınırlar. Yeni bağlantının kurulma süresi de buna dahildir. Varsayılan değer `60s`'dir. `0s` limiti kapatır. Yanıt gövdesi, WebSocket ve diğer upgrade edilmiş bağlantılar için limit yoktur. r3v3rs3'ün kendi WebUI adresine giden route'ta da istek limiti yoktur. Panel aynı process içinde çalışır. Bu yüzden yedek alma, geri yükleme veya panelin başka uzun bir işi, iş bitince yanıt verir.
+- HTTP / HTTPS proxy'sinde `timeouts.request` değeri, istek gövdesi bittikten yanıt header'ları gelene kadar geçen süreyi sınırlar. Gövdesiz bir istekte süre istekle başlar ve yeni bağlantının kurulma süresi de buna dahildir. Gövde gönderilirken aynı değer, gövdenin yeni bir parçası gelmeden geçen süreyi sınırlar. Göndermeyi durduran istemci 408 Request Timeout alır. Upstream sunucu gövdeyi okumayı durdurursa istemci 504 Gateway Timeout alır. Bu yüzden gövdesi ilerleyen bir yüklemenin toplam süre limiti yoktur, boyutunu `max_body_size` sınırlar. Varsayılan değer `60s`'dir. `0s` iki limiti de kapatır. Yanıt gövdesi, WebSocket ve diğer upgrade edilmiş bağlantılar için limit yoktur. r3v3rs3'ün kendi WebUI adresine giden route'ta da istek limiti yoktur. Panel aynı process içinde çalışır. Bu yüzden yedek alma, geri yükleme veya panelin başka uzun bir işi, iş bitince yanıt verir.
 - Bir route, proxy'nin timeout'ları yerine kendi `timeouts` değerini kullanabilir. Route'ta yazılmayan değer proxy değerini değil, varsayılan değeri alır.
 - UDP proxy'sinde `session_idle_timeout` değeri boşta kalan istemci oturumunu kapatır. "UDP oturumları" bölümüne bakın.
 
-Timeout dolduğunda HTTP istemcisi 504 Gateway Timeout alır, TCP istemcisinin bağlantısı kapanır. r3v3rs3 sıfır olan bağlantı timeout'u ve oturum boşta kalma timeout'u değerlerini reddeder.
+Timeout dolduğunda HTTP istemcisi 504 Gateway Timeout alır. İstek gövdesini göndermeyi durduran istemci ise 408 Request Timeout alır. TCP istemcisinin bağlantısı kapanır. r3v3rs3 sıfır olan bağlantı timeout'u ve oturum boşta kalma timeout'u değerlerini reddeder.
 
 ```toml
 [my-app]

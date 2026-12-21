@@ -21,8 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     time::timeout,
 };
 use url::Url;
@@ -1128,6 +1128,231 @@ async fn sticky_cookie_route_override_sets_custom_cookie() -> anyhow::Result<()>
         assert_eq!(status, 200);
         let cookie = cookie.expect("route override should set cookie");
         assert!(cookie.starts_with("custom_sticky="), "{cookie}");
+        Ok(())
+    })
+    .await
+}
+
+/// The request timeout of the upload tests.
+const UPLOAD_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// A body length above 16 KiB. The proxy streams such a body to the upstream server, and reads
+/// a smaller one whole for the traffic log before it picks the route.
+const STREAMED_LENGTH: usize = 32 * 1024;
+
+/// An HTTP proxy for `localhost` with one route to the servers, the first server policy and the
+/// request timeout of the upload tests.
+fn upload_proxy(upstreams: &[Url], health_check: HealthCheck) -> ProxyKind {
+    let servers = upstreams
+        .iter()
+        .map(|url| Server::new(url.as_str().parse().unwrap()))
+        .collect();
+    http(HttpProxy {
+        vhosts: vec!["localhost".parse().unwrap()],
+        routes: vec![Route {
+            servers,
+            ..Default::default()
+        }],
+        load_balancing: LoadBalancing::First,
+        timeouts: timeouts(Duration::from_secs(10), UPLOAD_TIMEOUT),
+        health_check,
+        ..Default::default()
+    })
+}
+
+/// Starts an HTTP upstream server that reads the whole request body, waits for `delay`, and
+/// answers with the length of the body.
+async fn start_length_upstream(delay: Duration) -> anyhow::Result<Url> {
+    serve_http_upstream(
+        Router::new().fallback(move |body: axum::body::Bytes| async move {
+            tokio::time::sleep(delay).await;
+            body.len().to_string()
+        }),
+    )
+    .await
+}
+
+/// Starts an upstream server that reads the start of each request and never reads the rest of
+/// its body. Its small receive buffer fills fast, so the proxy cannot send more of the body.
+async fn start_stuck_upstream() -> anyhow::Result<Url> {
+    let port = alloc_tcp_port().await?;
+    let socket = TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(4096)?;
+    socket.bind(port.socket_addr())?;
+    let listener = socket.listen(16)?;
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = [0u8; 1024];
+            if stream.read(&mut head).await.is_ok() {
+                open.push(stream);
+            }
+        }
+    });
+    Ok(port.http_url("/"))
+}
+
+/// Opens a connection to the proxy and sends the head of a `POST /` with a body of `length`
+/// bytes. `close` asks the server to close the connection after the response.
+async fn post_head(addr: SocketAddr, length: usize, close: bool) -> anyhow::Result<TcpStream> {
+    let connection = if close { "close" } else { "keep-alive" };
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\nConnection: {connection}\r\n\r\n"
+    );
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(head.as_bytes()).await?;
+    Ok(stream)
+}
+
+/// Reads the response until the server closes the connection.
+async fn read_until_close(stream: &mut TcpStream) -> anyhow::Result<String> {
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await??;
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+/// Reads the status line of the response.
+async fn read_status_line<R: AsyncRead + Unpin>(reader: &mut R) -> anyhow::Result<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    timeout(Duration::from_secs(5), async {
+        while !line.ends_with(b"\r\n") && reader.read(&mut byte).await? == 1 {
+            line.push(byte[0]);
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+/// Sends up to `size` bytes of body, and stops when the proxy closes the connection.
+async fn write_until_refused(mut writer: impl AsyncWriteExt + Unpin, size: usize) {
+    let chunk = vec![b'a'; 64 * 1024];
+    let mut sent = 0;
+    while sent < size && writer.write_all(&chunk).await.is_ok() {
+        sent += chunk.len();
+    }
+}
+
+/// A long upload whose body keeps moving passes, because the request timeout starts when the
+/// body ends. The report this answers: a 101 MB upload behind a 60 s request timeout failed
+/// with 504 after 61 s, while the same file sent in parts passed.
+#[tokio::test]
+async fn an_upload_longer_than_the_request_timeout_passes_while_its_body_moves()
+-> anyhow::Result<()> {
+    let upstream = start_length_upstream(Duration::ZERO).await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = upload_proxy(&[upstream], no_passive_check());
+    let config = storage(vec![("uplong", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        let started = Instant::now();
+        let part = [b'a'; 2048];
+        let mut stream = post_head(proxy_port.socket_addr(), part.len() * 12, true).await?;
+        for _ in 0..12 {
+            tokio::time::sleep(UPLOAD_TIMEOUT / 3).await;
+            stream.write_all(&part).await?;
+        }
+        let response = read_until_close(&mut stream).await?;
+        assert!(started.elapsed() > UPLOAD_TIMEOUT * 3);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("\r\n\r\n24576"), "{response}");
+        Ok(())
+    })
+    .await
+}
+
+/// A client that stops in the middle of the body gets 408 Request Timeout: the server did not
+/// receive a complete request within the time it waits (RFC 9110 §15.5.9). The connection
+/// closes, because the rest of the body would be read as the next request.
+#[tokio::test]
+async fn a_client_that_stops_sending_the_body_gets_request_timeout() -> anyhow::Result<()> {
+    let upstream = start_length_upstream(Duration::ZERO).await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = upload_proxy(&[upstream], no_passive_check());
+    let config = storage(vec![("upstop", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        let mut stream = post_head(proxy_port.socket_addr(), STREAMED_LENGTH, false).await?;
+        stream.write_all(&[b'a'; 100]).await?;
+        let response = read_until_close(&mut stream).await?;
+        assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+        Ok(())
+    })
+    .await
+}
+
+/// An upstream server that stops reading the body is a gateway timeout (RFC 9110 §15.6.5), not
+/// a slow client.
+#[tokio::test]
+async fn an_upstream_that_stops_reading_the_body_is_a_gateway_timeout() -> anyhow::Result<()> {
+    let upstream = start_stuck_upstream().await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = upload_proxy(&[upstream], no_passive_check());
+    let config = storage(vec![("upread", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        let size = 64 * 1024 * 1024;
+        let (mut reader, writer) = post_head(proxy_port.socket_addr(), size, true)
+            .await?
+            .into_split();
+        let writing = tokio::spawn(write_until_refused(writer, size));
+        let status = read_status_line(&mut reader).await?;
+        writing.abort();
+        assert!(status.starts_with("HTTP/1.1 504"), "{status}");
+        Ok(())
+    })
+    .await
+}
+
+/// The request timeout still limits the wait for the response after the body ends (RFC 9110
+/// §15.6.5).
+#[tokio::test]
+async fn a_late_answer_after_the_body_is_a_gateway_timeout() -> anyhow::Result<()> {
+    let upstream = start_length_upstream(UPLOAD_TIMEOUT * 4).await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = upload_proxy(&[upstream], no_passive_check());
+    let config = storage(vec![("uplate", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        let mut stream = post_head(proxy_port.socket_addr(), 100, true).await?;
+        stream.write_all(&[b'a'; 100]).await?;
+        let status = read_status_line(&mut stream).await?;
+        assert!(status.starts_with("HTTP/1.1 504"), "{status}");
+        Ok(())
+    })
+    .await
+}
+
+/// Clients that stop sending their bodies must not take the upstream server out of service for
+/// every other client: a stalled body is the failure of the client, not of the server. With the
+/// first server out of service, the last request would go to the second server.
+#[tokio::test]
+async fn stalled_uploads_do_not_count_as_failures_of_the_upstream() -> anyhow::Result<()> {
+    let first = start_length_upstream(Duration::ZERO).await?;
+    let second = start_named_upstream("second").await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let health_check = HealthCheck {
+        max_fails: 2,
+        fail_timeout: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let proxy = upload_proxy(&[first, second], health_check);
+    let config = storage(vec![("upfail", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        for _ in 0..3 {
+            let mut stream = post_head(proxy_port.socket_addr(), STREAMED_LENGTH, true).await?;
+            stream.write_all(&[b'a'; 100]).await?;
+            let response = read_until_close(&mut stream).await?;
+            assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+        }
+        assert_eq!(get_body(proxy_port.http_url("/")).await?, "0");
         Ok(())
     })
     .await
