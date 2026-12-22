@@ -12,7 +12,7 @@ use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::mpsc::Receiver;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::server::ResolvesServerCert;
 use tracing::{Level, error, info, span};
@@ -50,10 +50,10 @@ impl QuicListenerPool {
             })
             .collect::<HashSet<_>>();
 
-        for listener in self.listeners.iter_mut() {
+        for listener in &self.listeners {
             if !used_addrs.contains(&listener.local_addr) {
-                let _ = listener.close.send(()).await;
-                let _ = listener.closed.recv().await;
+                listener.close();
+                listener.endpoint.wait_idle().await;
             }
         }
 
@@ -128,8 +128,7 @@ impl QuicListenerPool {
         )?;
         let addr = endpoint.local_addr()?;
         info!(%addr, "adopted a quic listener");
-        self.listeners
-            .push(spawn_accept_loop(endpoint, fd.try_clone()?));
+        self.listeners.push(spawn_accept_loop(endpoint, fd)?);
         Ok(())
     }
 
@@ -174,8 +173,10 @@ fn open_listener(
             return (None, SocketState::Error);
         }
     };
-    match create_quic_endpoint(bind, server_config) {
-        Ok((sock, fd)) => (Some(spawn_accept_loop(sock, fd)), SocketState::Listening),
+    let listener = create_quic_endpoint(bind, server_config)
+        .and_then(|(endpoint, fd)| spawn_accept_loop(endpoint, fd));
+    match listener {
+        Ok(listener) => (Some(listener), SocketState::Listening),
         Err(err) => {
             let _enter = span.enter();
             error!(%bind, %err, "failed to listen on quic port");
@@ -194,37 +195,25 @@ pub fn socket_state_of(err: &io::Error) -> SocketState {
     }
 }
 
-/// Accepts the connections of the endpoint into a channel until the caller closes the listener.
-fn spawn_accept_loop(sock: quinn::Endpoint, fd: OwnedFd) -> QuicListenerStream {
-    let local_addr = sock.local_addr().unwrap();
-    let (send, recv) = tokio::sync::mpsc::channel(1);
-    let (close_send, mut close_recv) = tokio::sync::mpsc::channel::<()>(1);
-    let (closed_send, closed_recv) = tokio::sync::mpsc::channel::<()>(1);
+/// Accepts the connections of the endpoint into a channel until the listener closes.
+fn spawn_accept_loop(endpoint: quinn::Endpoint, fd: OwnedFd) -> io::Result<QuicListenerStream> {
+    let local_addr = endpoint.local_addr()?;
+    let (send, inner) = tokio::sync::mpsc::channel(1);
+    let accepting = endpoint.clone();
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = close_recv.recv() => break,
-                conn = sock.accept() => {
-                    let Some(conn) = conn else { break };
-                    if send.send(conn).await.is_err() {
-                        break;
-                    }
-                }
+        while let Some(conn) = accepting.accept().await {
+            if send.send(conn).await.is_err() {
+                break;
             }
         }
-        sock.close(1001u16.into(), &[]);
-        sock.wait_idle().await;
-        std::mem::drop(send);
-        let _ = closed_send.send(()).await;
     });
-    QuicListenerStream {
+    Ok(QuicListenerStream {
         config_index: 0,
         local_addr,
-        inner: recv,
-        close: close_send,
-        closed: closed_recv,
+        inner,
+        endpoint,
         fd,
-    }
+    })
 }
 
 /// Wraps the TLS config into the QUIC server config of an endpoint. The port accepts each
@@ -273,10 +262,22 @@ struct QuicListenerStream {
     config_index: usize,
     local_addr: SocketAddr,
     inner: Receiver<Incoming>,
-    close: Sender<()>,
-    closed: Receiver<()>,
+    endpoint: quinn::Endpoint,
     /// A duplicate of the file descriptor of the endpoint's UDP socket.
     fd: OwnedFd,
+}
+
+impl QuicListenerStream {
+    /// Closes every connection of the endpoint and accepts no further one.
+    fn close(&self) {
+        self.endpoint.close(1001u16.into(), &[]);
+    }
+}
+
+impl Drop for QuicListenerStream {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl Stream for QuicListenerStream {
@@ -291,5 +292,72 @@ impl Stream for QuicListenerStream {
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context as _;
+    use quinn::crypto::rustls::QuicClientConfig;
+    use std::time::Duration;
+    use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
+
+    /// The longest time that a step of the pool may take in these tests.
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    /// A pool with one listener on a free port.
+    fn listening_pool() -> anyhow::Result<QuicListenerPool> {
+        // An error means that another test of this binary installed the provider first.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let tls_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(CertResolver::default()));
+        let bind = "127.0.0.1:0".parse()?;
+        let (listener, state) = open_listener(bind, &tls_config, &tracing::Span::none());
+        let mut pool = QuicListenerPool::new();
+        pool.listeners
+            .push(listener.with_context(|| format!("no listener: {state:?}"))?);
+        Ok(pool)
+    }
+
+    fn client_endpoint() -> anyhow::Result<quinn::Endpoint> {
+        let mut tls = ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto = QuicClientConfig::try_from(tls)?;
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        Ok(endpoint)
+    }
+
+    /// The server loop removes a port and takes no connection meanwhile. Any client can open
+    /// connections at that moment, and they must not hold the loop up.
+    #[tokio::test]
+    async fn a_port_with_waiting_connections_closes() -> anyhow::Result<()> {
+        let mut pool = listening_pool()?;
+        let addr = pool.listeners[0].local_addr;
+        let client = client_endpoint()?;
+        let waiting = (0..5)
+            .map(|_| client.connect(addr, "localhost"))
+            .collect::<Result<Vec<_>, _>>()?;
+        for _ in 0..3 {
+            let accepted = tokio::time::timeout(LIMIT, pool.select()).await?;
+            accepted.context("the listener ended")?;
+        }
+        // Lets the listener take the last two connections, which nothing accepts any more.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+
+        let removed = tokio::time::timeout(LIMIT, pool.remove_unused_ports(&[])).await;
+        assert!(
+            removed.is_ok(),
+            "the waiting connections keep the port open"
+        );
+        assert!(!pool.has_active_listeners());
+        drop(waiting);
+        Ok(())
     }
 }
