@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The buffer of the descriptor messages has the alignment that the kernel structures in it need.
 
 ### Changed
-- The MCP server uses `rmcp` 3.16 without `chrono`, which is unmaintained (RUSTSEC-2026-0543). A malformed request body gets 400 and an unknown MCP session gets 404.
+- The MCP server uses `rmcp` 3.16 without `chrono`, which is unmaintained (RUSTSEC-2026-0543). A malformed request body gets 400 with a JSON-RPC error instead of 415, and a DELETE of an unknown MCP session gets 404 instead of 202.
 - Compose files and CLI manifests are read with `yaml_serde` instead of `serde_yaml_ng`, whose parser `unsafe-libyaml` is unmaintained (RUSTSEC-2024-0449). The supply-chain policy no longer ignores these two advisories.
 - The command line client and the WebUI forbid unsafe code. The server takes over its sockets without unsafe code, and every unsafe block that stays states why it is sound.
 - The worker test hands the real listener to the worker and checks a connection that waited before the worker started. The test of the WebUI environment variables sets them in a child process.
