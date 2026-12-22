@@ -21,6 +21,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The side of the new process: announces that it is ready and inherits the listeners.
 pub async fn child_handover(ipc_fd: i32) -> anyhow::Result<Vec<ListenerFd>> {
+    // SAFETY: the previous process put the socket on this descriptor for this function alone, so
+    // nothing else in this process owns it.
     let mut ipc = UnixStream::from(unsafe { OwnedFd::from_raw_fd(ipc_fd) });
     ipc.set_nonblocking(false)
         .context("failed to configure the upgrade socket")?;
@@ -62,9 +64,7 @@ pub async fn hand_over(exe_args: &[String], manifest: &[ListenerFd]) -> anyhow::
     let (mut ipc, child_half) = UnixStream::pair()?;
     let mut command = new_upgrade_command(exe_args, child_half.as_raw_fd())?;
     // The new process runs on its own; this one only hands the listeners over and drains.
-    let child = command.spawn().context("failed to start the new process")?;
-    let new_pid = child.id() as i32;
-    std::mem::drop(child);
+    let mut child = command.spawn().context("failed to start the new process")?;
     std::mem::drop(child_half);
 
     let metas = manifest
@@ -84,16 +84,14 @@ pub async fn hand_over(exe_args: &[String], manifest: &[ListenerFd]) -> anyhow::
             result.map_err(|err| anyhow::anyhow!("the handover task failed: {err}"))??
         }
         Err(_) => {
-            unsafe {
-                libc::kill(new_pid, libc::SIGKILL);
-            }
+            child.kill().context("failed to stop the new process")?;
             bail!("the new process did not become ready in time");
         }
     }
     info!("the listeners went to the new process, this one drains");
     // systemd tracks the old process as the main one, so it must learn the successor before
     // this process exits and the cgroup of the service stays alive.
-    super::notify::hand_over_main_pid(new_pid as u32);
+    super::notify::hand_over_main_pid(child.id());
     Ok(())
 }
 
@@ -125,6 +123,8 @@ fn new_upgrade_command(
         .args(exe_args)
         .env("R3V3RS3_UPGRADE_IPC_FD", "3")
         .stdin(std::process::Stdio::null());
+    // SAFETY: between fork and exec the closure calls only dup2 and fcntl, which are
+    // async-signal-safe, and it allocates nothing.
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(move || {

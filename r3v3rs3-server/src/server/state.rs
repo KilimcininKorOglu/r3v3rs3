@@ -1242,19 +1242,16 @@ impl ServerState {
         &mut self,
         listeners: Vec<crate::fdmanifest::ListenerFd>,
     ) -> anyhow::Result<()> {
-        use std::os::fd::{FromRawFd, IntoRawFd};
         for listener in listeners {
             match listener.proto {
                 crate::fdmanifest::ListenerProto::Tcp => {
-                    let listener =
-                        unsafe { std::net::TcpListener::from_raw_fd(listener.fd.into_raw_fd()) };
+                    let listener = std::net::TcpListener::from(listener.fd);
                     listener.set_nonblocking(true)?;
                     self.tcp_pool
                         .adopt(tokio::net::TcpListener::from_std(listener)?);
                 }
                 crate::fdmanifest::ListenerProto::Udp => {
-                    let socket =
-                        unsafe { std::net::UdpSocket::from_raw_fd(listener.fd.into_raw_fd()) };
+                    let socket = std::net::UdpSocket::from(listener.fd);
                     socket.set_nonblocking(true)?;
                     self.udp_pool
                         .adopt(tokio::net::UdpSocket::from_std(socket)?);

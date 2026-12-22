@@ -208,8 +208,8 @@ struct TcpListenerStream {
 impl TcpListenerStream {
     /// A duplicate of the file descriptor of the listener.
     fn dup_fd(&self) -> io::Result<OwnedFd> {
-        use std::os::fd::{AsRawFd, BorrowedFd};
-        unsafe { BorrowedFd::borrow_raw(self.inner.as_raw_fd()) }.try_clone_to_owned()
+        use std::os::fd::AsFd;
+        self.inner.as_fd().try_clone_to_owned()
     }
 }
 

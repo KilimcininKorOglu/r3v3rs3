@@ -29,6 +29,8 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
 /// Runs the worker until the master hangs up or orders it down.
 pub async fn run(ipc_fd: i32, config_dir: &Path, log_dir: &Path) -> anyhow::Result<()> {
     let app_info = app_info(config_dir, log_dir)?;
+    // SAFETY: the master put the socket on this descriptor for this function alone, so nothing
+    // else in this process owns it.
     let mut ipc = UnixStream::from(unsafe { OwnedFd::from_raw_fd(ipc_fd) });
     // The frames of the handshake and of the commands are read on blocking threads.
     ipc.set_nonblocking(false)

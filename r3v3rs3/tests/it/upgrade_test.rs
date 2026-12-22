@@ -139,9 +139,9 @@ async fn check_handover(
     expect_echo(&mut open, b"before").await?;
 
     // The upgrade: the old process hands the listeners over and drains.
-    unsafe {
-        libc::kill(first.id() as i32, libc::SIGUSR2);
-    }
+    // SAFETY: kill sends a signal to the server process and touches no memory.
+    let sent = unsafe { libc::kill(first.id() as i32, libc::SIGUSR2) };
+    assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
 
     // The port keeps serving while the old process drains.
     let mut client = wait_for_proxy(&proxy_addr).await?;

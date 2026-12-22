@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![recursion_limit = "1024"]
 
 use auth::LoginQuery;

@@ -44,6 +44,7 @@ pub fn max_fds() -> Option<u64> {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: `limit` is a valid rlimit that lives for the call.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
         Some(limit.rlim_cur)
     } else {
@@ -59,6 +60,7 @@ pub fn memory_bytes() -> (Option<u64>, Option<u64>) {
     let mut parts = content.split_whitespace();
     let vm_pages = parts.next().and_then(|p| p.parse::<u64>().ok());
     let rss_pages = parts.next().and_then(|p| p.parse::<u64>().ok());
+    // SAFETY: sysconf takes no pointer and only returns a value.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let page_size = if page_size > 0 {
         page_size as u64

@@ -14,7 +14,7 @@ use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::port::UpstreamServer;
 use r3v3rs3_api::proxy::{Proxy, ProxyEntry, ProxyKind, TcpProxy};
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -111,6 +111,8 @@ fn spawn_worker(
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit());
     let raw_worker_end = worker_end.as_raw_fd();
+    // SAFETY: between fork and exec the closure calls only dup2 and fcntl, which are
+    // async-signal-safe, and it allocates nothing.
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(move || {
@@ -234,14 +236,13 @@ fn start_worker(
 ) -> anyhow::Result<(std::os::unix::net::UnixStream, std::process::Child)> {
     let (mut master, worker_end) = std::os::unix::net::UnixStream::pair()?;
 
-    let child_fd = unsafe { libc::dup(worker_end.as_raw_fd()) };
-    assert!(child_fd >= 0);
+    let child_fd = worker_end.as_fd().try_clone_to_owned()?;
     let child = spawn_worker(&worker_end, log_dir)?;
 
-    send_handshake(&mut master, proxy_addr, config, child_fd)?;
+    send_handshake(&mut master, proxy_addr, config, child_fd.as_raw_fd())?;
     // The worker holds its own copy now. Without this close a worker that exits leaves the
     // channel open, and the test waits for an answer forever instead of failing.
-    unsafe { libc::close(child_fd) };
+    drop(child_fd);
 
     // The kernel keeps the listener alive through the descriptor of the worker only, so every
     // connection reaches the worker.

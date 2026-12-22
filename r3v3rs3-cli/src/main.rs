@@ -2,6 +2,8 @@
 //!
 //! `login` runs the OAuth 2.1 authorization code flow in the browser and stores the tokens.
 
+#![forbid(unsafe_code)]
+
 mod api_client;
 mod oauth;
 #[cfg(test)]

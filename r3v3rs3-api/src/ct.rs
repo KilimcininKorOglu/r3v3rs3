@@ -469,7 +469,8 @@ mod tests {
     /// variable that a deployment sets must not let the CT URL reach loopback or private hosts.
     #[test]
     fn an_environment_variable_does_not_turn_off_the_ssrf_check() {
-        // SAFETY: no other test of this crate reads or writes this variable.
+        // SAFETY: only the standard library, which locks the environment, reads it in the tests of
+        // this crate. No dependency calls the C getenv.
         unsafe { std::env::set_var("R3V3RS3_TEST_ALLOW_LOCAL_CT", "1") };
         let loopback = validate_ct_api_url("https://127.0.0.1:8443/?q={domain}");
         let private = validate_ct_api_url("https://10.0.0.1/?q={domain}");

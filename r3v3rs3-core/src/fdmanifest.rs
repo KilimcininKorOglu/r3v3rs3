@@ -28,9 +28,7 @@ impl ListenerFd {
 
     /// A duplicate of the descriptor, for a second worker that takes the listener over.
     pub fn try_clone(&self) -> std::io::Result<Self> {
-        use std::os::fd::{AsRawFd, BorrowedFd};
-        let fd = unsafe { BorrowedFd::borrow_raw(self.fd.as_raw_fd()) }.try_clone_to_owned()?;
-        Ok(Self::new(self.proto, self.addr, fd))
+        Ok(Self::new(self.proto, self.addr, self.fd.try_clone()?))
     }
 
     /// The raw descriptor that a handover sends to the other process.
@@ -44,18 +42,16 @@ impl ListenerFd {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
+    use std::os::fd::AsFd;
 
     #[test]
     fn a_duplicated_listener_fd_accepts_a_connection() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let fd = unsafe { BorrowedFd::borrow_raw(listener.as_raw_fd()) }
-            .try_clone_to_owned()
-            .unwrap();
+        let fd = listener.as_fd().try_clone_to_owned().unwrap();
         let entry = ListenerFd::new(ListenerProto::Tcp, addr, fd);
 
-        let inherited = unsafe { std::net::TcpListener::from_raw_fd(entry.fd.into_raw_fd()) };
+        let inherited = std::net::TcpListener::from(entry.fd);
         let mut client = std::net::TcpStream::connect(addr).unwrap();
         let (mut conn, _) = inherited.accept().unwrap();
         client.write_all(b"ping").unwrap();

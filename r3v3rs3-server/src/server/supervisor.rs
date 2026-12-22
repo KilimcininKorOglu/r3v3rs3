@@ -360,6 +360,8 @@ fn worker_command(
             &app_info.log_path.display().to_string(),
         ])
         .stdin(std::process::Stdio::null());
+    // SAFETY: between fork and exec the closure calls only dup2 and fcntl, which are
+    // async-signal-safe, and it allocates nothing.
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(move || {

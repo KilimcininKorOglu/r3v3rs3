@@ -42,13 +42,12 @@ impl UdpListenerPool {
 
     /// Duplicates of the file descriptors of the listening sockets.
     pub fn listener_fds(&self) -> io::Result<Vec<ListenerFd>> {
-        use std::os::fd::{AsRawFd, BorrowedFd};
+        use std::os::fd::AsFd;
         self.listeners
             .iter()
             .map(|listener| {
                 let addr = listener.inner.local_addr()?;
-                let fd = unsafe { BorrowedFd::borrow_raw(listener.inner.as_ref().as_raw_fd()) }
-                    .try_clone_to_owned()?;
+                let fd = listener.inner.as_fd().try_clone_to_owned()?;
                 Ok(ListenerFd::new(ListenerProto::Udp, addr, fd))
             })
             .collect()
