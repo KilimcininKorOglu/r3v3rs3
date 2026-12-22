@@ -19,9 +19,6 @@ const READY: u8 = b'R';
 /// The longest time that the old process waits for the new one to become ready.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The largest number of listeners that one handover passes.
-const MAX_LISTENERS: usize = 1024;
-
 /// The side of the new process: announces that it is ready and inherits the listeners.
 pub async fn child_handover(ipc_fd: i32) -> anyhow::Result<Vec<ListenerFd>> {
     let mut ipc = UnixStream::from(unsafe { OwnedFd::from_raw_fd(ipc_fd) });
@@ -33,7 +30,7 @@ pub async fn child_handover(ipc_fd: i32) -> anyhow::Result<Vec<ListenerFd>> {
     // The descriptors travel before the metadata, so that every read of this socket starts
     // at the beginning of one message. A read that starts inside another message drops the
     // ancillary data that the descriptor message carries.
-    let fds = recv_fds(&ipc, MAX_LISTENERS).context("failed to receive the listeners")?;
+    let fds = recv_fds(&ipc).context("failed to receive the listeners")?;
     let handshake: Handshake = read_frame(&mut ipc)?;
     if handshake.protocol != crate::ipc::PROTOCOL_VERSION {
         bail!("the previous process speaks another upgrade protocol");

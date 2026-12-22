@@ -77,7 +77,7 @@ fn receive_handover(ipc: &mut UnixStream) -> anyhow::Result<(WorkerConfig, Vec<L
         );
     }
     let config: WorkerConfig = read_frame(ipc)?;
-    let fds = recv_fds(ipc, handshake.listeners.len())?;
+    let fds = recv_fds(ipc)?;
     let listeners = super::upgrade::pair_listeners(&handshake.listeners, fds)?;
     Ok((config, listeners))
 }

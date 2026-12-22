@@ -69,13 +69,13 @@ fn send_message(stream: &UnixStream, marker: u8, fds: &[RawFd]) -> Result<()> {
     Ok(())
 }
 
-/// Receives the descriptors from the other end of `stream`, at most `max_fds` of them, and
-/// returns however many arrived. The read must start at the beginning of one message, because
-/// a read that starts inside an earlier message drops its ancillary data.
-pub fn recv_fds(stream: &UnixStream, max_fds: usize) -> Result<Vec<OwnedFd>> {
+/// Receives the descriptors that one `send_fds` of the other end of `stream` sent. The read must
+/// start at the beginning of one message, because a read that starts inside an earlier message
+/// drops its ancillary data.
+pub fn recv_fds(stream: &UnixStream) -> Result<Vec<OwnedFd>> {
     let mut fds = Vec::new();
     loop {
-        let (marker, received) = recv_message(stream, max_fds.saturating_sub(fds.len()))?;
+        let (marker, received) = recv_message(stream)?;
         fds.extend(received);
         if marker != MORE_MESSAGES {
             return Ok(fds);
@@ -83,8 +83,8 @@ pub fn recv_fds(stream: &UnixStream, max_fds: usize) -> Result<Vec<OwnedFd>> {
     }
 }
 
-/// Receives one message: its marker byte and at most `max_fds` descriptors.
-fn recv_message(stream: &UnixStream, max_fds: usize) -> Result<(u8, Vec<OwnedFd>)> {
+/// Receives one message: its marker byte and its descriptors.
+fn recv_message(stream: &UnixStream) -> Result<(u8, Vec<OwnedFd>)> {
     // The message carries one marker byte. A larger buffer reads into the frame that follows on
     // a system that joins stream messages, such as macOS, and that frame loses its first bytes.
     let mut data = [0u8; 1];
@@ -92,11 +92,12 @@ fn recv_message(stream: &UnixStream, max_fds: usize) -> Result<(u8, Vec<OwnedFd>
         iov_base: data.as_mut_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    let mut control =
-        vec![
-            0u8;
-            unsafe { libc::CMSG_SPACE((max_fds * std::mem::size_of::<RawFd>()) as _) as usize }
-        ];
+    let mut control = vec![
+        0u8;
+        unsafe {
+            libc::CMSG_SPACE(std::mem::size_of::<[RawFd; MAX_FDS_PER_MESSAGE]>() as _) as usize
+        }
+    ];
     // A struct literal would not compile on musl, where msghdr has extra padding fields.
     let mut message: msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut io;
@@ -148,7 +149,7 @@ mod tests {
 
         send_fds(&sender, &[listener.as_raw_fd()]).unwrap();
         std::mem::drop(listener);
-        let mut passed = recv_fds(&receiver, 1).unwrap();
+        let mut passed = recv_fds(&receiver).unwrap();
         assert_eq!(passed.len(), 1);
         let inherited = unsafe {
             TcpListener::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(passed.remove(0)))
@@ -162,17 +163,9 @@ mod tests {
         assert_eq!(&buf, b"ping");
     }
 
-    #[test]
-    fn a_message_that_carries_more_descriptors_than_asked_still_reads_them() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (sender, receiver) = UnixStream::pair().unwrap();
-        send_fds(&sender, &[listener.as_raw_fd()]).unwrap();
-        assert_eq!(recv_fds(&receiver, 16).unwrap().len(), 1);
-    }
-
-    /// A handover passes up to 1024 listeners (`MAX_LISTENERS` in `upgrade.rs`), but Linux takes
-    /// at most 253 descriptors in one message (`SCM_MAX_FD`). All of them must arrive in the
-    /// order in which they were sent, because the receiver pairs them with their addresses.
+    /// A handover passes every listener of the server, but Linux takes at most 253 descriptors in
+    /// one message (`SCM_MAX_FD`). All of them must arrive in the order in which they were sent,
+    /// because the receiver pairs them with their addresses.
     #[test]
     fn more_descriptors_than_one_message_takes_arrive_in_order() {
         let first = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -184,7 +177,7 @@ mod tests {
 
         send_fds(&sender, &fds).unwrap();
         sender.write_all(b"the next frame").unwrap();
-        let addrs = recv_fds(&receiver, 1024)
+        let addrs = recv_fds(&receiver)
             .unwrap()
             .into_iter()
             .map(|fd| TcpListener::from(fd).local_addr().unwrap())
@@ -205,7 +198,7 @@ mod tests {
         let (mut sender, mut receiver) = UnixStream::pair().unwrap();
         send_fds(&sender, &[listener.as_raw_fd()]).unwrap();
         sender.write_all(b"the next frame").unwrap();
-        assert_eq!(recv_fds(&receiver, 1).unwrap().len(), 1);
+        assert_eq!(recv_fds(&receiver).unwrap().len(), 1);
         let mut rest = [0u8; 14];
         receiver.read_exact(&mut rest).unwrap();
         assert_eq!(&rest, b"the next frame");
@@ -217,14 +210,14 @@ mod tests {
     fn an_empty_list_arrives_as_an_empty_list() {
         let (sender, receiver) = UnixStream::pair().unwrap();
         send_fds(&sender, &[]).unwrap();
-        assert!(recv_fds(&receiver, 1024).unwrap().is_empty());
+        assert!(recv_fds(&receiver).unwrap().is_empty());
     }
 
     #[test]
     fn an_end_of_stream_without_descriptors_is_an_error() {
         let (sender, receiver) = UnixStream::pair().unwrap();
         std::mem::drop(sender);
-        assert!(recv_fds(&receiver, 1).is_err());
+        assert!(recv_fds(&receiver).is_err());
     }
 
     #[test]
@@ -232,7 +225,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (sender, receiver) = UnixStream::pair().unwrap();
         send_fds(&sender, &[listener.as_raw_fd()]).unwrap();
-        let passed = recv_fds(&receiver, 1).unwrap();
+        let passed = recv_fds(&receiver).unwrap();
         assert_eq!(passed.len(), 1);
         let flags = unsafe { libc::fcntl(passed[0].as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0);
