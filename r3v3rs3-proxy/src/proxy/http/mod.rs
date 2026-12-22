@@ -50,15 +50,13 @@ use r3v3rs3_api::vhost::VirtualHost;
 use r3v3rs3_api::{port::PortEntry, proxy::ProxyEntry, proxy_protocol::ProxyProtocolReceive};
 use rewriter::{RequestRewriter, ResponseRewriter, ResponseRewriterBuilder};
 use std::{net::SocketAddr, ops::ControlFlow, sync::Arc, time::SystemTime};
+use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinHandle};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufStream},
     sync::Notify,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
 use tokio_rustls::{TlsAcceptor, rustls::pki_types::ServerName};
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, Span, debug, error, info, span};
 
 pub mod affinity;
@@ -73,6 +71,7 @@ pub mod client_ip;
 mod compression;
 pub(crate) mod concurrency_limit;
 mod cookie;
+mod drain;
 mod error;
 pub mod filter;
 mod fixed;
@@ -119,6 +118,7 @@ pub struct HttpStarter {
     http2: Http2Limits,
     shared: Arc<ArcSwap<SharedContext>>,
     stop_notifier: Arc<Notify>,
+    draining: CancellationToken,
     span: Span,
 }
 
@@ -130,13 +130,17 @@ impl HttpStarter {
         };
         let (shared, stop_notifier) = (Cache::new(self.shared), self.stop_notifier);
         let (proxy_protocol, span) = (self.proxy_protocol, self.span.clone());
-        let http2 = self.http2;
+        let (http2, draining) = (self.http2, self.draining);
         let peer = stream.get_ref().peer_addr().ok();
         let task = async move {
             let client = proxy_protocol::accept(stream, proxy_protocol.as_deref())
                 .await
                 .context("proxy protocol")?;
-            start(client, tls, http2, shared, stop_notifier, span).await
+            let pipe = start(client, tls, http2, shared, stop_notifier, draining, span).await?;
+            if let Some(pipe) = pipe {
+                drain::finish_pipe(pipe).await;
+            }
+            Ok(())
         };
         spawn_connection(self.span, peer, task);
     }
@@ -156,6 +160,8 @@ pub struct HttpPortContext {
     h3_server_config: Option<Arc<quinn::ServerConfig>>,
     shared: Arc<ArcSwap<SharedContext>>,
     stop_notifier: Arc<Notify>,
+    /// Cancelled when the server stops, so the connections take no further request.
+    draining: CancellationToken,
 }
 
 impl HttpPortContext {
@@ -201,6 +207,7 @@ impl HttpPortContext {
                 quarantine: Arc::new(crate::security::AutoQuarantineTracker::default()),
             })),
             stop_notifier: Arc::new(Notify::new()),
+            draining: CancellationToken::new(),
         })
     }
 
@@ -309,6 +316,7 @@ impl HttpPortContext {
     pub fn apply(&mut self, new: Self) {
         *self = Self {
             stop_notifier: self.stop_notifier.clone(),
+            draining: self.draining.clone(),
             ..new
         };
     }
@@ -336,6 +344,11 @@ impl HttpPortContext {
         self.stop_notifier.notify_waiters();
     }
 
+    /// Lets the running requests finish and closes every connection without one.
+    pub fn drain(&self) {
+        self.draining.cancel();
+    }
+
     pub fn starter(&self) -> HttpStarter {
         HttpStarter {
             tls_acceptor: port_acceptor(self.tls_termination.as_ref()),
@@ -343,6 +356,7 @@ impl HttpPortContext {
             http2: self.http2_limits,
             shared: Arc::clone(&self.shared),
             stop_notifier: self.stop_notifier.clone(),
+            draining: self.draining.clone(),
             span: self.span.clone(),
         }
     }
@@ -475,14 +489,17 @@ fn quic_client_cert(conn: &quinn::Connection) -> Option<Arc<ClientCertInfo>> {
     ClientCertInfo::from_chain(Some(chain.as_slice())).map(Arc::new)
 }
 
+/// Serves the connection until its last answer. Returns the task that copies the bytes to the
+/// client, or `None` when the port stopped before the client sent a byte.
 async fn start(
     client: Client,
     tls: Option<PortTls>,
     http2: Http2Limits,
     mut shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
     stop_notifier: Arc<Notify>,
+    draining: CancellationToken,
     span: Span,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<JoinHandle<()>>> {
     let Client {
         mut stream,
         remote,
@@ -491,20 +508,24 @@ async fn start(
     let local = stream.get_ref().local_addr()?;
     let (mut client_stream, server_stream) = tokio::io::duplex(MAX_BUFFER_SIZE);
 
-    let first_byte = stream.read_u8().await.context("read initial byte")?;
+    let first_byte = drain::first_byte(&mut stream, &draining).await;
+    let Some(first_byte) = first_byte.context("read initial byte")? else {
+        return Ok(None);
+    };
     client_stream.write_u8(first_byte).await?;
 
-    spawn_pipe(stream, client_stream, stop_notifier, span.clone());
+    let pipe = spawn_pipe(stream, client_stream, stop_notifier, span.clone());
 
     if tls.is_some() && local.port() != 80 && first_byte != 0x16 {
-        spawn_redirect(
-            server_stream,
-            http2,
-            shared_cache.load().clone(),
-            local,
-            span.clone(),
-        );
-        return Ok(());
+        let shared = shared_cache.load().clone();
+        let service = service_fn(move |req| {
+            let shared = shared.clone();
+            // Answers a plain HTTP request on a TLS port with a redirect to the secure address.
+            async move { redirect(req, &shared.router, local).await }
+        });
+        let last_request = drain::last_request(None, draining);
+        serve_http(server_stream, service, false, http2, last_request).await;
+        return Ok(Some(pipe));
     }
 
     let forwarded_proto = if tls.is_some() { "https" } else { "http" };
@@ -512,7 +533,7 @@ async fn start(
         .await
         .context("tls handshake")?
     else {
-        return Ok(());
+        return Ok(Some(pipe));
     };
     let TlsInfo {
         http2: server_http2,
@@ -525,10 +546,10 @@ async fn start(
     // in the early data count as early and every later request comes after a full handshake.
     let answered = early_data.then(|| Arc::new(Notify::new()));
     let answered_cloned = answered.clone();
-    let span_cloned = span.clone();
+    let last_request = drain::last_request(answered, draining.clone());
     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
         let mut shared_cache = shared_cache.clone();
-        let span = span_cloned.clone();
+        let span = span.clone();
         let enter = span.clone();
         let _enter = enter.enter();
 
@@ -536,6 +557,7 @@ async fn start(
         let sni = sni.clone();
         let client_cert = client_cert.clone();
         let answered = answered_cloned.clone();
+        let draining = draining.clone();
 
         async move {
             let info = RequestInfo {
@@ -548,27 +570,28 @@ async fn start(
                 early_data,
             };
             let fronting = is_domain_fronting(&req, sni.as_deref());
+            let is_get = req.method() == Method::GET;
             let response = proxied_response(&shared, req, &info, fronting).await;
             answered.inspect(|answered| answered.notify_one());
-            response
+            response.map(|res| drain::end_event_stream(is_get, res, &draining))
         }
         .instrument(span)
     });
 
-    spawn_http(stream, service, server_http2, http2, answered, span.clone());
+    serve_http(stream, service, server_http2, http2, last_request).await;
 
-    Ok(())
+    Ok(Some(pipe))
 }
 
 /// Serves the connection with the HTTP service. `http2_only` skips the protocol detection, because
-/// the TLS handshake already selected HTTP/2 through ALPN.
-fn spawn_http<I, S, B>(
+/// the TLS handshake already selected HTTP/2 through ALPN. When `last_request` ends, the requests
+/// already received finish and the connection closes instead of waiting for more.
+async fn serve_http<I, S, B>(
     stream: I,
     service: S,
     http2_only: bool,
     limits: Http2Limits,
-    close_after: Option<Arc<Notify>>,
-    span: Span,
+    last_request: impl Future<Output = ()>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: hyper::service::Service<Request<Incoming>, Response = Response<B>> + Send + 'static,
@@ -578,28 +601,22 @@ fn spawn_http<I, S, B>(
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    tokio::task::spawn(
-        async move {
-            let stream = TokioIo::new(stream);
-            let builder = http_server_builder(&limits);
-            let builder = if http2_only {
-                builder.http2_only()
-            } else {
-                builder
-            };
-            let http = builder.serve_connection_with_upgrades(stream, service);
-            tokio::pin!(http);
-            if let Some(answered) = close_after {
-                // Finish the requests already received, then close instead of waiting for more.
-                tokio::select! {
-                    result = http.as_mut() => return log_http_close(result),
-                    () = answered.notified() => http.as_mut().graceful_shutdown(),
-                }
-            }
-            log_http_close(http.await);
-        }
-        .instrument(span),
-    );
+    let stream = TokioIo::new(stream);
+    let builder = http_server_builder(&limits);
+    let builder = if http2_only {
+        builder.http2_only()
+    } else {
+        builder
+    };
+    let http = builder.serve_connection_with_upgrades(stream, service);
+    tokio::pin!(http);
+    tokio::select! {
+        // The connection first, so a request that already arrived counts as running.
+        biased;
+        result = http.as_mut() => return log_http_close(result),
+        () = last_request => http.as_mut().graceful_shutdown(),
+    }
+    log_http_close(http.await);
 }
 
 fn log_http_close<E: std::fmt::Display>(result: Result<(), E>) {
@@ -615,7 +632,7 @@ fn spawn_pipe(
     mut client_stream: tokio::io::DuplexStream,
     stop_notifier: Arc<Notify>,
     span: Span,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(
         async move {
             tokio::select! {
@@ -634,33 +651,7 @@ fn spawn_pipe(
             }
         }
         .instrument(span),
-    );
-}
-
-/// Answers a plain HTTP request on a TLS port with a redirect to the secure address.
-fn spawn_redirect(
-    server_stream: tokio::io::DuplexStream,
-    limits: Http2Limits,
-    shared: Arc<SharedContext>,
-    local: SocketAddr,
-    span: Span,
-) {
-    tokio::task::spawn(
-        async move {
-            let server_stream = TokioIo::new(server_stream);
-            let service = service_fn(move |req| {
-                let shared = shared.clone();
-                async move { redirect(req, &shared.router, local).await }
-            });
-            if let Err(err) = http_server_builder(&limits)
-                .serve_connection(server_stream, service)
-                .await
-            {
-                error!("Failed to serve the connection: {:?}", err);
-            }
-        }
-        .instrument(span),
-    );
+    )
 }
 
 /// Routes one request and rewrites its response. A domain fronting request gets no route. A

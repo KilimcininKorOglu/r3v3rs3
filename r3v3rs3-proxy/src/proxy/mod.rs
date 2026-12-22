@@ -259,6 +259,14 @@ impl PortContext {
         }
     }
 
+    /// Lets the running requests of the port finish and closes the connections without one. A
+    /// connection of another protocol has no requests, so it stays open.
+    pub fn drain(&self) {
+        if let PortContextKind::Http(ctx) = &self.kind {
+            ctx.drain();
+        }
+    }
+
     pub fn reset(&mut self) {
         match &mut self.kind {
             PortContextKind::Tcp(ctx) => ctx.reset(),

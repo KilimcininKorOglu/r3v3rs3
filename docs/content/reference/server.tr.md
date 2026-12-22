@@ -14,6 +14,16 @@ worker_mode = "workers"
 
 Master, güncel yapılandırmayı ve dinleme socket'lerinin descriptor'larını worker'a özel bir Unix socket üzerinden gönderir, bu yüzden worker'ın yapılandırma dizinine erişimi gerekmez. Socket'leri master açar, ancak bu socket'lerden hiç bağlantı kabul etmez. Sunucu çalışırken eklediğiniz, değiştirdiğiniz veya sildiğiniz port, yeniden başlatma olmadan hemen worker'a ulaşır. Worker'ın raporladığı durum, process id'si, uptime'ı ve açık bağlantı sayısı WebUI ayarlar sayfasında ve `GET /api/workers` üzerinde görünür. Yanıt vermeyi bırakan bir worker, durumu olmadan listede kalır.
 
+## Sunucuyu durdurma
+
+`systemctl stop r3-server`, yeniden başlatma ve yükseltmeden sonra eski sürecin kapanması aynı adımları izler. Önce portlar kapanır, bu yüzden yeni bağlantı gelmez. Ardından sunucu, süren işleri en fazla `shutdown_graceful_timeout` (varsayılan 30 saniye) kadar bekler:
+
+- Süren bir HTTP/1.1 veya HTTP/2 isteği yanıtını eksiksiz alır. Ardından bağlantısı kapanır.
+- Süren isteği olmayan bir HTTP/1.1 veya HTTP/2 bağlantısı hemen kapanır.
+- `GET` isteğini yanıtlayan bir event stream (`text/event-stream`) hemen sonlanır, çünkü kendiliğinden bitmez. Tarayıcı bu akışa kendisi yeniden bağlanır.
+- WebSocket bağlantısı kapanmayı geciktirmez. Sunucu sona erdiğinde kapanır.
+- TCP bağlantısı, kendisi bitene veya süre dolana kadar açık kalır.
+
 ## Kesintisiz Yükseltme
 
 `kill -USR2 <pid>` dinleyicileri yeni bir sürece devreder. Eski süreç yeni binary'yi başlatır, yeni sürecin durumunu yüklemesini bekler, dinleme socket'lerinin descriptor'larını bir Unix socket üzerinden geçirir ve ardından açık bağlantılarını ve aktif platform arka plan görevlerini (veritabanı dump'ları, deployment'lar ve zamanlanmış komutlar) `shutdown_graceful_timeout` (varsayılan 30 saniye) süresince koordine ederek boşaltıp 0 çıkış koduyla çıkar. Kapanma sırasında cancellation token'lar zamanlayıcıları ve çalışan deployment'ları uyararak güvenli temizlik sağlar, bozuk container durumlarını veya hasarlı yedek dosyalarını engeller.
@@ -120,7 +130,7 @@ Akış önceliklendirmesi doğrudan WebUI üzerinden yönetilebilir:
 - `r3v3rs3_tls_handshake_duration_seconds`: sepetlerle (`0.001s` - `2.5s`), toplam süre ve sayaç içeren TLS el sıkışma gecikme histogramı.
 - `r3v3rs3_tls_handshake_duration_quantiles_seconds`: son TLS el sıkışmalarının saniye cinsinden gecikme dilimleri (`p50`, `p95`, `p99`).
 - `r3v3rs3_cache_hits_total`, `r3v3rs3_cache_misses_total`, `r3v3rs3_cache_bypasses_total`: cache kararları (isabet, kaçırma ve atlama).
-- `r3v3rs3_open_connections`: açık istemci bağlantıları.
+- `r3v3rs3_open_connections`: açık istemci bağlantıları. Açık WebSocket bağlantıları sayılmaz.
 - `r3v3rs3_process_open_fds`, `r3v3rs3_process_max_fds`: açık ve izin verilen maksimum dosya tanımlayıcı (fd) sayısı.
 - `r3v3rs3_process_resident_memory_bytes`, `r3v3rs3_process_virtual_memory_bytes`: bayt cinsinden yerleşik (RSS) ve sanal bellek kullanımı.
 - `r3v3rs3_event_loop_lag_seconds`: saniye cinsinden anlık Tokio event loop gecikmesi.

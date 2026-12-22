@@ -14,6 +14,16 @@ worker_mode = "workers"
 
 The master sends the current configuration and the descriptors of the listening sockets to the worker over a private Unix socket, so the worker needs no access to the configuration directory. The master opens the sockets, but it never accepts a connection on them. A port that you add, change or delete while the server runs reaches the worker at once, without a restart. The status that the worker reports, its process id, its uptime and the number of its open connections, appears in the WebUI settings page and on `GET /api/workers`. A worker that stopped answering stays listed without a status.
 
+## Stopping the Server
+
+`systemctl stop r3-server`, a restart and the end of the old process after an upgrade follow the same steps. The ports close first, so no new connection arrives. Then the server waits for the running work, up to `shutdown_graceful_timeout` (30 seconds by default):
+
+- A running HTTP/1.1 or HTTP/2 request gets its complete answer. Then its connection closes.
+- An HTTP/1.1 or HTTP/2 connection without a running request closes at once.
+- An event stream (`text/event-stream`) that answers a `GET` request ends at once, because it has no end of its own. A browser connects to it again by itself.
+- A WebSocket does not delay the stop. It closes when the server ends.
+- A TCP connection stays open until it ends or the time is over.
+
 ## Zero-Downtime Upgrade
 
 `kill -USR2 <pid>` hands the listeners to a new process. The old process starts the new binary, waits until the new process loads its state, passes the descriptors of the listening sockets over a Unix socket, and then drains its open connections and coordinates active platform background tasks (database dumps, deployments, and scheduled commands) up to `shutdown_graceful_timeout` (30 seconds by default) before it exits with status 0. During shutdown, cancellation tokens notify schedulers and running deployments to checkpoint and clean up safely, preventing broken container states or corrupt backup files.
@@ -120,7 +130,7 @@ Stream prioritization can be managed directly from the WebUI:
 - `r3v3rs3_tls_handshake_duration_seconds`: TLS handshake duration latency histogram with buckets (`0.001s` to `2.5s`), sum, and count.
 - `r3v3rs3_tls_handshake_duration_quantiles_seconds`: recent TLS handshake duration quantiles (`p50`, `p95`, `p99`) in seconds.
 - `r3v3rs3_cache_hits_total`, `r3v3rs3_cache_misses_total`, `r3v3rs3_cache_bypasses_total`: cache decisions (hits, misses, and uncacheable bypasses).
-- `r3v3rs3_open_connections`: the client connection tasks that still run.
+- `r3v3rs3_open_connections`: the open client connections. An open WebSocket is not counted.
 - `r3v3rs3_process_open_fds`, `r3v3rs3_process_max_fds`: open and maximum allowed file descriptors.
 - `r3v3rs3_process_resident_memory_bytes`, `r3v3rs3_process_virtual_memory_bytes`: resident and virtual memory usage in bytes.
 - `r3v3rs3_event_loop_lag_seconds`: current Tokio event loop latency in seconds.

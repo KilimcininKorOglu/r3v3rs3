@@ -1,3 +1,4 @@
+use super::drain::is_event_stream;
 use async_compression::{
     Level,
     tokio::bufread::{BrotliEncoder, GzipEncoder, ZstdEncoder},
@@ -235,11 +236,7 @@ fn has_compressible_type(config: &Compression, headers: &HeaderMap) -> bool {
     else {
         return false;
     };
-    !content_type
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("text/event-stream")
-        && config.compresses_type(content_type)
+    !is_event_stream(headers) && config.compresses_type(content_type)
 }
 
 /// A response without `Content-Length` streams a body of unknown size, so it is compressed.

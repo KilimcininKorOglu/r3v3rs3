@@ -56,6 +56,7 @@ mod h3_limit_test;
 mod header_rules_test;
 mod http2_upstream_test;
 mod http3_test;
+mod http_drain_test;
 mod http_test;
 mod https_test;
 mod ip_filter_test;

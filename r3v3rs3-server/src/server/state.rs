@@ -2302,10 +2302,11 @@ impl ServerState {
         self.update_interval.subscribe()
     }
 
-    /// Stops accepting new connections. The listeners drop, so the kernel refuses the new
-    /// connections while the old ones keep streaming. No later command opens a listener again.
+    /// Stops accepting new connections and requests. The listeners drop, so the kernel refuses the
+    /// new connections while the running requests finish. No later command opens a listener again.
     pub fn stop_accepting(&mut self) {
         self.draining = true;
+        self.ports.as_slice().iter().for_each(PortContext::drain);
         self.tcp_pool = TcpListenerPool::new();
         self.udp_pool = UdpListenerPool::new();
         self.quic_pool = QuicListenerPool::new();
