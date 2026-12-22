@@ -338,9 +338,9 @@ async fn saw_worker_event(
     false
 }
 
-/// A real master in the workers mode: its worker serves a proxy to an echo upstream.
-struct Supervised {
-    channels: r3v3rs3::server::ServerChannels,
+/// A real master in the workers mode: its worker serves the proxies.
+pub(crate) struct Supervised {
+    pub(crate) channels: r3v3rs3::server::ServerChannels,
     proxy_port: common::TestPort,
     server_task: tokio::task::JoinHandle<anyhow::Result<()>>,
     supervisor_task: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -348,7 +348,13 @@ struct Supervised {
 }
 
 impl Supervised {
-    async fn stop(self) -> anyhow::Result<()> {
+    /// The URL of an HTTP proxy. The worker listens on the IPv4 loopback only, so the URL names
+    /// that address and not `localhost`.
+    pub(crate) fn url(&self) -> anyhow::Result<url::Url> {
+        Ok(format!("http://{}/", self.proxy_port.socket_addr()).parse()?)
+    }
+
+    pub(crate) async fn stop(self) -> anyhow::Result<()> {
         self.channels.shutdown();
         self.supervisor_task.await??;
         self.server_task.await??;
@@ -357,17 +363,11 @@ impl Supervised {
     }
 }
 
-/// Starts a master with its supervisor and waits until the worker serves.
+/// Starts a master whose worker serves a TCP proxy to an echo upstream.
 async fn start_supervised(name: &str) -> anyhow::Result<Supervised> {
-    use r3v3rs3::server::Server;
-    use r3v3rs3_api::app::{AppConfig, WorkerMode};
-
     let upstream_port = alloc_tcp_port().await?;
     let proxy_port = alloc_tcp_port().await?;
     spawn_echo_upstream(upstream_port.socket_addr());
-
-    let log_dir = std::env::temp_dir().join(format!("r3v3rs3-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&log_dir)?;
     let storage = common::TestStorage::builder()
         .ports(vec![port_entry("test", proxy_port.multiaddr_tcp())])
         .proxies(vec![ProxyEntry {
@@ -377,6 +377,36 @@ async fn start_supervised(name: &str) -> anyhow::Result<Supervised> {
             proxy: tcp_proxy_to(&upstream_port.socket_addr()),
         }])
         .build();
+    supervise(name, proxy_port, storage).await
+}
+
+/// Starts a master whose worker serves an HTTP proxy with the rules of `rules`. The clients name
+/// their address, see [`http_proxy_with`].
+pub(crate) async fn start_http_supervised(
+    name: &str,
+    storage: common::TestStorageBuilder,
+    rules: r3v3rs3_api::proxy::HttpProxy,
+) -> anyhow::Result<Supervised> {
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = http_proxy_with(rules).await?;
+    let storage = storage
+        .ports(vec![common::http_port_entry("test", &proxy_port)])
+        .proxies(vec![common::http_proxy_entry("test2", "test", proxy)])
+        .build();
+    supervise(name, proxy_port, storage).await
+}
+
+/// Starts a master with its supervisor and waits until the worker serves the port.
+async fn supervise(
+    name: &str,
+    proxy_port: common::TestPort,
+    storage: common::TestStorage,
+) -> anyhow::Result<Supervised> {
+    use r3v3rs3::server::Server;
+    use r3v3rs3_api::app::{AppConfig, WorkerMode};
+
+    let log_dir = std::env::temp_dir().join(format!("r3v3rs3-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&log_dir)?;
     let app_info = r3v3rs3::config::new_appinfo(&log_dir, &log_dir);
     let (server, channels) =
         Server::new_shared(app_info.clone(), std::sync::Arc::new(storage)).await;
@@ -624,9 +654,60 @@ async fn a_quarantine_of_the_worker_shows_in_the_master() -> anyhow::Result<()> 
     server_task.await?
 }
 
-/// Starts a worker with an HTTP proxy that trusts `X-Forwarded-For` from 127.0.0.1, so a test
-/// on loopback can act as any client address. Returns the master end of its channel, the
-/// worker process and the URL of the proxy.
+/// The admin denies a client in an access list while the worker serves the proxy. The rule must
+/// hold where the clients connect, or a denied client keeps its access (OWASP A01).
+#[tokio::test]
+async fn an_access_list_change_of_the_master_reaches_the_worker() -> anyhow::Result<()> {
+    use r3v3rs3::server::rpc::access_lists::UpdateAccessList;
+
+    let mut entry = AccessListEntry {
+        id: "office".parse()?,
+        list: r3v3rs3_api::access_list::AccessList {
+            name: "Office".into(),
+            ip_filter: Default::default(),
+            auth: Default::default(),
+        },
+    };
+    let storage = common::TestStorage::builder().access_lists(vec![entry.clone()]);
+    let rules = r3v3rs3_api::proxy::HttpProxy {
+        access_list: Some(entry.id),
+        ..Default::default()
+    };
+    let mut master = start_http_supervised("wlist", storage, rules).await?;
+    let url = master.url()?;
+    assert!(served(&url, "203.0.113.84").await, "the client was refused");
+
+    entry.list.ip_filter.deny = vec!["203.0.113.84/32".parse()?];
+    common::call(&mut master.channels, UpdateAccessList { entry }).await??;
+    let refused = || async { Ok(!served(&url, "203.0.113.84").await) };
+    common::wait_until(refused, "the worker still serves the denied client").await?;
+    assert!(
+        served(&url, "198.51.100.85").await,
+        "another client was refused"
+    );
+    master.stop().await
+}
+
+/// An HTTP proxy with the rules of `rules` to an upstream that answers every request. It trusts
+/// `X-Forwarded-For` from 127.0.0.1, so a test on loopback can act as any client address.
+async fn http_proxy_with(
+    rules: r3v3rs3_api::proxy::HttpProxy,
+) -> anyhow::Result<r3v3rs3_api::proxy::HttpProxy> {
+    let upstream =
+        common::serve_http_upstream(axum::Router::new().fallback(|| async { "ok" })).await?;
+    Ok(r3v3rs3_api::proxy::HttpProxy {
+        routes: vec![common::http_route("/", upstream.as_str(), None)],
+        client_ip: r3v3rs3_api::client_ip::ClientIpConfig {
+            trust_cdn: false,
+            trusted_proxies: vec!["127.0.0.0/8".parse()?],
+        },
+        upgrade_insecure: false,
+        ..rules
+    })
+}
+
+/// Starts a worker with an HTTP proxy whose clients name their address. Returns the master end
+/// of its channel, the worker process and the URL of the proxy.
 async fn start_http_worker(
     log_dir: &std::path::Path,
 ) -> anyhow::Result<(
@@ -634,20 +715,10 @@ async fn start_http_worker(
     std::process::Child,
     url::Url,
 )> {
-    let upstream =
-        common::serve_http_upstream(axum::Router::new().fallback(|| async { "ok" })).await?;
     let proxy_port = alloc_tcp_port().await?;
     let (listener, proxy_addr) = bind_proxy_listener(&proxy_port)?;
     std::fs::create_dir_all(log_dir)?;
-    let proxy = r3v3rs3_api::proxy::HttpProxy {
-        routes: vec![common::http_route("/", upstream.as_str(), None)],
-        client_ip: r3v3rs3_api::client_ip::ClientIpConfig {
-            trust_cdn: false,
-            trusted_proxies: vec!["127.0.0.0/8".parse()?],
-        },
-        upgrade_insecure: false,
-        ..Default::default()
-    };
+    let proxy = http_proxy_with(Default::default()).await?;
     let config = WorkerConfig {
         ports: vec![common::http_port_entry("test", &proxy_port)],
         proxies: vec![common::http_proxy_entry("test2", "test", proxy)],
@@ -660,7 +731,7 @@ async fn start_http_worker(
 }
 
 /// Whether a request as the client `ip` gets an answer through the worker.
-async fn served(url: &url::Url, ip: &str) -> bool {
+pub(crate) async fn served(url: &url::Url, ip: &str) -> bool {
     let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     let request = reqwest::Client::new()
         .get(url.clone())

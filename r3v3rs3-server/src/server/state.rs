@@ -1494,6 +1494,8 @@ impl ServerState {
         self.storage.save_access_lists(&lists).await?;
         self.access_lists = lists;
         self.reload_proxies().await;
+        // The supervisor sends the configuration to the worker only after an event.
+        self.publish_proxies();
         Ok(())
     }
 
