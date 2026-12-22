@@ -82,7 +82,7 @@ async fn supervise(
         }
         tokio::select! {
             event = events.recv() => {
-                if stop_or_refresh(event, &command, &ipc_tx, &mut sync).await? {
+                if stop_or_refresh(event, &command, &ipc_tx, &mut sync).await {
                     break;
                 }
             }
@@ -105,7 +105,7 @@ async fn supervise(
                 .await;
             }
             Some(order) = link_rx.recv() => {
-                forward_order(order, &command, &ipc_tx, &mut sync).await?;
+                forward_order(order, &command, &ipc_tx, &mut sync).await;
             }
         }
     }
@@ -113,12 +113,13 @@ async fn supervise(
 }
 
 /// Asks the server for what a worker must serve now. `None` means that the server stopped.
-async fn snapshot(command: &mpsc::Sender<ServerCommand>) -> anyhow::Result<Option<WorkerSnapshot>> {
+async fn snapshot(command: &mpsc::Sender<ServerCommand>) -> Option<WorkerSnapshot> {
     let (reply_tx, mut reply_rx) = mpsc::channel(1);
     command
         .send(ServerCommand::WorkerConfigSnapshot { reply: reply_tx })
-        .await?;
-    Ok(reply_rx.recv().await)
+        .await
+        .ok()?;
+    reply_rx.recv().await
 }
 
 fn metas(listeners: &[Arc<ListenerFd>]) -> Vec<ListenerMeta> {
@@ -159,13 +160,13 @@ impl WorkerSync {
         &mut self,
         command: &mpsc::Sender<ServerCommand>,
         ipc_tx: &mpsc::Sender<IpcMessage>,
-    ) -> anyhow::Result<()> {
+    ) {
         // The next worker starts with the state of that time.
         let Some(sent) = &self.sent else {
-            return Ok(());
+            return;
         };
-        let Some(WorkerSnapshot { config, listeners }) = snapshot(command).await? else {
-            return Ok(());
+        let Some(WorkerSnapshot { config, listeners }) = snapshot(command).await else {
+            return;
         };
         let current = Sent {
             config,
@@ -174,7 +175,7 @@ impl WorkerSync {
         // Most events change nothing that the worker serves, and each configuration makes it
         // reload everything.
         if current == *sent {
-            return Ok(());
+            return;
         }
         let new = listeners
             .into_iter()
@@ -188,7 +189,6 @@ impl WorkerSync {
         let _ = ipc_tx.send(IpcMessage::Config(config)).await;
         self.sent = Some(current);
         self.ping(ipc_tx).await;
-        Ok(())
     }
 
     async fn ping(&mut self, ipc_tx: &mpsc::Sender<IpcMessage>) {
@@ -222,12 +222,11 @@ async fn forward_order(
     command: &mpsc::Sender<ServerCommand>,
     ipc_tx: &mpsc::Sender<IpcMessage>,
     sync: &mut WorkerSync,
-) -> anyhow::Result<()> {
+) {
     if order == WorkerCommand::Ping {
         return sync.refresh(command, ipc_tx).await;
     }
     let _ = ipc_tx.send(IpcMessage::Command(order)).await;
-    Ok(())
 }
 
 /// Starts a worker with the current state of the master and returns it. A failed start waits out
@@ -344,13 +343,13 @@ async fn stop_or_refresh(
     command: &mpsc::Sender<ServerCommand>,
     ipc_tx: &mpsc::Sender<IpcMessage>,
     sync: &mut WorkerSync,
-) -> anyhow::Result<bool> {
+) -> bool {
     match event {
-        Ok(ServerEvent::Shutdown) | Err(broadcast::error::RecvError::Closed) => Ok(true),
-        Err(broadcast::error::RecvError::Lagged(_)) => Ok(false),
+        Ok(ServerEvent::Shutdown) | Err(broadcast::error::RecvError::Closed) => true,
+        Err(broadcast::error::RecvError::Lagged(_)) => false,
         Ok(_) => {
-            sync.refresh(command, ipc_tx).await?;
-            Ok(false)
+            sync.refresh(command, ipc_tx).await;
+            false
         }
     }
 }
@@ -386,7 +385,7 @@ async fn start_worker(
     events_tx: mpsc::Sender<WorkerEvent>,
 ) -> anyhow::Result<(WorkerSession, Sent)> {
     let WorkerSnapshot { config, listeners } = snapshot(command)
-        .await?
+        .await
         .context("the server did not answer the configuration request")?;
     let sent = Sent {
         config,
@@ -572,11 +571,10 @@ mod tests {
         let (ipc_tx, mut ipc_rx) = mpsc::channel(4);
         let mut sync = synced(config("same"));
 
-        let (refreshed, ()) = tokio::join!(
+        tokio::join!(
             sync.refresh(&command, &ipc_tx),
             answer_snapshot(&mut commands, config("same"), vec![listener.clone()])
         );
-        refreshed.unwrap();
         let sent = ipc_rx.recv().await.unwrap();
         assert!(matches!(sent, IpcMessage::Listeners(sent) if metas(&sent) == [meta.clone()]));
         let sent = ipc_rx.recv().await.unwrap();
@@ -590,12 +588,29 @@ mod tests {
         );
 
         // The worker has the socket now, so it does not get it twice.
-        let (refreshed, ()) = tokio::join!(
+        tokio::join!(
             sync.refresh(&command, &ipc_tx),
             answer_snapshot(&mut commands, config("same"), vec![listener])
         );
-        refreshed.unwrap();
         assert!(ipc_rx.try_recv().is_err());
+    }
+
+    /// A stop of the master is no error of the supervisor. An event that the supervisor reads
+    /// after the server ended has no configuration to send, and the stop comes right behind it.
+    #[tokio::test]
+    async fn a_change_right_before_the_stop_ends_without_an_error() {
+        let (command, commands) = mpsc::channel(1);
+        drop(commands);
+        let (ipc_tx, mut ipc_rx) = mpsc::channel(4);
+        let mut sync = synced(config("last"));
+        let change = ServerEvent::AppConfigUpdated {
+            config: Box::new(AppConfig::default()),
+        };
+        let stops = stop_or_refresh(Ok(change), &command, &ipc_tx, &mut sync).await;
+        assert!(!stops);
+        let stops = stop_or_refresh(Ok(ServerEvent::Shutdown), &command, &ipc_tx, &mut sync).await;
+        assert!(stops);
+        assert!(ipc_rx.try_recv().is_err(), "the worker got a message");
     }
 
     /// The ACME server checks a challenge right after the master reports it as ready (RFC 8555
@@ -607,11 +622,10 @@ mod tests {
         let (ipc_tx, mut ipc_rx) = mpsc::channel(4);
         let mut sync = synced(config("old"));
         sync.ping(&ipc_tx).await;
-        let (refreshed, ()) = tokio::join!(
+        tokio::join!(
             sync.refresh(&command, &ipc_tx),
             answer_snapshot(&mut commands, config("new"), Vec::new())
         );
-        refreshed.unwrap();
 
         // The ping goes behind the configuration that it proves.
         assert!(is_ping(ipc_rx.recv().await.unwrap()));
