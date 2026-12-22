@@ -71,7 +71,7 @@ Mobil ve yüksek gecikmeli istemcilerde bağlantı gecikmesini en aza indirmek i
 - **Bellek İçi Anti-Replay Arabelleği**: 60 saniyelik kayan zaman penceresinde 0-RTT istek özetleri takip edilir. Tekrar yakalanan paketler anında `425 Too Early` ile durdurulur.
 - **Upstream İletimi**: 0-RTT üzerinden gelen isteklere `Early-Data: 1` header'ı eklenerek upstream sunucuya iletilir. İstemcinin standart bir bağlantıda gönderdiği `Early-Data` header'ı upstream'e değişmeden ulaşır. Çünkü RFC 8470 Bölüm 5.1, aracının bu header'ı silmesini yasaklar.
 - **0-RTT Bağlantısında Tek İstek**: Early data taşıyan bağlantı ilk yanıttan sonra kapanır. Sonraki istek yeni bir bağlantı açar. Böylece yalnız early data içinde gelen istekler early sayılır.
-- **HTTP/3'te 0-RTT yok**: HTTP/3 portu, `early_data` ayarı ne olursa olsun early data kabul etmez. QUIC katmanı hangi isteğin early data içinde geldiğini bildirmez. Bu yüzden r3v3rs3 güvenli olmayan veya tekrarlanan bir isteği reddedemezdi. İstemci önce el sıkışmayı tamamlar, ardından isteklerini gönderir.
+- **HTTP/3'te 0-RTT yok**: HTTP/3 portu, `early_data` ayarı ne olursa olsun early data kabul etmez. HTTP/3 katmanı hangi isteğin early data içinde geldiğini bildirmez. Bu yüzden r3v3rs3 güvenli olmayan veya tekrarlanan bir isteği reddedemezdi. İstemci önce el sıkışmayı tamamlar, ardından isteklerini gönderir.
 
 ```toml
 [my-port]

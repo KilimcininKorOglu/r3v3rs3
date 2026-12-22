@@ -71,7 +71,7 @@ For mobile and high-latency clients, r3v3rs3 supports TLS 1.3 0-RTT Early Data o
 - **In-Memory Anti-Replay Buffer**: Sliding-window anti-replay cache records 0-RTT request identifiers within a 60-second window. Any detected replay attempt is rejected with `425 Too Early`.
 - **Upstream Forwarding**: Upstream requests arriving via 0-RTT carry an injected `Early-Data: 1` header. An `Early-Data` header that the client sends on a standard connection reaches the upstream unchanged, because RFC 8470 Section 5.1 forbids an intermediary to remove it.
 - **One Request per 0-RTT Connection**: A connection that carried early data closes after its first response. The next request opens a new connection, so only the requests in the early data count as early.
-- **No 0-RTT over HTTP/3**: An HTTP/3 port never accepts early data, whatever the `early_data` setting says. The QUIC stack does not report which requests arrived early, so r3v3rs3 could not refuse an unsafe or replayed one. The client completes the handshake first and then sends its requests.
+- **No 0-RTT over HTTP/3**: An HTTP/3 port never accepts early data, whatever the `early_data` setting says. The HTTP/3 stack does not report which requests arrived early, so r3v3rs3 could not refuse an unsafe or replayed one. The client completes the handshake first and then sends its requests.
 
 ```toml
 [my-port]
