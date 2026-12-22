@@ -69,14 +69,20 @@ async fn supervise(
     app_info: AppInfo,
     app: AppConfig,
     manifest: Vec<ListenerFd>,
-    mut config: WorkerConfig,
+    config: WorkerConfig,
 ) -> anyhow::Result<()> {
     let mut worker: Option<KillOnDrop> = None;
+    let mut sync = WorkerSync {
+        config,
+        unanswered: 0,
+    };
     let mut backoff = FIRST_BACKOFF;
     // A heartbeat with no answer since the last tick marks the worker as unreachable.
     let mut awaiting_status = false;
     let (events_tx, mut events_rx) = mpsc::channel::<WorkerEvent>(16);
-    let (mut ipc_tx, _ipc_rx) = mpsc::channel::<IpcMessage>(16);
+    // Nobody reads this first channel, so its receiver is closed at once. A send then fails
+    // instead of filling the channel and stopping the supervisor.
+    let (mut ipc_tx, _) = mpsc::channel::<IpcMessage>(16);
     let (link_tx, mut link_rx) = mpsc::channel::<WorkerCommand>(64);
     command
         .send(ServerCommand::SetWorkerLink { sender: link_tx })
@@ -90,7 +96,7 @@ async fn supervise(
                 &app_info,
                 &app,
                 &manifest,
-                &config,
+                &sync.config,
                 events_tx.clone(),
                 &mut backoff,
             )
@@ -98,10 +104,13 @@ async fn supervise(
         {
             ipc_tx = session.ipc_tx;
             worker = Some(KillOnDrop(session.child));
+            // The worker before it answers no more pings.
+            sync.unanswered = 0;
+            sync.ping(&ipc_tx).await;
         }
         tokio::select! {
             event = events.recv() => {
-                if stop_or_refresh(event, &command, &ipc_tx, &mut config).await? {
+                if stop_or_refresh(event, &command, &ipc_tx, &mut sync).await? {
                     break;
                 }
             }
@@ -119,14 +128,83 @@ async fn supervise(
                     &command,
                     &mut awaiting_status,
                     &mut worker,
+                    &mut sync,
                 )
                 .await;
             }
-            Some(command) = link_rx.recv() => {
-                let _ = ipc_tx.send(IpcMessage::Command(command)).await;
+            Some(order) = link_rx.recv() => {
+                forward_order(order, &command, &ipc_tx, &mut sync).await?;
             }
         }
     }
+    Ok(())
+}
+
+/// What the supervisor knows about the configuration of its worker.
+struct WorkerSync {
+    /// The last configuration for the worker, which the next worker starts with.
+    config: WorkerConfig,
+    /// The pings of the running worker that have no answer yet.
+    unanswered: usize,
+}
+
+impl WorkerSync {
+    /// Sends the configuration of the master to the worker when it changed. The ping after it
+    /// tells when the worker uses it.
+    async fn refresh(
+        &mut self,
+        command: &mpsc::Sender<ServerCommand>,
+        ipc_tx: &mpsc::Sender<IpcMessage>,
+    ) -> anyhow::Result<()> {
+        let (reply_tx, mut reply_rx) = mpsc::channel(1);
+        command
+            .send(ServerCommand::WorkerConfigSnapshot { reply: reply_tx })
+            .await?;
+        // Most events change nothing that the worker serves, and each configuration makes it
+        // reload everything.
+        if let Some(current) = reply_rx.recv().await
+            && current != self.config
+        {
+            self.config = current.clone();
+            // A worker that is gone gets the configuration when it starts again.
+            let _ = ipc_tx.send(IpcMessage::Config(Box::new(current))).await;
+            self.ping(ipc_tx).await;
+        }
+        Ok(())
+    }
+
+    async fn ping(&mut self, ipc_tx: &mpsc::Sender<IpcMessage>) {
+        let ping = IpcMessage::Command(WorkerCommand::Ping);
+        if ipc_tx.send(ping).await.is_ok() {
+            self.unanswered += 1;
+        }
+    }
+
+    /// Takes the answer to a ping. Every configuration has its own ping, so the worker uses the
+    /// last configuration once no ping waits for its answer.
+    async fn pong(&mut self, command: &mpsc::Sender<ServerCommand>) {
+        self.unanswered = self.unanswered.saturating_sub(1);
+        if self.unanswered == 0 {
+            let challenges = self.config.challenges.clone();
+            let _ = command
+                .send(ServerCommand::WorkerServes { challenges })
+                .await;
+        }
+    }
+}
+
+/// Passes an order of the master to the worker. With a ping the master asks to hear when the
+/// worker uses the current configuration, so the ping goes behind that configuration.
+async fn forward_order(
+    order: WorkerCommand,
+    command: &mpsc::Sender<ServerCommand>,
+    ipc_tx: &mpsc::Sender<IpcMessage>,
+    sync: &mut WorkerSync,
+) -> anyhow::Result<()> {
+    if order == WorkerCommand::Ping {
+        return sync.refresh(command, ipc_tx).await;
+    }
+    let _ = ipc_tx.send(IpcMessage::Command(order)).await;
     Ok(())
 }
 
@@ -171,7 +249,7 @@ async fn heartbeat_tick(
     awaiting_status: &mut bool,
 ) -> anyhow::Result<bool> {
     let Some(child) = worker.as_mut() else {
-        return ping(ipc_tx).await;
+        return Ok(false);
     };
     if child.0.try_wait()?.is_some() {
         warn!("the worker exited, restarting it");
@@ -192,18 +270,6 @@ async fn heartbeat_tick(
     Ok(false)
 }
 
-/// A worker that has no process yet only gets a plain ping.
-async fn ping(ipc_tx: &mpsc::Sender<IpcMessage>) -> anyhow::Result<bool> {
-    if ipc_tx
-        .send(IpcMessage::Command(WorkerCommand::Ping))
-        .await
-        .is_err()
-    {
-        warn!("the IPC task of the worker is gone");
-    }
-    Ok(false)
-}
-
 /// Carries one event of the worker into the state of the master.
 async fn handle_worker_event(
     event: Option<WorkerEvent>,
@@ -211,6 +277,7 @@ async fn handle_worker_event(
     command: &mpsc::Sender<ServerCommand>,
     awaiting_status: &mut bool,
     worker: &mut Option<KillOnDrop>,
+    sync: &mut WorkerSync,
 ) {
     match event {
         Some(WorkerEvent::Fatal(reason)) => {
@@ -242,35 +309,24 @@ async fn handle_worker_event(
                 })
                 .await;
         }
-        Some(WorkerEvent::Pong) | None => {}
+        Some(WorkerEvent::Pong) => sync.pong(command).await,
+        None => {}
     }
 }
 
-/// Sends a changed configuration of the master to the worker. `config` keeps the last one, which
-/// the next worker starts with. `true` ends the supervisor, because the master shuts down.
+/// Sends a changed configuration of the master to the worker. `true` ends the supervisor, because
+/// the master shuts down.
 async fn stop_or_refresh(
     event: Result<ServerEvent, broadcast::error::RecvError>,
     command: &mpsc::Sender<ServerCommand>,
     ipc_tx: &mpsc::Sender<IpcMessage>,
-    config: &mut WorkerConfig,
+    sync: &mut WorkerSync,
 ) -> anyhow::Result<bool> {
     match event {
         Ok(ServerEvent::Shutdown) | Err(broadcast::error::RecvError::Closed) => Ok(true),
         Err(broadcast::error::RecvError::Lagged(_)) => Ok(false),
         Ok(_) => {
-            let (reply_tx, mut reply_rx) = mpsc::channel(1);
-            command
-                .send(ServerCommand::WorkerConfigSnapshot { reply: reply_tx })
-                .await?;
-            // Most events change nothing that the worker serves, and each configuration makes it
-            // reload everything.
-            if let Some(current) = reply_rx.recv().await
-                && current != *config
-            {
-                *config = current.clone();
-                // A worker that is gone gets the configuration when it starts again.
-                let _ = ipc_tx.send(IpcMessage::Config(Box::new(current))).await;
-            }
+            sync.refresh(command, ipc_tx).await?;
             Ok(false)
         }
     }
@@ -428,4 +484,67 @@ fn spawn_reader(mut ipc: UnixStream, tx: mpsc::Sender<WorkerEvent>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A configuration with one HTTP-01 challenge.
+    fn config(token: &str) -> WorkerConfig {
+        WorkerConfig {
+            ports: Vec::new(),
+            proxies: Vec::new(),
+            access_lists: Vec::new(),
+            certs: Vec::new(),
+            app: AppConfig::default(),
+            challenges: crate::certs::challenges::ServedChallenges {
+                http: [(token.to_string(), format!("{token}.key"))].into(),
+                tls_alpn: Vec::new(),
+            },
+        }
+    }
+
+    /// Answers one request for the configuration of the master.
+    async fn answer_snapshot(commands: &mut mpsc::Receiver<ServerCommand>, config: WorkerConfig) {
+        let Some(ServerCommand::WorkerConfigSnapshot { reply }) = commands.recv().await else {
+            panic!("the supervisor did not ask for the configuration");
+        };
+        reply.send(config).await.unwrap();
+    }
+
+    /// The ACME server checks a challenge right after the master reports it as ready (RFC 8555
+    /// section 7.5.1). The answer to the ping before the new configuration proves nothing about it,
+    /// so only the last answer counts.
+    #[tokio::test]
+    async fn the_challenges_count_as_served_after_the_last_ping() {
+        let (command, mut commands) = mpsc::channel(4);
+        let (ipc_tx, mut ipc_rx) = mpsc::channel(4);
+        let mut sync = WorkerSync {
+            config: config("old"),
+            unanswered: 0,
+        };
+        sync.ping(&ipc_tx).await;
+        let (refreshed, ()) = tokio::join!(
+            sync.refresh(&command, &ipc_tx),
+            answer_snapshot(&mut commands, config("new"))
+        );
+        refreshed.unwrap();
+
+        // The ping goes behind the configuration that it proves.
+        let ping =
+            |message: IpcMessage| matches!(message, IpcMessage::Command(WorkerCommand::Ping));
+        assert!(ping(ipc_rx.recv().await.unwrap()));
+        let sent = ipc_rx.recv().await.unwrap();
+        assert!(matches!(sent, IpcMessage::Config(sent) if *sent == config("new")));
+        assert!(ping(ipc_rx.recv().await.unwrap()));
+
+        sync.pong(&command).await;
+        assert!(commands.try_recv().is_err());
+        sync.pong(&command).await;
+        let served = commands.try_recv().unwrap();
+        assert!(
+            matches!(served, ServerCommand::WorkerServes { challenges } if challenges == config("new").challenges)
+        );
+    }
 }

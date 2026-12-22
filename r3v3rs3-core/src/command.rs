@@ -5,6 +5,7 @@ use crate::{
     certs::{
         Cert,
         acme::{AcmeOrder, AcmeTarget},
+        challenges::ServedChallenges,
     },
     discovery::{DiscoveredProxy, DiscoverySnapshot},
     notify::Notification,
@@ -97,8 +98,15 @@ pub enum ServerCommand {
         key: String,
     },
     /// The worker wrote the new configuration into its storage, so the ports, the proxies, the
-    /// access lists and the certificates must reload from it.
-    WorkerApply,
+    /// access lists, the certificates and the ACME challenges must reload from it. `applied` gets
+    /// a message when the server uses the new configuration.
+    WorkerApply {
+        applied: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    /// A supervisor reports that its worker answers these ACME challenges.
+    WorkerServes {
+        challenges: ServedChallenges,
+    },
     /// This process stops accepting connections, because the workers serve the ports.
     SuspendListeners,
     /// A supervisor asks for the configuration that a worker serves.
@@ -197,7 +205,12 @@ impl std::fmt::Debug for ServerCommand {
                 .debug_struct("CertificateNotificationDelivered")
                 .field("key", key)
                 .finish(),
-            Self::WorkerApply => f.debug_struct("WorkerApply").finish(),
+            Self::WorkerApply { .. } => f.debug_struct("WorkerApply").finish(),
+            Self::WorkerServes { challenges } => f
+                .debug_struct("WorkerServes")
+                .field("http", &challenges.http.len())
+                .field("tls_alpn", &challenges.tls_alpn.len())
+                .finish(),
             Self::InvalidateStorageSecrets => f.debug_struct("InvalidateStorageSecrets").finish(),
             Self::SuspendListeners => f.debug_struct("SuspendListeners").finish(),
             Self::WorkerConfigSnapshot { .. } => f.debug_struct("WorkerConfigSnapshot").finish(),

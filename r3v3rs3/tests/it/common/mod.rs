@@ -793,6 +793,11 @@ pub struct TestPort {
 }
 
 impl TestPort {
+    /// A port that the other side of the test expects at a fixed address.
+    pub fn fixed(addr: SocketAddr) -> Self {
+        Self { addr }
+    }
+
     pub fn socket_addr(&self) -> SocketAddr {
         self.addr
     }

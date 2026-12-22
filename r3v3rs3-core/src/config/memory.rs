@@ -3,6 +3,7 @@
 
 use crate::cdn::CdnRanges;
 use crate::certs::Cert;
+use crate::certs::challenges::ServedChallenges;
 use r3v3rs3_api::access_list::AccessListEntry;
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::auth::{Account, LoginRequest, Role};
@@ -22,6 +23,7 @@ struct MemoryData {
     proxies: Vec<ProxyEntry>,
     access_lists: Vec<AccessListEntry>,
     certs: Vec<Arc<Cert>>,
+    challenges: ServedChallenges,
     cdn: Option<CdnRanges>,
     app_store: Option<StoreCatalog>,
     engines: Option<r3v3rs3_api::platform::EnginesCatalog>,
@@ -40,6 +42,7 @@ impl MemoryStorage {
         proxies: Vec<ProxyEntry>,
         access_lists: Vec<AccessListEntry>,
         certs: Vec<Arc<Cert>>,
+        challenges: ServedChallenges,
     ) -> Self {
         Self {
             data: Mutex::new(MemoryData {
@@ -48,12 +51,13 @@ impl MemoryStorage {
                 proxies,
                 access_lists,
                 certs,
+                challenges,
                 ..Default::default()
             }),
         }
     }
 
-    /// Replaces the settings, the ports, the proxies and the access lists of a new configuration.
+    /// Replaces everything that a new configuration of the master carries.
     pub async fn replace(
         &self,
         app: AppConfig,
@@ -61,6 +65,7 @@ impl MemoryStorage {
         proxies: Vec<ProxyEntry>,
         access_lists: Vec<AccessListEntry>,
         certs: Vec<Arc<Cert>>,
+        challenges: ServedChallenges,
     ) {
         let mut data = self.data.lock().await;
         data.app = app;
@@ -68,6 +73,7 @@ impl MemoryStorage {
         data.proxies = proxies;
         data.access_lists = access_lists;
         data.certs = certs;
+        data.challenges = challenges;
     }
 }
 
@@ -123,6 +129,10 @@ impl crate::config::storage::Storage for MemoryStorage {
 
     async fn load_certs(&self) -> Vec<Arc<Cert>> {
         self.data.lock().await.certs.clone()
+    }
+
+    async fn load_challenges(&self) -> Option<ServedChallenges> {
+        Some(self.data.lock().await.challenges.clone())
     }
 
     async fn save_acme(&self, _acme: &crate::certs::acme::AcmeEntry) -> Result<(), Error> {
@@ -237,6 +247,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            ServedChallenges::default(),
         );
         storage
             .save_ports(&[PortEntry {
@@ -263,6 +274,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                ServedChallenges::default(),
             )
             .await;
         assert!(storage.load_ports().await.is_empty());

@@ -50,6 +50,7 @@ pub async fn run(ipc_fd: i32, config_dir: &Path, log_dir: &Path) -> anyhow::Resu
         config.proxies.clone(),
         config.access_lists.clone(),
         certs.clone(),
+        config.challenges.clone(),
     ));
     let (server, channels) = Server::new_worker(app_info, storage.clone(), listeners).await;
     let started_at = std::time::Instant::now();
@@ -163,7 +164,9 @@ async fn handle_command(
     started_at: std::time::Instant,
 ) -> anyhow::Result<bool> {
     match command {
-        WorkerCommand::Config(new_config) => apply_config(*new_config, storage, channels).await?,
+        WorkerCommand::Config(new_config) => {
+            apply_config(*new_config, storage, &channels.command).await?;
+        }
         WorkerCommand::Drain | WorkerCommand::Shutdown => {
             info!("the master ordered the worker down");
             return Ok(false);
@@ -212,11 +215,12 @@ async fn apply_quarantine(
         .context("the server of the worker is gone")
 }
 
-/// Writes the configuration of the master into the storage and reloads the server from it.
+/// Writes the configuration of the master into the storage and waits until the server uses it, so
+/// the answer to a later ping proves it.
 async fn apply_config(
     new_config: WorkerConfig,
     storage: &Arc<MemoryStorage>,
-    channels: &crate::server::ServerChannels,
+    command: &tokio::sync::mpsc::Sender<ServerCommand>,
 ) -> anyhow::Result<()> {
     let certs = certs_of(&new_config.certs)?;
     storage
@@ -226,13 +230,17 @@ async fn apply_config(
             new_config.proxies,
             new_config.access_lists,
             certs,
+            new_config.challenges,
         )
         .await;
-    channels
-        .command
-        .send(ServerCommand::WorkerApply)
+    let (applied, done) = tokio::sync::oneshot::channel();
+    command
+        .send(ServerCommand::WorkerApply {
+            applied: Some(applied),
+        })
         .await
         .context("the server of the worker is gone")?;
+    done.await.context("the server of the worker is gone")?;
     info!("applied the new configuration of the master");
     Ok(())
 }
@@ -304,4 +312,45 @@ pub fn ensure_dirs(config_dir: &PathBuf, log_dir: &PathBuf) -> anyhow::Result<()
             .with_context(|| format!("failed to create {}", dir.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ACME server checks a challenge right after the master reports it as ready (RFC 8555
+    /// section 7.5.1). The master takes the answer to a ping as that proof, so the worker reads no
+    /// further command until its server uses the configuration.
+    #[tokio::test]
+    async fn a_configuration_ends_when_the_server_uses_it() {
+        let config = WorkerConfig {
+            ports: Vec::new(),
+            proxies: Vec::new(),
+            access_lists: Vec::new(),
+            certs: Vec::new(),
+            app: Default::default(),
+            challenges: Default::default(),
+        };
+        let storage = Arc::new(MemoryStorage::new(
+            Default::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Default::default(),
+        ));
+        let (command, mut commands) = tokio::sync::mpsc::channel(1);
+
+        let mut apply = std::pin::pin!(apply_config(config, &storage, &command));
+        assert!(futures::poll!(apply.as_mut()).is_pending());
+        let Some(ServerCommand::WorkerApply {
+            applied: Some(applied),
+        }) = commands.recv().await
+        else {
+            panic!("the server got no new configuration");
+        };
+        assert!(futures::poll!(apply.as_mut()).is_pending());
+        applied.send(()).unwrap();
+        apply.await.unwrap();
+    }
 }

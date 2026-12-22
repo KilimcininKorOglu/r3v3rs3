@@ -4,6 +4,7 @@
 //! listening sockets travel out of band as file descriptors, so a frame carries only their
 //! addresses.
 
+use crate::certs::challenges::ServedChallenges;
 use r3v3rs3_api::access_list::AccessListEntry;
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::event::ServerEvent;
@@ -44,7 +45,7 @@ pub enum WorkerCommand {
     Drain,
     /// Drops the connections and exits.
     Shutdown,
-    /// The worker answers with [`WorkerEvent::Pong`].
+    /// The worker answers with [`WorkerEvent::Pong`] after it applied every earlier configuration.
     Ping,
     /// The worker answers with [`WorkerEvent::Status`].
     Status,
@@ -65,6 +66,10 @@ pub struct WorkerConfig {
     /// The certificates as PEM, from which the worker rebuilds the parsed certificates.
     pub certs: Vec<WorkerCert>,
     pub app: AppConfig,
+    /// The ACME challenges that the worker answers on its ports. A master of an older version
+    /// sends none.
+    #[serde(default)]
+    pub challenges: ServedChallenges,
 }
 
 /// One certificate of a worker configuration in its stored PEM form.
@@ -143,16 +148,37 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
 
-    #[test]
-    fn a_command_round_trips_through_a_socket() {
-        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
-        let command = WorkerCommand::Config(Box::new(WorkerConfig {
+    fn config() -> WorkerConfig {
+        WorkerConfig {
             ports: Vec::new(),
             proxies: Vec::new(),
             access_lists: Vec::new(),
             certs: Vec::new(),
             app: AppConfig::default(),
-        }));
+            challenges: ServedChallenges {
+                http: [("token".to_string(), "token.key".to_string())].into(),
+                tls_alpn: vec![crate::certs::alpn::TlsAlpnChallenge {
+                    domain: "app.example.com".to_string(),
+                    digest: [7; 32],
+                }],
+            },
+        }
+    }
+
+    /// An upgrade replaces the binary while the old master still runs, so that master can start a
+    /// worker of the new version. Its configuration names no challenges.
+    #[test]
+    fn a_configuration_of_an_older_master_holds_no_challenges() {
+        let mut value = serde_json::to_value(config()).unwrap();
+        value.as_object_mut().unwrap().remove("challenges").unwrap();
+        let read: WorkerConfig = serde_json::from_value(value).unwrap();
+        assert!(read.challenges.is_empty());
+    }
+
+    #[test]
+    fn a_command_round_trips_through_a_socket() {
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+        let command = WorkerCommand::Config(Box::new(config()));
         let expected = command.clone();
         let writer = std::thread::spawn(move || {
             write_frame(&mut sender, &command).unwrap();

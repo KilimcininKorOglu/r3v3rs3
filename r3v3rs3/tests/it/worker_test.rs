@@ -88,6 +88,7 @@ fn worker_config(proxy_port: &common::TestPort, upstream_addr: &SocketAddr) -> W
         access_lists: Vec::<AccessListEntry>::new(),
         certs: Vec::new(),
         app: AppConfig::default(),
+        challenges: Default::default(),
     }
 }
 
@@ -201,25 +202,34 @@ async fn check_new_config(
     spawn_marker_upstream(second_port.socket_addr(), b"second");
     let mut new_config = config.clone();
     new_config.proxies[0].proxy = tcp_proxy_to(&second_port.socket_addr());
-    write_frame(master, &WorkerCommand::Config(Box::new(new_config)))?;
-    expect_pong(master)?;
+    send_config(master, new_config)?;
 
-    // The worker hands the configuration to its server loop and answers the next command at
-    // once, so the switch can land after the pong.
-    wait_for_second_upstream(&proxy_addr).await
+    // The master reports an ACME challenge as ready after the pong, so the worker must use the
+    // new configuration by then.
+    assert!(
+        reaches_second_upstream(&proxy_addr).await?,
+        "the worker answered the ping before it used the new configuration"
+    );
+    Ok(())
 }
 
-/// Waits until the proxy sends its connections to the upstream that answers "second". The first
-/// upstream echoes the payload, so only the new one gives that answer.
+/// Whether the proxy sends a connection to the upstream that answers "second". The first upstream
+/// echoes the payload, so only the new one gives that answer.
+async fn reaches_second_upstream(proxy_addr: &SocketAddr) -> anyhow::Result<bool> {
+    let mut client = wait_for_proxy(proxy_addr).await?;
+    let mut buf = [0u8; 6];
+    client.write_all(b"xxxxxx").await?;
+    client.read_exact(&mut buf).await?;
+    Ok(&buf == b"second")
+}
+
+/// Waits until the proxy sends its connections to the upstream that answers "second".
 async fn wait_for_second_upstream(proxy_addr: &SocketAddr) -> anyhow::Result<()> {
-    let reaches_second = || async {
-        let mut client = wait_for_proxy(proxy_addr).await?;
-        let mut buf = [0u8; 6];
-        client.write_all(b"xxxxxx").await?;
-        client.read_exact(&mut buf).await?;
-        Ok(&buf == b"second")
-    };
-    common::wait_until(reaches_second, "the proxy never moved to the new upstream").await
+    common::wait_until(
+        || reaches_second_upstream(proxy_addr),
+        "the proxy never moved to the new upstream",
+    )
+    .await
 }
 
 /// Binds the listener that the test hands to the worker and returns it with its address.
@@ -397,7 +407,7 @@ pub(crate) async fn start_http_supervised(
 }
 
 /// Starts a master with its supervisor and waits until the worker serves the port.
-async fn supervise(
+pub(crate) async fn supervise(
     name: &str,
     proxy_port: common::TestPort,
     storage: common::TestStorage,
@@ -705,6 +715,16 @@ async fn http_proxy_with(
     })
 }
 
+/// The worker configuration with an HTTP proxy whose clients name their address.
+async fn http_worker_config(proxy_port: &common::TestPort) -> anyhow::Result<WorkerConfig> {
+    let proxy = http_proxy_with(Default::default()).await?;
+    Ok(WorkerConfig {
+        ports: vec![common::http_port_entry("test", proxy_port)],
+        proxies: vec![common::http_proxy_entry("test2", "test", proxy)],
+        ..worker_config(proxy_port, &proxy_port.socket_addr())
+    })
+}
+
 /// Starts a worker with an HTTP proxy whose clients name their address. Returns the master end
 /// of its channel, the worker process and the URL of the proxy.
 async fn start_http_worker(
@@ -715,18 +735,86 @@ async fn start_http_worker(
     url::Url,
 )> {
     let proxy_port = alloc_tcp_port().await?;
+    let config = http_worker_config(&proxy_port).await?;
     let (listener, proxy_addr) = bind_proxy_listener(&proxy_port)?;
     std::fs::create_dir_all(log_dir)?;
-    let proxy = http_proxy_with(Default::default()).await?;
-    let config = WorkerConfig {
-        ports: vec![common::http_port_entry("test", &proxy_port)],
-        proxies: vec![common::http_proxy_entry("test2", "test", proxy)],
-        ..worker_config(&proxy_port, &proxy_addr)
-    };
     let (master, child) = start_worker(listener, proxy_addr, &config, log_dir)?;
     // The worker listens on the IPv4 loopback only, so the URL names that address and not
     // `localhost`, which can resolve to `::1` first.
     Ok((master, child, format!("http://{proxy_addr}/").parse()?))
+}
+
+/// The configuration with one HTTP-01 challenge, whose key authorization is `<token>.key`.
+fn with_challenge(config: &WorkerConfig, token: &str) -> WorkerConfig {
+    WorkerConfig {
+        challenges: r3v3rs3::certs::challenges::ServedChallenges {
+            http: [(token.to_string(), format!("{token}.key"))].into(),
+            tls_alpn: Vec::new(),
+        },
+        ..config.clone()
+    }
+}
+
+/// The body that an ACME server gets when it validates the HTTP-01 challenge of `token`.
+async fn challenge_answer(proxy_addr: &SocketAddr, token: &str) -> anyhow::Result<String> {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let url = format!("http://{proxy_addr}/.well-known/acme-challenge/{token}");
+    let resp = reqwest::Client::new().get(url).send().await?;
+    Ok(resp.error_for_status()?.text().await?)
+}
+
+/// RFC 8555 section 8.3: the server answers the request for a token with its key authorization.
+/// The worker takes the challenges with its first configuration and with a later one. The request
+/// for a token without a challenge goes to the upstream, which answers "ok".
+#[tokio::test]
+async fn a_worker_answers_the_http_01_challenges_of_the_master() -> anyhow::Result<()> {
+    let log_dir = std::env::temp_dir().join(format!("r3v3rs3-wacme-{}", std::process::id()));
+    std::fs::create_dir_all(&log_dir)?;
+    let proxy_port = alloc_tcp_port().await?;
+    let config = http_worker_config(&proxy_port).await?;
+    let (listener, addr) = bind_proxy_listener(&proxy_port)?;
+    let first = with_challenge(&config, "first");
+    let (mut master, child) = start_worker(listener, addr, &first, &log_dir)?;
+    check_only_challenge(&addr, "first", "second").await?;
+    check_new_challenge(&mut master, &config, &addr).await?;
+
+    stop_worker(master, child).await?;
+    std::fs::remove_dir_all(&log_dir)?;
+    Ok(())
+}
+
+/// Checks that a new configuration replaces the challenge "first" of the worker by "second".
+async fn check_new_challenge(
+    master: &mut std::os::unix::net::UnixStream,
+    config: &WorkerConfig,
+    addr: &SocketAddr,
+) -> anyhow::Result<()> {
+    send_config(master, with_challenge(config, "second"))?;
+    check_only_challenge(addr, "second", "first").await
+}
+
+/// Sends a new configuration and waits until the worker reports that it uses it.
+fn send_config(
+    master: &mut std::os::unix::net::UnixStream,
+    config: WorkerConfig,
+) -> anyhow::Result<()> {
+    write_frame(master, &WorkerCommand::Config(Box::new(config)))?;
+    expect_pong(master)
+}
+
+/// The worker answers the challenge of `served`, and the request for `unknown` reaches the
+/// upstream.
+async fn check_only_challenge(
+    addr: &SocketAddr,
+    served: &str,
+    unknown: &str,
+) -> anyhow::Result<()> {
+    assert_eq!(
+        challenge_answer(addr, served).await?,
+        format!("{served}.key")
+    );
+    assert_eq!(challenge_answer(addr, unknown).await?, "ok");
+    Ok(())
 }
 
 /// Whether a request as the client `ip` gets an answer through the worker.

@@ -1,10 +1,11 @@
 //! The ACME challenges that a server answers while an order runs.
 
 use super::alpn::TlsAlpnChallenge;
+use serde_derive::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServedChallenges {
     /// Key authorizations of the HTTP-01 challenges, by token.
     pub http: HashMap<String, String>,
@@ -14,6 +15,18 @@ pub struct ServedChallenges {
 impl ServedChallenges {
     pub fn is_empty(&self) -> bool {
         self.http.is_empty() && self.tls_alpn.is_empty()
+    }
+
+    /// Whether a server with these challenges answers every challenge of `other`.
+    pub fn contains(&self, other: &Self) -> bool {
+        let http = other
+            .http
+            .iter()
+            .all(|(token, authorization)| self.http.get(token) == Some(authorization));
+        http && other
+            .tls_alpn
+            .iter()
+            .all(|challenge| self.tls_alpn.contains(challenge))
     }
 
     /// The SHA-256 digest of the challenges in hex. The order of the challenges does not change
@@ -86,5 +99,25 @@ mod tests {
         assert_ne!(joined.digest(), split.digest());
         assert!(ServedChallenges::default().is_empty());
         assert!(!first.is_empty());
+    }
+
+    /// RFC 8555 section 8: the ACME server refuses the order when one challenge has no answer or
+    /// a wrong one, so a server is ready only when it holds every challenge of the order.
+    #[test]
+    fn a_server_is_ready_only_with_every_challenge_of_the_order() {
+        let served = ServedChallenges {
+            http: HashMap::from([("a".into(), "a.key".into()), ("b".into(), "b.key".into())]),
+            tls_alpn: vec![tls_alpn("one.example", 1)],
+        };
+        let order = |token: &str, key: &str, digest: u8| ServedChallenges {
+            http: HashMap::from([(token.into(), key.into())]),
+            tls_alpn: vec![tls_alpn("one.example", digest)],
+        };
+        assert!(served.contains(&order("a", "a.key", 1)));
+        assert!(!served.contains(&order("c", "c.key", 1)));
+        assert!(!served.contains(&order("a", "other.key", 1)));
+        assert!(!served.contains(&order("a", "a.key", 2)));
+        // An order with DNS-01 challenges only needs nothing from this server.
+        assert!(ServedChallenges::default().contains(&ServedChallenges::default()));
     }
 }

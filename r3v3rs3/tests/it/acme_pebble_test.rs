@@ -1,4 +1,5 @@
-//! The ACME DNS-01 and TLS-ALPN-01 flows against Pebble, from the order to the stored certificate.
+//! The ACME DNS-01, HTTP-01 and TLS-ALPN-01 flows against Pebble, from the order to the stored
+//! certificate.
 //!
 //! The test needs the containers of `tests/pebble/docker-compose.yml`, and `SSL_CERT_FILE`
 //! must name the Pebble test CA. `make test-acme-pebble` does both.
@@ -21,7 +22,8 @@ use r3v3rs3::{
 };
 use r3v3rs3_api::{
     acme::{
-        Acme, AcmeConfig, AcmeRequest, DNS_01, DnsProvider, TLS_ALPN_01, TokenApi, TokenProvider,
+        Acme, AcmeConfig, AcmeRequest, DNS_01, DnsProvider, HTTP_01, TLS_ALPN_01, TokenApi,
+        TokenProvider,
     },
     app::AppConfig,
     discovery::{DiscoveryProvider, DiscoverySource, DiscoveryState},
@@ -42,8 +44,9 @@ use std::{
 };
 
 use crate::common;
+use crate::worker_test::supervise;
 use common::{
-    TestStorage, alloc_tcp_port, call, http_port_entry, http_route, serve_http_upstream,
+    TestPort, TestStorage, alloc_tcp_port, call, http_port_entry, http_route, serve_http_upstream,
     wait_for_listener, with_server,
 };
 
@@ -251,28 +254,18 @@ fn pebble_host_ip() -> anyhow::Result<String> {
         .map_err(|_| anyhow::anyhow!("PEBBLE_HOST_IP is not set, run make test-acme-pebble"))
 }
 
-#[tokio::test]
-#[ignore = "needs the Pebble containers, run it with make test-acme-pebble"]
-async fn tls_alpn_01_issues_a_certificate_without_a_port() -> anyhow::Result<()> {
+/// Points `host` to the server of the test and returns a request for its certificate.
+async fn host_request(host: &str, challenge_type: &str) -> anyhow::Result<AcmeRequest> {
     // The test calls pebble-challtestsrv before the server starts, and the server installs the
     // crypto provider that reqwest needs, so the test installs it first.
     let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     wait_for_listener("127.0.0.1:8470".parse()?).await?;
     let addresses = vec![pebble_host_ip()?];
-    challtestsrv(
-        "add-a",
-        json!({ "host": "alpn.test", "addresses": addresses }),
-    )
-    .await
-    .map_err(anyhow::Error::msg)?;
-
-    let config = AppConfig {
-        tls_alpn_challenge_addr: PEBBLE_TLS_ALPN_ADDR.parse()?,
-        ..Default::default()
-    };
-    let storage = TestStorage::builder().config(config).build();
-    let request = AcmeRequest {
+    challtestsrv("add-a", json!({ "host": host, "addresses": addresses }))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    Ok(AcmeRequest {
         server_url: PEBBLE_DIRECTORY.to_string(),
         contacts: vec![],
         eab: None,
@@ -281,13 +274,51 @@ async fn tls_alpn_01_issues_a_certificate_without_a_port() -> anyhow::Result<()>
                 provider: "Pebble".to_string(),
                 ..Default::default()
             },
-            identifiers: vec!["alpn.test".parse()?],
-            challenge_type: TLS_ALPN_01.to_string(),
+            identifiers: vec![host.parse()?],
+            challenge_type: challenge_type.to_string(),
             dns_provider: None,
             dns_credential: None,
             dns_alias: None,
         },
+    })
+}
+
+/// Pebble validates HTTP-01 on port 5002 of the address that pebble-challtestsrv returns.
+const PEBBLE_HTTP_ADDR: &str = "0.0.0.0:5002";
+
+/// In the workers mode the ACME server reaches the worker, which serves the port, and the master
+/// orders the certificate. Pebble checks the challenge at once, so the worker must answer it
+/// before the master reports it as ready (RFC 8555 section 7.5.1).
+#[tokio::test]
+#[ignore = "needs the Pebble containers, run it with make test-acme-pebble"]
+async fn http_01_issues_a_certificate_through_the_port_of_a_worker() -> anyhow::Result<()> {
+    let request = host_request("worker.test", HTTP_01).await?;
+    let port = TestPort::fixed(PEBBLE_HTTP_ADDR.parse()?);
+    let config = AppConfig {
+        http_challenge_addr: port.socket_addr(),
+        ..Default::default()
     };
+    let storage = TestStorage::builder()
+        .config(config)
+        .ports(vec![http_port_entry("web", &port)])
+        .build();
+    let cert_storage = storage.clone();
+    let mut master = supervise("wpebble", port, storage).await?;
+    add_acme_entry(&mut master.channels, request).await?;
+    let issued = wait_for_cert(&cert_storage, &["worker.test"]).await;
+    master.stop().await?;
+    issued.map(|_| ())
+}
+
+#[tokio::test]
+#[ignore = "needs the Pebble containers, run it with make test-acme-pebble"]
+async fn tls_alpn_01_issues_a_certificate_without_a_port() -> anyhow::Result<()> {
+    let request = host_request("alpn.test", TLS_ALPN_01).await?;
+    let config = AppConfig {
+        tls_alpn_challenge_addr: PEBBLE_TLS_ALPN_ADDR.parse()?,
+        ..Default::default()
+    };
+    let storage = TestStorage::builder().config(config).build();
     let cert_storage = storage.clone();
     with_server(storage, move |mut channels| async move {
         if let Err(err) = call(&mut channels, AddAcme { request }).await? {

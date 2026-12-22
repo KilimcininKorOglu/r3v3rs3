@@ -1,6 +1,7 @@
 //! Certificates of the ACME TLS-ALPN-01 challenge (RFC 8737).
 
 use rcgen::{CertificateParams, CustomExtension, KeyPair};
+use serde_derive::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_rustls::rustls::ServerConfig;
@@ -23,7 +24,7 @@ fn only_acme_tls<'a>(mut protocols: impl Iterator<Item = &'a [u8]>) -> bool {
 }
 
 /// A pending TLS-ALPN-01 challenge: the SHA-256 digest of the key authorization of a domain.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TlsAlpnChallenge {
     pub domain: String,
     pub digest: [u8; 32],

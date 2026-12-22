@@ -59,6 +59,9 @@ use x509_parser::time::ASN1Time;
 /// Wait time before re-attempting a failed certificate notification.
 const FAILED_NOTIFICATION_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// The time that the worker has to take the ACME challenges before the ACME server checks them.
+const WORKER_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct ServerState {
     pub proxies: ProxyList,
     /// The access lists with the hashes of their secrets.
@@ -109,6 +112,8 @@ pub struct ServerState {
     worker_status: Option<WorkerEntry>,
     /// Carries the commands of the master to its worker in the workers mode.
     worker_link: Option<mpsc::Sender<WorkerCommand>>,
+    /// The ACME challenges that the worker answers, as its supervisor reports them.
+    worker_challenges: watch::Sender<ServedChallenges>,
     /// The last GeoIP database update, which can still run.
     pub(super) geoip_update: Option<super::rpc::geoip::GeoIpUpdate>,
     /// The tag of the newest release, when it is newer than this build.
@@ -211,6 +216,22 @@ fn tls_alpn_config(challenges: &[TlsAlpnChallenge]) -> Option<Arc<ServerConfig>>
             error!(%err, "failed to build the TLS-ALPN-01 challenge certificates");
             None
         }
+    }
+}
+
+/// Waits until the worker answers the challenges on its ports. The order goes on after the
+/// timeout, because the ACME server then names the challenge that failed.
+async fn wait_for_worker(
+    mut served: watch::Receiver<ServedChallenges>,
+    challenges: &ServedChallenges,
+) {
+    let wait = served.wait_for(|served| served.contains(challenges));
+    let served = matches!(
+        tokio::time::timeout(WORKER_CHALLENGE_TIMEOUT, wait).await,
+        Ok(Ok(_))
+    );
+    if !served {
+        warn!("the worker did not take the ACME challenges in time");
     }
 }
 
@@ -391,6 +412,7 @@ impl ServerState {
             config_dir: config_dir.to_path_buf(),
             worker_status: None,
             worker_link: None,
+            worker_challenges: watch::Sender::default(),
             geoip_update: None,
             update_available: None,
             update_interval: watch::Sender::new(check_interval),
@@ -464,6 +486,7 @@ impl ServerState {
         {
             error!(%err, "failed to adopt the listeners of the master");
         }
+        self.load_challenges().await;
         self.sync_port_pools().await;
         // The table survives a restart, but a port list changed while the server was down must
         // reach it, so the start applies it once.
@@ -533,8 +556,11 @@ impl ServerState {
                         .await;
                 }
             }
-            ServerCommand::WorkerApply => {
+            ServerCommand::WorkerApply { applied } => {
                 self.apply_worker_state().await;
+                if let Some(applied) = applied {
+                    let _ = applied.send(());
+                }
             }
             ServerCommand::InvalidateStorageSecrets => {
                 self.storage.invalidate_secrets().await;
@@ -603,11 +629,14 @@ impl ServerState {
         }
     }
 
-    /// Handles the commands that keep the quarantine and the GeoIP database of the master and its
-    /// worker equal.
+    /// Handles the commands that keep the quarantine, the GeoIP database and the ACME challenges of
+    /// the master and its worker equal.
     fn handle_worker_command(&mut self, cmd: ServerCommand) {
         match cmd {
             ServerCommand::SetWorkerLink { sender } => self.worker_link = Some(sender),
+            ServerCommand::WorkerServes { challenges } => {
+                self.worker_challenges.send_replace(challenges);
+            }
             ServerCommand::GeoIpUpdated if self.leader => {
                 self.forward_to_worker(WorkerCommand::ReloadGeoIp);
             }
@@ -817,6 +846,7 @@ impl ServerState {
             .await;
         // The ports read their limits from the settings, so they reload after them.
         self.config = app;
+        self.load_challenges().await;
         self.reload_ports().await;
         self.reload_manual_proxies().await;
         self.reload_access_lists().await;
@@ -847,6 +877,7 @@ impl ServerState {
                 })
                 .collect(),
             app: self.config.clone(),
+            challenges: self.served_challenges(),
         }
     }
 
@@ -1815,9 +1846,16 @@ impl ServerState {
 
         let command = self.command_sender.clone();
         let storage = self.storage.clone();
+        let worker = self
+            .worker_link
+            .is_some()
+            .then(|| self.worker_challenges.subscribe());
         tokio::task::spawn(async move {
             // The ACME server validates the challenges before the order continues.
             storage.wait_for_challenges(&challenges).await;
+            if let Some(served) = worker {
+                wait_for_worker(served, &challenges).await;
+            }
             for mut order in orders {
                 let span = span!(
                     Level::INFO,
@@ -1854,10 +1892,7 @@ impl ServerState {
     /// Serves the HTTP-01 and TLS-ALPN-01 challenges of the orders, and returns every served
     /// challenge. Orders of an earlier batch can still be running, so their challenges stay served.
     async fn serve_challenges(&mut self, orders: &[AcmeOrder]) -> ServedChallenges {
-        let mut challenges = ServedChallenges {
-            http: (*self.http_challenges).clone(),
-            tls_alpn: self.tls_alpn_challenges.clone(),
-        };
+        let mut challenges = self.served_challenges();
         challenges.http.extend(
             orders
                 .iter()
@@ -1873,11 +1908,32 @@ impl ServerState {
         challenges
     }
 
-    async fn set_challenges(&mut self, challenges: ServedChallenges) {
-        let previous = self.challenge_addrs();
+    fn served_challenges(&self) -> ServedChallenges {
+        ServedChallenges {
+            http: (*self.http_challenges).clone(),
+            tls_alpn: self.tls_alpn_challenges.clone(),
+        }
+    }
+
+    /// Takes the challenges that the master sent to this worker. The worker answers them on its
+    /// ports, and the master keeps the listener of a challenge that no port serves.
+    async fn load_challenges(&mut self) {
+        if let Some(challenges) = self.storage.load_challenges().await {
+            self.store_challenges(challenges);
+        }
+    }
+
+    fn store_challenges(&mut self, challenges: ServedChallenges) {
         self.http_challenges = Arc::new(challenges.http);
         self.tls_alpn_challenges = challenges.tls_alpn;
         self.tls_alpn_challenge = tls_alpn_config(&self.tls_alpn_challenges);
+    }
+
+    async fn set_challenges(&mut self, challenges: ServedChallenges) {
+        let previous = self.challenge_addrs();
+        self.store_challenges(challenges);
+        // The supervisor sends the challenges to the worker and reports when it answers them.
+        self.forward_to_worker(WorkerCommand::Ping);
         let addrs = self.challenge_addrs();
         // DNS-01 orders need no listener.
         if !addrs.is_empty() || addrs != previous {

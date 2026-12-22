@@ -181,7 +181,10 @@ where
         data.platform = new_handle;
     }
 
-    let _ = state.sender.send(ServerCommand::WorkerApply).await;
+    let _ = state
+        .sender
+        .send(ServerCommand::WorkerApply { applied: None })
+        .await;
     let _ = state.upgrade.try_send(());
 
     Ok(restored)
