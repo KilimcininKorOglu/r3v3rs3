@@ -310,9 +310,14 @@ print(t.insertOne({i: last.length ? last[0].i + 1 : 1, at: new Date()}).acknowle
 /// The users of the `admin` database other than root.
 const USERS: &str = "print(db.getSiblingDB('admin').getUsers().users.map(u => u.user).filter(u => u !== 'root').join(','))";
 
-/// The commit time of document `i` in Unix milliseconds.
+/// The commit second of document `i` in Unix milliseconds: the oplog timestamp of its newest
+/// insert. The replay compares this timestamp with the target second, so a target one second
+/// later holds the document. The `at` field of the document is no commit time: the shell takes
+/// it before the write, and the write can commit in the next second.
 async fn doc_time(platform: &Arc<Platform>, id: ShortId, i: u32) -> anyhow::Result<u64> {
-    let script = format!("print(db.getSiblingDB('app').t.findOne({{i: {i}}}).at.getTime())");
+    let script = format!(
+        "const e = db.getSiblingDB('local').oplog.rs.find({{op: 'i', ns: 'app.t', 'o.i': {i}}}).sort({{$natural: -1}}).limit(1).toArray(); print(e[0].ts.t * 1000)"
+    );
     Ok(eval(platform, id, &script).await?.parse()?)
 }
 
