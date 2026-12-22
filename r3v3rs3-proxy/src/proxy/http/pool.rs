@@ -440,13 +440,14 @@ where
     F: Future<Output = Result<Response<B>, hyper_util::client::legacy::Error>>,
 {
     while !body.is_done() {
-        let deadline = body.deadline(limit);
+        // `sleep` caps a wait beyond the range of the clock, so a huge limit does not overflow.
+        let wait = limit.saturating_sub(body.idle());
         tokio::select! {
             biased;
             result = sending.as_mut() => return Some(sent(result)),
             () = body.finished() => return None,
-            () = tokio::time::sleep_until(deadline) => {
-                if body.deadline(limit) <= tokio::time::Instant::now() {
+            () = tokio::time::sleep(wait) => {
+                if body.idle() >= limit {
                     return Some(Err(SendError::other(body.stall_error())));
                 }
             }

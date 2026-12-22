@@ -77,9 +77,12 @@ impl BodyProgress {
         }
     }
 
-    /// The time when the body stalls: `limit` after its last frame.
-    pub fn deadline(&self, limit: Duration) -> Instant {
-        self.start + Duration::from_nanos(self.last_frame.load(Ordering::Acquire)) + limit
+    /// The time since the last frame of the body, or since the start before the first frame.
+    /// No instant is computed from the request timeout, so a timeout beyond the range of the
+    /// clock is no limit instead of an overflow.
+    pub fn idle(&self) -> Duration {
+        let last_frame = Duration::from_nanos(self.last_frame.load(Ordering::Acquire));
+        self.start.elapsed().saturating_sub(last_frame)
     }
 
     /// The error of a body that stalled. A body that waits for the client is a request timeout

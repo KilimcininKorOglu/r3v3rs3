@@ -1265,6 +1265,41 @@ async fn an_upload_longer_than_the_request_timeout_passes_while_its_body_moves()
     .await
 }
 
+/// A request timeout beyond the range of the clock is no limit. The API takes such a value,
+/// because `300000000000years` parses as a duration, so an upload through the proxy must reach
+/// the upstream server and get its answer instead of a closed connection.
+#[tokio::test]
+async fn a_request_timeout_beyond_the_clock_does_not_end_an_upload() -> anyhow::Result<()> {
+    let upstream = start_length_upstream(Duration::ZERO).await?;
+    let request = r3v3rs3_api::duration::parse("300000000000years").map_err(anyhow::Error::msg)?;
+    let proxy = http(HttpProxy {
+        vhosts: vec!["localhost".parse()?],
+        routes: vec![Route {
+            servers: vec![Server::new(upstream.as_str().parse()?)],
+            ..Default::default()
+        }],
+        timeouts: timeouts(Duration::from_secs(10), request),
+        health_check: no_passive_check(),
+        ..Default::default()
+    });
+    let proxy_port = alloc_tcp_port().await?;
+    let config = storage(vec![("upclock", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        let mut stream = post_head(proxy_port.socket_addr(), STREAMED_LENGTH, true).await?;
+        stream.write_all(&[b'a'; STREAMED_LENGTH]).await?;
+        let response = read_until_close(&mut stream).await?;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.ends_with(&format!("\r\n\r\n{STREAMED_LENGTH}")),
+            "{response}"
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// A client that stops in the middle of the body gets 408 Request Timeout: the server did not
 /// receive a complete request within the time it waits (RFC 9110 §15.5.9). The connection
 /// closes, because the rest of the body would be read as the next request.
