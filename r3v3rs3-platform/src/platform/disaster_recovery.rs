@@ -4,6 +4,8 @@
 //! ports, proxies, access lists, ACME certificates, user accounts, platform.db (SQLite database),
 //! platform secrets key, and cluster sealing keys into an AES-256-GCM encrypted `.r3bundle`.
 
+use super::dr_restore::{apply_pending_restore, ensure_database_closed, stage_restore};
+use crate::config::DATABASE_FILE;
 use anyhow::{Context as _, anyhow};
 use argon2::Argon2;
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
@@ -43,6 +45,15 @@ const ROOT_CONFIG_FILES: &[&str] = &[
 ];
 
 const SUBDIRS: &[&str] = &["certs", "keys"];
+
+/// The database of the server and the one of older releases.
+pub(super) const DATABASES: [&str; 2] = [DATABASE_FILE, "platform.db"];
+
+/// Tells whether the bundle entry holds server state: a database, or a config file of a release
+/// that had none.
+pub(super) fn is_state_file(name: &str) -> bool {
+    ROOT_CONFIG_FILES.contains(&name) && (name.ends_with(".db") || name.ends_with(".toml"))
+}
 
 /// Derives a 32-byte AES-256 key from a passphrase and salt using Argon2id.
 pub fn derive_dr_key(passphrase: &str, salt: &[u8; SALT_LEN]) -> anyhow::Result<[u8; 32]> {
@@ -250,6 +261,13 @@ pub fn pack_tar_gz(files: &[(String, Vec<u8>)]) -> anyhow::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Tells whether `name` is a file that SQLite keeps next to a known database. Bundles of older
+/// releases hold them.
+fn is_database_sidecar(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix)
+        .is_some_and(|database| DATABASES.contains(&database))
+}
+
 fn is_allowed_dr_path(path: &Path) -> bool {
     let mut components = path.components();
     let Some(first) = components.next() else {
@@ -261,13 +279,14 @@ fn is_allowed_dr_path(path: &Path) -> bool {
     let first_str = first_str.to_string_lossy();
     if components.next().is_none() {
         ROOT_CONFIG_FILES.contains(&first_str.as_ref())
-            || (first_str.ends_with(".db-wal") && !first_str.ends_with("-shm"))
+            || is_database_sidecar(&first_str, "-wal")
+            || is_database_sidecar(&first_str, "-shm")
     } else {
         SUBDIRS.contains(&first_str.as_ref())
     }
 }
 
-fn validate_no_symlinks_in_path(base: &Path, rel: &Path) -> anyhow::Result<()> {
+pub(super) fn validate_no_symlinks_in_path(base: &Path, rel: &Path) -> anyhow::Result<()> {
     let mut current = base.to_path_buf();
     for comp in rel.components() {
         if let std::path::Component::Normal(c) = comp {
@@ -372,6 +391,10 @@ fn unpack_single_entry(
     let is_dir = validate_entry_type(&entry)?;
     let rel_path = entry.path()?.to_path_buf();
     let target = resolve_target_path(canonical_dest, &rel_path)?;
+    // SQLite builds the index of the WAL again, and one of another process does not fit.
+    if is_database_sidecar(&rel_path.to_string_lossy(), "-shm") {
+        return Ok(false);
+    }
     extract_entry(entry, &target, is_dir)
 }
 
@@ -574,35 +597,12 @@ pub async fn delete_dr_backup(config_dir: &Path, id: &str) -> anyhow::Result<()>
     }
 }
 
-/// Restores platform state from a local disaster recovery backup ID.
-pub async fn restore_dr_backup(
-    config_dir: &Path,
-    id: &str,
-    passphrase: Option<&str>,
-) -> anyhow::Result<usize> {
-    required_passphrase(passphrase)?;
-    validate_dr_backup_id(id)?;
-    let bundle = download_dr_backup(config_dir, id).await?;
-    restore_dr_bytes(config_dir, &bundle, passphrase).await
-}
-
 /// The trimmed passphrase of a request; a missing or blank one is the client's error.
-fn required_passphrase(passphrase: Option<&str>) -> anyhow::Result<&str> {
+pub(super) fn required_passphrase(passphrase: Option<&str>) -> anyhow::Result<&str> {
     passphrase
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .ok_or_else(|| r3v3rs3_api::error::Error::DisasterRecoveryPassphraseRequired.into())
-}
-
-/// Restores platform state from raw `.r3bundle` bytes.
-pub async fn restore_dr_bytes(
-    config_dir: &Path,
-    bytes: &[u8],
-    passphrase: Option<&str>,
-) -> anyhow::Result<usize> {
-    let pass = required_passphrase(passphrase)?;
-    let tar_gz = decrypt_dr_bundle(bytes, pass)?;
-    unpack_tar_gz(&tar_gz, config_dir)
 }
 
 /// CLI entry point for creating a disaster recovery backup.
@@ -652,7 +652,7 @@ pub async fn run_cli_backup(
     Ok((entry, dest_path))
 }
 
-/// CLI entry point for restoring from a disaster recovery bundle.
+/// CLI entry point for restoring from a disaster recovery bundle. The server must not run.
 pub async fn run_cli_restore(
     file_path: &Path,
     config_dir: &Path,
@@ -664,12 +664,18 @@ pub async fn run_cli_restore(
     }
     let bytes = fs::read(file_path)
         .with_context(|| format!("failed to read bundle file: {}", file_path.display()))?;
-    restore_dr_bytes(config_dir, &bytes, Some(pass)).await
+    ensure_database_closed(config_dir).await?;
+    let restored = stage_restore(config_dir, &bytes, Some(pass))
+        .await?
+        .commit()?;
+    apply_pending_restore(config_dir).await?;
+    Ok(restored)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::sqlite::SqliteStorage;
 
     #[test]
     fn test_dr_backup_id_validation() {
@@ -975,6 +981,194 @@ mod tests {
         let result = collect_bundle_files(temp_dir.path()).await;
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(result.is_err(), "a backup left out {}", key.display());
+    }
+
+    const PASS: &str = "restore-passphrase";
+
+    /// An open server state whose only marker row is `value`. The state is still in the WAL, as in
+    /// a running server before its first checkpoint.
+    async fn open_state(dir: &Path, value: &str) -> SqliteStorage {
+        let storage = SqliteStorage::open(dir).await.unwrap();
+        sqlx::query("CREATE TABLE marker (v TEXT)")
+            .execute(storage.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO marker VALUES (?)")
+            .bind(value)
+            .execute(storage.pool())
+            .await
+            .unwrap();
+        storage
+    }
+
+    /// A server state on disk after a clean stop.
+    async fn stopped_state(name: &str, value: &str) -> Scratch {
+        let dir = Scratch::new(name);
+        open_state(dir.path(), value).await.pool().close().await;
+        dir
+    }
+
+    /// The files that a server leaves when it stops without closing its database.
+    async fn crashed_files(name: &str, value: &str) -> Vec<(String, Vec<u8>)> {
+        let dir = Scratch::new(name);
+        let storage = open_state(dir.path(), value).await;
+        let files = [
+            "r3v3rs3.db",
+            "r3v3rs3.db-wal",
+            "r3v3rs3.db-shm",
+            "r3v3rs3.key",
+        ]
+        .map(|file| (file.to_string(), fs::read(dir.path().join(file)).unwrap()));
+        storage.pool().close().await;
+        files.to_vec()
+    }
+
+    /// The marker rows that a server reads after its start on `dir`.
+    async fn markers(dir: &Path) -> Vec<String> {
+        let storage = SqliteStorage::open(dir).await.unwrap();
+        let rows = sqlx::query_scalar("SELECT v FROM marker ORDER BY rowid")
+            .fetch_all(storage.pool())
+            .await
+            .unwrap();
+        storage.pool().close().await;
+        rows
+    }
+
+    /// Restores the files as a bundle with the command of the server binary.
+    async fn restore_files(files: &[(String, Vec<u8>)], dir: &Path) -> anyhow::Result<usize> {
+        let bundle = encrypt_dr_bundle(&pack_tar_gz(files)?, PASS)?;
+        let source = Scratch::new(&format!(
+            "bundle_{}",
+            hex::encode(rand::random::<[u8; 4]>())
+        ));
+        let path = source.path().join("state.r3bundle");
+        fs::write(&path, bundle)?;
+        run_cli_restore(&path, dir, PASS).await
+    }
+
+    fn all_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = Vec::new();
+        collect_dir_recursive(dir, "", &mut files).unwrap();
+        files.into_iter().collect()
+    }
+
+    /// SQLite: a WAL belongs to one database file, and a WAL of another file corrupts it
+    /// (https://www.sqlite.org/howtocorrupt.html, 1.4). The restored state is the bundled one.
+    #[tokio::test]
+    async fn a_restore_drops_the_wal_of_the_old_database() {
+        let source = stopped_state("wal_source", "bundled").await;
+        let files = collect_bundle_files(source.path()).await.unwrap();
+        let target = Scratch::new("wal_target");
+        for (name, bytes) in crashed_files("wal_crashed", "old").await {
+            fs::write(target.path().join(name), bytes).unwrap();
+        }
+
+        restore_files(&files, target.path()).await.unwrap();
+        assert_eq!(markers(target.path()).await, ["bundled"]);
+    }
+
+    /// The requirement: a refused bundle changes nothing. Its entries before the bad one are
+    /// valid, and a bundle without a server state must not replace one with nothing.
+    #[tokio::test]
+    async fn a_refused_bundle_changes_no_file() {
+        let source = stopped_state("refused_source", "bundled").await;
+        let state = collect_bundle_files(source.path()).await.unwrap();
+        let mut bad_path = state.clone();
+        bad_path.push(("cron.d/evil".to_string(), b"evil".to_vec()));
+        let without_key: Vec<_> = state
+            .into_iter()
+            .filter(|(n, _)| n.ends_with(".db"))
+            .collect();
+        let certs_only = vec![("certs/site.pem".to_string(), b"CERT".to_vec())];
+        let target = stopped_state("refused_target", "live").await;
+        let before = all_files(target.path());
+
+        for files in [bad_path, without_key, certs_only, Vec::new()] {
+            let names: Vec<_> = files.iter().map(|(name, _)| name.clone()).collect();
+            let result = restore_files(&files, target.path()).await;
+            assert!(result.is_err(), "{names:?} was restored");
+            assert!(
+                all_files(target.path()) == before,
+                "{names:?} changed a file"
+            );
+        }
+        assert_eq!(markers(target.path()).await, ["live"]);
+    }
+
+    /// Releases before v3.1.0 put the WAL and its index into the bundle of a running server.
+    #[tokio::test]
+    async fn a_bundle_of_an_old_release_restores_the_rows_of_its_wal() {
+        let files = crashed_files("old_release", "in-wal").await;
+        let target = stopped_state("old_release_target", "live").await;
+
+        restore_files(&files, target.path()).await.unwrap();
+        assert!(!target.path().join("r3v3rs3.db-wal").exists());
+        assert!(!target.path().join("r3v3rs3.db-shm").exists());
+        assert_eq!(markers(target.path()).await, ["in-wal"]);
+    }
+
+    /// Older releases named the database `platform.db`. Its state replaces the newer database of
+    /// the target, because the restored state is the bundled one.
+    #[tokio::test]
+    async fn a_bundle_with_the_old_database_name_replaces_the_state() {
+        let source = stopped_state("old_name_source", "bundled").await;
+        let files: Vec<_> = collect_bundle_files(source.path())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(name, bytes)| (name.replace("r3v3rs3.", "platform."), bytes))
+            .collect();
+        let target = stopped_state("old_name_target", "live").await;
+
+        restore_files(&files, target.path()).await.unwrap();
+        assert_eq!(markers(target.path()).await, ["bundled"]);
+    }
+
+    /// SQLite: a database file must not be replaced while a connection is open
+    /// (https://www.sqlite.org/howtocorrupt.html, 4.2). The command refuses a running server.
+    #[tokio::test]
+    async fn a_restore_is_refused_while_the_database_is_open() {
+        let source = stopped_state("open_source", "bundled").await;
+        let files = collect_bundle_files(source.path()).await.unwrap();
+        let target = Scratch::new("open_target");
+        let running = open_state(target.path(), "live").await;
+        let before = all_files(target.path());
+
+        let result = restore_files(&files, target.path()).await;
+        let after = all_files(target.path());
+        running.pool().close().await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("stop the server"), "{err}");
+        assert!(before.keys().eq(after.keys()), "{:?}", after.keys());
+        assert_eq!(markers(target.path()).await, ["live"]);
+    }
+
+    /// The requirement: a restore that stops halfway, for example at a power loss, is completed
+    /// by the next start. The files that were moved before the stop are part of it.
+    #[tokio::test]
+    async fn an_interrupted_restore_is_completed_by_the_next_start() {
+        let source = stopped_state("halfway_source", "bundled").await;
+        let files = collect_bundle_files(source.path()).await.unwrap();
+        let bundle = encrypt_dr_bundle(&pack_tar_gz(&files).unwrap(), PASS).unwrap();
+        let target = stopped_state("halfway_target", "live").await;
+        let staged = stage_restore(target.path(), &bundle, Some(PASS))
+            .await
+            .unwrap();
+        staged.commit().unwrap();
+        let pending = target.path().join(".disaster-recovery-pending");
+        fs::rename(
+            pending.join(DATABASE_FILE),
+            target.path().join(DATABASE_FILE),
+        )
+        .unwrap();
+
+        apply_pending_restore(target.path()).await.unwrap();
+        assert_eq!(
+            fs::read(target.path().join("r3v3rs3.key")).unwrap(),
+            fs::read(source.path().join("r3v3rs3.key")).unwrap()
+        );
+        assert_eq!(markers(target.path()).await, ["bundled"]);
+        assert!(!pending.exists());
     }
 
     #[test]

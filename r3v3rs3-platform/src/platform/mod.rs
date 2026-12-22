@@ -18,6 +18,7 @@ mod db_access;
 pub mod deploy;
 mod deploy_needed;
 pub mod disaster_recovery;
+pub mod dr_restore;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
 mod github_app;
@@ -230,13 +231,6 @@ impl PlatformHandle {
     ) {
         if let Ok(platform) = self.get() {
             platform.dispatch_webhook_event(event, summary, data).await;
-        }
-    }
-
-    /// Closes the underlying database connection pool and sets the handle to disabled.
-    pub async fn close(&mut self) {
-        if let Self::Ready(platform) = std::mem::replace(self, Self::Disabled) {
-            platform.close().await;
         }
     }
 }

@@ -1095,6 +1095,125 @@ async fn the_database_stays_open_when_the_platform_is_turned_off() -> anyhow::Re
     Ok(())
 }
 
+const DR_BACKUPS: &str = "/api/disaster-recovery/backups";
+const DR_PASSPHRASE: &str = "right-passphrase";
+
+async fn add_app(addr: SocketAddr, admin: &str, name: &str) -> anyhow::Result<()> {
+    let mut request = app(name, "local");
+    request["spec"]["domains"] = json!([format!("{name}.example.com")]);
+    let (status, text) = send(addr, Method::POST, APPS, admin, Some(request)).await?;
+    assert_eq!(status, 200, "{text}");
+    Ok(())
+}
+
+async fn app_names(addr: SocketAddr, admin: &str) -> anyhow::Result<Vec<String>> {
+    let apps = get(addr, APPS, admin).await?;
+    let mut names: Vec<_> = apps
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|app| app["name"].as_str().map(str::to_string))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Creates a disaster recovery backup and returns the path that restores it.
+async fn dr_backup(addr: SocketAddr, admin: &str) -> anyhow::Result<String> {
+    let request = json!({"passphrase": DR_PASSPHRASE, "upload_s3": false});
+    let (status, text) = send(addr, Method::POST, DR_BACKUPS, admin, Some(request)).await?;
+    assert_eq!(status, 200, "{text}");
+    let entry: Value = serde_json::from_str(&text)?;
+    let id = entry["id"].as_str().expect("the id of the backup");
+    Ok(format!("{DR_BACKUPS}/{id}/restore"))
+}
+
+async fn restore_with(
+    addr: SocketAddr,
+    cookie: &str,
+    path: &str,
+    passphrase: &str,
+) -> anyhow::Result<u16> {
+    let request = json!({"passphrase": passphrase});
+    let (status, _) = send(addr, Method::POST, path, cookie, Some(request)).await?;
+    Ok(status)
+}
+
+/// The requirement: a refused restore leaves the running server as it was. The attacker is an
+/// account without the admin permission, and the mistake is a wrong passphrase.
+#[tokio::test]
+async fn a_refused_restore_leaves_the_running_server_alone() -> anyhow::Result<()> {
+    let dir = TempDir::new("platform-dr-refused")?;
+    let storage = platform_storage(&dir.0).await?;
+    storage
+        .add_account("editor", "editor-secret", false, Role::Editor)
+        .await?;
+    with_admin(&dir.0, storage, refuse_restores).await?;
+    assert!(!dir.0.join(".disaster-recovery-pending").exists());
+    Ok(())
+}
+
+async fn refuse_restores(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, "admin", "admin-secret").await?;
+    let editor = session_cookie(addr, "editor", "editor-secret").await?;
+    add_app(addr, &admin, "shop").await?;
+    let restore = dr_backup(addr, &admin).await?;
+
+    let status = restore_with(addr, &editor, &restore, DR_PASSPHRASE).await?;
+    assert_eq!(status, 403);
+    let status = restore_with(addr, &admin, &restore, "wrong-passphrase").await?;
+    assert!(status >= 400, "{status}");
+
+    // The platform and the settings still work.
+    assert_eq!(app_names(addr, &admin).await?, ["shop"]);
+    save_platform_config(addr, &admin, true, "https://after.example.com").await
+}
+
+/// SQLite: a database file must not be replaced while a connection is open
+/// (https://www.sqlite.org/howtocorrupt.html, 4.2). The running server keeps its state, and the
+/// next start serves the state of the backup, whose audit log names who restored it.
+#[tokio::test]
+async fn a_restore_waits_for_the_next_start() -> anyhow::Result<()> {
+    let dir = TempDir::new("platform-dr-restore")?;
+    let storage = platform_storage(&dir.0).await?;
+    // A server that lost its database never answers, so the wait has a limit.
+    let first = with_admin(&dir.0, storage, restore_while_running);
+    tokio::time::timeout(std::time::Duration::from_secs(60), first).await??;
+
+    // The monitor tasks of the admin API end only with the process. They keep the audit log of the
+    // first server open, so the next start gets a copy of the directory.
+    let next = TempDir::new("platform-dr-next-start")?;
+    let copied = std::process::Command::new("cp")
+        .arg("-R")
+        .args([dir.0.join("."), next.0.clone()])
+        .status()?;
+    assert!(copied.success(), "{copied}");
+    r3v3rs3::platform::dr_restore::apply_pending_restore(&next.0).await?;
+    let storage = SqliteStorage::open(&next.0).await?;
+    with_admin(&next.0, storage, check_restored_state).await
+}
+
+async fn restore_while_running(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, "admin", "admin-secret").await?;
+    add_app(addr, &admin, "shop").await?;
+    let restore = dr_backup(addr, &admin).await?;
+    add_app(addr, &admin, "later").await?;
+
+    let status = restore_with(addr, &admin, &restore, DR_PASSPHRASE).await?;
+    assert_eq!(status, 200);
+    assert_eq!(app_names(addr, &admin).await?, ["later", "shop"]);
+    Ok(())
+}
+
+async fn check_restored_state(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, "admin", "admin-secret").await?;
+    assert_eq!(app_names(addr, &admin).await?, ["shop"]);
+    let path = "/api/audit?action=restore_disaster_recovery_backup";
+    let entries = get(addr, path, &admin).await?;
+    assert_eq!(entries[0]["username"], "admin", "{entries}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn prune_policy_get_and_update() -> anyhow::Result<()> {
     let dir = TempDir::new("platform-prune")?;

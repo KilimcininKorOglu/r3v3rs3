@@ -170,6 +170,19 @@ impl AuditRecord {
         self.summary = summary.into();
         self
     }
+
+    /// The entry of the action, which `username` did now.
+    pub fn into_entry(self, username: &str, client: Option<IpAddr>, node: String) -> AuditEntry {
+        AuditEntry {
+            time: unix_ms(),
+            username: truncate(username, MAX_USERNAME_LENGTH),
+            client,
+            action: self.action,
+            resource_id: self.resource_id,
+            summary: truncate(&self.summary, MAX_SUMMARY_LENGTH),
+            node,
+        }
+    }
 }
 
 /// The audit log of a server.
@@ -187,15 +200,7 @@ impl AuditLog {
     /// Writes an entry in the background, so a slow store does not delay the server. A failed
     /// write is logged, and the recorded change stays.
     pub fn record(&self, username: &str, client: Option<IpAddr>, record: AuditRecord) {
-        let entry = AuditEntry {
-            time: unix_ms(),
-            username: truncate(username, MAX_USERNAME_LENGTH),
-            client,
-            action: record.action,
-            resource_id: record.resource_id,
-            summary: truncate(&record.summary, MAX_SUMMARY_LENGTH),
-            node: self.node.clone(),
-        };
+        let entry = record.into_entry(username, client, self.node.clone());
         let store = self.store.clone();
         tokio::spawn(async move {
             if let Err(err) = store.append(&entry).await {
@@ -240,6 +245,13 @@ impl SqliteAuditStore {
     /// Connects at the first use, so a server without an audited change creates no database.
     async fn pool(&self) -> anyhow::Result<&SqlitePool> {
         self.pool.get_or_try_init(|| connect(&self.path)).await
+    }
+
+    /// Closes the connections, so the caller can move the database file.
+    pub async fn close(self) {
+        if let Some(pool) = self.pool.into_inner() {
+            pool.close().await;
+        }
     }
 }
 

@@ -5,8 +5,10 @@ use crate::common;
 use common::{alloc_tcp_port, port_entry};
 use r3v3rs3::config::sqlite::SqliteStorage;
 use r3v3rs3::config::storage::Storage as _;
+use r3v3rs3::platform::disaster_recovery::create_dr_backup;
+use r3v3rs3::platform::dr_restore::stage_backup_restore;
 use r3v3rs3_api::app::AppConfig;
-use r3v3rs3_api::port::UpstreamServer;
+use r3v3rs3_api::port::{PortEntry, UpstreamServer};
 use r3v3rs3_api::proxy::{Proxy, ProxyEntry, ProxyKind, TcpProxy};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -105,26 +107,105 @@ async fn a_sigusr2_hands_the_listeners_to_a_new_process() -> anyhow::Result<()> 
     check_handover(first, proxy_port.socket_addr()).await?;
     check_new_process_serves(proxy_port.socket_addr()).await?;
 
-    // Stop the new process, which the old one left running on its own. The pattern names the
-    // config directory of this test, so the servers of other tests keep running.
-    let _ = std::process::Command::new("pkill")
-        .args(["-f", &format!("^{exe} start .*{}", dir.display())])
-        .status();
-    std::fs::remove_dir_all(&dir).ok();
+    stop_new_process(exe, &dir).await?;
+    std::fs::remove_dir_all(&dir)?;
     Ok(())
+}
+
+/// The requirement: an upgrade with a pending disaster recovery restore ends with one process
+/// that serves the restored state. The old process keeps the database open until the new one
+/// took the listeners, so the new one must not wait for the database before that.
+#[tokio::test]
+async fn an_upgrade_applies_a_pending_restore() -> anyhow::Result<()> {
+    let upstream_port = alloc_tcp_port().await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let later_port = alloc_tcp_port().await?;
+    spawn_echo_upstream(upstream_port.socket_addr());
+
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-upgrade-dr-{}", std::process::id()));
+    let ports = [
+        port_entry("test", proxy_port.multiaddr_tcp()),
+        port_entry("later", later_port.multiaddr_tcp()),
+    ];
+    std::fs::create_dir_all(&dir)?;
+    write_config(&dir, &proxy_port, &upstream_port.socket_addr()).await?;
+    let backup = back_up_then_save_ports(&dir, &ports).await?;
+
+    let exe = env!("CARGO_BIN_EXE_r3-server");
+    upgrade_with_pending_restore(exe, &dir, &backup, later_port.socket_addr()).await?;
+    check_new_process_serves(proxy_port.socket_addr()).await?;
+    stop_new_process(exe, &dir).await?;
+    assert_eq!(stored_ports(&dir).await, ports[..1]);
+    std::fs::remove_dir_all(&dir).map_err(Into::into)
+}
+
+/// Backs the state up and changes the ports after it. Returns the id of the backup.
+async fn back_up_then_save_ports(
+    dir: &std::path::Path,
+    ports: &[PortEntry],
+) -> anyhow::Result<String> {
+    let backup = create_dr_backup(dir, Some("passphrase"), false, None).await?;
+    let storage = SqliteStorage::open(dir).await?;
+    storage.save_ports(ports).await?;
+    storage.pool().close().await;
+    Ok(backup.id)
+}
+
+/// Starts the server, leaves a pending restore and upgrades the server.
+async fn upgrade_with_pending_restore(
+    exe: &str,
+    dir: &std::path::Path,
+    backup: &str,
+    live_port: SocketAddr,
+) -> anyhow::Result<()> {
+    let mut first = start_server(exe, dir)?;
+    drop(wait_for_proxy(&live_port).await?);
+    let staged = stage_backup_restore(dir, backup, Some("passphrase")).await?;
+    staged.commit()?;
+    send_upgrade_signal(&first);
+    let status = wait_for_exit(&mut first).await?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+async fn stored_ports(dir: &std::path::Path) -> Vec<PortEntry> {
+    SqliteStorage::open(dir).await.unwrap().load_ports().await
+}
+
+/// Stops the new process, which the old one left running on its own, and waits for its end. The
+/// pattern names the config directory of this test, so the servers of other tests keep running.
+async fn stop_new_process(exe: &str, dir: &std::path::Path) -> anyhow::Result<()> {
+    let pattern = format!("^{exe} start .*{}", dir.display());
+    let stopped = std::process::Command::new("pkill")
+        .args(["-f", &pattern])
+        .status()?;
+    anyhow::ensure!(stopped.success(), "no new process runs: {stopped}");
+    for _ in 0..150 {
+        let found = std::process::Command::new("pgrep")
+            .args(["-f", &pattern])
+            .stdout(std::process::Stdio::null())
+            .status()?;
+        if !found.success() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("the new process did not exit within 15 s")
+}
+
+fn send_upgrade_signal(process: &std::process::Child) {
+    // SAFETY: kill sends a signal to the server process and touches no memory.
+    let sent = unsafe { libc::kill(process.id() as i32, libc::SIGUSR2) };
+    assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
 }
 
 /// Starts the server binary without the WebUI on the config directory.
 fn start_server(exe: &str, dir: &std::path::Path) -> anyhow::Result<std::process::Child> {
     Ok(std::process::Command::new(exe)
-        .args([
-            "start",
-            "--no-webui",
-            "--config-dir",
-            &dir.display().to_string(),
-            "--log-dir",
-            &dir.display().to_string(),
-        ])
+        .args(["start", "--no-webui", "--config-dir"])
+        .arg(dir)
+        .arg("--log-dir")
+        .arg(dir)
         .stdin(std::process::Stdio::null())
         .spawn()?)
 }
@@ -139,9 +220,7 @@ async fn check_handover(
     expect_echo(&mut open, b"before").await?;
 
     // The upgrade: the old process hands the listeners over and drains.
-    // SAFETY: kill sends a signal to the server process and touches no memory.
-    let sent = unsafe { libc::kill(first.id() as i32, libc::SIGUSR2) };
-    assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
+    send_upgrade_signal(&first);
 
     // The port keeps serving while the old process drains.
     let mut client = wait_for_proxy(&proxy_addr).await?;

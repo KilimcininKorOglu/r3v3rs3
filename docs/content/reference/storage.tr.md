@@ -64,7 +64,8 @@ $ r3 config update settings.json
 Standart JSON yapılandırma yedeklerinden farklı olarak, **Felaket Kurtarma Paketleri** (`.r3bundle`), r3v3rs3'ün ve Coolify benzeri uygulama dağıtım platformunun tüm çalışma durumunu AES-256-GCM ile şifrelenmiş tek bir arşivde saklar:
 
 - **Tüm Durum Dahil**: `r3v3rs3.db` (tüm ayarları, portları, proxy'leri, erişim listelerini, ACME sertifikalarını, kullanıcı hesaplarını, uygulamaları, dağıtımları, veritabanlarını ve ortam değişkenlerini barındıran birleşik SQLite veritabanı), `r3v3rs3.key`, kümeleme mühür anahtarları (`keys/`), TLS sertifikaları ve özel anahtarları (`certs/`) ve varsa eski yedek dosyaları eksiksiz olarak arşivlenir.
-- **AES-256-GCM Şifreleme**: Paket, zorunlu bir parolayla AES-256-GCM standardında şifrelenir. Anahtarı Argon2id, rastgele bir tuzla bu paroladan türetir. Eski sürümlerin SHA-256 anahtar türetimiyle oluşturduğu paketler de geri yüklenir. Parolasız bir yedekleme veya geri yükleme isteği `400 disaster_recovery_passphrase_required` ile reddedilir. Şifrelenmemiş veriler asla sunucu belleği dışına çıkmaz.
+- **AES-256-GCM Şifreleme**: Paket, zorunlu bir parolayla AES-256-GCM standardında şifrelenir. Anahtarı Argon2id, rastgele bir tuzla bu paroladan türetir. Eski sürümlerin SHA-256 anahtar türetimiyle oluşturduğu paketler de geri yüklenir. Parolasız bir yedekleme veya geri yükleme isteği `400 disaster_recovery_passphrase_required` ile reddedilir.
+- **Uygulamadan Önce Denetim**: Geri yükleme, paketi önce yapılandırma dizininde yalnızca sunucu hesabının okuyabildiği bir dizine açar ve içindeki veritabanını denetler. Yanlış parola, bozuk paket veya sunucu durumunu içermeyen paket reddedilir ve sunucunun hiçbir dosyası değişmez. Geri yüklenen durum, r3v3rs3'ün bir sonraki açılışında, veritabanı açılmadan önce eskisinin yerine geçer. Geri yükleme, paketin açık boyutu kadar boş disk alanı gerektirir (en fazla 512 MiB).
 - **Otomatik S3 Senkronizasyonu**: Veritabanı yedekleme ayarlarında S3 uzak depolama yapılandırıldığında, oluşturulan felaket kurtarma yedekleri otomatik olarak uzak bucket içindeki `{prefix}/disaster-recovery/` altına yüklenir.
 - **Tek Komutla Felaket Kurtarma**: Sıfırdan kurulan yeni bir sunucuya tek bir komutla tüm platformu ve verileri eksiksiz aktarabilme imkanı sunar.
 
@@ -99,21 +100,27 @@ $ r3 dr restore-upload -f backup.r3bundle --passphrase "gizli-parolam"
 
 ### CLI (Yeni Sunucuda Tek Komutla Geri Yükleme)
 
-Yeni bir sunucuda `r3v3rs3` kurulduktan sonra:
+Yeni bir sunucuda `r3v3rs3` kurulduktan sonra önce sunucuyu durdurun. Bir process veritabanını kullanırken komut geri yüklemeyi reddeder ve hiçbir dosyayı değiştirmez:
 
 ```bash
+# Sunucuyu durdurma
+$ sudo systemctl stop r3-server
+
 # Şifreli yedek paketinden tüm platform durumunu geri yükleme
-$ r3v3rs3 disaster-recovery restore --file backup.r3bundle --passphrase "gizli-parolam"
+$ sudo r3v3rs3 disaster-recovery restore --config-dir /etc/r3v3rs3 --file backup.r3bundle --passphrase "gizli-parolam"
+
+# Geri yüklenen dosyaları servisin hesabına verme
+$ sudo chown -R r3v3rs3:r3v3rs3 /etc/r3v3rs3
 
 # Sunucuyu tüm uygulamalar, sertifikalar ve hesaplarla başlatma
-$ r3v3rs3 start
+$ sudo systemctl start r3-server
 ```
 
 CLI üzerinden anlık felaket kurtarma yedeği alma:
 
 ```bash
 # Parola ile felaket kurtarma yedeği oluşturma
-$ r3v3rs3 disaster-recovery backup --output /var/backups/r3v3rs3.r3bundle --passphrase "gizli-parolam"
+$ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "gizli-parolam"
 ```
 
 ### REST API

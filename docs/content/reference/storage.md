@@ -64,7 +64,8 @@ The tools `backup_config` and `restore_config` do the same; pass the answer of `
 Unlike standard JSON configuration backups, **Disaster Recovery Snapshots** (`.r3bundle`) capture the full operational state of r3v3rs3 and its Coolify-like deployment platform in a single, AES-256-GCM encrypted bundle:
 
 - **Complete State Included**: Contains `r3v3rs3.db` (unified SQLite database with all settings, ports, proxies, access lists, ACME certificates, user accounts, apps, deployments, databases, and environment variables), `r3v3rs3.key`, cluster sealing keys (`keys/`), TLS certificates and private keys (`certs/`), and legacy backup files if present.
-- **AES-256-GCM Encryption**: Encrypted with a required user-defined passphrase, from which Argon2id derives the key with a random salt. Bundles made by older releases with SHA-256 key derivation still restore. A backup or restore request without a passphrase is refused with `400 disaster_recovery_passphrase_required`. Unencrypted data never leaves the server memory.
+- **AES-256-GCM Encryption**: Encrypted with a required user-defined passphrase, from which Argon2id derives the key with a random salt. Bundles made by older releases with SHA-256 key derivation still restore. A backup or restore request without a passphrase is refused with `400 disaster_recovery_passphrase_required`.
+- **Checked Before It Applies**: A restore first unpacks the bundle into a directory inside the config directory that only the server account can read, and opens the database in it. A wrong passphrase, a damaged bundle or a bundle without the server state is refused, and no file of the server changes. The restored state replaces the old one at the next start of r3v3rs3, before the database is opened. A restore needs free disk space for the unpacked bundle (at most 512 MiB).
 - **Automatic S3 Replication**: When remote S3 storage is configured in database backup settings, disaster recovery backups are automatically uploaded to `{prefix}/disaster-recovery/` in the remote bucket.
 - **Single-Command Disaster Recovery**: Allows restoring the entire system onto a completely fresh server with a single CLI command.
 
@@ -99,21 +100,27 @@ $ r3 dr restore-upload -f backup.r3bundle --passphrase "my-secret-passphrase"
 
 ### CLI (Single-Command Restoration on a New Server)
 
-On a new server after installing `r3v3rs3`:
+On a new server after installing `r3v3rs3`, stop the server first. The command refuses to restore while a process uses the database, and changes no file:
 
 ```bash
+# Stop the server
+$ sudo systemctl stop r3-server
+
 # Restore entire platform state from an encrypted bundle
-$ r3v3rs3 disaster-recovery restore --file backup.r3bundle --passphrase "my-secret-passphrase"
+$ sudo r3v3rs3 disaster-recovery restore --config-dir /etc/r3v3rs3 --file backup.r3bundle --passphrase "my-secret-passphrase"
+
+# Give the restored files to the account of the service
+$ sudo chown -R r3v3rs3:r3v3rs3 /etc/r3v3rs3
 
 # Start the server with all apps, certs, and accounts intact
-$ r3v3rs3 start
+$ sudo systemctl start r3-server
 ```
 
 To create a disaster recovery backup via CLI:
 
 ```bash
 # Create backup bundle with passphrase
-$ r3v3rs3 disaster-recovery backup --output /var/backups/r3v3rs3.r3bundle --passphrase "my-secret-passphrase"
+$ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "my-secret-passphrase"
 ```
 
 ### REST API

@@ -14,6 +14,7 @@ use r3v3rs3::config::new_appinfo;
 use r3v3rs3::config::sqlite::SqliteStorage;
 use r3v3rs3::config::storage::Storage;
 use r3v3rs3::log::DatabaseLayer;
+use r3v3rs3::platform::dr_restore::{apply_pending_restore, has_pending_restore};
 use r3v3rs3::runtime::docker::DockerCli;
 use r3v3rs3::server::{Server, ServerChannels};
 use r3v3rs3_api::app::{AppConfig, AppInfo};
@@ -257,13 +258,42 @@ async fn prepare(
     fs::create_dir_all(&config_dir)?;
 
     let app_info = new_appinfo(&config_dir, &log_dir);
-    let local = read_local_config(&config_dir).await?;
-    let (listeners, inherited_webui) = inherit_listeners(args.webui).await?;
+    let (local, (listeners, inherited_webui)) = load_state(&config_dir, args.webui).await?;
     let webui_listener = admin_serve(args, &local, inherited_webui).await?;
 
     let (server, channels) =
         new_server(app_info.clone(), local.clone(), &config_dir, listeners).await?;
     Ok((app_info, local, server, channels, webui_listener))
+}
+
+/// The server config and the listeners of the previous process. The config comes first, so a new
+/// process that cannot read it stops before the previous one hands the listeners over. Only a
+/// pending restore needs the other order: the previous process closes the database after the
+/// handover.
+async fn load_state(
+    config_dir: &Path,
+    webui: SocketAddr,
+) -> anyhow::Result<(AppConfig, InheritedListeners)> {
+    if !has_pending_restore(config_dir)? {
+        let local = read_local_config(config_dir).await?;
+        return Ok((local, inherit_listeners(webui).await?));
+    }
+    let parent = std::os::unix::process::parent_id();
+    let listeners = inherit_listeners(webui).await?;
+    if std::env::var_os(UPGRADE_IPC_FD).is_some() {
+        wait_for_end_of(parent).await;
+    }
+    apply_pending_restore(config_dir).await?;
+    Ok((read_local_config(config_dir).await?, listeners))
+}
+
+/// Waits until the previous process of an upgrade ended. The kernel then gives this process
+/// another parent. The wait has no limit of its own, because `shutdown_graceful_timeout` limits
+/// the drain of the previous process and nothing else serves the listeners after a failure here.
+async fn wait_for_end_of(parent: u32) {
+    while std::os::unix::process::parent_id() == parent {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// How the admin API serves the panel.
@@ -313,15 +343,19 @@ async fn admin_serve(
     }
 }
 
-/// After a SIGUSR2 the new process inherits the listeners of the previous one. The entry that
-/// carries the WebUI address becomes the listener of the admin server, the rest are the ports.
-async fn inherit_listeners(
-    webui: SocketAddr,
-) -> anyhow::Result<(
+/// The environment variable that names the socket to the previous process of an upgrade.
+const UPGRADE_IPC_FD: &str = "R3V3RS3_UPGRADE_IPC_FD";
+
+/// The listeners of the ports and the listener of the WebUI.
+type InheritedListeners = (
     Vec<r3v3rs3::fdmanifest::ListenerFd>,
     Option<tokio::net::TcpListener>,
-)> {
-    let Ok(fd) = std::env::var("R3V3RS3_UPGRADE_IPC_FD") else {
+);
+
+/// After a SIGUSR2 the new process inherits the listeners of the previous one. The entry that
+/// carries the WebUI address becomes the listener of the admin server, the rest are the ports.
+async fn inherit_listeners(webui: SocketAddr) -> anyhow::Result<InheritedListeners> {
+    let Ok(fd) = std::env::var(UPGRADE_IPC_FD) else {
         return Ok((Vec::new(), None));
     };
     let listeners = r3v3rs3::server::upgrade::child_handover(fd.parse()?).await?;
@@ -531,6 +565,7 @@ fn read_password() -> anyhow::Result<String> {
 async fn add_user(mut args: r3v3rs3::args::AddUserArgs) -> anyhow::Result<()> {
     r3v3rs3_api::auth::validate_username(&args.name)?;
     let config_dir = get_config_dir(args.config_dir.take())?;
+    apply_pending_restore(&config_dir).await?;
     let local = read_local_config(&config_dir).await?;
     let password = read_password()?;
     if password.chars().count() < MIN_PASSWORD_LENGTH {
