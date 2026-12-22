@@ -1226,6 +1226,10 @@ impl ContainerRuntime for DockerRuntime {
         }
         if let Some(swap) = limits.memory_swap_bytes {
             body["MemorySwap"] = json!(swap);
+        } else if let Some(memory) = limits.memory_bytes {
+            // A new container gets this value from the engine. An update keeps the present swap
+            // limit instead, and the engine refuses a memory limit above it.
+            body["MemorySwap"] = json!(memory.saturating_mul(2));
         }
         if let Some(pids) = limits.pids_limit {
             body["PidsLimit"] = json!(pids);

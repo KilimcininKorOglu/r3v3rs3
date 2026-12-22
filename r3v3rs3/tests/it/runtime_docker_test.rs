@@ -439,6 +439,90 @@ async fn a_missing_image_fails_the_pull() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A limit that is saved for a running app must give the same container as the next deployment.
+/// The Docker documentation of `--memory-swap` says that a memory limit without a swap limit
+/// allows as much swap as memory, so the engine refuses a new memory limit alone when it is
+/// above the present swap limit.
+#[tokio::test]
+#[ignore = "needs a Docker Engine; run with make test-runtime-docker"]
+async fn a_live_memory_limit_equals_the_limit_of_a_new_container() -> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let (live, new) = (Names::new()?, Names::new()?);
+    let result = compare_memory_limits(&runtime, &live, &new).await;
+    let removed = [
+        runtime.remove_container(&live.container).await,
+        runtime.remove_container(&new.container).await,
+    ];
+    result?;
+    removed.into_iter().collect()
+}
+
+/// Starts a container without a limit, then sets, raises and lowers its memory limit, and
+/// compares it each time with a new container of that limit.
+async fn compare_memory_limits(
+    runtime: &DockerRuntime,
+    live: &Names,
+    new: &Names,
+) -> anyhow::Result<()> {
+    let image = pull(runtime).await?;
+    runtime
+        .create_container(&memory_spec(live, &image, None)?)
+        .await?;
+    runtime.start_container(&live.container).await?;
+    for memory in [64 << 20, 256 << 20, 32 << 20] {
+        let spec = memory_spec(new, &image, Some(memory))?;
+        compare_with_new(runtime, live, &spec, memory).await?;
+    }
+    Ok(())
+}
+
+/// Gives the limit of the spec to the running container and to a new one, and compares both.
+async fn compare_with_new(
+    runtime: &DockerRuntime,
+    live: &Names,
+    spec: &ContainerSpec,
+    memory: u64,
+) -> anyhow::Result<()> {
+    let taken = runtime
+        .update_container_limits(&live.container, &spec.limits)
+        .await?;
+    ensure!(taken, "the running container did not take {memory}");
+    runtime.create_container(spec).await?;
+    let expected = memory_and_swap(&spec.name).await?;
+    ensure!(expected.starts_with(&format!("{memory} ")), "{expected}");
+    ensure_eq!(memory_and_swap(&live.container).await?, expected);
+    runtime.remove_container(&spec.name).await
+}
+
+/// A container without a network and a published port, with only a memory limit.
+fn memory_spec(
+    names: &Names,
+    image: &ImageRef,
+    memory: Option<u64>,
+) -> anyhow::Result<ContainerSpec> {
+    Ok(ContainerSpec {
+        network: None,
+        publish: None,
+        limits: ResourceLimits {
+            memory_bytes: memory,
+            ..ResourceLimits::default()
+        },
+        ..spec(names, image.clone())?
+    })
+}
+
+/// The memory limit and the limit of memory and swap together, as the engine reports them.
+async fn memory_and_swap(name: &ContainerName) -> anyhow::Result<String> {
+    let output = tokio::process::Command::new("docker")
+        .args(["inspect", "--format"])
+        .arg("{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}")
+        .arg(name.as_str())
+        .output()
+        .await?;
+    ensure!(output.status.success(), "docker inspect failed");
+    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+}
+
 /// The spec of a Redis container on the network of the names, without a published port.
 fn redis_spec(names: &Names, image: ImageRef) -> ContainerSpec {
     ContainerSpec {

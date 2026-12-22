@@ -3987,6 +3987,23 @@ mod tests {
         Ok(())
     }
 
+    /// The swap limit is a part of the memory limit: without its own value it is twice the memory
+    /// limit (the Docker documentation of `--memory-swap`), and the running container takes that
+    /// value with the memory limit. So a removed swap limit needs no deployment.
+    #[tokio::test]
+    async fn a_removed_swap_limit_follows_the_memory_limit() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        deploy(&setup).await?;
+        let own_swap = state_after(&setup, |spec| {
+            spec.limits.memory_bytes = Some(64 << 20);
+            spec.limits.memory_swap_bytes = Some(256 << 20);
+        });
+        assert_eq!(own_swap.await?, (false, false));
+        let no_swap = state_after(&setup, |spec| spec.limits.memory_swap_bytes = None);
+        assert_eq!(no_swap.await?, (false, false));
+        Ok(())
+    }
+
     /// A password reset changes the password inside the running database, so the database needs
     /// no deployment.
     #[tokio::test]
