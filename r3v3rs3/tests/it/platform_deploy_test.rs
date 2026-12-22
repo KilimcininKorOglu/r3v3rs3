@@ -126,9 +126,29 @@ async fn stop_and_check(ctx: &Context, id: &str, container: &str) -> anyhow::Res
     let stopped = only_container(id).await?;
     ensure!(
         stopped.id == container && stopped.state == "exited",
-        "{stopped:?}"
+        "after the stop, the container {container} must be exited: {stopped:?}\n{}",
+        docker_state(&stopped.name).await
     );
     wait_for_status(ctx, 503).await
+}
+
+/// The state that the Docker Engine records for a container, for the message of a failed
+/// check: whether it runs or restarts, when it started and finished, its exit code, and how
+/// often the engine restarted it.
+async fn docker_state(name: &str) -> String {
+    let format = "{{json .State}} restarts={{.RestartCount}}";
+    let output = tokio::process::Command::new("docker")
+        .args(["inspect", "--format", format, name])
+        .output()
+        .await;
+    match output {
+        Ok(output) => format!(
+            "docker inspect: {}{}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(err) => format!("docker inspect failed: {err}"),
+    }
 }
 
 /// Starts the app: the same container runs and answers, and no deployment is added.
@@ -139,7 +159,8 @@ async fn start_and_check(ctx: &Context, id: &str, container: &str) -> anyhow::Re
     let started = only_container(id).await?;
     ensure!(
         started.id == container && started.state == "running",
-        "{started:?}"
+        "after the start, the same container {container} must run: {started:?}\n{}",
+        docker_state(&started.name).await
     );
     let deployments = call(
         ctx,
