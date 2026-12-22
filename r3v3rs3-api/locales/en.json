@@ -1307,7 +1307,7 @@
   "settings.http3_max_concurrent_bidi_streams": "HTTP/3 Concurrent Bidi Streams",
   "settings.http3_max_concurrent_bidi_streams_hint": "The request streams that one QUIC connection can open.",
   "settings.http3_max_concurrent_uni_streams": "HTTP/3 Concurrent Uni Streams",
-  "settings.http3_max_concurrent_uni_streams_hint": "The control streams that one QUIC connection can open.",
+  "settings.http3_max_concurrent_uni_streams_hint": "The control streams that one QUIC connection can open. HTTP/3 needs three, so a lower value counts as 3.",
   "settings.limits_range": "The value must be a whole number from {min} to {max}.",
   "settings.etcd_clear_password": "Remove the saved password",
   "settings.etcd_client_cert": "Client Certificate",

@@ -1307,7 +1307,7 @@
   "settings.http3_max_concurrent_bidi_streams": "HTTP/3 Eşzamanlı Bidi Stream",
   "settings.http3_max_concurrent_bidi_streams_hint": "Bir QUIC bağlantısının açabileceği istek stream'leri.",
   "settings.http3_max_concurrent_uni_streams": "HTTP/3 Eşzamanlı Uni Stream",
-  "settings.http3_max_concurrent_uni_streams_hint": "Bir QUIC bağlantısının açabileceği kontrol stream'leri.",
+  "settings.http3_max_concurrent_uni_streams_hint": "Bir QUIC bağlantısının açabileceği kontrol stream'leri. HTTP/3 en az üç stream ister, bu yüzden daha düşük bir değer 3 sayılır.",
   "settings.limits_range": "Değer {min} ile {max} arasında bir tam sayı olmalıdır.",
   "settings.etcd_clear_password": "Kayıtlı parolayı sil",
   "settings.etcd_client_cert": "İstemci Sertifikası",

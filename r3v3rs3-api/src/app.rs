@@ -245,7 +245,8 @@ pub struct Http3Limits {
     /// The request streams that one QUIC connection can open.
     #[serde(default = "default_max_concurrent_bidi_streams")]
     pub max_concurrent_bidi_streams: u32,
-    /// The control streams that one QUIC connection can open.
+    /// The control streams that one QUIC connection can open. HTTP/3 needs three, so a lower value
+    /// counts as 3.
     #[serde(default = "default_max_concurrent_uni_streams")]
     pub max_concurrent_uni_streams: u32,
 }

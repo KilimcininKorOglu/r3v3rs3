@@ -204,11 +204,6 @@ impl HttpPortContext {
         })
     }
 
-    /// The effective HTTP/3 stream limits of this port.
-    pub fn http3_limits(&self) -> &Http3Limits {
-        &self.http3_limits
-    }
-
     /// The effective HTTP/2 flood limits of this port.
     pub fn http2_limits(&self) -> &Http2Limits {
         &self.http2_limits
@@ -306,7 +301,8 @@ impl HttpPortContext {
             self.status.state.tls = Some(tls.setup(certs).await);
         }
 
-        self.h3_server_config = h3_server_config(certs, self.tls_termination.as_ref());
+        self.h3_server_config =
+            h3_server_config(certs, self.tls_termination.as_ref(), &self.http3_limits);
         Ok(())
     }
 
@@ -429,11 +425,27 @@ impl HttpPortContext {
     }
 }
 
-/// Builds the HTTP/3 server config with the client authentication of the port. `None` means that
-/// the client authentication config is invalid, so the port refuses QUIC connections.
+/// The unidirectional streams that a client must be able to create: the control stream and the two
+/// QPACK streams (RFC 9114 section 6.2). HTTP/3 does not start with fewer.
+const H3_MIN_UNI_STREAMS: u32 = 3;
+
+/// The QUIC transport of an HTTP/3 connection with the stream limits.
+fn h3_transport(limits: &Http3Limits) -> quinn::TransportConfig {
+    let uni_streams = limits.max_concurrent_uni_streams.max(H3_MIN_UNI_STREAMS);
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(limits.max_concurrent_bidi_streams.into());
+    transport.max_concurrent_uni_streams(uni_streams.into());
+    transport
+}
+
+/// Builds the HTTP/3 server config with the client authentication and the stream limits of the
+/// port. Every connection is accepted with this config, so the config of the endpoint does not
+/// apply. `None` means that the client authentication config is invalid, so the port refuses QUIC
+/// connections.
 fn h3_server_config(
     certs: &CertList,
     tls: Option<&TlsTermination>,
+    limits: &Http3Limits,
 ) -> Option<Arc<quinn::ServerConfig>> {
     let verifier = match tls {
         Some(tls) => tls.client_verifier(certs).ok()?,
@@ -445,9 +457,10 @@ fn h3_server_config(
     tls_config.max_early_data_size = u32::MAX;
     tls_config.alpn_protocols = vec!["h3".into()];
 
-    QuicServerConfig::try_from(tls_config)
-        .ok()
-        .map(|config| Arc::new(quinn::ServerConfig::with_crypto(Arc::new(config))))
+    let crypto = QuicServerConfig::try_from(tls_config).ok()?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(Arc::new(h3_transport(limits)));
+    Some(Arc::new(config))
 }
 
 /// Reads the verified client certificate of a QUIC connection.

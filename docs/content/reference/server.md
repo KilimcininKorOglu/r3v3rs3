@@ -34,12 +34,12 @@ The server also checks for a newer release on its own. The `upgrade.check_interv
 
 Every server-side connection carries flood limits. The `[http2]` and `[http3]` sections of `config.toml`, which the "Settings" page edits, hold the defaults for every port:
 
-| Setting                                  | Default | Range           | What it bounds                                                                           |
-|------------------------------------------|---------|-----------------|------------------------------------------------------------------------------------------|
-| `http2.max_header_list_size`             | 65536   | 1024 to 1048576 | The `HEADERS` plus CONTINUATION frames of one request, in bytes (CVE-2024-27316).        |
-| `http2.max_pending_accept_reset_streams` | 128     | 1 to 65536      | The streams a client can reset before a `GOAWAY` closes the connection (CVE-2023-44487). |
-| `http3.max_concurrent_bidi_streams`      | 100     | 1 to 100000     | The request streams one QUIC connection can open.                                        |
-| `http3.max_concurrent_uni_streams`       | 10      | 1 to 100000     | The control streams one QUIC connection can open.                                        |
+| Setting                                  | Default | Range           | What it bounds                                                                                      |
+|------------------------------------------|---------|-----------------|-----------------------------------------------------------------------------------------------------|
+| `http2.max_header_list_size`             | 65536   | 1024 to 1048576 | The `HEADERS` plus CONTINUATION frames of one request, in bytes (CVE-2024-27316).                   |
+| `http2.max_pending_accept_reset_streams` | 128     | 1 to 65536      | The streams a client can reset before a `GOAWAY` closes the connection (CVE-2023-44487).            |
+| `http3.max_concurrent_bidi_streams`      | 100     | 1 to 100000     | The request streams one QUIC connection can open.                                                   |
+| `http3.max_concurrent_uni_streams`       | 10      | 1 to 100000     | The control streams one QUIC connection can open. HTTP/3 needs three, so a lower value counts as 3. |
 
 A request above the header limit gets its stream reset, and the port keeps serving new connections.
 
@@ -55,7 +55,7 @@ max_concurrent_bidi_streams = 100
 max_concurrent_uni_streams = 10
 ```
 
-A change of the defaults rebuilds every port, so it takes effect without a restart. The QUIC endpoints that an upgrade adopts from another process keep the global defaults.
+A change of the defaults rebuilds every port, so it takes effect without a restart. The HTTP/3 limits apply to new connections; an open connection keeps the limits it started with.
 
 ## Adaptive Stream Priority (RFC 9218)
 

@@ -154,14 +154,6 @@ impl PortContext {
         Ok(Self { entry, kind })
     }
 
-    /// The effective HTTP/3 stream limits of this port.
-    pub fn http3_limits(&self) -> Option<&Http3Limits> {
-        match &self.kind {
-            PortContextKind::Http3(ctx) => Some(ctx.http3_limits()),
-            _ => None,
-        }
-    }
-
     /// The effective HTTP/2 flood limits of this port.
     pub fn http2_limits(&self) -> Option<&Http2Limits> {
         match &self.kind {

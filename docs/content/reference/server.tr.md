@@ -34,12 +34,12 @@ Sunucu daha yeni bir release'i kendi başına da kontrol eder. "Ayarlar" sayfas�
 
 Sunucu tarafındaki her bağlantı flood limitleri taşır. `config.toml`'un `[http2]` ve `[http3]` bölümleri, "Ayarlar" sayfasının düzenlediği, her port için varsayılanları tutar:
 
-| Ayar                                     | Varsayılan | Aralık           | Sınırladığı şey                                                                                   |
-|------------------------------------------|------------|------------------|---------------------------------------------------------------------------------------------------|
-| `http2.max_header_list_size`             | 65536      | 1024 ila 1048576 | Bir isteğin `HEADERS` artı CONTINUATION frame'lerinin bayt cinsinden boyutu (CVE-2024-27316).     |
-| `http2.max_pending_accept_reset_streams` | 128        | 1 ila 65536      | İstemcinin `GOAWAY` bağlantıyı kapatmadan önce reset'leyebileceği stream sayısı (CVE-2023-44487). |
-| `http3.max_concurrent_bidi_streams`      | 100        | 1 ila 100000     | Bir QUIC bağlantısının açabileceği istek stream'leri.                                             |
-| `http3.max_concurrent_uni_streams`       | 10         | 1 ila 100000     | Bir QUIC bağlantısının açabileceği kontrol stream'leri.                                           |
+| Ayar                                     | Varsayılan | Aralık           | Sınırladığı şey                                                                                                                 |
+|------------------------------------------|------------|------------------|---------------------------------------------------------------------------------------------------------------------------------|
+| `http2.max_header_list_size`             | 65536      | 1024 ila 1048576 | Bir isteğin `HEADERS` artı CONTINUATION frame'lerinin bayt cinsinden boyutu (CVE-2024-27316).                                   |
+| `http2.max_pending_accept_reset_streams` | 128        | 1 ila 65536      | İstemcinin `GOAWAY` bağlantıyı kapatmadan önce reset'leyebileceği stream sayısı (CVE-2023-44487).                               |
+| `http3.max_concurrent_bidi_streams`      | 100        | 1 ila 100000     | Bir QUIC bağlantısının açabileceği istek stream'leri.                                                                           |
+| `http3.max_concurrent_uni_streams`       | 10         | 1 ila 100000     | Bir QUIC bağlantısının açabileceği kontrol stream'leri. HTTP/3 en az üç stream ister, bu yüzden daha düşük bir değer 3 sayılır. |
 
 Header limitinin üstündeki bir isteğin stream'i reset'lenir ve port yeni bağlantılara hizmet vermeye devam eder.
 
@@ -55,7 +55,7 @@ max_concurrent_bidi_streams = 100
 max_concurrent_uni_streams = 10
 ```
 
-Varsayılanlarda yapılan bir değişiklik her portu yeniden kurar, yani restart olmadan geçerli olur. Bir yükseltmenin başka bir süreçten devraldığı QUIC endpoint'leri global varsayılanları kullanır.
+Varsayılanlarda yapılan bir değişiklik her portu yeniden kurar, yani restart olmadan geçerli olur. HTTP/3 limitleri yeni bağlantılara uygulanır; açık bir bağlantı, başladığı andaki limitlerle devam eder.
 
 ## Uyarlamalı Akış Önceliklendirme (RFC 9218)
 

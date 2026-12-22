@@ -93,8 +93,7 @@ impl QuicListenerPool {
             } else if let Some(listener) = listeners.remove(&bind) {
                 (Some(listener), SocketState::Listening)
             } else if self.opens {
-                let limits = ctx.http3_limits().copied().unwrap_or_default();
-                open_listener(bind, &tls_config, &limits, &span)
+                open_listener(bind, &tls_config, &span)
             } else {
                 (None, SocketState::Unknown)
             };
@@ -116,8 +115,7 @@ impl QuicListenerPool {
         let tls_config = ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-        let server_config =
-            quic_server_config(tls_config, &r3v3rs3_api::app::Http3Limits::default())?;
+        let server_config = quic_server_config(tls_config)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| io::Error::other("quinn runtime not available"))?;
         let socket = std::net::UdpSocket::from(fd.try_clone()?);
@@ -163,13 +161,12 @@ impl QuicListenerPool {
 fn open_listener(
     bind: SocketAddr,
     tls_config: &ServerConfig,
-    limits: &r3v3rs3_api::app::Http3Limits,
     span: &tracing::Span,
 ) -> (Option<QuicListenerStream>, SocketState) {
     span.in_scope(|| {
         info!(%bind, "listening on quic port");
     });
-    let server_config = match quic_server_config(tls_config.clone(), limits) {
+    let server_config = match quic_server_config(tls_config.clone()) {
         Ok(config) => config,
         Err(err) => {
             let _enter = span.enter();
@@ -230,20 +227,12 @@ fn spawn_accept_loop(sock: quinn::Endpoint, fd: OwnedFd) -> QuicListenerStream {
     }
 }
 
-/// Wraps the TLS config into the QUIC server config with the transport limits.
-fn quic_server_config(
-    tls_config: ServerConfig,
-    limits: &r3v3rs3_api::app::Http3Limits,
-) -> io::Result<quinn::ServerConfig> {
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(
-        QuicServerConfig::try_from(tls_config)
-            .map_err(|_| io::Error::other("the QUIC TLS config has no cipher suite"))?,
-    ));
-    let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_bidi_streams(limits.max_concurrent_bidi_streams.into());
-    transport.max_concurrent_uni_streams(limits.max_concurrent_uni_streams.into());
-    config.transport_config(Arc::new(transport));
-    Ok(config)
+/// Wraps the TLS config into the QUIC server config of an endpoint. The port accepts each
+/// connection with its own config, which carries the certificates and the stream limits.
+fn quic_server_config(tls_config: ServerConfig) -> io::Result<quinn::ServerConfig> {
+    let crypto = QuicServerConfig::try_from(tls_config)
+        .map_err(|_| io::Error::other("the QUIC TLS config has no cipher suite"))?;
+    Ok(quinn::ServerConfig::with_crypto(Arc::new(crypto)))
 }
 
 fn create_quic_endpoint(

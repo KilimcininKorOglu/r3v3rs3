@@ -52,6 +52,7 @@ mod grpc_health_test;
 mod grpc_reflection_test;
 mod grpc_web_test;
 mod h2_limit_test;
+mod h3_limit_test;
 mod header_rules_test;
 mod http2_upstream_test;
 mod http3_test;
