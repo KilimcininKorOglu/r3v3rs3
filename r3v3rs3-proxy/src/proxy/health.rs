@@ -1,3 +1,4 @@
+use crate::clock::MAX_DURATION;
 use crate::proxy::http::pool::ConnectionPool;
 use crate::proxy::proxy_protocol;
 use crate::proxy::registry::WeakRegistry;
@@ -216,7 +217,7 @@ impl Breaker {
     fn open(&mut self, config: &CircuitBreaker, now: Instant) {
         *self = Self {
             circuit: Circuit::Open {
-                until: now + config.open_duration,
+                until: now + config.open_duration.min(MAX_DURATION),
             },
             ..Self::default()
         };
@@ -1000,7 +1001,7 @@ impl UpstreamGroup {
                 "upstream server is unhealthy"
             );
         }
-        health.unhealthy_until = Some(now + self.health_check.fail_timeout);
+        health.unhealthy_until = Some(now + self.health_check.fail_timeout.min(MAX_DURATION));
     }
 
     /// Records the result of an active check. A failed check marks the server unhealthy until a
@@ -1391,6 +1392,34 @@ mod tests {
         trial.failure("refused");
         assert!(group.acquire(0).is_none());
         assert_eq!(circuit(&group), CircuitState::Open);
+    }
+
+    /// The requirement: `open_duration` of the circuit breaker is a duration of the proxy
+    /// settings that the API takes without an upper bound, counted from the failure that opens
+    /// the circuit. A value beyond the range of the clock keeps the circuit open instead of
+    /// ending the request that failed.
+    #[test]
+    fn an_open_duration_beyond_the_clock_keeps_the_circuit_open() {
+        let group = breaker_group(breaker(1, Duration::from_secs(u64::MAX)));
+        group.acquire(0).unwrap().failure("refused");
+        assert!(group.acquire(0).is_none());
+        assert_eq!(circuit(&group), CircuitState::Open);
+    }
+
+    /// The requirement: `fail_timeout` is a duration of the proxy settings that the API takes
+    /// without an upper bound, counted from the failure that marks the server unhealthy. A
+    /// value beyond the range of the clock keeps the server behind the healthy servers instead
+    /// of ending the request that failed.
+    #[test]
+    fn a_fail_timeout_beyond_the_clock_keeps_the_server_unhealthy() {
+        let health_check = HealthCheck {
+            max_fails: 1,
+            fail_timeout: Duration::from_secs(u64::MAX),
+            ..Default::default()
+        };
+        let group = test_group(LoadBalancing::First, health_check);
+        group.report_failure(0, "refused");
+        assert_eq!(group.candidates(CLIENT), [1, 2, 0]);
     }
 
     #[test]
