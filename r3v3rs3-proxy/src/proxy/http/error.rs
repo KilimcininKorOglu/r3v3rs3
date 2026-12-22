@@ -92,6 +92,16 @@ impl ProxyError {
             Self::Maintenance { status, .. } => *status,
         }
     }
+
+    /// True for a failure of the client: its request body came too late, was malformed or
+    /// incomplete, or was larger than the limit. Such a failure is not a failure of the upstream
+    /// server.
+    pub fn is_client_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::RequestTimeout | Self::InvalidRequestBody | Self::PayloadTooLarge
+        )
+    }
 }
 
 /// Returns the headers that the error response must carry: `Retry-After` for a rate limited

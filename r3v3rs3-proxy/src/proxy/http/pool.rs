@@ -845,9 +845,9 @@ fn record_response_permit(
             None
         }
         Ok(_) => Some(permit.success_keep()),
-        // The client stopped sending the body: the permit ends without a result, so the server
-        // does not count it as its failure.
-        Err(err) if is_request_timeout(&err.error) => None,
+        // The request failed on the side of the client: the permit ends without a result, so the
+        // server does not count it as its failure.
+        Err(err) if is_client_failure(&err.error) => None,
         Err(err) => {
             permit.failure(&format!("{:#}", err.error));
             None
@@ -945,6 +945,12 @@ fn finish(
         Ok(_) => {}
     }
     result
+}
+
+/// True when the request failed on the side of the client.
+fn is_client_failure(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ProxyError>()
+        .is_some_and(ProxyError::is_client_failure)
 }
 
 /// True when the client did not send the request body in time.

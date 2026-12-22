@@ -1446,6 +1446,60 @@ async fn post_chunked(addr: SocketAddr, body: &[u8]) -> anyhow::Result<String> {
     read_until_close(&mut stream).await
 }
 
+/// One chunk of 4096 bytes and the last chunk.
+fn chunk_of_4096() -> Vec<u8> {
+    let mut body = b"1000\r\n".to_vec();
+    body.extend_from_slice(&[b'a'; 4096]);
+    body.extend_from_slice(b"\r\n0\r\n\r\n");
+    body
+}
+
+/// Bodies larger than the limit of the proxy get 413 (RFC 9110 §15.5.14). The refusal is the
+/// failure of the client, so it must not take the upstream server out of service for every
+/// other client. With the first server out of service, the last request would go to the second
+/// server.
+#[tokio::test]
+async fn oversized_bodies_do_not_count_as_failures_of_the_upstream() -> anyhow::Result<()> {
+    let first = start_length_upstream(Duration::ZERO).await?;
+    let second = start_named_upstream("second").await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = two_server_proxy(first, second, 1024);
+    let config = storage(vec![("upbig", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        for _ in 0..3 {
+            let response = post_chunked(proxy_port.socket_addr(), &chunk_of_4096()).await?;
+            assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+        }
+        assert_eq!(get_body(proxy_port.http_url("/")).await?, "0");
+        Ok(())
+    })
+    .await
+}
+
+/// A chunked body with an invalid chunk size line (RFC 9112 §7.1) is the failure of the
+/// client, so it must not take the upstream server out of service for every other client.
+#[tokio::test]
+async fn malformed_bodies_do_not_count_as_failures_of_the_upstream() -> anyhow::Result<()> {
+    let first = start_length_upstream(Duration::ZERO).await?;
+    let second = start_named_upstream("second").await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = two_server_proxy(first, second, 0);
+    let config = storage(vec![("upbad", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        for _ in 0..3 {
+            let response = post_chunked(proxy_port.socket_addr(), b"zz\r\n").await?;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
+        assert_eq!(get_body(proxy_port.http_url("/")).await?, "0");
+        Ok(())
+    })
+    .await
+}
+
 /// A chunked body with an invalid chunk size line is malformed request syntax, so the client
 /// gets 400 Bad Request (RFC 9110 §15.5.1), not a gateway error that blames the upstream server.
 #[tokio::test]
