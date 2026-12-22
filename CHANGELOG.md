@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.2] - 2026-12-22
+
+### Fixed
+- The prune keeps the containers of an app with a running job, such as a deployment, a database backup or a restore. Before, a prune during a point-in-time recovery could delete the stopped database container, and a prune during a deployment could delete the new container before its start, so the job failed. The named volumes were not affected. A later prune removes what such a job leaves behind.
+- The prune keeps the helper container of a running volume backup, restore, import or export.
+
 ## [3.10.1] - 2026-12-22
 
 ### Added
