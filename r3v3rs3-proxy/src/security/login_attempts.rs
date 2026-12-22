@@ -2,6 +2,7 @@
 //! per session and account. The admin sign-in and the session authentication of proxies share
 //! these counters.
 
+use crate::clock::MAX_DURATION;
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -86,7 +87,7 @@ impl LoginAttempts {
         attempt.in_flight = attempt.in_flight.saturating_sub(1);
         attempt.failures += 1;
         if attempt.failures >= max_attempts.max(1) {
-            attempt.blocked_until = Some(now + reset);
+            attempt.blocked_until = Some(now + reset.min(MAX_DURATION));
         }
     }
 
@@ -192,7 +193,7 @@ impl TotpAttempts {
             });
         attempt.failures += 1;
         if attempt.failures >= max {
-            attempt.blocked_until = Some(now + reset);
+            attempt.blocked_until = Some(now + reset.min(MAX_DURATION));
         }
 
         session_exhausted
@@ -238,6 +239,19 @@ mod tests {
 
         let later = now + reset + Duration::from_secs(1);
         assert!(!attempts.is_blocked(&key("admin"), reset, later));
+    }
+
+    /// The requirement: the block lasts the `login_attempts_reset` setting, which an
+    /// administrator sets as any duration. A value beyond the range of the clock blocks the
+    /// account instead of ending the sign-in request that failed.
+    #[test]
+    fn a_reset_beyond_the_clock_blocks_the_account() {
+        let reset = Duration::from_secs(u64::MAX);
+        let now = Instant::now();
+        let mut attempts = LoginAttempts::default();
+
+        attempts.record_failure(key("admin"), 1, reset, now);
+        assert!(attempts.is_blocked(&key("admin"), reset, now));
     }
 
     #[test]
@@ -324,5 +338,18 @@ mod tests {
         // Clear resets both
         totp.clear("token_2", "admin");
         assert!(!totp.is_account_blocked("admin", reset, now));
+    }
+
+    /// The requirement: the TOTP block of an account lasts the `login_attempts_reset` setting,
+    /// which an administrator sets as any duration. A value beyond the range of the clock
+    /// blocks the account instead of ending the sign-in request that failed.
+    #[test]
+    fn a_totp_reset_beyond_the_clock_blocks_the_account() {
+        let mut totp = TotpAttempts::default();
+        let reset = Duration::from_secs(u64::MAX);
+        let now = Instant::now();
+
+        totp.record_failure("token_1", "admin", 1, reset, now);
+        assert!(totp.is_account_blocked("admin", reset, now));
     }
 }

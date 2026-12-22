@@ -2,7 +2,7 @@
 //! Bans an IP address when repeated failures occur within a reset window,
 //! independent of the attempted username.
 
-use crate::clock::unix_ms;
+use crate::clock::{MAX_DURATION, unix_ms};
 use r3v3rs3_api::{auth::BannedIpEntry, error::Error};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -64,6 +64,7 @@ impl IpBanTracker {
 
         attempt.failures += 1;
         if attempt.failures >= max_attempts.max(1) {
+            let ban_duration = ban_duration.min(MAX_DURATION);
             attempt.banned_until = Some(now + ban_duration);
             let millis = u64::try_from(ban_duration.as_millis()).unwrap_or(u64::MAX);
             attempt.banned_until_unix_ms = unix_ms().saturating_add(millis);
@@ -144,5 +145,20 @@ mod tests {
         }
         assert!(tracker.check_banned(&loopback, now).is_ok());
         assert_eq!(tracker.banned_ips(now).len(), 0);
+    }
+
+    /// The requirement: the ban lasts the `login_attempts_reset` setting, which an
+    /// administrator sets as any duration. A value beyond the range of the clock bans the
+    /// address instead of ending the sign-in request that failed.
+    #[test]
+    fn a_ban_beyond_the_clock_bans_the_address() {
+        let mut tracker = IpBanTracker::default();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let now = Instant::now();
+        let ban_dur = Duration::from_secs(u64::MAX);
+
+        tracker.record_failure(ip, 1, Duration::from_secs(60), ban_dur, now);
+        assert!(tracker.check_banned(&ip, now).is_err());
+        assert_eq!(tracker.banned_ips(now).len(), 1);
     }
 }
