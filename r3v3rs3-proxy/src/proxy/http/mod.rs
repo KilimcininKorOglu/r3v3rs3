@@ -2177,9 +2177,34 @@ fn upgrade_redirect<B>(
         .ok()
 }
 
+/// Answers a request. The stream ends regularly only after a complete response, because the client
+/// takes a regular end for the end of the response (RFC 9114 section 4.1).
 async fn start_quic<T>(
     req: Request<()>,
     stream: RequestStream<T, Bytes>,
+    shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
+    ctx: QuickContext,
+) -> anyhow::Result<()>
+where
+    T: BidiStream<Bytes> + Send + 'static,
+    <T as BidiStream<Bytes>>::RecvStream: Send + Sync,
+    <T as BidiStream<Bytes>>::SendStream: Send + 'static,
+{
+    let (mut send, recv) = stream.split();
+    let sent = send_answer::<T>(req, recv, &mut send, shared_cache, ctx).await;
+    if sent.is_err() {
+        // The code of an abandoned response (RFC 9114 section 4.1.1).
+        send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        return sent;
+    }
+    Ok(send.finish().await?)
+}
+
+/// Routes a request and sends the response, except for the end of the stream.
+async fn send_answer<T>(
+    req: Request<()>,
+    recv: RequestStream<T::RecvStream, Bytes>,
+    send: &mut RequestStream<T::SendStream, Bytes>,
     mut shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
     ctx: QuickContext,
 ) -> anyhow::Result<()>
@@ -2215,7 +2240,6 @@ where
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
     // The body is attached before routing, so an authenticator can read a form submission.
-    let (mut send, recv) = stream.split();
     let body = BoxBody::new(ByteCountBody::rx(StreamBody::new(StreamWrapper::<T> {
         stream: recv,
     })));
@@ -2259,25 +2283,20 @@ where
 
     send.send_response(res).await?;
 
-    while send_frame(&mut send, res_stream.next().await)
-        .await?
-        .is_continue()
-    {}
-
-    Ok(send.finish().await?)
+    while let Some(frame) = res_stream.next().await {
+        send_frame(send, frame?).await?;
+    }
+    Ok(())
 }
 
-/// Sends one body frame of the response. The end of the stream breaks the send loop.
+/// Sends one body frame of the response.
 async fn send_frame<T>(
     send: &mut RequestStream<T, Bytes>,
-    frame: Option<Result<Frame<Bytes>, anyhow::Error>>,
-) -> anyhow::Result<ControlFlow<()>>
+    frame: Frame<Bytes>,
+) -> anyhow::Result<()>
 where
     T: h3::quic::SendStream<Bytes>,
 {
-    let Some(Ok(frame)) = frame else {
-        return Ok(ControlFlow::Break(()));
-    };
     match frame.into_data() {
         Ok(data) => send.send_data(data).await?,
         Err(frame) => {
@@ -2286,7 +2305,7 @@ where
             }
         }
     }
-    Ok(ControlFlow::Continue(()))
+    Ok(())
 }
 
 /// Runs the routed request against its upstream server, or returns the response the router built.

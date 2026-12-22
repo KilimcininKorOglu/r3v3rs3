@@ -1,5 +1,6 @@
 use anyhow::Context as _;
 use axum::{Router, routing::get};
+use h3::error::{Code, StreamError};
 use h3_quinn::quinn;
 use r3v3rs3::certs::Cert;
 use r3v3rs3::server::{ServerChannels, rpc::ports::ResetPort};
@@ -11,7 +12,11 @@ use r3v3rs3_api::{
 };
 use reqwest::StatusCode;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::Notify;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    sync::Notify,
+    task::JoinHandle,
+};
 use tokio_rustls::rustls::{
     client::{ClientSessionMemoryCache, ClientSessionStore, Resumption},
     pki_types::ServerName,
@@ -20,7 +25,7 @@ use url::Url;
 
 use crate::common;
 use common::{
-    TestPort, TestStorage, alloc_udp_port, http_proxy_entry, http_route,
+    TestPort, TestStorage, alloc_tcp_port, alloc_udp_port, http_proxy_entry, http_route,
     pki::{Pki, foreign_client_cert, start_echo_upstream, tls_port},
     quic::{
         H3Client, H3Stream, client_tls, h3_get, quic_endpoint, quic_endpoint_with, wait_for_quic,
@@ -335,6 +340,50 @@ async fn a_port_reset_closes_the_http3_connections() -> anyhow::Result<()> {
         let url = port.https_url("/fast").to_string();
         let answer = h3_get(&endpoint, port.socket_addr(), "localhost", &url, &[]).await?;
         assert_eq!(answer, (StatusCode::OK, "ok".to_string()));
+        Ok(())
+    })
+    .await
+}
+
+/// Starts an upstream server that closes its first connection after a part of a chunked body.
+async fn start_cutting_upstream() -> anyhow::Result<(Url, JoinHandle<anyhow::Result<()>>)> {
+    let port = alloc_tcp_port().await?;
+    let listener = tokio::net::TcpListener::bind(port.socket_addr()).await?;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = [0u8; 4096];
+        let received = stream.read(&mut request).await?;
+        anyhow::ensure!(received > 0, "the proxy sent no request");
+        let part = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n6\r\nhello \r\n";
+        stream.write_all(part.as_bytes()).await?;
+        Ok(())
+    });
+    Ok((port.http_url("/"), server))
+}
+
+/// A chunked body without its last chunk is an incomplete message (RFC 9112 section 8). A regular
+/// end of the HTTP/3 stream tells the client that the response is complete (RFC 9114 section 4.1),
+/// so the proxy must reset the stream, with the code of an abandoned response (section 4.1.1).
+#[tokio::test]
+async fn http3_resets_a_response_that_the_upstream_cuts() -> anyhow::Result<()> {
+    let (upstream, cut_response) = start_cutting_upstream().await?;
+    let pki = Pki::new();
+    let port = alloc_udp_port().await?;
+    let storage = open_h3_storage(&pki, &port, &upstream);
+
+    with_server(storage, |_| async move {
+        let endpoint = quic_endpoint(&pki.root, None)?;
+        let addr = port.socket_addr();
+        wait_for_quic(&endpoint, addr, "localhost").await?;
+        let url = port.https_url("/").to_string();
+        let request = h3_get(&endpoint, addr, "localhost", &url, &[]);
+        let answer = tokio::time::timeout(LIMIT, request).await?;
+        tokio::time::timeout(LIMIT, cut_response).await???;
+        let err = answer.expect_err("the client got the cut response as a complete one");
+        let Some(StreamError::RemoteTerminate { code, .. }) = err.downcast_ref() else {
+            anyhow::bail!("the proxy did not reset the stream: {err:?}");
+        };
+        assert_eq!(*code, Code::H3_REQUEST_CANCELLED);
         Ok(())
     })
     .await
