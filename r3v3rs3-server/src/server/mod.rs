@@ -19,6 +19,7 @@ mod connection;
 mod credentials;
 mod discovery;
 pub mod fdpass;
+mod held;
 pub mod notify;
 mod port_list;
 mod proxy_list;

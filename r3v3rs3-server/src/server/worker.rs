@@ -143,21 +143,41 @@ async fn serve_master(
     writer
         .send(&ready)
         .context("failed to announce the readiness of the worker")?;
+    // The sockets for the next configuration.
+    let mut new_listeners = Vec::new();
     loop {
-        let command = tokio::time::timeout(HEARTBEAT_TIMEOUT, read_command(ipc)).await;
-        let Ok(Some(command)) = command else {
+        let order = tokio::time::timeout(HEARTBEAT_TIMEOUT, read_order(ipc)).await;
+        let Ok(Some(order)) = order else {
             error!("the master stopped answering, the worker exits");
             return Ok(());
         };
-        if !handle_command(command, writer, storage, channels, started_at).await? {
+        let command = match order {
+            Order::Listeners(listeners) => {
+                new_listeners.extend(listeners);
+                continue;
+            }
+            Order::Command(command) => command,
+        };
+        if !handle_command(
+            command,
+            &mut new_listeners,
+            writer,
+            storage,
+            channels,
+            started_at,
+        )
+        .await?
+        {
             return Ok(());
         }
     }
 }
 
-/// Runs one command of the master. `false` ends the worker.
+/// Runs one command of the master. `false` ends the worker. A configuration takes the
+/// `new_listeners`.
 async fn handle_command(
     command: WorkerCommand,
+    new_listeners: &mut Vec<ListenerFd>,
     writer: &Writer,
     storage: &Arc<MemoryStorage>,
     channels: &crate::server::ServerChannels,
@@ -165,8 +185,11 @@ async fn handle_command(
 ) -> anyhow::Result<bool> {
     match command {
         WorkerCommand::Config(new_config) => {
-            apply_config(*new_config, storage, &channels.command).await?;
+            let listeners = std::mem::take(new_listeners);
+            apply_config(*new_config, listeners, storage, &channels.command).await?;
         }
+        // `read_order` took the sockets of this command.
+        WorkerCommand::Listeners(_) => {}
         WorkerCommand::Drain | WorkerCommand::Shutdown => {
             info!("the master ordered the worker down");
             return Ok(false);
@@ -216,9 +239,11 @@ async fn apply_quarantine(
 }
 
 /// Writes the configuration of the master into the storage and waits until the server uses it, so
-/// the answer to a later ping proves it.
+/// the answer to a later ping proves it. The server gets the new sockets together with the ports
+/// that they belong to, so no connection reaches another port.
 async fn apply_config(
     new_config: WorkerConfig,
+    listeners: Vec<ListenerFd>,
     storage: &Arc<MemoryStorage>,
     command: &tokio::sync::mpsc::Sender<ServerCommand>,
 ) -> anyhow::Result<()> {
@@ -236,6 +261,7 @@ async fn apply_config(
     let (applied, done) = tokio::sync::oneshot::channel();
     command
         .send(ServerCommand::WorkerApply {
+            listeners,
             applied: Some(applied),
         })
         .await
@@ -245,8 +271,25 @@ async fn apply_config(
     Ok(())
 }
 
-/// Reads one command on a blocking thread, so the runtime stays free. `None` ends the channel.
-async fn read_command(ipc: &UnixStream) -> Option<WorkerCommand> {
+/// One message of the master.
+enum Order {
+    Command(WorkerCommand),
+    /// More sockets to serve.
+    Listeners(Vec<ListenerFd>),
+}
+
+/// Adds the sockets that follow their command. The next read must not start before that, because
+/// it would drop them.
+fn with_listeners(ipc: &UnixStream, command: WorkerCommand) -> anyhow::Result<Order> {
+    let WorkerCommand::Listeners(listeners) = command else {
+        return Ok(Order::Command(command));
+    };
+    let fds = recv_fds(ipc)?;
+    super::upgrade::pair_listeners(&listeners, fds).map(Order::Listeners)
+}
+
+/// Reads one message on a blocking thread, so the runtime stays free. `None` ends the channel.
+async fn read_order(ipc: &UnixStream) -> Option<Order> {
     let mut stream = match ipc.try_clone() {
         Ok(stream) => stream,
         Err(err) => {
@@ -257,7 +300,11 @@ async fn read_command(ipc: &UnixStream) -> Option<WorkerCommand> {
     match tokio::task::spawn_blocking(move || {
         loop {
             match read_frame::<WorkerCommand>(&mut stream) {
-                Ok(command) => return Some(command),
+                Ok(command) => {
+                    return with_listeners(&stream, command)
+                        .inspect_err(|err| error!(%err, "failed to take the sockets of the master"))
+                        .ok();
+                }
                 // A descriptor that a service manager handed over can stay in the nonblocking
                 // state; a frame that is not there yet is not the end of the channel.
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -269,7 +316,7 @@ async fn read_command(ipc: &UnixStream) -> Option<WorkerCommand> {
     })
     .await
     {
-        Ok(Some(command)) => Some(command),
+        Ok(Some(order)) => Some(order),
         Ok(None) => {
             info!("the IPC channel ended");
             None
@@ -341,10 +388,11 @@ mod tests {
         ));
         let (command, mut commands) = tokio::sync::mpsc::channel(1);
 
-        let mut apply = std::pin::pin!(apply_config(config, &storage, &command));
+        let mut apply = std::pin::pin!(apply_config(config, Vec::new(), &storage, &command));
         assert!(futures::poll!(apply.as_mut()).is_pending());
         let Some(ServerCommand::WorkerApply {
             applied: Some(applied),
+            ..
         }) = commands.recv().await
         else {
             panic!("the server got no new configuration");

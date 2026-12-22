@@ -12,7 +12,7 @@ Varsayılan olarak admin API'yi çalıştıran aynı süreç her portu da servis
 worker_mode = "workers"
 ```
 
-Master, güncel yapılandırmayı ve dinleme socket'lerinin descriptor'larını worker'a özel bir Unix socket üzerinden gönderir, bu yüzden worker'ın yapılandırma dizinine erişimi gerekmez. Worker'ın raporladığı durum, process id'si, uptime'ı ve açık bağlantı sayısı WebUI ayarlar sayfasında ve `GET /api/workers` üzerinde görünür. Yanıt vermeyi bırakan bir worker, durumu olmadan listede kalır.
+Master, güncel yapılandırmayı ve dinleme socket'lerinin descriptor'larını worker'a özel bir Unix socket üzerinden gönderir, bu yüzden worker'ın yapılandırma dizinine erişimi gerekmez. Socket'leri master açar, ancak bu socket'lerden hiç bağlantı kabul etmez. Sunucu çalışırken eklediğiniz, değiştirdiğiniz veya sildiğiniz port, yeniden başlatma olmadan hemen worker'a ulaşır. Worker'ın raporladığı durum, process id'si, uptime'ı ve açık bağlantı sayısı WebUI ayarlar sayfasında ve `GET /api/workers` üzerinde görünür. Yanıt vermeyi bırakan bir worker, durumu olmadan listede kalır.
 
 ## Kesintisiz Yükseltme
 

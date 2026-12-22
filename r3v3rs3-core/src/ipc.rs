@@ -5,6 +5,7 @@
 //! addresses.
 
 use crate::certs::challenges::ServedChallenges;
+use crate::fdmanifest::ListenerFd;
 use r3v3rs3_api::access_list::AccessListEntry;
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::event::ServerEvent;
@@ -14,6 +15,7 @@ use r3v3rs3_api::quarantine::QuarantinedIpEntry;
 use serde_derive::{Deserialize, Serialize};
 use std::io::{Read, Result, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 /// The version of the frame layout and of the messages. A peer that reads another version
 /// refuses the channel, so an old master and a new worker never mix their state.
@@ -26,6 +28,22 @@ const MAX_FRAME_SIZE: u32 = 64 * 1024 * 1024;
 pub struct ListenerMeta {
     pub proto: crate::fdmanifest::ListenerProto,
     pub addr: SocketAddr,
+}
+
+impl From<&ListenerFd> for ListenerMeta {
+    fn from(listener: &ListenerFd) -> Self {
+        Self {
+            proto: listener.proto,
+            addr: listener.addr,
+        }
+    }
+}
+
+/// What a master hands to its worker: the configuration and the listening sockets.
+#[derive(Debug)]
+pub struct WorkerSnapshot {
+    pub config: WorkerConfig,
+    pub listeners: Vec<Arc<ListenerFd>>,
 }
 
 /// The first frame of the channel. The descriptors of `listeners` arrive over the same socket
@@ -55,6 +73,9 @@ pub enum WorkerCommand {
     Unquarantine(IpAddr),
     /// Loads the GeoIP database again, because the master replaced its file.
     ReloadGeoIp,
+    /// Hands more listening sockets over. Their descriptors arrive as ancillary data right after
+    /// this frame, and the worker serves them from the next configuration on.
+    Listeners(Vec<ListenerMeta>),
 }
 
 /// The configuration that a worker needs. It reads nothing from the storage.

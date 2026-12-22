@@ -1,3 +1,4 @@
+use super::quic::socket_state_of;
 use crate::fdmanifest::{ListenerFd, ListenerProto};
 use crate::proxy::{PortContext, PortContextEvent, PortContextKind};
 use futures::{Stream, StreamExt};
@@ -18,6 +19,8 @@ pub struct TcpListenerPool {
     listeners: Vec<TcpListenerStream>,
     /// The listening addresses of the active ACME challenges.
     challenge_addrs: Vec<SocketAddr>,
+    /// Whether this pool opens the missing sockets.
+    opens: bool,
 }
 
 impl TcpListenerPool {
@@ -25,6 +28,16 @@ impl TcpListenerPool {
         Self {
             listeners: Vec::new(),
             challenge_addrs: Vec::new(),
+            opens: true,
+        }
+    }
+
+    /// The pool of a worker. It serves only the sockets that the master hands over, because the
+    /// master opens them and reports their state.
+    pub fn adopting() -> Self {
+        Self {
+            opens: false,
+            ..Self::new()
         }
     }
 
@@ -58,7 +71,11 @@ impl TcpListenerPool {
     }
 
     pub async fn remove_unused_ports(&mut self, ports: &[PortContext]) {
-        let used_addrs = ports.iter().filter_map(listen_addr).collect::<HashSet<_>>();
+        let used_addrs = ports
+            .iter()
+            .filter_map(listen_addr)
+            .chain(reserved_addrs(&self.challenge_addrs, ports))
+            .collect::<HashSet<_>>();
 
         self.listeners.retain(|listener| {
             if let Ok(addr) = listener.inner.local_addr() {
@@ -70,18 +87,7 @@ impl TcpListenerPool {
     }
 
     pub async fn update(&mut self, ports: &mut [PortContext]) {
-        // A challenge address needs its own listener when no port uses its port.
-        let reserved_addrs = self
-            .challenge_addrs
-            .iter()
-            .copied()
-            .filter(|addr| {
-                !ports
-                    .iter()
-                    .filter_map(listen_addr)
-                    .any(|listen| listen.port() == addr.port())
-            })
-            .collect::<Vec<_>>();
+        let reserved_addrs = reserved_addrs(&self.challenge_addrs, ports);
         let mut reserved_ports = reserved_addrs
             .iter()
             .map(|_| PortContext::reserved())
@@ -120,31 +126,10 @@ impl TcpListenerPool {
                 (None, SocketState::Inactive)
             } else if let Some(listener) = listeners.remove(&bind) {
                 (Some(listener), SocketState::Listening)
+            } else if self.opens {
+                open_listener(bind, is_range(ctx), &span)
             } else {
-                let range = is_range(ctx);
-                span.in_scope(|| {
-                    info!(%bind, range, "listening on tcp port");
-                });
-                match create_tcp_listener(bind, range) {
-                    Ok(sock) => (
-                        Some(TcpListenerStream {
-                            index: 0,
-                            inner: sock,
-                        }),
-                        SocketState::Listening,
-                    ),
-                    Err(err) => {
-                        let _enter = span.enter();
-                        error!(%bind, %err, "failed to listen on tcp port");
-                        let error = match err.kind() {
-                            io::ErrorKind::AddrInUse => SocketState::AddressAlreadyInUse,
-                            io::ErrorKind::PermissionDenied => SocketState::PermissionDenied,
-                            io::ErrorKind::AddrNotAvailable => SocketState::AddressNotAvailable,
-                            _ => SocketState::Error,
-                        };
-                        (None, error)
-                    }
-                }
+                (None, SocketState::Unknown)
             };
             if let Some(mut sock) = listener {
                 sock.index = index;
@@ -177,10 +162,46 @@ fn is_range(ctx: &PortContext) -> bool {
     matches!(ctx.kind(), PortContextKind::Tcp(state) if state.ports.port_count() > 1)
 }
 
+/// The challenge addresses that need their own listener, because no port uses their port.
+pub fn reserved_addrs(challenge_addrs: &[SocketAddr], ports: &[PortContext]) -> Vec<SocketAddr> {
+    let used_ports = ports
+        .iter()
+        .filter_map(listen_addr)
+        .map(|listen| listen.port())
+        .collect::<HashSet<_>>();
+    challenge_addrs
+        .iter()
+        .copied()
+        .filter(|addr| !used_ports.contains(&addr.port()))
+        .collect()
+}
+
+/// Opens the listener of the address. A failed bind gives the socket state of its error.
+fn open_listener(
+    bind: SocketAddr,
+    range: bool,
+    span: &tracing::Span,
+) -> (Option<TcpListenerStream>, SocketState) {
+    let _enter = span.enter();
+    info!(%bind, range, "listening on tcp port");
+    let listener =
+        listening_socket(bind, range).and_then(|socket| TcpListener::from_std(socket.into()));
+    match listener {
+        Ok(inner) => (
+            Some(TcpListenerStream { index: 0, inner }),
+            SocketState::Listening,
+        ),
+        Err(err) => {
+            error!(%bind, %err, "failed to listen on tcp port");
+            (None, socket_state_of(&err))
+        }
+    }
+}
+
 /// A TCP listening socket. A range socket is transparent, so it takes the connections that
 /// TPROXY sends it for every port of the range (needs `CAP_NET_ADMIN`); the accepted socket
 /// keeps the port the client connected to as its local address.
-fn create_tcp_listener(addr: SocketAddr, range: bool) -> io::Result<TcpListener> {
+pub fn listening_socket(addr: SocketAddr, range: bool) -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::STREAM,
@@ -196,7 +217,7 @@ fn create_tcp_listener(addr: SocketAddr, range: bool) -> io::Result<TcpListener>
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(SOCKET_BACKLOG_SIZE)?;
-    TcpListener::from_std(socket.into())
+    Ok(socket)
 }
 
 #[derive(Debug)]

@@ -1,21 +1,22 @@
 //! Supervises the worker process that serves the ports of this master.
 //!
-//! The supervisor owns the duplicated descriptors of the listeners and the IPC half of the
-//! worker. It restarts the worker with a backoff when it dies, sends the current configuration
-//! whenever the state changes, and pings it as a heartbeat.
+//! The supervisor owns the IPC half of the worker. It restarts the worker with a backoff when it
+//! dies, sends the current configuration and the new listening sockets whenever the state changes,
+//! and pings it as a heartbeat. The server of the master opens and closes the sockets.
 
 use crate::command::ServerCommand;
 use crate::fdmanifest::ListenerFd;
 use crate::ipc::{
-    Handshake, PROTOCOL_VERSION, QuarantineChange, WorkerCommand, WorkerConfig, WorkerEvent,
-    read_frame, write_frame,
+    Handshake, ListenerMeta, PROTOCOL_VERSION, QuarantineChange, WorkerCommand, WorkerConfig,
+    WorkerEvent, WorkerSnapshot, read_frame, write_frame,
 };
 use crate::server::ServerEvent;
 use anyhow::Context;
-use r3v3rs3_api::app::{AppConfig, AppInfo};
+use r3v3rs3_api::app::AppInfo;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::Child;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{error, info, warn};
@@ -33,49 +34,23 @@ pub async fn run(
     command: mpsc::Sender<ServerCommand>,
     exe: std::path::PathBuf,
     app_info: AppInfo,
-    app: AppConfig,
-    manifest: Vec<ListenerFd>,
 ) -> anyhow::Result<()> {
     let events = bus_tx.subscribe();
-    if manifest.is_empty() {
-        info!("no listeners to hand to a worker");
-        return Ok(());
-    }
-    let (snapshot_tx, mut snapshot_rx) = mpsc::channel(1);
-    command
-        .send(ServerCommand::WorkerConfigSnapshot { reply: snapshot_tx })
-        .await?;
-    let config: WorkerConfig = snapshot_rx
-        .recv()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("the server did not answer the configuration request"))?;
-
     // The workers serve the ports, so this process stops accepting.
     command.send(ServerCommand::SuspendListeners).await?;
-
-    supervise(
-        events, bus_tx, command, exe, app_info, app, manifest, config,
-    )
-    .await
+    supervise(events, bus_tx, command, exe, app_info).await
 }
 
 /// Serves the listeners through one worker at a time until the master shuts down.
-#[allow(clippy::too_many_arguments)]
 async fn supervise(
     mut events: broadcast::Receiver<ServerEvent>,
     bus_tx: broadcast::Sender<ServerEvent>,
     command: mpsc::Sender<ServerCommand>,
     exe: std::path::PathBuf,
     app_info: AppInfo,
-    app: AppConfig,
-    manifest: Vec<ListenerFd>,
-    config: WorkerConfig,
 ) -> anyhow::Result<()> {
     let mut worker: Option<KillOnDrop> = None;
-    let mut sync = WorkerSync {
-        config,
-        unanswered: 0,
-    };
+    let mut sync = WorkerSync::default();
     let mut backoff = FIRST_BACKOFF;
     // A heartbeat with no answer since the last tick marks the worker as unreachable.
     let mut awaiting_status = false;
@@ -94,18 +69,15 @@ async fn supervise(
             && let Some(session) = spawn_worker(
                 &exe,
                 &app_info,
-                &app,
-                &manifest,
-                &sync.config,
+                &command,
                 events_tx.clone(),
+                &mut sync,
                 &mut backoff,
             )
             .await
         {
             ipc_tx = session.ipc_tx;
             worker = Some(KillOnDrop(session.child));
-            // The worker before it answers no more pings.
-            sync.unanswered = 0;
             sync.ping(&ipc_tx).await;
         }
         tokio::select! {
@@ -140,36 +112,82 @@ async fn supervise(
     Ok(())
 }
 
-/// What the supervisor knows about the configuration of its worker.
+/// Asks the server for what a worker must serve now. `None` means that the server stopped.
+async fn snapshot(command: &mpsc::Sender<ServerCommand>) -> anyhow::Result<Option<WorkerSnapshot>> {
+    let (reply_tx, mut reply_rx) = mpsc::channel(1);
+    command
+        .send(ServerCommand::WorkerConfigSnapshot { reply: reply_tx })
+        .await?;
+    Ok(reply_rx.recv().await)
+}
+
+fn metas(listeners: &[Arc<ListenerFd>]) -> Vec<ListenerMeta> {
+    listeners
+        .iter()
+        .map(|listener| ListenerMeta::from(&**listener))
+        .collect()
+}
+
+/// What the supervisor knows about the state of its worker.
+#[derive(Default)]
 struct WorkerSync {
-    /// The last configuration for the worker, which the next worker starts with.
-    config: WorkerConfig,
+    /// What the running worker got last. `None` before the first worker and after a failed start.
+    sent: Option<Sent>,
     /// The pings of the running worker that have no answer yet.
     unanswered: usize,
 }
 
+/// The configuration and the listening sockets of a worker.
+#[derive(PartialEq)]
+struct Sent {
+    config: WorkerConfig,
+    listeners: Vec<ListenerMeta>,
+}
+
 impl WorkerSync {
-    /// Sends the configuration of the master to the worker when it changed. The ping after it
-    /// tells when the worker uses it.
+    /// Forgets the worker before this one, which answers no more pings.
+    fn restart(&mut self, sent: Option<Sent>) {
+        *self = Self {
+            sent,
+            unanswered: 0,
+        };
+    }
+
+    /// Sends the configuration and the new sockets of the master to the worker when they changed.
+    /// The ping after them tells when the worker uses them.
     async fn refresh(
         &mut self,
         command: &mpsc::Sender<ServerCommand>,
         ipc_tx: &mpsc::Sender<IpcMessage>,
     ) -> anyhow::Result<()> {
-        let (reply_tx, mut reply_rx) = mpsc::channel(1);
-        command
-            .send(ServerCommand::WorkerConfigSnapshot { reply: reply_tx })
-            .await?;
+        // The next worker starts with the state of that time.
+        let Some(sent) = &self.sent else {
+            return Ok(());
+        };
+        let Some(WorkerSnapshot { config, listeners }) = snapshot(command).await? else {
+            return Ok(());
+        };
+        let current = Sent {
+            config,
+            listeners: metas(&listeners),
+        };
         // Most events change nothing that the worker serves, and each configuration makes it
         // reload everything.
-        if let Some(current) = reply_rx.recv().await
-            && current != self.config
-        {
-            self.config = current.clone();
-            // A worker that is gone gets the configuration when it starts again.
-            let _ = ipc_tx.send(IpcMessage::Config(Box::new(current))).await;
-            self.ping(ipc_tx).await;
+        if current == *sent {
+            return Ok(());
         }
+        let new = listeners
+            .into_iter()
+            .filter(|listener| !sent.listeners.contains(&ListenerMeta::from(&**listener)))
+            .collect::<Vec<_>>();
+        // A worker that is gone gets the state when it starts again.
+        if !new.is_empty() {
+            let _ = ipc_tx.send(IpcMessage::Listeners(new)).await;
+        }
+        let config = Box::new(current.config.clone());
+        let _ = ipc_tx.send(IpcMessage::Config(config)).await;
+        self.sent = Some(current);
+        self.ping(ipc_tx).await;
         Ok(())
     }
 
@@ -184,10 +202,14 @@ impl WorkerSync {
     /// last configuration once no ping waits for its answer.
     async fn pong(&mut self, command: &mpsc::Sender<ServerCommand>) {
         self.unanswered = self.unanswered.saturating_sub(1);
-        if self.unanswered == 0 {
-            let challenges = self.config.challenges.clone();
+        if self.unanswered == 0
+            && let Some(sent) = &self.sent
+        {
             let _ = command
-                .send(ServerCommand::WorkerServes { challenges })
+                .send(ServerCommand::WorkerServes {
+                    challenges: sent.config.challenges.clone(),
+                    listeners: sent.listeners.clone(),
+                })
                 .await;
         }
     }
@@ -208,24 +230,25 @@ async fn forward_order(
     Ok(())
 }
 
-/// Starts a worker and returns it. A failed start waits out the backoff and returns `None`,
-/// so the loop tries again.
+/// Starts a worker with the current state of the master and returns it. A failed start waits out
+/// the backoff and returns `None`, so the loop tries again.
 async fn spawn_worker(
     exe: &std::path::Path,
     app_info: &AppInfo,
-    app: &AppConfig,
-    manifest: &[ListenerFd],
-    config: &WorkerConfig,
+    command: &mpsc::Sender<ServerCommand>,
     events_tx: mpsc::Sender<WorkerEvent>,
+    sync: &mut WorkerSync,
     backoff: &mut Duration,
 ) -> Option<WorkerSession> {
     info!("starting a worker");
-    match start_worker(exe, app_info, app, manifest, config, events_tx).await {
-        Ok(session) => {
+    match start_worker(exe, app_info, command, events_tx).await {
+        Ok((session, sent)) => {
             *backoff = FIRST_BACKOFF;
+            sync.restart(Some(sent));
             Some(session)
         }
         Err(err) => {
+            sync.restart(None);
             error!(%err, "failed to start a worker, retrying");
             tokio::time::sleep(*backoff).await;
             *backoff = (*backoff * 2).min(MAX_BACKOFF);
@@ -335,6 +358,7 @@ async fn stop_or_refresh(
 enum IpcMessage {
     Command(WorkerCommand),
     Config(Box<WorkerConfig>),
+    Listeners(Vec<Arc<ListenerFd>>),
 }
 
 /// Stops the worker even when the supervisor stops early.
@@ -353,37 +377,37 @@ struct WorkerSession {
     ipc_tx: mpsc::Sender<IpcMessage>,
 }
 
-/// Starts the worker process, sends the handshake and keeps the IPC half.
+/// Starts the worker process, sends the handshake and keeps the IPC half. Also returns what the
+/// worker got.
 async fn start_worker(
     exe: &std::path::Path,
     app_info: &AppInfo,
-    app: &AppConfig,
-    manifest: &[ListenerFd],
-    config: &WorkerConfig,
+    command: &mpsc::Sender<ServerCommand>,
     events_tx: mpsc::Sender<WorkerEvent>,
-) -> anyhow::Result<WorkerSession> {
-    let (ipc, worker_half) = UnixStream::pair()?;
+) -> anyhow::Result<(WorkerSession, Sent)> {
+    let WorkerSnapshot { config, listeners } = snapshot(command)
+        .await?
+        .context("the server did not answer the configuration request")?;
+    let sent = Sent {
+        config,
+        listeners: metas(&listeners),
+    };
+    let (mut ipc, worker_half) = UnixStream::pair()?;
     let child = worker_command(exe, app_info, worker_half.as_raw_fd())
         .spawn()
         .context("failed to spawn the worker")?;
     std::mem::drop(worker_half);
 
-    let (mut ipc, config, app) = (ipc, config.clone(), app.clone());
-    let manifest = manifest
-        .iter()
-        .map(ListenerFd::try_clone)
-        .collect::<std::io::Result<Vec<_>>>()?;
     // The handshake of a worker that starts slowly blocks, so it runs off the runtime.
-    let session = tokio::task::spawn_blocking(move || -> anyhow::Result<WorkerSession> {
-        handshake(&mut ipc, &app, &manifest, &config)?;
+    tokio::task::spawn_blocking(move || {
+        handshake(&mut ipc, &sent, &listeners)?;
         let (ipc_tx, ipc_rx) = mpsc::channel(16);
         spawn_writer(ipc.try_clone()?, ipc_rx);
         spawn_reader(ipc.try_clone()?, events_tx);
-        Ok(WorkerSession { child, ipc_tx })
+        Ok((WorkerSession { child, ipc_tx }, sent))
     })
     .await
-    .context("the worker task failed")??;
-    Ok(session)
+    .context("the worker task failed")?
 }
 
 /// Builds the worker process command that reads its IPC socket on descriptor 3.
@@ -422,33 +446,32 @@ fn worker_command(
 /// Sends the handshake, the configuration and the descriptors to the worker.
 fn handshake(
     ipc: &mut UnixStream,
-    app: &AppConfig,
-    manifest: &[ListenerFd],
-    config: &WorkerConfig,
-) -> anyhow::Result<()> {
-    let _ = app;
+    sent: &Sent,
+    listeners: &[Arc<ListenerFd>],
+) -> std::io::Result<()> {
     write_frame(
         ipc,
         &Handshake {
             protocol: PROTOCOL_VERSION,
-            listeners: manifest
-                .iter()
-                .map(|listener| crate::ipc::ListenerMeta {
-                    proto: listener.proto,
-                    addr: listener.addr,
-                })
-                .collect(),
+            listeners: sent.listeners.clone(),
         },
     )?;
-    write_frame(ipc, config)?;
-    super::fdpass::send_fds(
-        ipc,
-        &manifest
-            .iter()
-            .map(|listener| listener.fd.as_raw_fd())
-            .collect::<Vec<_>>(),
-    )?;
-    Ok(())
+    write_frame(ipc, &sent.config)?;
+    send_sockets(ipc, listeners)
+}
+
+/// Sends the new listening sockets of the master with the command that announces them.
+fn write_listeners(ipc: &mut UnixStream, listeners: &[Arc<ListenerFd>]) -> std::io::Result<()> {
+    write_frame(ipc, &WorkerCommand::Listeners(metas(listeners)))?;
+    send_sockets(ipc, listeners)
+}
+
+fn send_sockets(ipc: &UnixStream, listeners: &[Arc<ListenerFd>]) -> std::io::Result<()> {
+    let fds = listeners
+        .iter()
+        .map(|listener| listener.raw_fd())
+        .collect::<Vec<_>>();
+    super::fdpass::send_fds(ipc, &fds)
 }
 
 /// Writes the messages of the master to the worker on a blocking thread.
@@ -458,6 +481,7 @@ fn spawn_writer(mut ipc: UnixStream, mut rx: mpsc::Receiver<IpcMessage>) {
             let result = match message {
                 IpcMessage::Command(command) => write_frame(&mut ipc, &command),
                 IpcMessage::Config(config) => write_frame(&mut ipc, &WorkerCommand::Config(config)),
+                IpcMessage::Listeners(listeners) => write_listeners(&mut ipc, &listeners),
             };
             if let Err(err) = result {
                 error!(%err, "failed to write to the worker");
@@ -489,6 +513,8 @@ fn spawn_reader(mut ipc: UnixStream, tx: mpsc::Sender<WorkerEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fdmanifest::ListenerProto;
+    use r3v3rs3_api::app::AppConfig;
 
     /// A configuration with one HTTP-01 challenge.
     fn config(token: &str) -> WorkerConfig {
@@ -505,12 +531,71 @@ mod tests {
         }
     }
 
-    /// Answers one request for the configuration of the master.
-    async fn answer_snapshot(commands: &mut mpsc::Receiver<ServerCommand>, config: WorkerConfig) {
+    /// A worker that got the configuration and no socket.
+    fn synced(config: WorkerConfig) -> WorkerSync {
+        WorkerSync {
+            sent: Some(Sent {
+                config,
+                listeners: Vec::new(),
+            }),
+            unanswered: 0,
+        }
+    }
+
+    /// Answers one request for the state of the master.
+    async fn answer_snapshot(
+        commands: &mut mpsc::Receiver<ServerCommand>,
+        config: WorkerConfig,
+        listeners: Vec<Arc<ListenerFd>>,
+    ) {
         let Some(ServerCommand::WorkerConfigSnapshot { reply }) = commands.recv().await else {
             panic!("the supervisor did not ask for the configuration");
         };
-        reply.send(config).await.unwrap();
+        let snapshot = WorkerSnapshot { config, listeners };
+        reply.send(snapshot).await.unwrap();
+    }
+
+    fn is_ping(message: IpcMessage) -> bool {
+        matches!(message, IpcMessage::Command(WorkerCommand::Ping))
+    }
+
+    /// A port that could not open gets its socket later, without a change of its settings. The
+    /// worker must get that socket, or the clients wait in its queue for ever. The socket goes
+    /// before the configuration that uses it, and the ping behind both proves them.
+    #[tokio::test]
+    async fn a_socket_that_opens_later_reaches_the_worker() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let listener = Arc::new(ListenerFd::new(ListenerProto::Tcp, addr, socket.into()));
+        let meta = ListenerMeta::from(&*listener);
+        let (command, mut commands) = mpsc::channel(4);
+        let (ipc_tx, mut ipc_rx) = mpsc::channel(4);
+        let mut sync = synced(config("same"));
+
+        let (refreshed, ()) = tokio::join!(
+            sync.refresh(&command, &ipc_tx),
+            answer_snapshot(&mut commands, config("same"), vec![listener.clone()])
+        );
+        refreshed.unwrap();
+        let sent = ipc_rx.recv().await.unwrap();
+        assert!(matches!(sent, IpcMessage::Listeners(sent) if metas(&sent) == [meta.clone()]));
+        let sent = ipc_rx.recv().await.unwrap();
+        assert!(matches!(sent, IpcMessage::Config(sent) if *sent == config("same")));
+        assert!(is_ping(ipc_rx.recv().await.unwrap()));
+
+        sync.pong(&command).await;
+        let served = commands.try_recv().unwrap();
+        assert!(
+            matches!(served, ServerCommand::WorkerServes { listeners, .. } if listeners == [meta])
+        );
+
+        // The worker has the socket now, so it does not get it twice.
+        let (refreshed, ()) = tokio::join!(
+            sync.refresh(&command, &ipc_tx),
+            answer_snapshot(&mut commands, config("same"), vec![listener])
+        );
+        refreshed.unwrap();
+        assert!(ipc_rx.try_recv().is_err());
     }
 
     /// The ACME server checks a challenge right after the master reports it as ready (RFC 8555
@@ -520,31 +605,26 @@ mod tests {
     async fn the_challenges_count_as_served_after_the_last_ping() {
         let (command, mut commands) = mpsc::channel(4);
         let (ipc_tx, mut ipc_rx) = mpsc::channel(4);
-        let mut sync = WorkerSync {
-            config: config("old"),
-            unanswered: 0,
-        };
+        let mut sync = synced(config("old"));
         sync.ping(&ipc_tx).await;
         let (refreshed, ()) = tokio::join!(
             sync.refresh(&command, &ipc_tx),
-            answer_snapshot(&mut commands, config("new"))
+            answer_snapshot(&mut commands, config("new"), Vec::new())
         );
         refreshed.unwrap();
 
         // The ping goes behind the configuration that it proves.
-        let ping =
-            |message: IpcMessage| matches!(message, IpcMessage::Command(WorkerCommand::Ping));
-        assert!(ping(ipc_rx.recv().await.unwrap()));
+        assert!(is_ping(ipc_rx.recv().await.unwrap()));
         let sent = ipc_rx.recv().await.unwrap();
         assert!(matches!(sent, IpcMessage::Config(sent) if *sent == config("new")));
-        assert!(ping(ipc_rx.recv().await.unwrap()));
+        assert!(is_ping(ipc_rx.recv().await.unwrap()));
 
         sync.pong(&command).await;
         assert!(commands.try_recv().is_err());
         sync.pong(&command).await;
         let served = commands.try_recv().unwrap();
         assert!(
-            matches!(served, ServerCommand::WorkerServes { challenges } if challenges == config("new").challenges)
+            matches!(served, ServerCommand::WorkerServes { challenges, .. } if challenges == config("new").challenges)
         );
     }
 }

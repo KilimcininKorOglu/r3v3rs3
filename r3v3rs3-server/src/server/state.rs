@@ -2,6 +2,7 @@ use super::acme_list::AcmeList;
 use super::acme_schedule::AcmeSchedule;
 use super::connection::{self, HttpChallenges};
 use super::discovery::{self, DiscoveryRegistry, DiscoveryTasks};
+use super::held::HeldListeners;
 use super::proxy_list::ProxyList;
 use super::quic::QuicListenerPool;
 use super::rpc::proxies::validate_proxy;
@@ -16,7 +17,7 @@ use crate::certs::challenges::ServedChallenges;
 use crate::clock::unix_ms;
 use crate::config::storage::Storage;
 use crate::discovery::{DiscoveredProxy, DiscoverySnapshot};
-use crate::ipc::{QuarantineChange, WorkerCommand};
+use crate::ipc::{ListenerMeta, QuarantineChange, WorkerCommand, WorkerSnapshot};
 use crate::kv::http::ApiClient;
 use crate::log::DatabaseLayer;
 use crate::notify::{Notification, Notifier, certificate_notifications};
@@ -76,6 +77,8 @@ pub struct ServerState {
     tcp_pool: TcpListenerPool,
     udp_pool: UdpListenerPool,
     quic_pool: QuicListenerPool,
+    /// The sockets of the ports while a worker serves them. The pools are empty then.
+    held: Option<HeldListeners>,
     http_challenges: HttpChallenges,
     /// The TLS config of the active TLS-ALPN-01 challenges.
     tls_alpn_challenge: Option<Arc<ServerConfig>>,
@@ -140,6 +143,22 @@ pub enum Received {
 pub enum ServerRole {
     Master,
     Worker,
+}
+
+/// The empty listener pools of a process. A worker opens no socket itself.
+fn listener_pools(role: ServerRole) -> (TcpListenerPool, UdpListenerPool, QuicListenerPool) {
+    match role {
+        ServerRole::Master => (
+            TcpListenerPool::new(),
+            UdpListenerPool::new(),
+            QuicListenerPool::new(),
+        ),
+        ServerRole::Worker => (
+            TcpListenerPool::adopting(),
+            UdpListenerPool::adopting(),
+            QuicListenerPool::adopting(),
+        ),
+    }
 }
 
 /// Logs a write that the server cannot report to a caller.
@@ -375,6 +394,7 @@ impl ServerState {
         ));
         let leader = role == ServerRole::Master;
         let check_interval = config.upgrade.check_interval;
+        let (tcp_pool, udp_pool, quic_pool) = listener_pools(role);
         let mut this = Self {
             proxies: proxies.into_iter().collect(),
             access_lists,
@@ -385,9 +405,10 @@ impl ServerState {
             sessions,
             registries: ProxyRegistries::default(),
             config,
-            tcp_pool: TcpListenerPool::new(),
-            udp_pool: UdpListenerPool::new(),
-            quic_pool: QuicListenerPool::new(),
+            tcp_pool,
+            udp_pool,
+            quic_pool,
+            held: None,
             http_challenges: HttpChallenges::default(),
             tls_alpn_challenge: None,
             tls_alpn_challenges: Vec::new(),
@@ -481,11 +502,7 @@ impl ServerState {
                 }
             }
         });
-        if !listeners.is_empty()
-            && let Err(err) = self.adopt_listeners(listeners).await
-        {
-            error!(%err, "failed to adopt the listeners of the master");
-        }
+        self.adopt_listeners(listeners);
         self.load_challenges().await;
         self.sync_port_pools().await;
         // The table survives a restart, but a port list changed while the server was down must
@@ -556,8 +573,8 @@ impl ServerState {
                         .await;
                 }
             }
-            ServerCommand::WorkerApply { applied } => {
-                self.apply_worker_state().await;
+            ServerCommand::WorkerApply { listeners, applied } => {
+                self.apply_worker_state(listeners).await;
                 if let Some(applied) = applied {
                     let _ = applied.send(());
                 }
@@ -566,13 +583,10 @@ impl ServerState {
                 self.storage.invalidate_secrets().await;
             }
             ServerCommand::SuspendListeners => {
-                info!("the workers serve the ports, so this process stops accepting");
-                self.tcp_pool = TcpListenerPool::new();
-                self.udp_pool = UdpListenerPool::new();
-                self.quic_pool = QuicListenerPool::new();
+                self.suspend_listeners().await;
             }
             ServerCommand::WorkerConfigSnapshot { reply } => {
-                let _ = reply.send(self.worker_config()).await;
+                let _ = reply.send(self.worker_snapshot()).await;
             }
             ServerCommand::SetWorkerStatus { pid, status } => {
                 self.worker_status = Some(WorkerEntry {
@@ -625,17 +639,21 @@ impl ServerState {
             ServerCommand::CertificateNotificationDelivered { key } => {
                 self.record_certificate_notification_sent(key).await;
             }
-            other => self.handle_worker_command(other),
+            other => self.handle_worker_command(other).await,
         }
     }
 
-    /// Handles the commands that keep the quarantine, the GeoIP database and the ACME challenges of
-    /// the master and its worker equal.
-    fn handle_worker_command(&mut self, cmd: ServerCommand) {
+    /// Handles the commands that keep the sockets, the quarantine, the GeoIP database and the ACME
+    /// challenges of the master and its worker equal.
+    async fn handle_worker_command(&mut self, cmd: ServerCommand) {
         match cmd {
             ServerCommand::SetWorkerLink { sender } => self.worker_link = Some(sender),
-            ServerCommand::WorkerServes { challenges } => {
+            ServerCommand::WorkerServes {
+                challenges,
+                listeners,
+            } => {
                 self.worker_challenges.send_replace(challenges);
+                self.release_listeners(&listeners).await;
             }
             ServerCommand::GeoIpUpdated if self.leader => {
                 self.forward_to_worker(WorkerCommand::ReloadGeoIp);
@@ -835,7 +853,9 @@ impl ServerState {
 
     /// Reloads the parts of the state that the configuration of the master replaces. Only the
     /// worker process receives this command, because only its storage is a memory storage.
-    async fn apply_worker_state(&mut self) {
+    /// `listeners` are the new sockets of the master.
+    async fn apply_worker_state(&mut self, listeners: Vec<crate::fdmanifest::ListenerFd>) {
+        self.adopt_listeners(listeners);
         let app = self.storage.load_app_config().await;
         let geoip_changed = self.config.geoip != app.geoip;
         let themes_changed = self.config.error_page_themes != app.error_page_themes;
@@ -848,6 +868,8 @@ impl ServerState {
         self.config = app;
         self.load_challenges().await;
         self.reload_ports().await;
+        // A new socket and a new challenge address need no change of the ports.
+        self.sync_port_pools().await;
         self.reload_manual_proxies().await;
         self.reload_access_lists().await;
         self.reload_certs().await;
@@ -859,6 +881,56 @@ impl ServerState {
         fds.extend(self.udp_pool.listener_fds()?);
         fds.extend(self.quic_pool.listener_fds()?);
         Ok(fds)
+    }
+
+    /// Stops accepting connections and keeps the sockets of the ports for the worker.
+    async fn suspend_listeners(&mut self) {
+        info!("the workers serve the ports, so this process stops accepting");
+        let listeners = match self.listener_manifest() {
+            Ok(listeners) => listeners,
+            Err(err) => {
+                error!(%err, "failed to keep the sockets of the ports, opening them again");
+                Vec::new()
+            }
+        };
+        self.tcp_pool = TcpListenerPool::new();
+        self.udp_pool = UdpListenerPool::new();
+        self.quic_pool = QuicListenerPool::new();
+        self.held = Some(HeldListeners::new(listeners));
+        self.sync_port_pools().await;
+    }
+
+    /// Opens and drops the sockets that this process keeps for its worker. `false` means that this
+    /// process serves the ports itself.
+    fn update_held(&mut self) -> bool {
+        let challenge_addrs = self.challenge_addrs();
+        let Some(held) = &mut self.held else {
+            return false;
+        };
+        let reserved = super::tcp::reserved_addrs(&challenge_addrs, self.ports.as_slice());
+        held.update(self.ports.as_mut_slice(), &reserved);
+        true
+    }
+
+    /// Closes the unused sockets that the worker let go. A port whose address one of them held
+    /// opens now.
+    async fn release_listeners(&mut self, worker: &[ListenerMeta]) {
+        let released = self.held.as_mut().is_some_and(|held| held.release(worker));
+        if released {
+            log_save_error(self.update_ports().await);
+        }
+    }
+
+    /// The configuration and the sockets that a worker process serves.
+    fn worker_snapshot(&mut self) -> WorkerSnapshot {
+        WorkerSnapshot {
+            config: self.worker_config(),
+            listeners: self
+                .held
+                .as_mut()
+                .map(HeldListeners::hand_over)
+                .unwrap_or_default(),
+        }
     }
 
     /// The configuration that a worker process serves.
@@ -1377,28 +1449,30 @@ impl ServerState {
 
     /// Takes over the listeners that the master process opened. The next `update_ports` keeps
     /// them, because their addresses are the addresses of the ports.
-    async fn adopt_listeners(
-        &mut self,
-        listeners: Vec<crate::fdmanifest::ListenerFd>,
-    ) -> anyhow::Result<()> {
+    fn adopt_listeners(&mut self, listeners: Vec<crate::fdmanifest::ListenerFd>) {
         for listener in listeners {
-            match listener.proto {
-                crate::fdmanifest::ListenerProto::Tcp => {
-                    let listener = std::net::TcpListener::from(listener.fd);
-                    listener.set_nonblocking(true)?;
-                    self.tcp_pool
-                        .adopt(tokio::net::TcpListener::from_std(listener)?);
-                }
-                crate::fdmanifest::ListenerProto::Udp => {
-                    let socket = std::net::UdpSocket::from(listener.fd);
-                    socket.set_nonblocking(true)?;
-                    self.udp_pool
-                        .adopt(tokio::net::UdpSocket::from_std(socket)?);
-                }
-                crate::fdmanifest::ListenerProto::Quic => {
-                    self.quic_pool.adopt(listener.fd)?;
-                }
+            let (proto, addr) = (listener.proto, listener.addr);
+            if let Err(err) = self.adopt_listener(listener) {
+                error!(?proto, %addr, %err, "failed to adopt a listener of the master");
             }
+        }
+    }
+
+    fn adopt_listener(&mut self, listener: crate::fdmanifest::ListenerFd) -> std::io::Result<()> {
+        match listener.proto {
+            crate::fdmanifest::ListenerProto::Tcp => {
+                let listener = std::net::TcpListener::from(listener.fd);
+                listener.set_nonblocking(true)?;
+                self.tcp_pool
+                    .adopt(tokio::net::TcpListener::from_std(listener)?);
+            }
+            crate::fdmanifest::ListenerProto::Udp => {
+                let socket = std::net::UdpSocket::from(listener.fd);
+                socket.set_nonblocking(true)?;
+                self.udp_pool
+                    .adopt(tokio::net::UdpSocket::from_std(socket)?);
+            }
+            crate::fdmanifest::ListenerProto::Quic => self.quic_pool.adopt(listener.fd)?,
         }
         Ok(())
     }
@@ -1406,6 +1480,15 @@ impl ServerState {
     /// Synchronizes listener pools with the configured ports without modifying or saving proxies.
     pub async fn sync_port_pools(&mut self) {
         let entries = self.ports.entries().cloned().collect::<Vec<_>>();
+        if !self.update_held() {
+            self.update_pools().await;
+        }
+        let _ = self
+            .br_sender
+            .send(ServerEvent::PortTableUpdated { entries });
+    }
+
+    async fn update_pools(&mut self) {
         self.tcp_pool
             .remove_unused_ports(self.ports.as_slice())
             .await;
@@ -1418,9 +1501,6 @@ impl ServerState {
         self.tcp_pool.update(self.ports.as_mut_slice()).await;
         self.udp_pool.update(self.ports.as_mut_slice()).await;
         self.quic_pool.update(self.ports.as_mut_slice()).await;
-        let _ = self
-            .br_sender
-            .send(ServerEvent::PortTableUpdated { entries });
     }
 
     /// Applies the port list to the listeners. The callers save the ports before they change the
@@ -1920,6 +2000,8 @@ impl ServerState {
     async fn load_challenges(&mut self) {
         if let Some(challenges) = self.storage.load_challenges().await {
             self.store_challenges(challenges);
+            // The next `sync_port_pools` keeps the sockets of these addresses.
+            self.tcp_pool.set_challenge_addrs(self.challenge_addrs());
         }
     }
 
@@ -1936,7 +2018,8 @@ impl ServerState {
         self.forward_to_worker(WorkerCommand::Ping);
         let addrs = self.challenge_addrs();
         // DNS-01 orders need no listener.
-        if !addrs.is_empty() || addrs != previous {
+        let changed = !addrs.is_empty() || addrs != previous;
+        if changed && !self.update_held() {
             self.tcp_pool.set_challenge_addrs(addrs);
             self.tcp_pool.update(self.ports.as_mut_slice()).await;
         }
@@ -2220,6 +2303,7 @@ impl ServerState {
         self.tcp_pool = TcpListenerPool::new();
         self.udp_pool = UdpListenerPool::new();
         self.quic_pool = QuicListenerPool::new();
+        self.held = None;
         let platform_drain = self.platform.shutdown(timeout);
         let network_drain = async {
             let started = std::time::Instant::now();

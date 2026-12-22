@@ -98,20 +98,25 @@ pub enum ServerCommand {
         key: String,
     },
     /// The worker wrote the new configuration into its storage, so the ports, the proxies, the
-    /// access lists, the certificates and the ACME challenges must reload from it. `applied` gets
-    /// a message when the server uses the new configuration.
+    /// access lists, the certificates and the ACME challenges must reload from it. `listeners` are
+    /// the new sockets of the master for these ports. `applied` gets a message when the server uses
+    /// the new configuration.
     WorkerApply {
+        listeners: Vec<crate::fdmanifest::ListenerFd>,
         applied: Option<tokio::sync::oneshot::Sender<()>>,
     },
-    /// A supervisor reports that its worker answers these ACME challenges.
+    /// A supervisor reports that its worker answers these ACME challenges and holds these
+    /// listening sockets and no other.
     WorkerServes {
         challenges: ServedChallenges,
+        listeners: Vec<crate::ipc::ListenerMeta>,
     },
-    /// This process stops accepting connections, because the workers serve the ports.
+    /// This process stops accepting connections, because the workers serve the ports. It still
+    /// opens the sockets of the ports for them.
     SuspendListeners,
-    /// A supervisor asks for the configuration that a worker serves.
+    /// A supervisor asks for the configuration and the sockets that a worker serves.
     WorkerConfigSnapshot {
-        reply: tokio::sync::mpsc::Sender<crate::ipc::WorkerConfig>,
+        reply: tokio::sync::mpsc::Sender<crate::ipc::WorkerSnapshot>,
     },
     /// A supervisor reports what the worker with this pid serves. A `None` status marks the
     /// worker as unreachable.
@@ -206,10 +211,14 @@ impl std::fmt::Debug for ServerCommand {
                 .field("key", key)
                 .finish(),
             Self::WorkerApply { .. } => f.debug_struct("WorkerApply").finish(),
-            Self::WorkerServes { challenges } => f
+            Self::WorkerServes {
+                challenges,
+                listeners,
+            } => f
                 .debug_struct("WorkerServes")
                 .field("http", &challenges.http.len())
                 .field("tls_alpn", &challenges.tls_alpn.len())
+                .field("listeners", &listeners.len())
                 .finish(),
             Self::InvalidateStorageSecrets => f.debug_struct("InvalidateStorageSecrets").finish(),
             Self::SuspendListeners => f.debug_struct("SuspendListeners").finish(),

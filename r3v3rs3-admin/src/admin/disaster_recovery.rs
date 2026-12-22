@@ -183,7 +183,10 @@ where
 
     let _ = state
         .sender
-        .send(ServerCommand::WorkerApply { applied: None })
+        .send(ServerCommand::WorkerApply {
+            listeners: Vec::new(),
+            applied: None,
+        })
         .await;
     let _ = state.upgrade.try_send(());
 

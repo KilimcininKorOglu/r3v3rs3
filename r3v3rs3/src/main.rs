@@ -185,9 +185,9 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
         channels.command.clone(),
         server.update_check_interval(),
     );
-    spawn_supervisor(&app_info, &local, &server, &channels).await?;
-    // The workers serve the ports, so the worker master keeps the ports out of the manifest of
-    // the workers. The listener of the WebUI travels with the ports of a master upgrade, so the
+    spawn_supervisor(&app_info, &local, &channels)?;
+    // The workers serve the ports, so the worker master hands no ports to a new process. The
+    // listener of the WebUI travels with the ports of a master upgrade, so the
     // new process serves the panel without a bind that the old one holds. A process that
     // started from an upgrade owns its inherited listeners and hands their copies over again.
     let manifest = if local.worker_mode == r3v3rs3_api::app::WorkerMode::Workers {
@@ -345,24 +345,19 @@ async fn inherit_listeners(
 }
 
 /// Runs the worker supervisor in the background when the worker mode is on.
-async fn spawn_supervisor(
+fn spawn_supervisor(
     app_info: &AppInfo,
     local: &r3v3rs3_api::app::AppConfig,
-    server: &r3v3rs3::server::Server,
     channels: &ServerChannels,
 ) -> anyhow::Result<()> {
     if local.worker_mode != r3v3rs3_api::app::WorkerMode::Workers {
         return Ok(());
     }
-    let config_dir = app_info.config_path.clone();
-    let manifest = server.listener_manifest()?;
     let supervisor = r3v3rs3::server::supervisor::run(
         channels.event.clone(),
         channels.command.clone(),
         std::env::current_exe()?,
         app_info.clone(),
-        read_local_config(&config_dir).await?,
-        manifest,
     );
     tokio::spawn(async move {
         if let Err(err) = supervisor.await {

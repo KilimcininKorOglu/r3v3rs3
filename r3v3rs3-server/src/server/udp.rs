@@ -1,3 +1,4 @@
+use super::quic::socket_state_of;
 use crate::fdmanifest::{ListenerFd, ListenerProto};
 use crate::proxy::transparent;
 use crate::proxy::udp::UdpDatagram;
@@ -16,12 +17,24 @@ use tracing::{Level, error, info, span};
 #[derive(Debug)]
 pub struct UdpListenerPool {
     listeners: Vec<UdpListenerStream>,
+    /// Whether this pool opens the missing sockets.
+    opens: bool,
 }
 
 impl UdpListenerPool {
     pub fn new() -> Self {
         Self {
             listeners: Vec::new(),
+            opens: true,
+        }
+    }
+
+    /// The pool of a worker. It serves only the sockets that the master hands over, because the
+    /// master opens them and reports their state.
+    pub fn adopting() -> Self {
+        Self {
+            opens: false,
+            ..Self::new()
         }
     }
 
@@ -103,32 +116,10 @@ impl UdpListenerPool {
                 (None, SocketState::Inactive)
             } else if let Some(listener) = listeners.remove(&bind) {
                 (Some(listener), SocketState::Listening)
+            } else if self.opens {
+                open_listener(bind, range, &span)
             } else {
-                span.in_scope(|| {
-                    info!(%bind, range, "listening on udp port");
-                });
-                match create_udp_socket(bind, range) {
-                    Ok(sock) => (
-                        Some(UdpListenerStream {
-                            index: 0,
-                            config_index: 0,
-                            inner: Arc::new(sock),
-                            orig_dst: range,
-                        }),
-                        SocketState::Listening,
-                    ),
-                    Err(err) => {
-                        let _enter = span.enter();
-                        error!(%bind, %err, "failed to listen on udp port");
-                        let error = match err.kind() {
-                            io::ErrorKind::AddrInUse => SocketState::AddressAlreadyInUse,
-                            io::ErrorKind::PermissionDenied => SocketState::PermissionDenied,
-                            io::ErrorKind::AddrNotAvailable => SocketState::AddressNotAvailable,
-                            _ => SocketState::Error,
-                        };
-                        (None, error)
-                    }
-                }
+                (None, SocketState::Unknown)
             };
             if let Some(mut sock) = listener {
                 sock.index = self.listeners.len();
@@ -156,9 +147,35 @@ impl UdpListenerPool {
     }
 }
 
+/// Opens the socket of the address. A failed bind gives the socket state of its error.
+fn open_listener(
+    bind: SocketAddr,
+    range: bool,
+    span: &tracing::Span,
+) -> (Option<UdpListenerStream>, SocketState) {
+    let _enter = span.enter();
+    info!(%bind, range, "listening on udp port");
+    let socket = bound_socket(bind, range).and_then(|socket| UdpSocket::from_std(socket.into()));
+    match socket {
+        Ok(socket) => (
+            Some(UdpListenerStream {
+                index: 0,
+                config_index: 0,
+                inner: Arc::new(socket),
+                orig_dst: range,
+            }),
+            SocketState::Listening,
+        ),
+        Err(err) => {
+            error!(%bind, %err, "failed to listen on udp port");
+            (None, socket_state_of(&err))
+        }
+    }
+}
+
 /// A UDP listening socket. A range socket is transparent and reads the original destination of
 /// every datagram, because TPROXY sends the whole range to it (needs `CAP_NET_ADMIN`).
-fn create_udp_socket(addr: SocketAddr, range: bool) -> io::Result<UdpSocket> {
+pub fn bound_socket(addr: SocketAddr, range: bool) -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::DGRAM,
@@ -174,7 +191,7 @@ fn create_udp_socket(addr: SocketAddr, range: bool) -> io::Result<UdpSocket> {
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
-    UdpSocket::from_std(socket.into())
+    Ok(socket)
 }
 
 /// The largest UDP payload over IPv4.

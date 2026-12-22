@@ -12,7 +12,7 @@ By default the same process that runs the admin API also serves every port. With
 worker_mode = "workers"
 ```
 
-The master sends the current configuration and the descriptors of the listening sockets to the worker over a private Unix socket, so the worker needs no access to the configuration directory. The status that the worker reports, its process id, its uptime and the number of its open connections, appears in the WebUI settings page and on `GET /api/workers`. A worker that stopped answering stays listed without a status.
+The master sends the current configuration and the descriptors of the listening sockets to the worker over a private Unix socket, so the worker needs no access to the configuration directory. The master opens the sockets, but it never accepts a connection on them. A port that you add, change or delete while the server runs reaches the worker at once, without a restart. The status that the worker reports, its process id, its uptime and the number of its open connections, appears in the WebUI settings page and on `GET /api/workers`. A worker that stopped answering stays listed without a status.
 
 ## Zero-Downtime Upgrade
 

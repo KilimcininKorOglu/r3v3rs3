@@ -20,12 +20,24 @@ use tracing::{Level, error, info, span};
 #[derive(Debug)]
 pub struct QuicListenerPool {
     listeners: Vec<QuicListenerStream>,
+    /// Whether this pool opens the missing sockets.
+    opens: bool,
 }
 
 impl QuicListenerPool {
     pub fn new() -> Self {
         Self {
             listeners: Vec::new(),
+            opens: true,
+        }
+    }
+
+    /// The pool of a worker. It serves only the sockets that the master hands over, because the
+    /// master opens them and reports their state.
+    pub fn adopting() -> Self {
+        Self {
+            opens: false,
+            ..Self::new()
         }
     }
 
@@ -80,9 +92,11 @@ impl QuicListenerPool {
                 (None, SocketState::Inactive)
             } else if let Some(listener) = listeners.remove(&bind) {
                 (Some(listener), SocketState::Listening)
-            } else {
+            } else if self.opens {
                 let limits = ctx.http3_limits().copied().unwrap_or_default();
                 open_listener(bind, &tls_config, &limits, &span)
+            } else {
+                (None, SocketState::Unknown)
             };
             if let Some(mut sock) = listener {
                 sock.config_index = index;
@@ -173,7 +187,8 @@ fn open_listener(
     }
 }
 
-fn socket_state_of(err: &io::Error) -> SocketState {
+/// The state that a port shows when its socket fails to open.
+pub fn socket_state_of(err: &io::Error) -> SocketState {
     match err.kind() {
         io::ErrorKind::AddrInUse => SocketState::AddressAlreadyInUse,
         io::ErrorKind::PermissionDenied => SocketState::PermissionDenied,
@@ -235,7 +250,8 @@ fn create_quic_endpoint(
     addr: SocketAddr,
     server_config: quinn::ServerConfig,
 ) -> io::Result<(quinn::Endpoint, OwnedFd)> {
-    let (socket, fd) = new_udp_socket(addr)?;
+    let socket = bound_socket(addr)?;
+    let fd = socket.try_clone()?.into();
     let runtime =
         quinn::default_runtime().ok_or_else(|| io::Error::other("quinn runtime not available"))?;
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -247,8 +263,8 @@ fn create_quic_endpoint(
     Ok((endpoint, fd))
 }
 
-/// The reusable UDP socket of a QUIC endpoint, plus its descriptor for the handover.
-fn new_udp_socket(addr: SocketAddr) -> io::Result<(socket2::Socket, OwnedFd)> {
+/// The reusable UDP socket of a QUIC endpoint.
+pub fn bound_socket(addr: SocketAddr) -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::DGRAM,
@@ -260,8 +276,7 @@ fn new_udp_socket(addr: SocketAddr) -> io::Result<(socket2::Socket, OwnedFd)> {
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
-    let fd = socket.try_clone()?.into();
-    Ok((socket, fd))
+    Ok(socket)
 }
 
 #[derive(Debug)]

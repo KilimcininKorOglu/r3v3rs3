@@ -34,7 +34,7 @@ async fn echo_upstream(mut socket: tokio::net::TcpStream) {
     }
 }
 
-fn tcp_proxy_to(upstream: &SocketAddr) -> Proxy {
+pub(crate) fn tcp_proxy_to(upstream: &SocketAddr) -> Proxy {
     Proxy {
         ports: vec!["test".parse().unwrap()],
         kind: ProxyKind::Tcp(TcpProxy {
@@ -55,7 +55,7 @@ fn tcp_proxy_to(upstream: &SocketAddr) -> Proxy {
 }
 
 /// Starts the echo upstream on the given address.
-fn spawn_echo_upstream(upstream_addr: SocketAddr) {
+pub(crate) fn spawn_echo_upstream(upstream_addr: SocketAddr) {
     tokio::spawn(async move {
         let upstream = tokio::net::TcpListener::bind(upstream_addr).await.unwrap();
         loop {
@@ -67,7 +67,10 @@ fn spawn_echo_upstream(upstream_addr: SocketAddr) {
 }
 
 /// Writes the payload and checks that the upstream echoes it back.
-async fn expect_echo(stream: &mut tokio::net::TcpStream, payload: &[u8]) -> anyhow::Result<()> {
+pub(crate) async fn expect_echo(
+    stream: &mut tokio::net::TcpStream,
+    payload: &[u8],
+) -> anyhow::Result<()> {
     let mut buf = [0u8; 6];
     stream.write_all(payload).await?;
     stream.read_exact(&mut buf[..payload.len()]).await?;
@@ -127,25 +130,31 @@ fn spawn_worker(
     Ok(command.spawn()?)
 }
 
-/// Sends the handshake, the configuration and the listener descriptor to the worker.
+/// Sends the handshake, the configuration and the listener descriptors to the worker.
 fn send_handshake(
     master: &mut std::os::unix::net::UnixStream,
-    proxy_addr: SocketAddr,
+    listeners: &[std::net::TcpListener],
     config: &WorkerConfig,
-    listener_fd: i32,
 ) -> anyhow::Result<()> {
+    let metas = listeners
+        .iter()
+        .map(|listener| {
+            Ok(ListenerMeta {
+                proto: ListenerProto::Tcp,
+                addr: listener.local_addr()?,
+            })
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
     write_frame(
         master,
         &Handshake {
             protocol: PROTOCOL_VERSION,
-            listeners: vec![ListenerMeta {
-                proto: ListenerProto::Tcp,
-                addr: proxy_addr,
-            }],
+            listeners: metas,
         },
     )?;
     write_frame(master, config)?;
-    send_fds(master, &[listener_fd])?;
+    let fds = listeners.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>();
+    send_fds(master, &fds)?;
     Ok(())
 }
 
@@ -241,11 +250,10 @@ fn bind_proxy_listener(
     Ok((listener, proxy_addr))
 }
 
-/// Starts a worker, hands it the listener with its configuration, and returns the master end
+/// Starts a worker, hands it the listeners with its configuration, and returns the master end
 /// of the socket pair and the worker process.
 fn start_worker(
-    listener: std::net::TcpListener,
-    proxy_addr: SocketAddr,
+    listeners: Vec<std::net::TcpListener>,
     config: &WorkerConfig,
     log_dir: &std::path::Path,
 ) -> anyhow::Result<(std::os::unix::net::UnixStream, std::process::Child)> {
@@ -256,17 +264,17 @@ fn start_worker(
     // channel open, and the test waits for an answer forever instead of failing.
     drop(worker_end);
 
-    send_handshake(&mut master, proxy_addr, config, listener.as_raw_fd())?;
-    // The worker announces its configuration after it took the listener. When the last other
+    send_handshake(&mut master, &listeners, config)?;
+    // The worker announces its configuration after it took the listeners. When the last other
     // descriptor closes before that, macOS resets later connections of the listener.
     let ready: WorkerEvent = read_frame(&mut master)?;
     anyhow::ensure!(
         matches!(ready, WorkerEvent::Event(_)),
         "the worker did not announce its configuration"
     );
-    // The kernel keeps the listener alive through the descriptor of the worker only, so every
+    // The kernel keeps the listeners alive through the descriptors of the worker only, so every
     // connection reaches the worker.
-    drop(listener);
+    drop(listeners);
     Ok((master, child))
 }
 
@@ -312,7 +320,7 @@ async fn a_worker_serves_the_listeners_of_the_master() -> anyhow::Result<()> {
     let config = worker_config(&proxy_port, &upstream_port.socket_addr());
     // The first connection stays open until the worker stops.
     let mut client = tokio::net::TcpStream::connect(proxy_addr).await?;
-    let (mut master, child) = start_worker(listener, proxy_addr, &config, &log_dir)?;
+    let (mut master, child) = start_worker(vec![listener], &config, &log_dir)?;
     expect_queued_echo(&mut client).await?;
 
     check_commands(&mut master, &config, proxy_addr, child.id()).await?;
@@ -351,7 +359,7 @@ async fn saw_worker_event(
 /// A real master in the workers mode: its worker serves the proxies.
 pub(crate) struct Supervised {
     pub(crate) channels: r3v3rs3::server::ServerChannels,
-    proxy_port: common::TestPort,
+    pub(crate) proxy_port: common::TestPort,
     server_task: tokio::task::JoinHandle<anyhow::Result<()>>,
     supervisor_task: tokio::task::JoinHandle<anyhow::Result<()>>,
     log_dir: std::path::PathBuf,
@@ -374,7 +382,7 @@ impl Supervised {
 }
 
 /// Starts a master whose worker serves a TCP proxy to an echo upstream.
-async fn start_supervised(name: &str) -> anyhow::Result<Supervised> {
+pub(crate) async fn start_supervised(name: &str) -> anyhow::Result<Supervised> {
     let upstream_port = alloc_tcp_port().await?;
     let proxy_port = alloc_tcp_port().await?;
     spawn_echo_upstream(upstream_port.socket_addr());
@@ -413,28 +421,19 @@ pub(crate) async fn supervise(
     storage: common::TestStorage,
 ) -> anyhow::Result<Supervised> {
     use r3v3rs3::server::Server;
-    use r3v3rs3_api::app::{AppConfig, WorkerMode};
 
     let log_dir = std::env::temp_dir().join(format!("r3v3rs3-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&log_dir)?;
     let app_info = r3v3rs3::config::new_appinfo(&log_dir, &log_dir);
     let (server, channels) =
         Server::new_shared(app_info.clone(), std::sync::Arc::new(storage)).await;
-    let manifest = server.listener_manifest()?;
-    assert_eq!(manifest.len(), 1);
     let server_task = tokio::spawn(server.start());
 
-    let app = AppConfig {
-        worker_mode: WorkerMode::Workers,
-        ..Default::default()
-    };
     let supervisor = r3v3rs3::server::supervisor::run(
         channels.event.clone(),
         channels.command.clone(),
         std::path::PathBuf::from(env!("CARGO_BIN_EXE_r3-server")),
         app_info,
-        app,
-        manifest,
     );
     // The runtime state of the worker flows into the event stream of the master: the worker
     // announces its configuration over the IPC channel once it serves.
@@ -528,7 +527,9 @@ async fn check_worker_serves(
 
 /// Reads the pid of the worker from the status that the master reports, for up to 10 seconds.
 /// The supervisor asks the worker for its status at the start.
-async fn worker_pid(channels: &mut r3v3rs3::server::ServerChannels) -> anyhow::Result<u32> {
+pub(crate) async fn worker_pid(
+    channels: &mut r3v3rs3::server::ServerChannels,
+) -> anyhow::Result<u32> {
     use r3v3rs3::server::rpc::workers::GetWorkers;
     for _ in 0..100 {
         let report = common::call(channels, GetWorkers).await??;
@@ -541,7 +542,7 @@ async fn worker_pid(channels: &mut r3v3rs3::server::ServerChannels) -> anyhow::R
     anyhow::bail!("the master reports no worker status")
 }
 
-fn signal_worker(pid: u32, signal: i32) -> anyhow::Result<()> {
+pub(crate) fn signal_worker(pid: u32, signal: i32) -> anyhow::Result<()> {
     // SAFETY: kill sends a signal to the worker process and touches no memory.
     let result = unsafe { libc::kill(pid as libc::pid_t, signal) };
     anyhow::ensure!(
@@ -554,7 +555,10 @@ fn signal_worker(pid: u32, signal: i32) -> anyhow::Result<()> {
 
 /// Freezes the worker: a client gets no answer while it is stopped, because the master no
 /// longer accepts on the port, and the answer comes once the worker runs again.
-async fn check_only_the_worker_accepts(pid: u32, addr: &SocketAddr) -> anyhow::Result<()> {
+pub(crate) async fn check_only_the_worker_accepts(
+    pid: u32,
+    addr: &SocketAddr,
+) -> anyhow::Result<()> {
     signal_worker(pid, libc::SIGSTOP)?;
     let frozen = ask_while_frozen(addr).await;
     signal_worker(pid, libc::SIGCONT)?;
@@ -738,7 +742,7 @@ async fn start_http_worker(
     let config = http_worker_config(&proxy_port).await?;
     let (listener, proxy_addr) = bind_proxy_listener(&proxy_port)?;
     std::fs::create_dir_all(log_dir)?;
-    let (master, child) = start_worker(listener, proxy_addr, &config, log_dir)?;
+    let (master, child) = start_worker(vec![listener], &config, log_dir)?;
     // The worker listens on the IPv4 loopback only, so the URL names that address and not
     // `localhost`, which can resolve to `::1` first.
     Ok((master, child, format!("http://{proxy_addr}/").parse()?))
@@ -774,12 +778,64 @@ async fn a_worker_answers_the_http_01_challenges_of_the_master() -> anyhow::Resu
     let config = http_worker_config(&proxy_port).await?;
     let (listener, addr) = bind_proxy_listener(&proxy_port)?;
     let first = with_challenge(&config, "first");
-    let (mut master, child) = start_worker(listener, addr, &first, &log_dir)?;
+    let (mut master, child) = start_worker(vec![listener], &first, &log_dir)?;
     check_only_challenge(&addr, "first", "second").await?;
     check_new_challenge(&mut master, &config, &addr).await?;
 
     stop_worker(master, child).await?;
     std::fs::remove_dir_all(&log_dir)?;
+    Ok(())
+}
+
+/// Starts a worker with the challenge "first" and hands it a listener for the challenge address,
+/// which no port uses. Returns the master end of its channel, the worker process and the address.
+async fn start_challenge_worker(
+    log_dir: &std::path::Path,
+) -> anyhow::Result<(
+    std::os::unix::net::UnixStream,
+    std::process::Child,
+    SocketAddr,
+)> {
+    std::fs::create_dir_all(log_dir)?;
+    let proxy_port = alloc_tcp_port().await?;
+    let (listener, _) = bind_proxy_listener(&proxy_port)?;
+    let (challenge_listener, addr) = bind_proxy_listener(&alloc_tcp_port().await?)?;
+    let mut config = with_challenge(&http_worker_config(&proxy_port).await?, "first");
+    config.app.http_challenge_addr = addr;
+    let (master, child) = start_worker(vec![listener, challenge_listener], &config, log_dir)?;
+    Ok((master, child, addr))
+}
+
+/// RFC 8555 section 8.3: the ACME server reads the key authorization from the challenge address,
+/// also when no port of the server uses it. The master opens that address for the challenge, and
+/// the worker answers there too, because the master accepts no connections.
+#[tokio::test]
+async fn a_worker_answers_a_challenge_on_an_address_without_a_port() -> anyhow::Result<()> {
+    let log_dir = std::env::temp_dir().join(format!("r3v3rs3-wreserved-{}", std::process::id()));
+    let (master, child, addr) = start_challenge_worker(&log_dir).await?;
+    assert_eq!(challenge_answer(&addr, "first").await?, "first.key");
+    stop_worker(master, child).await?;
+    std::fs::remove_dir_all(&log_dir)?;
+    Ok(())
+}
+
+/// The master owns the sockets and reports their state, so a port whose socket it does not hand
+/// over stays closed. A worker that opens the port itself serves what the master shows as failed.
+#[tokio::test]
+async fn a_worker_opens_no_port_by_itself() -> anyhow::Result<()> {
+    let log_dir = std::env::temp_dir().join(format!("r3v3rs3-wclosed-{}", std::process::id()));
+    std::fs::create_dir_all(&log_dir)?;
+    let proxy_port = alloc_tcp_port().await?;
+    let other_port = alloc_tcp_port().await?;
+    let (listener, proxy_addr) = bind_proxy_listener(&proxy_port)?;
+    let mut config = worker_config(&proxy_port, &proxy_addr);
+    let other = port_entry("other", other_port.multiaddr_tcp());
+    config.ports.push(other);
+    let (master, child) = start_worker(vec![listener], &config, &log_dir)?;
+    let refused = crate::worker_ports_test::refuses(&other_port.socket_addr()).await;
+    stop_worker(master, child).await?;
+    std::fs::remove_dir_all(&log_dir)?;
+    assert!(refused, "the worker opened a port by itself");
     Ok(())
 }
 
