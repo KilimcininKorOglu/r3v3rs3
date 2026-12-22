@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.0] - 2026-12-22
+
+### Added
+- An app says when saved settings wait for a deployment. The overview and the settings page of the app show a notice with a **Deploy** button after a change of the image, the container port, the health check path, a volume or an environment variable. The new field `deploy_needed` carries the same state in the API and in the MCP tools `list_apps`, `get_app` and `update_app`, and `r3 app list` shows it in the **DEPLOY** column.
+- After a rollback the notice has its own text, because the app runs an earlier deployment and the next deployment applies the saved settings again. The new field `running_rollback` is `true` in that case.
+
+### Fixed
+- A new memory limit of an app reaches the running container. Docker refused the change when the new limit was above the present swap limit, so the container kept the old limit until the next deployment.
+- A change of the limits that the running container does not take is written to the server log. Before, the error was dropped.
+- The tables of the command line client align the columns with ids and names.
+
 ## [3.9.9] - 2026-12-22
 
 ### Added
