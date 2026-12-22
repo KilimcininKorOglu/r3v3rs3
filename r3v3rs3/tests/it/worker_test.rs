@@ -205,10 +205,15 @@ async fn check_new_config(
     expect_pong(master)?;
 
     // The worker hands the configuration to its server loop and answers the next command at
-    // once, so the switch can land after the pong. The first upstream echoes the payload, so
-    // only the new upstream answers "second" to it.
+    // once, so the switch can land after the pong.
+    wait_for_second_upstream(&proxy_addr).await
+}
+
+/// Waits until the proxy sends its connections to the upstream that answers "second". The first
+/// upstream echoes the payload, so only the new one gives that answer.
+async fn wait_for_second_upstream(proxy_addr: &SocketAddr) -> anyhow::Result<()> {
     let reaches_second = || async {
-        let mut client = wait_for_proxy(&proxy_addr).await?;
+        let mut client = wait_for_proxy(proxy_addr).await?;
         let mut buf = [0u8; 6];
         client.write_all(b"xxxxxx").await?;
         client.read_exact(&mut buf).await?;
@@ -333,10 +338,27 @@ async fn saw_worker_event(
     false
 }
 
-/// The supervisor hands the listeners of a real master to a worker, and the master stops
-/// accepting while the worker serves the port.
-#[tokio::test]
-async fn the_supervisor_serves_the_ports_through_a_worker() -> anyhow::Result<()> {
+/// A real master in the workers mode: its worker serves a proxy to an echo upstream.
+struct Supervised {
+    channels: r3v3rs3::server::ServerChannels,
+    proxy_port: common::TestPort,
+    server_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    supervisor_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    log_dir: std::path::PathBuf,
+}
+
+impl Supervised {
+    async fn stop(self) -> anyhow::Result<()> {
+        self.channels.shutdown();
+        self.supervisor_task.await??;
+        self.server_task.await??;
+        std::fs::remove_dir_all(&self.log_dir)?;
+        Ok(())
+    }
+}
+
+/// Starts a master with its supervisor and waits until the worker serves.
+async fn start_supervised(name: &str) -> anyhow::Result<Supervised> {
     use r3v3rs3::server::Server;
     use r3v3rs3_api::app::{AppConfig, WorkerMode};
 
@@ -344,7 +366,7 @@ async fn the_supervisor_serves_the_ports_through_a_worker() -> anyhow::Result<()
     let proxy_port = alloc_tcp_port().await?;
     spawn_echo_upstream(upstream_port.socket_addr());
 
-    let log_dir = std::env::temp_dir().join(format!("r3v3rs3-supervisor-{}", std::process::id()));
+    let log_dir = std::env::temp_dir().join(format!("r3v3rs3-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&log_dir)?;
     let storage = common::TestStorage::builder()
         .ports(vec![port_entry("test", proxy_port.multiaddr_tcp())])
@@ -356,7 +378,7 @@ async fn the_supervisor_serves_the_ports_through_a_worker() -> anyhow::Result<()
         }])
         .build();
     let app_info = r3v3rs3::config::new_appinfo(&log_dir, &log_dir);
-    let (server, mut channels) =
+    let (server, channels) =
         Server::new_shared(app_info.clone(), std::sync::Arc::new(storage)).await;
     let manifest = server.listener_manifest()?;
     assert_eq!(manifest.len(), 1);
@@ -374,25 +396,83 @@ async fn the_supervisor_serves_the_ports_through_a_worker() -> anyhow::Result<()
         app,
         manifest,
     );
-    let supervisor_task = tokio::spawn(supervisor);
-
     // The runtime state of the worker flows into the event stream of the master: the worker
     // announces its configuration over the IPC channel once it serves.
     let mut bus = channels.event.subscribe();
+    let supervisor_task = tokio::spawn(supervisor);
     assert!(
         saw_worker_event(&mut bus).await,
         "the event of the worker did not reach the master"
     );
+    Ok(Supervised {
+        channels,
+        proxy_port,
+        server_task,
+        supervisor_task,
+        log_dir,
+    })
+}
 
-    check_worker_serves(&mut channels, &proxy_port.socket_addr()).await?;
+/// The supervisor hands the listeners of a real master to a worker, and the master stops
+/// accepting while the worker serves the port.
+#[tokio::test]
+async fn the_supervisor_serves_the_ports_through_a_worker() -> anyhow::Result<()> {
+    let mut master = start_supervised("supervisor").await?;
+    let proxy_addr = master.proxy_port.socket_addr();
+    check_worker_serves(&mut master.channels, &proxy_addr).await?;
+    master.stop().await
+}
 
-    channels.shutdown();
-    if let Err(err) = supervisor_task.await {
-        panic!("the supervisor task failed: {err}");
-    }
-    server_task.await??;
-    std::fs::remove_dir_all(&log_dir).ok();
-    Ok(())
+/// A proxy that sends the connections of the port to a new upstream, which answers "second".
+async fn second_proxy(port_id: r3v3rs3_api::id::ShortId) -> anyhow::Result<Proxy> {
+    let upstream_port = alloc_tcp_port().await?;
+    spawn_marker_upstream(upstream_port.socket_addr(), b"second");
+    Ok(Proxy {
+        ports: vec![port_id],
+        ..tcp_proxy_to(&upstream_port.socket_addr())
+    })
+}
+
+/// Changes the upstream of the proxy of the master and waits until the worker uses it.
+async fn move_to_second_upstream(master: &mut Supervised) -> anyhow::Result<()> {
+    use r3v3rs3::server::rpc::proxies::UpdateProxy;
+
+    let entry = ProxyEntry {
+        id: "test2".parse()?,
+        source: None,
+        status: None,
+        proxy: second_proxy("test".parse()?).await?,
+    };
+    common::call(&mut master.channels, UpdateProxy { entry }).await??;
+    wait_for_second_upstream(&master.proxy_port.socket_addr()).await
+}
+
+/// The admin changes a proxy while the worker serves it. A reverse proxy sends the connections
+/// that come after the change to the new upstream, also when another process serves the port.
+#[tokio::test]
+async fn a_proxy_change_of_the_master_reaches_the_worker() -> anyhow::Result<()> {
+    let mut master = start_supervised("wproxy").await?;
+    move_to_second_upstream(&mut master).await?;
+    master.stop().await
+}
+
+/// A crash of the worker must not bring back an old configuration: the next worker serves what
+/// the admin saved last.
+#[tokio::test]
+async fn a_restarted_worker_serves_the_last_configuration() -> anyhow::Result<()> {
+    let mut master = start_supervised("wrestart").await?;
+    move_to_second_upstream(&mut master).await?;
+    let pid = worker_pid(&mut master.channels).await?;
+    signal_worker(pid, libc::SIGKILL)?;
+
+    // The connection waits in the backlog of the listener until the next worker accepts it. The
+    // supervisor finds the dead worker at its next heartbeat, which comes every 15 seconds.
+    let mut client = tokio::net::TcpStream::connect(master.proxy_port.socket_addr()).await?;
+    client.write_all(b"xxxxxx").await?;
+    let mut buf = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(40), client.read_exact(&mut buf)).await??;
+    assert_eq!(&buf, b"second");
+    master.stop().await
 }
 
 /// Checks that the port answers, and that it answers through the worker only.
@@ -421,22 +501,23 @@ async fn worker_pid(channels: &mut r3v3rs3::server::ServerChannels) -> anyhow::R
     anyhow::bail!("the master reports no worker status")
 }
 
+fn signal_worker(pid: u32, signal: i32) -> anyhow::Result<()> {
+    // SAFETY: kill sends a signal to the worker process and touches no memory.
+    let result = unsafe { libc::kill(pid as libc::pid_t, signal) };
+    anyhow::ensure!(
+        result == 0,
+        "kill failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
 /// Freezes the worker: a client gets no answer while it is stopped, because the master no
 /// longer accepts on the port, and the answer comes once the worker runs again.
 async fn check_only_the_worker_accepts(pid: u32, addr: &SocketAddr) -> anyhow::Result<()> {
-    let signal = |sig| {
-        // SAFETY: kill sends a signal to the worker process and touches no memory.
-        let result = unsafe { libc::kill(pid as libc::pid_t, sig) };
-        anyhow::ensure!(
-            result == 0,
-            "kill failed: {}",
-            std::io::Error::last_os_error()
-        );
-        Ok(())
-    };
-    signal(libc::SIGSTOP)?;
+    signal_worker(pid, libc::SIGSTOP)?;
     let frozen = ask_while_frozen(addr).await;
-    signal(libc::SIGCONT)?;
+    signal_worker(pid, libc::SIGCONT)?;
     let (mut client, answer) = frozen?;
     anyhow::ensure!(
         answer.is_none(),

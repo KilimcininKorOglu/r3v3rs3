@@ -69,14 +69,13 @@ async fn supervise(
     app_info: AppInfo,
     app: AppConfig,
     manifest: Vec<ListenerFd>,
-    config: WorkerConfig,
+    mut config: WorkerConfig,
 ) -> anyhow::Result<()> {
     let mut worker: Option<KillOnDrop> = None;
     let mut backoff = FIRST_BACKOFF;
     // A heartbeat with no answer since the last tick marks the worker as unreachable.
     let mut awaiting_status = false;
     let (events_tx, mut events_rx) = mpsc::channel::<WorkerEvent>(16);
-    let (mut config_tx, mut config_rx) = mpsc::channel::<WorkerConfig>(1);
     let (mut ipc_tx, _ipc_rx) = mpsc::channel::<IpcMessage>(16);
     let (link_tx, mut link_rx) = mpsc::channel::<QuarantineChange>(64);
     command
@@ -97,13 +96,12 @@ async fn supervise(
             )
             .await
         {
-            config_tx = session.config_tx;
             ipc_tx = session.ipc_tx;
             worker = Some(KillOnDrop(session.child));
         }
         tokio::select! {
             event = events.recv() => {
-                if stop_or_refresh(event, &command, &mut config_tx).await? {
+                if stop_or_refresh(event, &command, &ipc_tx, &mut config).await? {
                     break;
                 }
             }
@@ -123,10 +121,6 @@ async fn supervise(
                     &mut worker,
                 )
                 .await;
-            }
-            config = config_rx.recv() => {
-                let Some(config) = config else { continue };
-                let _ = ipc_tx.send(IpcMessage::Config(Box::new(config))).await;
             }
             Some(change) = link_rx.recv() => {
                 let _ = ipc_tx.send(IpcMessage::Command(worker_command_of(change))).await;
@@ -260,11 +254,13 @@ fn worker_command_of(change: QuarantineChange) -> WorkerCommand {
     }
 }
 
-/// `true` ends the supervisor, because the master shuts down.
+/// Sends a changed configuration of the master to the worker. `config` keeps the last one, which
+/// the next worker starts with. `true` ends the supervisor, because the master shuts down.
 async fn stop_or_refresh(
     event: Result<ServerEvent, broadcast::error::RecvError>,
     command: &mpsc::Sender<ServerCommand>,
-    config_tx: &mut mpsc::Sender<WorkerConfig>,
+    ipc_tx: &mpsc::Sender<IpcMessage>,
+    config: &mut WorkerConfig,
 ) -> anyhow::Result<bool> {
     match event {
         Ok(ServerEvent::Shutdown) | Err(broadcast::error::RecvError::Closed) => Ok(true),
@@ -274,8 +270,14 @@ async fn stop_or_refresh(
             command
                 .send(ServerCommand::WorkerConfigSnapshot { reply: reply_tx })
                 .await?;
-            if let Some(config) = reply_rx.recv().await {
-                let _ = config_tx.send(config).await;
+            // Most events change nothing that the worker serves, and each configuration makes it
+            // reload everything.
+            if let Some(current) = reply_rx.recv().await
+                && current != *config
+            {
+                *config = current.clone();
+                // A worker that is gone gets the configuration when it starts again.
+                let _ = ipc_tx.send(IpcMessage::Config(Box::new(current))).await;
             }
             Ok(false)
         }
@@ -300,7 +302,6 @@ impl Drop for KillOnDrop {
 /// One running worker: its process and the tasks that drive its channel.
 struct WorkerSession {
     child: Child,
-    config_tx: mpsc::Sender<WorkerConfig>,
     ipc_tx: mpsc::Sender<IpcMessage>,
 }
 
@@ -327,15 +328,10 @@ async fn start_worker(
     // The handshake of a worker that starts slowly blocks, so it runs off the runtime.
     let session = tokio::task::spawn_blocking(move || -> anyhow::Result<WorkerSession> {
         handshake(&mut ipc, &app, &manifest, &config)?;
-        let (config_tx, _config_rx) = mpsc::channel(1);
         let (ipc_tx, ipc_rx) = mpsc::channel(16);
         spawn_writer(ipc.try_clone()?, ipc_rx);
         spawn_reader(ipc.try_clone()?, events_tx);
-        Ok(WorkerSession {
-            child,
-            config_tx,
-            ipc_tx,
-        })
+        Ok(WorkerSession { child, ipc_tx })
     })
     .await
     .context("the worker task failed")??;
