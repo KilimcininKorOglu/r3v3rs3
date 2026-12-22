@@ -242,6 +242,13 @@ fn start_worker(
     drop(worker_end);
 
     send_handshake(&mut master, proxy_addr, config, listener.as_raw_fd())?;
+    // The worker announces its configuration after it took the listener. When the last other
+    // descriptor closes before that, macOS resets later connections of the listener.
+    let ready: WorkerEvent = read_frame(&mut master)?;
+    anyhow::ensure!(
+        matches!(ready, WorkerEvent::Event(_)),
+        "the worker did not announce its configuration"
+    );
     // The kernel keeps the listener alive through the descriptor of the worker only, so every
     // connection reaches the worker.
     drop(listener);
