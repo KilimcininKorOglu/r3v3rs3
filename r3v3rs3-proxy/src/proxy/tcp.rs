@@ -24,7 +24,7 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     net::{TcpSocket, TcpStream},
-    time::{Instant, timeout_at},
+    time::timeout,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufStream},
@@ -420,8 +420,8 @@ async fn start(
     Ok(())
 }
 
-/// Resolves and connects to the server. One deadline covers the DNS lookup, the TCP connection
-/// and the TLS handshake.
+/// Resolves and connects to the server. One timeout covers the DNS lookup, the TCP connection
+/// and the TLS handshake; a timeout beyond the range of the clock is no limit.
 async fn connect_server(
     conn: &Connection,
     port: u16,
@@ -430,19 +430,14 @@ async fn connect_server(
     client: ClientAddrs,
 ) -> anyhow::Result<(SocketAddr, Box<dyn IoStream>)> {
     let connect_timeout = conn.connect_timeout;
-    let timed_out =
-        || anyhow::anyhow!("connecting to the upstream server timed out after {connect_timeout:?}");
-    let deadline = Instant::now() + connect_timeout;
-    let target = timeout_at(deadline, resolve_upstream(conn, port, resolver))
-        .await
-        .map_err(|_| timed_out())??;
-    let out = timeout_at(
-        deadline,
-        connect_upstream(conn.clone(), target, transparent, client),
-    )
-    .await
-    .map_err(|_| timed_out())??;
-    Ok((target, out))
+    let connect = async {
+        let target = resolve_upstream(conn, port, resolver).await?;
+        let out = connect_upstream(conn.clone(), target, transparent, client).await?;
+        anyhow::Ok((target, out))
+    };
+    timeout(connect_timeout, connect).await.map_err(|_| {
+        anyhow::anyhow!("connecting to the upstream server timed out after {connect_timeout:?}")
+    })?
 }
 
 async fn resolve_upstream(

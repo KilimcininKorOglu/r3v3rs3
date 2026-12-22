@@ -238,6 +238,38 @@ async fn an_open_tcp_connection_lists_under_its_proxy() -> anyhow::Result<()> {
     .await
 }
 
+/// The requirement: the API takes the connect timeout of a TCP proxy as any duration above
+/// zero, so a value beyond the range of the clock is a valid setting. It is no limit, and the
+/// client reaches the upstream through the proxy.
+#[tokio::test]
+async fn a_connect_timeout_beyond_the_clock_still_connects() -> anyhow::Result<()> {
+    let listen_port = alloc_tcp_port().await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let app = Router::new().route("/hello", get(|| async { "Hello" }));
+    tokio::spawn(axum_server::bind(listen_port.socket_addr()).serve(app.into_make_service()));
+    let mut proxy = tcp_proxy_to(&listen_port);
+    let ProxyKind::Tcp(tcp) = &mut proxy.kind else {
+        anyhow::bail!("a TCP proxy");
+    };
+    tcp.connect_timeout =
+        r3v3rs3_api::duration::parse("300000000000years").map_err(anyhow::Error::msg)?;
+    let config = TestStorage::builder()
+        .ports(vec![port_entry("test", proxy_port.multiaddr_tcp())])
+        .proxies(vec![ProxyEntry {
+            id: "far".parse()?,
+            source: None,
+            status: None,
+            proxy,
+        }])
+        .build();
+
+    with_server(config, |_| async move {
+        assert_eq!(fetch_hello(&proxy_port).await?, "Hello");
+        Ok(())
+    })
+    .await
+}
+
 fn tcp_proxy_to(upstream: &TestPort) -> Proxy {
     Proxy {
         ports: vec!["test".parse().unwrap()],
