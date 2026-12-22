@@ -66,7 +66,7 @@ pub fn proxy_view(props: &Props) -> Html {
                     {locale.tf("proxies.read_only_notice", &[("provider", source.provider.name()), ("resource", &source.resource)])}
                 </p>
             }
-            <fieldset disabled={read_only}>
+            <fieldset disabled={read_only} class="min-w-0">
                 <ProxyConfig proxy={proxy_entry.proxy.clone()} {onchanged} />
             </fieldset>
 

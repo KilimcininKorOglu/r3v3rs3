@@ -34,8 +34,8 @@ pub fn app_image_update(props: &Props) -> Html {
 
     html! {
         <div class="mt-4 bg-white dark:bg-neutral-800 shadow-sm p-5 border border-neutral-300 dark:border-neutral-700 rounded-md">
-            <div class="flex items-center justify-between">
-                <div>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="min-w-0 break-words">
                     <h2 class="text-lg font-semibold text-neutral-900 dark:text-neutral-200">
                         {locale.t("apps.image_updates")}
                     </h2>
