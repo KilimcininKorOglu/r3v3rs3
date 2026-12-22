@@ -271,7 +271,7 @@ For Docker Compose applications, r3v3rs3 provides an interactive SVG architectur
 The WebUI includes a visual Docker Compose YAML editor that makes creating and managing multi-service stacks intuitive and error-free:
 
 - **Inline Compose YAML Support**: Applications can be deployed directly from inline YAML (`compose_yaml` in `AppSource::Compose`) without creating an external Git repository, or by pointing to a remote Git repository file.
-- **Real-Time YAML Syntax Validation**: Powered by `serde_yaml`, the editor continuously validates YAML structure as you type. If an indentation, mapping, or formatting error occurs, the editor immediately flags the exact line in the gutter and displays a clear error explanation.
+- **Real-Time YAML Syntax Validation**: Powered by `yaml_serde`, the editor continuously validates YAML structure as you type. If an indentation, mapping, or formatting error occurs, the editor immediately flags the exact line in the gutter and displays a clear error explanation.
 - **Service Detection & Click-to-Route**: The editor automatically detects and displays all services defined under `services:`. Clicking any detected service pill sets it as the primary routing service for external domain traffic.
 - **Environment Variable & Secret Completion**: Quickly insert environment variables and encrypted secrets (`${VAR_NAME}`) directly into the YAML with dedicated chips and syntax completion.
 - **Starter Architecture Templates**: One-click boilerplate templates for popular deployment patterns:
