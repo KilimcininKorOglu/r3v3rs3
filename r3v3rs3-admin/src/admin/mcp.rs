@@ -6571,7 +6571,7 @@ impl McpServer {
 
     /// Execute automated Docker disk hygiene prune immediately.
     #[tool(
-        description = "Run the Docker disk cleanup now on the Docker host of the r3v3rs3 server and on every agent target, with the switches of the prune policy (`get_prune_policy`): unused images, stopped containers, build cache, unused volumes and large container logs. On an agent host only the stopped platform containers, the dangling image layers, the build cache and the rotated logs of the platform apps go. The newest builds of each app stay for rollback. An offline agent fails the call with its name after the server host is cleaned. Returns the bytes reclaimed. Takes no arguments. Needs a token with the edit scope and an admin account."
+        description = "Run the Docker disk cleanup now on the Docker host of the r3v3rs3 server and on every agent target, with the switches of the prune policy (`get_prune_policy`): unused images, stopped containers, build cache, unused volumes and large container logs. On an agent host only the stopped platform containers, the dangling image layers, the build cache and the rotated logs of the platform apps go. The newest builds of each app stay for rollback, and so do the containers of a stopped app and of an app with a running job (a deployment, a backup, a restore). An offline agent fails the call with its name after the server host is cleaned. Returns the bytes reclaimed. Takes no arguments. Needs a token with the edit scope and an admin account."
     )]
     async fn run_prune(
         &self,

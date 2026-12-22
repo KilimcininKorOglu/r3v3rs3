@@ -2115,32 +2115,61 @@ mod tests {
         frame
     }
 
-    /// A stopped app starts its own container again, so the prune removes every stopped
-    /// container except the named ones and every container of a kept Compose project.
-    #[test]
-    fn the_prune_leaves_the_containers_of_stopped_apps() {
-        let listed = |id: &str, name: &str, project: Option<&str>| ListContainer {
+    fn stopped(id: &str, name: &str, label: Option<(&str, &str)>) -> ListContainer {
+        ListContainer {
             id: id.into(),
             names: Some(vec![format!("/{name}")]),
             state: "exited".into(),
             labels: Some(
-                project
-                    .map(|p| (COMPOSE_PROJECT_LABEL.to_string(), p.to_string()))
+                label
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
                     .into_iter()
                     .collect(),
             ),
-        };
+        }
+    }
+
+    /// A stopped app starts its own container again, so the prune removes every stopped
+    /// container except the named ones and every container of a kept Compose project.
+    #[test]
+    fn the_prune_leaves_the_containers_of_stopped_apps() {
         let list = vec![
-            listed("1", "r3v3rs3-abc-def-ghj-klm", None),
-            listed("2", "r3v3rs3-old-old-old-old", None),
-            listed("3", "shop-web-1", Some("r3v3rs3-abc-def")),
-            listed("4", "blog-web-1", Some("r3v3rs3-xyz-xyz")),
+            stopped("1", "r3v3rs3-abc-def-ghj-klm", None),
+            stopped("2", "r3v3rs3-old-old-old-old", None),
+            stopped(
+                "3",
+                "shop-web-1",
+                Some((COMPOSE_PROJECT_LABEL, "r3v3rs3-abc-def")),
+            ),
+            stopped(
+                "4",
+                "blog-web-1",
+                Some((COMPOSE_PROJECT_LABEL, "r3v3rs3-xyz-xyz")),
+            ),
         ];
         let keep = PruneKeep {
             containers: vec!["r3v3rs3-abc-def-ghj-klm".parse().unwrap()],
             projects: vec!["r3v3rs3-abc-def".parse().unwrap()],
+            ..Default::default()
         };
         assert_eq!(removable(list, &keep), ["2", "4"]);
+    }
+
+    /// Source: the job that holds an app starts its containers again, so the prune removes only
+    /// those of other apps. A Docker prune cannot leave a container out, so `keep` must count as
+    /// not empty.
+    #[test]
+    fn the_prune_leaves_every_container_of_a_held_app() {
+        let list = vec![
+            stopped("1", "r3v3rs3-new", Some((APP_LABEL, "abc-def"))),
+            stopped("2", "r3v3rs3-other", Some((APP_LABEL, "xyz-xyz"))),
+        ];
+        let keep = PruneKeep {
+            apps: vec!["abc-def".parse().unwrap()],
+            ..Default::default()
+        };
+        assert!(!keep.is_empty());
+        assert_eq!(removable(list, &keep), ["2"]);
     }
 
     /// A rollback starts the build image of an older deployment, which no container uses, so

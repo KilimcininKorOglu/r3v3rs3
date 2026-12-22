@@ -861,7 +861,7 @@ async fn prune_stopped_containers(
     };
     let keep = r3v3rs3::runtime::PruneKeep {
         containers: vec![stopped_app.container.clone()],
-        projects: Vec::new(),
+        ..Default::default()
     };
     let result = runtime.prune_platform(&policy, &keep).await?;
     ensure!(result.containers_deleted >= 1, "{result:?}");

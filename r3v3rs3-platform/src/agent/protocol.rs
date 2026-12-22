@@ -136,7 +136,8 @@ pub enum AgentRequest {
     /// platform owns or can make again. An older agent refuses the variant.
     RunPrune {
         policy: r3v3rs3_api::platform::PrunePolicy,
-        /// The stopped containers of stopped apps, which the prune keeps.
+        /// The stopped containers that the prune keeps: those of stopped apps and of apps that
+        /// a job holds.
         #[serde(default)]
         keep: crate::runtime::PruneKeep,
     },

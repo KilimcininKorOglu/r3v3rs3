@@ -8,6 +8,7 @@
 use super::compose::project_name;
 use super::deploy::AppLock;
 use super::store::RunningDeployment;
+use super::wal::db_helper_name;
 use super::{Platform, not_found, proxy};
 use crate::audit::AuditRecord;
 use crate::runtime::PruneKeep;
@@ -176,7 +177,9 @@ impl Platform {
     }
 
     /// The containers on `target` that a prune keeps: those of the stopped apps, so that a
-    /// start finds them again.
+    /// start finds them again, and those of every app that a job holds, because a deployment
+    /// creates its container before it starts it and a database recovery stops the database and
+    /// starts it again.
     pub(super) async fn prune_keep(&self, target: ShortId) -> anyhow::Result<PruneKeep> {
         let mut keep = PruneKeep::default();
         for deployment in self.store.running_deployments().await? {
@@ -191,7 +194,19 @@ impl Platform {
                 keep.containers.push(name);
             }
         }
+        // Read last, so that a job which starts during the query above is seen.
+        self.keep_held_apps(&mut keep)?;
         Ok(keep)
+    }
+
+    /// Adds every container of the apps that a job holds.
+    fn keep_held_apps(&self, keep: &mut PruneKeep) -> anyhow::Result<()> {
+        keep.apps = self.busy_apps().iter().copied().collect();
+        for app in &keep.apps {
+            keep.projects.push(project_name(*app)?);
+            keep.containers.push(db_helper_name(*app)?);
+        }
+        Ok(())
     }
 
     async fn stop_running_containers(&self, deployment: &RunningDeployment) -> anyhow::Result<()> {
@@ -215,9 +230,10 @@ mod tests {
     use super::*;
     use crate::discovery::DiscoveredProxy;
     use anyhow::Context as _;
-    use r3v3rs3_api::container::ContainerName;
+    use r3v3rs3_api::container::{APP_LABEL, COMPOSE_PROJECT_LABEL, ContainerName};
     use r3v3rs3_api::platform::{DeploymentTrigger, PlatformConfig};
     use r3v3rs3_api::proxy::ProxyKind;
+    use std::collections::BTreeMap;
     use tokio::sync::mpsc;
 
     struct Setup {
@@ -446,9 +462,44 @@ mod tests {
         let keeps = setup.runtime.state().prune_keeps.clone();
         let expected = PruneKeep {
             containers: vec![name],
-            projects: Vec::new(),
+            ..Default::default()
         };
         assert_eq!(keeps, [expected, PruneKeep::default()]);
+        Ok(())
+    }
+
+    /// Source: a deployment creates its container before it starts it, and a database recovery
+    /// stops the database, runs a helper on its data and starts the database again. A prune that
+    /// deletes one of these containers in between breaks the job. Once the job ends, a stopped
+    /// container is garbage again.
+    #[tokio::test]
+    async fn a_prune_keeps_the_containers_of_an_app_that_a_job_holds() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let (id, _) = deployed(&setup.platform, None).await?;
+        let app = setup.platform.app(id).await?;
+        let lock = setup.platform.lock_app(&app)?;
+        setup.platform.run_prune().await?;
+        drop(lock);
+        setup.platform.run_prune().await?;
+        let keeps = setup.runtime.state().prune_keeps.clone();
+        let [held, free] = keeps.as_slice() else {
+            anyhow::bail!("expected two prunes: {keeps:?}");
+        };
+
+        let label = |key: &str, value: &str| BTreeMap::from([(key.to_string(), value.to_string())]);
+        let helper = format!("r3v3rs3-pitr-{id}");
+        for (name, labels) in [
+            ("deployment", label(APP_LABEL, &id.to_string())),
+            (
+                "compose",
+                label(COMPOSE_PROJECT_LABEL, &format!("r3v3rs3-{id}")),
+            ),
+            (helper.as_str(), BTreeMap::new()),
+        ] {
+            assert!(held.keeps(name, &labels), "{name} is not kept: {held:?}");
+            assert!(!free.keeps(name, &labels), "{name} stays kept: {free:?}");
+        }
+        assert!(!held.keeps("other", &label(APP_LABEL, "zzz-zzz")));
         Ok(())
     }
 

@@ -9,14 +9,19 @@ use r3v3rs3_api::container::{
     ImageInfo, ImageRef, NetworkName, ProjectName, ResourceLimits,
 };
 use r3v3rs3_api::git::RelPath;
+use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::BuildKitConfig;
 use serde_derive::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// The stopped containers that a prune keeps: those of stopped apps, which start them again.
+/// The stopped containers that a prune keeps: those of stopped apps and those of apps that a job
+/// holds, because the start or the job starts them again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PruneKeep {
+    /// Every container with the label of these apps. An older agent ignores the field.
+    #[serde(default)]
+    pub apps: Vec<ShortId>,
     #[serde(default)]
     pub containers: Vec<ContainerName>,
     /// Every container of these Compose projects.
@@ -26,13 +31,15 @@ pub struct PruneKeep {
 
 impl PruneKeep {
     pub fn is_empty(&self) -> bool {
-        self.containers.is_empty() && self.projects.is_empty()
+        self.apps.is_empty() && self.containers.is_empty() && self.projects.is_empty()
     }
 
     /// Whether the container with `name` and `labels` must stay.
     pub fn keeps(&self, name: &str, labels: &BTreeMap<String, String>) -> bool {
+        let app = labels.get(r3v3rs3_api::container::APP_LABEL);
         let project = labels.get(r3v3rs3_api::container::COMPOSE_PROJECT_LABEL);
         self.containers.iter().any(|kept| kept.as_str() == name)
+            || app.is_some_and(|app| self.apps.iter().any(|kept| kept.to_string() == *app))
             || project
                 .is_some_and(|project| self.projects.iter().any(|kept| kept.as_str() == project))
     }

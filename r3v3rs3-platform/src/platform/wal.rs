@@ -364,6 +364,12 @@ async fn archive_names(
     Ok(names)
 }
 
+/// The name of the one-off container of [`Platform::run_db_helper`]. It carries no app label,
+/// so a prune knows it by this name only.
+pub(super) fn db_helper_name(app: ShortId) -> anyhow::Result<ContainerName> {
+    Ok(format!("r3v3rs3-pitr-{app}").parse()?)
+}
+
 /// Runs a one-off container on the volumes of a database and waits for its exit.
 async fn run_helper(
     runtime: &Arc<dyn ContainerRuntime>,
@@ -971,7 +977,7 @@ impl Platform {
         upload: Option<Vec<u8>>,
     ) -> anyhow::Result<()> {
         let spec = ContainerSpec {
-            name: format!("r3v3rs3-pitr-{}", app.id).parse()?,
+            name: db_helper_name(app.id)?,
             image: database_image(app)?.parse()?,
             env: Vec::new(),
             labels: BTreeMap::new(),
