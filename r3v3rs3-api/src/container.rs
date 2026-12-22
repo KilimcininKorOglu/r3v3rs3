@@ -86,7 +86,7 @@ macro_rules! name_type {
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
+                f.pad(&self.0)
             }
         }
     };
@@ -638,6 +638,14 @@ mod tests {
         ] {
             assert!(invalid.parse::<ContainerName>().is_err(), "{invalid}");
         }
+    }
+
+    /// `std::fmt` fills a value to the width of the format string. The tables of the command line
+    /// client depend on it.
+    #[test]
+    fn a_name_fills_the_width_of_its_column() {
+        let name: AppName = "shop".parse().unwrap();
+        assert_eq!(format!("{name:<6}|{name:>6}|"), "shop  |  shop|");
     }
 
     #[test]

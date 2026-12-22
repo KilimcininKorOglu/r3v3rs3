@@ -33,10 +33,10 @@ impl fmt::Debug for ShortId {
 impl fmt::Display for ShortId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0[0] == 0 {
-            write!(f, "{}", hex::encode(&self.0[1..]))
+            f.pad(&hex::encode(&self.0[1..]))
         } else {
             let len = self.0.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-            write!(f, "{}", String::from_utf8_lossy(&self.0[..len]))
+            f.pad(&String::from_utf8_lossy(&self.0[..len]))
         }
     }
 }
@@ -92,6 +92,16 @@ mod test {
     fn parse_hex() {
         let id = ShortId::from_str("f9cf7e3faa1aca").unwrap();
         assert_eq!(id.to_string(), "f9cf7e3faa1aca");
+    }
+
+    /// `std::fmt` fills a value to the width of the format string. The tables of the command line
+    /// client depend on it.
+    #[test]
+    fn an_id_fills_the_width_of_its_column() {
+        let id = ShortId::from_str("djs-vjd").unwrap();
+        assert_eq!(format!("{id:<10}|{id:>10}|"), "djs-vjd   |   djs-vjd|");
+        let hex = ShortId::from_str("f9cf7e3faa1aca").unwrap();
+        assert_eq!(format!("{hex:<16}|"), "f9cf7e3faa1aca  |");
     }
 
     #[test]
