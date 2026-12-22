@@ -647,7 +647,8 @@ fn spawn_redirect(
     );
 }
 
-/// Routes one request and rewrites its response. A domain fronting request gets no route.
+/// Routes one request and rewrites its response. A domain fronting request and a request whose
+/// small body stops before it is read get no route.
 async fn proxied_response(
     shared: &SharedContext,
     req: Request<Incoming>,
@@ -674,18 +675,12 @@ async fn proxied_response(
         .get(hyper::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
-    let (req, request_body) = buffer_request_body(req, is_websocket).await;
+    let (req, request_body) = buffer_request_body(shared, req, info, is_websocket).await;
 
-    let (req, response_rewriter, resource_id, route_path, client_ip) = if fronting {
-        (
-            ProxiedRequest::Err(ProxyError::DomainFrontingDetected),
-            ResponseRewriter::builder(),
-            None,
-            None,
-            info.remote.ip(),
-        )
-    } else {
-        route_request(shared, req, info).await
+    let (req, response_rewriter, resource_id, route_path, client_ip) = match req {
+        Ok(req) if !fronting => route_request(shared, req, info).await,
+        Ok(_) => unrouted(ProxyError::DomainFrontingDetected, info),
+        Err(err) => unrouted(err, info),
     };
     let proxy_id = resource_id.map(|id| id.to_string());
     crate::stats::count_http_request(proxy_id.as_deref(), route_path.as_deref());
@@ -827,32 +822,89 @@ fn extract_headers(headers: &hyper::HeaderMap) -> Vec<r3v3rs3_api::traffic::Head
 #[error("{0}")]
 struct BodyStreamError(String);
 
+/// The answer to a request that r3v3rs3 ends before it picks a route.
+fn unrouted<R>(
+    err: ProxyError,
+    info: &RequestInfo<'_>,
+) -> (
+    ProxiedRequest<R>,
+    ResponseRewriterBuilder,
+    Option<ShortId>,
+    Option<String>,
+    std::net::IpAddr,
+) {
+    (
+        ProxiedRequest::Err(err),
+        ResponseRewriter::builder(),
+        None,
+        None,
+        info.remote.ip(),
+    )
+}
+
+/// Reads a body of up to 16 KiB whole, so the traffic log can show it. The read fails with
+/// [`ProxyError::RequestTimeout`] when no part of the body arrives for the request timeout of
+/// the route. A larger body and a WebSocket request stream to the upstream server.
 async fn buffer_request_body(
-    req: Request<Incoming>,
+    shared: &SharedContext,
+    mut req: Request<Incoming>,
+    info: &RequestInfo<'_>,
     is_websocket: bool,
-) -> (Request<BoxBody<Bytes, BodyStreamError>>, Option<String>) {
-    let cl = req
-        .headers()
+) -> (
+    Result<Request<BoxBody<Bytes, BodyStreamError>>, ProxyError>,
+    Option<String>,
+) {
+    if is_websocket || !is_small_body(req.headers()) {
+        let (parts, incoming) = req.into_parts();
+        let tracked = ByteCountBody::rx(incoming).map_err(|e| BodyStreamError(e.to_string()));
+        return (Ok(Request::from_parts(parts, BoxBody::new(tracked))), None);
+    }
+    normalize_request_path(&mut req);
+    let limit = body_read_limit(shared, &req, info);
+    let (parts, incoming) = req.into_parts();
+    match body_progress::read_whole(ByteCountBody::rx(incoming), limit).await {
+        Ok(Ok(bytes)) => {
+            let preview = sanitize_body_preview(String::from_utf8(bytes.to_vec()).ok());
+            (Ok(Request::from_parts(parts, full_body(bytes))), preview)
+        }
+        Ok(Err(_)) => (
+            Ok(Request::from_parts(parts, full_body(Bytes::new()))),
+            None,
+        ),
+        Err(err) => (Err(err), None),
+    }
+}
+
+/// True when the request announces a body of 1 byte to 16 KiB.
+fn is_small_body(headers: &hyper::HeaderMap) -> bool {
+    headers
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok());
-    let should_buffer = !is_websocket && matches!(cl, Some(len) if len > 0 && len <= 16384);
-    let (parts, incoming) = req.into_parts();
-    let tracked = ByteCountBody::rx(incoming);
-    if should_buffer {
-        if let Ok(collected) = tracked.collect().await {
-            let bytes = collected.to_bytes();
-            let preview = sanitize_body_preview(String::from_utf8(bytes.to_vec()).ok());
-            let full = Full::new(bytes)
-                .map_err(|e: std::convert::Infallible| -> BodyStreamError { match e {} });
-            return (Request::from_parts(parts, BoxBody::new(full)), preview);
-        }
-        let empty = http_body_util::Empty::new()
-            .map_err(|e: std::convert::Infallible| -> BodyStreamError { match e {} });
-        return (Request::from_parts(parts, BoxBody::new(empty)), None);
-    }
-    let boxed = BoxBody::new(tracked.map_err(|e| BodyStreamError(e.to_string())));
-    (Request::from_parts(parts, boxed), None)
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|len| len > 0 && len <= 16384)
+}
+
+/// The request timeout of the route that the request goes to, or the default request timeout
+/// when no route matches.
+fn body_read_limit<B>(
+    shared: &SharedContext,
+    req: &Request<B>,
+    info: &RequestInfo<'_>,
+) -> std::time::Duration {
+    let host = request_host(req, header_host(req).map(str::to_string), info.sni);
+    shared
+        .router
+        .get_route(req, host.as_deref())
+        .and_then(|(_, route)| route.upstream.as_ref())
+        .map_or(r3v3rs3_api::upstream::DEFAULT_REQUEST_TIMEOUT, |upstream| {
+            upstream.request_timeout
+        })
+}
+
+fn full_body(bytes: Bytes) -> BoxBody<Bytes, BodyStreamError> {
+    BoxBody::new(
+        Full::new(bytes).map_err(|e: std::convert::Infallible| -> BodyStreamError { match e {} }),
+    )
 }
 
 struct AccessLogMeta {

@@ -1284,6 +1284,28 @@ async fn a_client_that_stops_sending_the_body_gets_request_timeout() -> anyhow::
     .await
 }
 
+/// A client that stops in the middle of a small body gets 408 Request Timeout as well (RFC 9110
+/// §15.5.9). The proxy reads a body of up to 16 KiB whole for the traffic log, and that read
+/// must not wait for the client without a limit: a stalled client would hold the connection
+/// forever.
+#[tokio::test]
+async fn a_client_that_stops_sending_a_small_body_gets_request_timeout() -> anyhow::Result<()> {
+    let upstream = start_length_upstream(Duration::ZERO).await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = upload_proxy(&[upstream], no_passive_check());
+    let config = storage(vec![("upsmall", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        let mut stream = post_head(proxy_port.socket_addr(), 1000, false).await?;
+        stream.write_all(&[b'a'; 100]).await?;
+        let response = read_until_close(&mut stream).await?;
+        assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+        Ok(())
+    })
+    .await
+}
+
 /// An upstream server that stops reading the body is a gateway timeout (RFC 9110 §15.6.5), not
 /// a slow client.
 #[tokio::test]

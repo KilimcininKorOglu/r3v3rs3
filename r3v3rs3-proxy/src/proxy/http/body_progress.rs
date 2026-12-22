@@ -1,8 +1,9 @@
-//! Watches a request body while r3v3rs3 sends it to an upstream server, so the request timeout
-//! can start when the body ends and a body that stops moving can fail.
+//! Watches a request body while r3v3rs3 sends it to an upstream server or reads it into memory,
+//! so the request timeout can start when the body ends and a body that stops moving can fail.
 
 use super::error::ProxyError;
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
 use hyper::Request;
 use hyper::body::{Body, Frame, SizeHint};
@@ -91,6 +92,35 @@ impl BodyProgress {
     fn finish(&self) {
         self.done.store(true, Ordering::Release);
         self.finished.notify_waiters();
+    }
+}
+
+/// Reads the whole body. The outer error is [`ProxyError::RequestTimeout`] when no part of the
+/// body arrives for `limit`, and `Duration::ZERO` waits without a limit. The inner error is the
+/// error of the body.
+pub async fn read_whole<B>(body: B, limit: Duration) -> Result<Result<Bytes, B::Error>, ProxyError>
+where
+    B: Body<Data = Bytes>,
+{
+    let mut body = std::pin::pin!(body);
+    let mut data = Vec::new();
+    loop {
+        let frame = if limit.is_zero() {
+            body.frame().await
+        } else {
+            tokio::time::timeout(limit, body.frame())
+                .await
+                .map_err(|_| ProxyError::RequestTimeout)?
+        };
+        match frame {
+            None => return Ok(Ok(Bytes::from(data))),
+            Some(Ok(frame)) => {
+                if let Ok(chunk) = frame.into_data() {
+                    data.extend_from_slice(&chunk);
+                }
+            }
+            Some(Err(err)) => return Ok(Err(err)),
+        }
     }
 }
 
