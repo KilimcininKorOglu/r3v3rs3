@@ -525,7 +525,8 @@ pub async fn get_passkey_challenge(
     responses(
         (status = 200, description = "The passkey is registered."),
         (status = 400, description = "The passkey details are invalid.", body = ErrorMessage),
-        (status = 401, description = "Unauthorized.", body = ErrorMessage)
+        (status = 401, description = "Unauthorized.", body = ErrorMessage),
+        (status = 403, description = "The request signed in with a token, not with a session.", body = ErrorMessage)
     )
 )]
 pub async fn register_passkey(
@@ -578,6 +579,7 @@ pub async fn register_passkey(
     responses(
         (status = 200, description = "The passkey is deleted."),
         (status = 401, description = "Unauthorized.", body = ErrorMessage),
+        (status = 403, description = "The request signed in with a token, not with a session.", body = ErrorMessage),
         (status = 404, description = "Passkey not found.", body = ErrorMessage)
     )
 )]
@@ -885,31 +887,77 @@ pub(crate) fn api_token_caller(state: &AppState, token: &str) -> Option<Caller> 
     state.accounts.borrow().token_caller(&token_hash)
 }
 
-#[derive(Clone, Debug)]
-pub struct AuthSessionToken(pub String);
+/// What a request signed in with. A token of an account gets the role of a viewer when it has no
+/// edit scope, so the role of the caller does not tell such a token from a viewer account.
+#[derive(Clone)]
+pub enum Credential {
+    /// The token of an active admin session.
+    Session(String),
+    /// An API token or an OAuth access token.
+    Token { edit: bool },
+}
+
+impl Credential {
+    fn is_session(&self) -> bool {
+        matches!(self, Self::Session(_))
+    }
+
+    fn can_edit(&self) -> bool {
+        matches!(self, Self::Session(_) | Self::Token { edit: true })
+    }
+}
 
 async fn resolve_caller(
     state: &AppState,
     bearer: Option<&str>,
     cookie: Option<&str>,
-) -> Result<(Caller, Option<String>), Error> {
+) -> Result<(Caller, Credential), Error> {
     if let Some(token) = bearer {
         if let Some(caller) = api_token_caller(state, token) {
-            return Ok((caller, None));
+            let edit = caller.role != Role::Viewer;
+            return Ok((caller, Credential::Token { edit }));
         }
-        if let Ok(caller) = bearer_caller(state, token).await {
-            return Ok((caller, None));
+        if let Ok(signed_in) = bearer_caller(state, token).await {
+            return Ok(signed_in);
         }
         if let Ok(caller) = session_caller(state, token).await {
-            return Ok((caller, Some(token.to_string())));
+            return Ok((caller, Credential::Session(token.to_string())));
         }
     }
     if let Some(token) = cookie
         && let Ok(caller) = session_caller(state, token).await
     {
-        return Ok((caller, Some(token.to_string())));
+        return Ok((caller, Credential::Session(token.to_string())));
     }
     Err(Error::Unauthorized)
+}
+
+/// Lets only an admin session through. A passkey signs in without the password and TOTP and
+/// outlives the token that added it, so no token adds or deletes one.
+pub async fn require_session(
+    Extension(credential): Extension<Credential>,
+    request: Request,
+    next: Next,
+) -> Response {
+    pass_if(credential.is_session(), request, next).await
+}
+
+/// Lets an admin session or a token with the edit scope through. A read token must not create
+/// another token, which would stay valid after the read token is deleted.
+pub async fn require_edit_credential(
+    Extension(credential): Extension<Credential>,
+    request: Request,
+    next: Next,
+) -> Response {
+    pass_if(credential.can_edit(), request, next).await
+}
+
+async fn pass_if(allowed: bool, request: Request, next: Next) -> Response {
+    if allowed {
+        next.run(request).await
+    } else {
+        AppError::R3v3rs3(Error::Forbidden).into_response()
+    }
 }
 
 fn is_state_changing(method: &axum::http::Method) -> bool {
@@ -936,8 +984,8 @@ pub async fn verify(
         .and_then(|val| val.strip_prefix("Bearer "));
     let cookie = jar.get(ADMIN_SESSION_COOKIE).map(|c| c.value());
     match resolve_caller(&state, bearer, cookie).await {
-        Ok((mut caller, session_token)) => {
-            if session_token.is_some() && bearer.is_none() && is_state_changing(request.method()) {
+        Ok((mut caller, credential)) => {
+            if credential.is_session() && bearer.is_none() && is_state_changing(request.method()) {
                 let public_url = {
                     let data = state.data.lock().await;
                     data.config.public_url.as_ref().map(|u| u.to_string())
@@ -958,23 +1006,25 @@ pub async fn verify(
                 None => proxied.map(|client| client.ip),
             };
             request.extensions_mut().insert(caller);
-            if let Some(token) = session_token {
-                request.extensions_mut().insert(AuthSessionToken(token));
-            }
+            request.extensions_mut().insert(credential);
             next.run(request).await
         }
         Err(err) => AppError::R3v3rs3(err).into_response(),
     }
 }
 
+fn has_edit_scope(scope: &str) -> bool {
+    scope.split_whitespace().any(|s| s == "edit")
+}
+
 fn apply_scope_to_caller(mut caller: Caller, scope: &str) -> Caller {
-    if !scope.split_whitespace().any(|s| s == "edit") {
+    if !has_edit_scope(scope) {
         caller.role = Role::Viewer;
     }
     caller
 }
 
-async fn bearer_caller(state: &AppState, token: &str) -> Result<Caller, Error> {
+async fn bearer_caller(state: &AppState, token: &str) -> Result<(Caller, Credential), Error> {
     let (username, created_at, scope) = {
         let data = state.data.lock().await;
         if !data.config.mcp.enabled {
@@ -996,7 +1046,11 @@ async fn bearer_caller(state: &AppState, token: &str) -> Result<Caller, Error> {
         .borrow()
         .caller(&record)
         .ok_or(Error::Unauthorized)?;
-    Ok(apply_scope_to_caller(caller, &scope))
+    let edit = has_edit_scope(&scope);
+    Ok((
+        apply_scope_to_caller(caller, &scope),
+        Credential::Token { edit },
+    ))
 }
 
 /// The account of an active admin session. The account must exist, and its last change must not

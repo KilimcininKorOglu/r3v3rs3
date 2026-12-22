@@ -914,6 +914,54 @@ async fn access_token_for_scope(
     Ok(tokens["access_token"].as_str().unwrap().to_string())
 }
 
+/// Source: RFC 6749 3.3 (the scope limits the access token) and OWASP A01. A client that got only
+/// the read scope reads the API tokens of the account, but changes neither them nor the passkeys.
+#[tokio::test]
+async fn an_oauth_token_with_the_read_scope_changes_no_sign_in_data() -> anyhow::Result<()> {
+    let dir = TempDir::new("oauth-read-sign-in")?;
+    with_admin(&dir.0, |addr| async move {
+        let cookie = session_as(&addr, "admin", "password").await?;
+        let (id, _) = create_api_token(addr, &cookie, "edit").await?;
+        let access = access_token_with_scope(&addr, "read").await?;
+        let (_, before) = send(addr, Method::GET, "/api/accounts", &cookie, None).await?;
+        assert!(before.contains(&id), "{before}");
+
+        let token_path = format!("/api/auth/tokens/{id}");
+        let refused = [
+            (Method::POST, "/api/auth/passkey/register"),
+            (Method::DELETE, "/api/auth/passkey/any"),
+            (Method::POST, "/api/auth/tokens"),
+            (Method::DELETE, token_path.as_str()),
+        ];
+        for (method, path) in refused {
+            let status = status_with_bearer(addr, method.clone(), path, &access).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        let (_, after) = send(addr, Method::GET, "/api/accounts", &cookie, None).await?;
+        assert_eq!(after, before);
+        let status = status_with_bearer(addr, Method::GET, "/api/auth/tokens", &access).await?;
+        assert_eq!(status, StatusCode::OK);
+        Ok(())
+    })
+    .await
+}
+
+/// Sends a request that creates a read token, where the route takes a body, as the bearer.
+async fn status_with_bearer(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    token: &str,
+) -> anyhow::Result<StatusCode> {
+    let response = Client::new()
+        .request(method, format!("http://{addr}{path}"))
+        .bearer_auth(token)
+        .json(&json!({ "name": "persistent", "scope": "read" }))
+        .send()
+        .await?;
+    Ok(response.status())
+}
+
 /// A client that can send only a fixed `Authorization` header uses an API token of the account.
 /// The token scope stays a limit: a read token changes nothing. A forged or deleted token is
 /// refused like no token at all.

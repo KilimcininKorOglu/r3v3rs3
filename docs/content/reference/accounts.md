@@ -22,7 +22,7 @@ Each panel account has a role. An editor or a viewer can also have a proxy list.
 | Read the apps, the targets, the deployments and the container logs of the deployment platform                                                                                   | yes         | yes         | no                                   | yes, without a proxy list               |
 | Add, change or delete an app, read or change its environment variables, set or delete its Git token, create or delete its webhook secret, deploy an app, roll back a deployment | yes         | yes         | no                                   | no                                      |
 | Add an agent target, create its enrollment token, delete it                                                                                                                     | yes         | no          | no                                   | no                                      |
-| Read the passwords of a database, give its root account or a tenant a new password, delete a tenant                                                                            | yes         | no          | no                                   | no                                      |
+| Read the passwords of a database, give its root account or a tenant a new password, delete a tenant                                                                             | yes         | no          | no                                   | no                                      |
 | Read the Git provider connections, list the repositories and the branches of a connection, install the webhook of an app again                                                  | yes         | yes         | no                                   | no                                      |
 | Add, change, connect or delete a Git provider connection, create or install a GitHub App                                                                                        | yes         | no          | no                                   | no                                      |
 
@@ -105,6 +105,8 @@ r3v3rs3 supports hardware security keys, Touch ID, Face ID, and biometric device
 3. Enter a descriptive label (e.g., "MacBook Touch ID" or "YubiKey 5C") and confirm the browser's biometric/security key prompt.
 4. r3v3rs3 registers the public key and assigns a monotonic counter for replay protection.
 
+Only a signed-in session adds or deletes a passkey. An API token or an OAuth access token gets `403 forbidden`, also with the `edit` scope, because a passkey stays valid after the token is deleted.
+
 > [!NOTE]
 > WebAuthn requires a secure origin (HTTPS) or `http://localhost`. When accessing the panel through a reverse proxy domain or loopback port, the Relying Party ID (`rp.id`) is automatically matched to the browser's current domain name or `localhost`. Web browsers do not permit passkeys on raw IP addresses (such as `127.0.0.1`).
 
@@ -127,7 +129,7 @@ r3v3rs3 provides persistent personal API tokens for automated scripts, CI/CD pip
 
 ### Scopes and Permissions
 
-- **`read`**: Grants read-only access across the panel API (`Role::Viewer`). A read token cannot modify configuration, create proxies, or deploy apps.
+- **`read`**: Grants read-only access across the panel API (`Role::Viewer`). A read token cannot modify configuration, create proxies, or deploy apps. It lists the API tokens of its account, but it cannot create or delete one. The same limit applies to an OAuth access token without the `edit` scope.
 - **`edit`**: Inherits the full operational permissions of the owning account (`Role::Admin` or `Role::Editor`). Accounts with `Role::Viewer` cannot create edit-scoped tokens.
 
 ### Token Security

@@ -105,6 +105,8 @@ r3v3rs3, parola ve TOTP kimlik doğrulamasının yanında donanım güvenlik ana
 3. Açıklayıcı bir etiket girin (örneğin "MacBook Touch ID" veya "YubiKey 5C") ve tarayıcının biyometrik/güvenlik anahtarı onayını verin.
 4. r3v3rs3, genel anahtarı kaydeder ve replay saldırılarına karşı monotonik sayaç takibi başlatır.
 
+Passkey'i yalnız giriş yapılmış oturum ekler veya siler. API token'ı ve OAuth access token'ı, `edit` yetkisi olsa bile `403 forbidden` alır, çünkü passkey, token silindikten sonra da geçerli kalır.
+
 > [!NOTE]
 > WebAuthn güvenli bir kaynak (HTTPS) veya `http://localhost` gerektirir. Panele bir ters proxy alan adı veya loopback portu üzerinden erişildiğinde, Relying Party ID (`rp.id`) otomatik olarak tarayıcının mevcut alan adına veya `localhost`'a eşlenir. Web tarayıcıları doğrudan IP adresleri (örn. `127.0.0.1`) üzerinde passkey oluşturulmasına izin vermez.
 
@@ -127,7 +129,7 @@ r3v3rs3, otomasyon betikleri, CI/CD süreçleri ve Prometheus izleme araçların
 
 ### Kapsamlar ve Yetkiler
 
-- **`read`** (Okuma): Yalnızca okuma yetkisi verir (`Role::Viewer`). Bir okuma token'ı yapılandırmayı değiştiremez, yeni proxy veya app ekleyemez.
+- **`read`** (Okuma): Yalnızca okuma yetkisi verir (`Role::Viewer`). Bir okuma token'ı yapılandırmayı değiştiremez, yeni proxy veya app ekleyemez. Hesabın API token'larını listeler, ancak token oluşturamaz ve silemez. Aynı sınır, `edit` yetkisi olmayan OAuth access token'ı için de geçerlidir.
 - **`edit`** (Düzenleme): Hesabın tam işlem yetkilerini devralır (`Role::Admin` veya `Role::Editor`). `Role::Viewer` rolündeki hesaplar düzenleme token'ı oluşturamaz.
 
 ### Token Güvenliği

@@ -498,7 +498,9 @@ async fn inject_error_request_id(
 }
 
 /// The routes besides GET that a viewer may call: its own passkeys and API tokens, and the POST
-/// routes that only compute a result from the request and the stored configuration.
+/// routes that only compute a result from the request and the stored configuration. The passkey
+/// and token routes check the credential of the request themselves (`session_routes`), because a
+/// read token of any account has the role of a viewer here.
 const VIEWER_WRITE_ROUTES: [&str; 9] = [
     "/api/auth/passkey/register",
     "/api/auth/passkey/{id}",
@@ -1000,6 +1002,8 @@ fn platform_routes() -> OpenApiRouter<AppState> {
 
 /// The event stream, the session and the accounts of the caller.
 fn session_routes() -> OpenApiRouter<AppState> {
+    let session_only = middleware::from_fn(auth::require_session);
+    let edit_credential = middleware::from_fn(auth::require_edit_credential);
     OpenApiRouter::new()
         .nest("/events", OpenApiRouter::new().routes(routes!(events)))
         .nest(
@@ -1009,10 +1013,11 @@ fn session_routes() -> OpenApiRouter<AppState> {
         .nest(
             "/auth",
             OpenApiRouter::new()
-                .routes(routes!(auth::register_passkey))
-                .routes(routes!(auth::delete_passkey))
-                .routes(routes!(auth::list_tokens, auth::create_token))
-                .routes(routes!(auth::delete_token)),
+                .routes(routes!(auth::register_passkey).layer(session_only.clone()))
+                .routes(routes!(auth::delete_passkey).layer(session_only))
+                .routes(routes!(auth::list_tokens))
+                .routes(routes!(auth::create_token).layer(edit_credential.clone()))
+                .routes(routes!(auth::delete_token).layer(edit_credential)),
         )
         .nest(
             "/accounts",
@@ -1248,9 +1253,12 @@ fn state_routes() -> OpenApiRouter<AppState> {
 async fn events(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    session_token: Option<Extension<auth::AuthSessionToken>>,
+    Extension(credential): Extension<auth::Credential>,
 ) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    let session_token = session_token.map(|Extension(t)| t.0);
+    let session_token = match credential {
+        auth::Credential::Session(token) => Some(token),
+        auth::Credential::Token { .. } => None,
+    };
     let stream = StreamWrapper::new(&state, caller, session_token);
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

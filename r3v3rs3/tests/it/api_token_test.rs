@@ -1,16 +1,31 @@
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use r3v3rs3::{admin::start_admin, config::new_appinfo, log::DatabaseLayer};
 use r3v3rs3_api::auth::{ApiTokenCreated, ApiTokenInfo, CreateApiTokenRequest, TokenScope};
-use reqwest::header::COOKIE;
-use reqwest::{Client, StatusCode};
-use std::{collections::HashMap, net::SocketAddr};
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderName};
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
-use common::{TestStorage, admin_session_cookie, alloc_tcp_port, wait_for_listener, with_server};
+use common::{
+    TestStorage, admin_session_cookie, alloc_tcp_port, login_when_allowed, wait_for_listener,
+    with_server,
+};
 
 #[tokio::test]
 async fn api_token_scoped_access_and_lifecycle() -> anyhow::Result<()> {
-    let dir = std::env::temp_dir().join(format!("r3v3rs3-api-token-test-{}", std::process::id()));
+    with_panel("api-token-test", manage_the_tokens).await
+}
+
+/// Runs the admin API with an `admin` and a `viewer` account.
+async fn with_panel<F, O>(name: &str, func: F) -> anyhow::Result<()>
+where
+    F: FnOnce(SocketAddr) -> O + Send + 'static,
+    O: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
 
@@ -36,11 +51,198 @@ async fn api_token_scoped_access_and_lifecycle() -> anyhow::Result<()> {
             channels.accounts.clone(),
         ));
         wait_for_listener(addr).await?;
-        manage_the_tokens(addr).await
+        func(addr).await
     })
     .await?;
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Source: the least-privilege rule of OWASP A01 (Broken Access Control). A leaked token must not
+/// become a lasting sign-in to the account: a passkey opens a full session without the password
+/// and TOTP. So no token changes the passkeys, and a read token changes the API tokens neither.
+/// An interactive session keeps managing both.
+#[tokio::test]
+async fn a_token_does_not_change_the_sign_in_data_of_its_account() -> anyhow::Result<()> {
+    with_panel("token-sign-in-data", |addr| async move {
+        let client = Client::new();
+        let cookie = admin_session_cookie(addr).await?;
+        let read = create_token(&client, addr, &cookie, "monitoring", TokenScope::Read).await?;
+        let edit = create_token(&client, addr, &cookie, "deploy", TokenScope::Edit).await?;
+        let panel = Panel { client, addr };
+
+        check_passkey_registration(&panel, &cookie, [&read, &edit]).await?;
+        check_refused_changes(&panel, &cookie, &read, &edit).await?;
+        check_edit_token_manages_tokens(&panel, &edit).await?;
+        check_viewer_session(&panel).await
+    })
+    .await
+}
+
+struct Panel {
+    client: Client,
+    addr: SocketAddr,
+}
+
+/// The credential of a request: the header that carries it, with its value.
+type Credential = (HeaderName, String);
+
+fn bearer(token: &ApiTokenCreated) -> Credential {
+    (AUTHORIZATION, format!("Bearer {}", token.token))
+}
+
+fn session(cookie: &str) -> Credential {
+    (COOKIE, cookie.to_string())
+}
+
+impl Panel {
+    async fn send(
+        &self,
+        (header, value): Credential,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let mut request = self
+            .client
+            .request(method, format!("http://{}{path}", self.addr))
+            .header(header, value);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        Ok(request.send().await?)
+    }
+
+    /// The stored passkeys and API tokens of every account.
+    async fn stored(&self, admin: &str) -> anyhow::Result<Value> {
+        let response = self
+            .send(session(admin), Method::GET, "/api/accounts", None)
+            .await?;
+        Ok(response.error_for_status()?.json().await?)
+    }
+
+    /// A registration request that the server accepts: a new P-256 key and the client data of a
+    /// fresh challenge. The challenge endpoint shares the rate limit of the sign-in.
+    async fn new_passkey(&self, id: &str) -> anyhow::Result<Value> {
+        let url = format!("http://{}/api/auth/passkey/challenge", self.addr);
+        let challenge: Value = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let response = self.client.get(&url).send().await?;
+                if response.status() != StatusCode::TOO_MANY_REQUESTS {
+                    return anyhow::Ok(response.error_for_status()?.json().await?);
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await??;
+        let client_data = json!({
+            "type": "webauthn.create",
+            "challenge": challenge["challenge"],
+            "origin": "http://localhost",
+        });
+        let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)?;
+        Ok(json!({
+            "name": id,
+            "credential_id": id,
+            "public_key": URL_SAFE_NO_PAD.encode(key.public_key().as_ref()),
+            "client_data_json": URL_SAFE_NO_PAD.encode(client_data.to_string()),
+        }))
+    }
+}
+
+const REGISTER: &str = "/api/auth/passkey/register";
+
+/// No token registers the passkey. The same request then succeeds with the session, which proves
+/// that only the credential of the request was the reason of the refusal.
+async fn check_passkey_registration(
+    panel: &Panel,
+    cookie: &str,
+    tokens: [&ApiTokenCreated; 2],
+) -> anyhow::Result<()> {
+    let passkey = panel.new_passkey("admin-key").await?;
+    let before = panel.stored(cookie).await?;
+    for token in tokens {
+        let response = panel
+            .send(bearer(token), Method::POST, REGISTER, Some(&passkey))
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{}", token.name);
+        assert_eq!(panel.stored(cookie).await?, before, "{}", token.name);
+    }
+    let response = panel
+        .send(session(cookie), Method::POST, REGISTER, Some(&passkey))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_ne!(panel.stored(cookie).await?, before);
+    Ok(())
+}
+
+/// No token deletes the passkey, and the read token neither creates nor deletes an API token.
+async fn check_refused_changes(
+    panel: &Panel,
+    cookie: &str,
+    read: &ApiTokenCreated,
+    edit: &ApiTokenCreated,
+) -> anyhow::Result<()> {
+    let passkey = "/api/auth/passkey/admin-key".to_string();
+    let edit_token = format!("/api/auth/tokens/{}", edit.id);
+    let new_token = json!({ "name": "persistent", "scope": "read" });
+    let refused = [
+        (read, Method::DELETE, passkey.clone(), None),
+        (edit, Method::DELETE, passkey, None),
+        (read, Method::DELETE, edit_token, None),
+        (
+            read,
+            Method::POST,
+            "/api/auth/tokens".to_string(),
+            Some(&new_token),
+        ),
+    ];
+    let before = panel.stored(cookie).await?;
+    for (token, method, path, body) in refused {
+        let response = panel
+            .send(bearer(token), method.clone(), &path, body)
+            .await?;
+        let case = format!("{method} {path} with {}", token.name);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
+        assert_eq!(panel.stored(cookie).await?, before, "{case}");
+    }
+    Ok(())
+}
+
+/// The command line client creates and revokes tokens with an edit token.
+async fn check_edit_token_manages_tokens(
+    panel: &Panel,
+    edit: &ApiTokenCreated,
+) -> anyhow::Result<()> {
+    let body = json!({ "name": "short-lived", "scope": "read" });
+    let created: ApiTokenCreated = panel
+        .send(bearer(edit), Method::POST, "/api/auth/tokens", Some(&body))
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let path = format!("/api/auth/tokens/{}", created.id);
+    let response = panel
+        .send(bearer(edit), Method::DELETE, &path, None)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+/// A viewer account manages its own passkeys in its own session.
+async fn check_viewer_session(panel: &Panel) -> anyhow::Result<()> {
+    let viewer = login_when_allowed(panel.addr, "viewer", "viewer-secret").await?;
+    let passkey = panel.new_passkey("viewer-key").await?;
+    let response = panel
+        .send(session(&viewer), Method::POST, REGISTER, Some(&passkey))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let path = "/api/auth/passkey/viewer-key";
+    let response = panel
+        .send(session(&viewer), Method::DELETE, path, None)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
     Ok(())
 }
 
