@@ -2,9 +2,11 @@ use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
 use r3v3rs3::server::{ServerChannels, rpc::proxies::GetProxyStatus};
 use r3v3rs3_api::{
     cache::CacheConfig,
+    client_ip::ClientIpConfig,
     multiaddr::Multiaddr,
     port::UpstreamServer,
-    proxy::{HttpProxy, ProxyKind, Route, Server, TcpProxy, UdpProxy},
+    proxy::{CustomErrorPage, HttpProxy, ProxyKind, Route, Server, TcpProxy, UdpProxy},
+    traffic::AccessLogQuery,
     upstream::{
         CircuitBreaker, HealthCheck, LoadBalancing, RetryOn, RetryPolicy, StickyCookie,
         UpstreamTimeouts,
@@ -1568,6 +1570,108 @@ async fn client_body_failures_are_not_upstream_errors_in_the_metrics() -> anyhow
             .collect();
         assert!(counted.is_empty(), "{counted:?}");
         Ok(())
+    })
+    .await
+}
+
+/// The custom error page of the proxy for 400 Bad Request.
+const CUSTOM_400: &str = "<html><body>Custom 400 of the proxy</body></html>";
+
+/// The client address that the loopback proxy in front of r3v3rs3 forwards.
+const FORWARDED_CLIENT: &str = "203.0.113.7";
+
+/// An HTTP proxy for `localhost` with one route to the server. It hides the branding, shows its
+/// own page for 400, ends a stalled body after 300 ms, and trusts the client address that a
+/// loopback proxy forwards.
+fn page_proxy(upstream: Url) -> ProxyKind {
+    http(HttpProxy {
+        vhosts: vec!["localhost".parse().unwrap()],
+        routes: vec![Route {
+            servers: vec![Server::new(upstream.as_str().parse().unwrap())],
+            ..Default::default()
+        }],
+        timeouts: timeouts(Duration::from_secs(10), Duration::from_millis(300)),
+        health_check: no_passive_check(),
+        hide_branding: true,
+        error_pages: vec![CustomErrorPage {
+            status: 400,
+            body: CUSTOM_400.to_string(),
+        }],
+        client_ip: ClientIpConfig {
+            trust_cdn: false,
+            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+        },
+        ..Default::default()
+    })
+}
+
+/// Sends the head of a `POST /` with a body of 10 bytes, the forwarded client address and the
+/// Turkish dark page preference of the client, then 4 bytes of the body.
+async fn post_part_of_small_body(addr: SocketAddr) -> anyhow::Result<TcpStream> {
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\
+         X-Forwarded-For: {FORWARDED_CLIENT}\r\nCookie: r3v3rs3_lang=tr; r3v3rs3_theme=dark\r\n\
+         Connection: close\r\n\r\nabcd"
+    );
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(head.as_bytes()).await?;
+    Ok(stream)
+}
+
+/// Checks the answers to a small body that the client cuts (400) and to one that the client
+/// stops sending (408).
+async fn assert_small_body_answers(addr: SocketAddr) -> anyhow::Result<()> {
+    let mut cut = post_part_of_small_body(addr).await?;
+    cut.shutdown().await?;
+    let cut = read_until_close(&mut cut).await?;
+    assert!(cut.starts_with("HTTP/1.1 400"), "{cut}");
+    assert!(cut.contains(CUSTOM_400), "{cut}");
+    let mut stalled = post_part_of_small_body(addr).await?;
+    let stalled = read_until_close(&mut stalled).await?;
+    assert!(stalled.starts_with("HTTP/1.1 408"), "{stalled}");
+    assert!(
+        stalled.contains(r#"<html lang="tr" data-theme="dark">"#),
+        "{stalled}"
+    );
+    assert!(!stalled.contains("Powered by r3v3rs3"), "{stalled}");
+    Ok(())
+}
+
+/// The number of traffic records of the proxy `id` that name the forwarded client.
+fn forwarded_records(id: &str) -> anyhow::Result<usize> {
+    let query = AccessLogQuery {
+        resource_id: Some(id.parse()?),
+        ..Default::default()
+    };
+    let records = r3v3rs3::proxy::access_log::recent(&query);
+    Ok(records
+        .iter()
+        .filter(|record| record.client_ip == FORWARDED_CLIENT)
+        .count())
+}
+
+/// The proxy reads a body of up to 16 KiB before it sends the request, but the failure of that
+/// body is still an answer of the route, like the failure of a larger body that streams. The
+/// custom error page and the hidden branding of the proxy and the page language of the client
+/// apply to it. The traffic log names the proxy and the client address that the trusted proxy
+/// forwards: with the address of the proxy in front, a CDN edge would take the quarantine of a
+/// hostile client.
+#[tokio::test]
+async fn a_failed_small_body_is_answered_by_its_route() -> anyhow::Result<()> {
+    let upstream = start_length_upstream(Duration::ZERO).await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = page_proxy(upstream);
+    let config = storage(vec![("upsmall", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        assert_small_body_answers(proxy_port.socket_addr()).await?;
+        let recorded = || async { Ok(forwarded_records("upsmall")? == 2) };
+        common::wait_until(
+            recorded,
+            "upsmall has no two records of the forwarded client",
+        )
+        .await
     })
     .await
 }

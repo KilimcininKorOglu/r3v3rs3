@@ -647,8 +647,9 @@ fn spawn_redirect(
     );
 }
 
-/// Routes one request and rewrites its response. A domain fronting request and a request whose
-/// small body stops before it is read get no route.
+/// Routes one request and rewrites its response. A domain fronting request gets no route. A
+/// request whose small body fails goes through its route, which answers with the failure instead
+/// of sending the request.
 async fn proxied_response(
     shared: &SharedContext,
     req: Request<Incoming>,
@@ -675,13 +676,16 @@ async fn proxied_response(
         .get(hyper::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
-    let (req, request_body) = buffer_request_body(shared, req, info, is_websocket).await;
+    let (req, request_body, body_failure) =
+        buffer_request_body(shared, req, info, is_websocket).await;
 
-    let (req, response_rewriter, resource_id, route_path, client_ip) = match req {
-        Ok(req) if !fronting => route_request(shared, req, info).await,
-        Ok(_) => unrouted(ProxyError::DomainFrontingDetected, info),
-        Err(err) => unrouted(err, info),
+    let routed = if fronting {
+        unrouted(ProxyError::DomainFrontingDetected, info)
+    } else {
+        route_request(shared, req, info).await
     };
+    let (req, response_rewriter, resource_id, route_path, client_ip) =
+        fail_body(routed, body_failure);
     let proxy_id = resource_id.map(|id| id.to_string());
     crate::stats::count_http_request(proxy_id.as_deref(), route_path.as_deref());
     if shared.quarantine.is_quarantined(&client_ip) {
@@ -842,37 +846,79 @@ fn unrouted<R>(
     )
 }
 
-/// Reads a body of up to 16 KiB whole, so the traffic log can show it. The read fails with
+/// Replaces a request that its route would send to the upstream server with the failure of its
+/// small body. A refusal of the route answers first, as it does for a body that streams.
+fn fail_body<R>(
+    routed: (
+        ProxiedRequest<R>,
+        ResponseRewriterBuilder,
+        Option<ShortId>,
+        Option<String>,
+        std::net::IpAddr,
+    ),
+    failure: Option<ProxyError>,
+) -> (
+    ProxiedRequest<R>,
+    ResponseRewriterBuilder,
+    Option<ShortId>,
+    Option<String>,
+    std::net::IpAddr,
+) {
+    match (routed, failure) {
+        ((ProxiedRequest::Ok(_), rewriter, resource_id, route_path, client_ip), Some(err)) => (
+            ProxiedRequest::Err(err),
+            rewriter,
+            resource_id,
+            route_path,
+            client_ip,
+        ),
+        (routed, _) => routed,
+    }
+}
+
+/// Reads a body of up to 16 KiB whole, so the traffic log can show it, and returns the request,
+/// the preview of its body and the failure of its body. The read fails with
 /// [`ProxyError::RequestTimeout`] when no part of the body arrives for the request timeout of
-/// the route, and with [`ProxyError::InvalidRequestBody`] when the body fails. A larger body
-/// and a WebSocket request stream to the upstream server.
+/// the route, and with [`ProxyError::InvalidRequestBody`] when the body fails; the request then
+/// keeps its head with an empty body, so its route can answer. A larger body and a WebSocket
+/// request stream to the upstream server.
 async fn buffer_request_body(
     shared: &SharedContext,
     mut req: Request<Incoming>,
     info: &RequestInfo<'_>,
     is_websocket: bool,
 ) -> (
-    Result<Request<BoxBody<Bytes, BodyStreamError>>, ProxyError>,
+    Request<BoxBody<Bytes, BodyStreamError>>,
     Option<String>,
+    Option<ProxyError>,
 ) {
     if is_websocket || !is_small_body(req.headers()) {
         let (parts, incoming) = req.into_parts();
         let tracked = ByteCountBody::rx(incoming).map_err(|e| BodyStreamError(e.to_string()));
-        return (Ok(Request::from_parts(parts, BoxBody::new(tracked))), None);
+        return (
+            Request::from_parts(parts, BoxBody::new(tracked)),
+            None,
+            None,
+        );
     }
     normalize_request_path(&mut req);
     let limit = body_read_limit(shared, &req, info);
     let (parts, incoming) = req.into_parts();
-    match body_progress::read_whole(ByteCountBody::rx(incoming), limit).await {
+    let failure = match body_progress::read_whole(ByteCountBody::rx(incoming), limit).await {
         Ok(Ok(bytes)) => {
             let preview = sanitize_body_preview(String::from_utf8(bytes.to_vec()).ok());
-            (Ok(Request::from_parts(parts, full_body(bytes))), preview)
+            return (Request::from_parts(parts, full_body(bytes)), preview, None);
         }
         // The body is malformed or ended early, so the request must not reach the upstream
         // server without it.
-        Ok(Err(_)) => (Err(ProxyError::InvalidRequestBody), None),
-        Err(err) => (Err(err), None),
-    }
+        Ok(Err(_)) => ProxyError::InvalidRequestBody,
+        Err(err) => err,
+    };
+    (
+        Request::from_parts(parts, full_body(Bytes::new())),
+        None,
+        Some(failure),
+    )
 }
 
 /// True when the request announces a body of 1 byte to 16 KiB.
