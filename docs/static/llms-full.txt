@@ -40,6 +40,7 @@ The documentation is published in English at the root and in Turkish under `/tr/
 - [Accounts for a Team](https://r3v3rs3.keremgok.tr/tutorials/team-accounts/): give each person a role and a proxy list, turn on TOTP, protect an application with the same panel accounts and read who changed what.
 - [Single Sign-On with Forward Auth](https://r3v3rs3.keremgok.tr/tutorials/forward-auth/): put oauth2-proxy in front of an application, publish its endpoints, forward the user headers and leave the health check route open.
 - [Migrating from nginx or Traefik](https://r3v3rs3.keremgok.tr/tutorials/migrate/): translate the directives and labels, run both proxies side by side, compare the responses and cut the traffic over without downtime.
+- [MCP and the Command Line Client](https://r3v3rs3.keremgok.tr/tutorials/mcp-and-cli/): turn on the MCP endpoint, register the clients, connect an AI client, install `r3`, sign in with OAuth 2.1, run the first commands and give a script its own API token.
 
 ## Source and packages
 
