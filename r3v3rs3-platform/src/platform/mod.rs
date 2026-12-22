@@ -265,6 +265,8 @@ pub struct Platform {
     firewall_enabled: std::sync::atomic::AtomicBool,
     /// The apps that a pipeline or a deletion holds.
     busy: Arc<std::sync::Mutex<HashSet<ShortId>>>,
+    /// The names of the volume helper containers in use, which a prune keeps.
+    volume_helpers: volume_backup::HelperNames,
     /// Active cancellation tokens for in-progress deployments.
     cancellations: std::sync::Mutex<HashMap<ShortId, tokio_util::sync::CancellationToken>>,
     /// Scheduled command IDs that are currently executing.
@@ -387,6 +389,7 @@ impl Platform {
             agent_firewalls: Mutex::new(std::collections::BTreeMap::new()),
             firewall_enabled: std::sync::atomic::AtomicBool::new(false),
             busy: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            volume_helpers: volume_backup::HelperNames::default(),
             cancellations: std::sync::Mutex::new(HashMap::new()),
             running_commands: std::sync::Mutex::new(HashSet::new()),
             backup_attempts: std::sync::Mutex::new(HashMap::new()),

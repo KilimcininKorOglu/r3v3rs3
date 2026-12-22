@@ -17,9 +17,9 @@ use r3v3rs3_api::container::{
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{AppEntry, VolumeBackupEntry};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The image of the helper container: BusyBox carries `tar`, `gzip` and `sleep`. The mirror
 /// of Google keeps every pull of a backup below the pull limit of Docker Hub.
@@ -43,6 +43,43 @@ const UNPACK_BACKUP: &str = "first=$(tar -tzf /tmp/volume.tar.gz | head -n 1) ||
      tar --numeric-owner --strip-components=$strip -xzf /tmp/volume.tar.gz -C /volume";
 /// Unpacks an archive that a user imports: its entries land relative to the volume.
 const UNPACK_IMPORT: &str = "tar --numeric-owner -xzf /tmp/volume.tar.gz -C /volume";
+
+/// The names of the helper containers in use. A helper carries no app label and its job takes no
+/// app lock, so a prune knows it by its name only.
+#[derive(Clone, Default)]
+pub(super) struct HelperNames(Arc<Mutex<BTreeSet<ContainerName>>>);
+
+impl HelperNames {
+    fn lock(&self) -> MutexGuard<'_, BTreeSet<ContainerName>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every name in use.
+    pub(super) fn in_use(&self) -> Vec<ContainerName> {
+        self.lock().iter().cloned().collect()
+    }
+
+    /// Marks `name` as in use until the returned helper is dropped.
+    fn register(&self, name: ContainerName) -> VolumeHelper {
+        self.lock().insert(name.clone());
+        VolumeHelper {
+            name,
+            names: self.clone(),
+        }
+    }
+}
+
+/// A helper container whose name a prune keeps while this value lives.
+pub(super) struct VolumeHelper {
+    pub(super) name: ContainerName,
+    names: HelperNames,
+}
+
+impl Drop for VolumeHelper {
+    fn drop(&mut self) {
+        self.names.lock().remove(&self.name);
+    }
+}
 
 impl Platform {
     /// Directory that holds the snapshots and manifests of a volume.
@@ -105,7 +142,7 @@ impl Platform {
         tokio::fs::create_dir_all(&dir).await?;
         let scratch = Scratch::new(&dir).await?;
         let packed = scratch.path("volume.tar.gz");
-        pack_volume(&runtime, &app, &mount, &packed).await?;
+        self.pack_volume(&runtime, &app, &mount, &packed).await?;
         let backup_id = generate_backup_id();
         let archive = dir.join(format!("{backup_id}.tar.gz"));
         // The archive appears only complete, and before its manifest.
@@ -209,7 +246,8 @@ impl Platform {
         let path = self.volume_backup_path(id, volume, backup_id).await?;
         let (app, _, runtime) = self.file_runtime(id).await?;
         let mount = writable_mount(&app, volume)?;
-        unpack_volume(&runtime, &app, &mount, (&path, UNPACK_BACKUP)).await
+        self.unpack_volume(&runtime, &app, &mount, (&path, UNPACK_BACKUP))
+            .await
     }
 
     /// Deletes a stored volume snapshot.
@@ -241,7 +279,7 @@ impl Platform {
         let mount = Self::find_volume_mount(&app, volume)?;
         let scratch = self.volume_scratch(&app, volume).await?;
         let packed = scratch.path("volume.tar.gz");
-        pack_volume(&runtime, &app, &mount, &packed).await?;
+        self.pack_volume(&runtime, &app, &mount, &packed).await?;
         open_sized(&packed).await
     }
 
@@ -265,8 +303,64 @@ impl Platform {
         let size = receive(body, &received, &mut room).await?;
         let packed = scratch.path("volume.tar.gz");
         gzip_within(&received, &packed, &mut room).await?;
-        unpack_volume(&runtime, &app, &mount, (&packed, UNPACK_IMPORT)).await?;
+        self.unpack_volume(&runtime, &app, &mount, (&packed, UNPACK_IMPORT))
+            .await?;
         Ok(size)
+    }
+
+    /// Packs the volume of `mount` into the local file `dest`.
+    async fn pack_volume(
+        &self,
+        runtime: &Arc<dyn ContainerRuntime>,
+        app: &AppEntry,
+        mount: &VolumeMount,
+        dest: &Path,
+    ) -> anyhow::Result<()> {
+        let helper = self.start_volume_helper(runtime, app, mount, true).await?;
+        let packed = async {
+            run_in(runtime, &helper.name, PACK).await?;
+            fetch_to_file(runtime, &helper.name, (HELPER_ARCHIVE, 0), dest).await
+        }
+        .await;
+        finish_helper(runtime, &helper.name, packed.map(|_| ())).await
+    }
+
+    /// Unpacks the local archive `src` into the volume of `mount` with `script`.
+    async fn unpack_volume(
+        &self,
+        runtime: &Arc<dyn ContainerRuntime>,
+        app: &AppEntry,
+        mount: &VolumeMount,
+        (src, script): (&Path, &str),
+    ) -> anyhow::Result<()> {
+        let helper = self.start_volume_helper(runtime, app, mount, false).await?;
+        let unpacked = async {
+            push_file(runtime, &helper.name, src, HELPER_ARCHIVE).await?;
+            run_in(runtime, &helper.name, script).await
+        }
+        .await;
+        finish_helper(runtime, &helper.name, unpacked).await
+    }
+
+    /// Starts a helper container that mounts the volume of `mount` at `HELPER_MOUNT` and waits
+    /// for its commands. Its name is in use before the container exists, so a prune between the
+    /// creation and the start keeps it.
+    pub(super) async fn start_volume_helper(
+        &self,
+        runtime: &Arc<dyn ContainerRuntime>,
+        app: &AppEntry,
+        mount: &VolumeMount,
+        read_only: bool,
+    ) -> anyhow::Result<VolumeHelper> {
+        let spec = helper_spec(app, mount, read_only)?;
+        runtime.pull_image(&spec.image).await?;
+        let helper = self.volume_helpers.register(spec.name.clone());
+        runtime.create_container(&spec).await?;
+        let started = runtime.start_container(&spec.name).await;
+        if started.is_err() {
+            finish_helper(runtime, &spec.name, started).await?;
+        }
+        Ok(helper)
     }
 
     /// A directory for the files of one export or import, beside the snapshots of the volume.
@@ -316,56 +410,6 @@ async fn open_sized(path: &Path) -> anyhow::Result<(tokio::fs::File, u64)> {
     let file = tokio::fs::File::open(path).await?;
     let size = file.metadata().await?.len();
     Ok((file, size))
-}
-
-/// Packs the volume of `mount` into the local file `dest`.
-async fn pack_volume(
-    runtime: &Arc<dyn ContainerRuntime>,
-    app: &AppEntry,
-    mount: &VolumeMount,
-    dest: &Path,
-) -> anyhow::Result<()> {
-    let helper = start_helper(runtime, app, mount, true).await?;
-    let packed = async {
-        run_in(runtime, &helper, PACK).await?;
-        fetch_to_file(runtime, &helper, (HELPER_ARCHIVE, 0), dest).await
-    }
-    .await;
-    finish_helper(runtime, &helper, packed.map(|_| ())).await
-}
-
-/// Unpacks the local archive `src` into the volume of `mount` with `script`.
-async fn unpack_volume(
-    runtime: &Arc<dyn ContainerRuntime>,
-    app: &AppEntry,
-    mount: &VolumeMount,
-    (src, script): (&Path, &str),
-) -> anyhow::Result<()> {
-    let helper = start_helper(runtime, app, mount, false).await?;
-    let unpacked = async {
-        push_file(runtime, &helper, src, HELPER_ARCHIVE).await?;
-        run_in(runtime, &helper, script).await
-    }
-    .await;
-    finish_helper(runtime, &helper, unpacked).await
-}
-
-/// Starts a helper container that mounts the volume of `mount` at `HELPER_MOUNT` and waits
-/// for its commands.
-async fn start_helper(
-    runtime: &Arc<dyn ContainerRuntime>,
-    app: &AppEntry,
-    mount: &VolumeMount,
-    read_only: bool,
-) -> anyhow::Result<ContainerName> {
-    let spec = helper_spec(app, mount, read_only)?;
-    runtime.pull_image(&spec.image).await?;
-    runtime.create_container(&spec).await?;
-    let started = runtime.start_container(&spec.name).await;
-    if started.is_err() {
-        finish_helper(runtime, &spec.name, started).await?;
-    }
-    Ok(spec.name)
 }
 
 /// The spec of a helper container: a name of its own, so two jobs of one app never meet.

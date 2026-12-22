@@ -199,8 +199,10 @@ impl Platform {
         Ok(keep)
     }
 
-    /// Adds every container of the apps that a job holds.
+    /// Adds every container of the apps that a job holds, and the helpers of the volume backups,
+    /// whose jobs hold no app.
     fn keep_held_apps(&self, keep: &mut PruneKeep) -> anyhow::Result<()> {
+        keep.containers.extend(self.volume_helpers.in_use());
         keep.apps = self.busy_apps().iter().copied().collect();
         for app in &keep.apps {
             keep.projects.push(project_name(*app)?);
@@ -230,7 +232,7 @@ mod tests {
     use super::*;
     use crate::discovery::DiscoveredProxy;
     use anyhow::Context as _;
-    use r3v3rs3_api::container::{APP_LABEL, COMPOSE_PROJECT_LABEL, ContainerName};
+    use r3v3rs3_api::container::{APP_LABEL, COMPOSE_PROJECT_LABEL, ContainerName, VolumeMount};
     use r3v3rs3_api::platform::{DeploymentTrigger, PlatformConfig};
     use r3v3rs3_api::proxy::ProxyKind;
     use std::collections::BTreeMap;
@@ -500,6 +502,38 @@ mod tests {
             assert!(!free.keeps(name, &labels), "{name} stays kept: {free:?}");
         }
         assert!(!held.keeps("other", &label(APP_LABEL, "zzz-zzz")));
+        Ok(())
+    }
+
+    /// Source: a volume backup creates its helper container before it starts it, without the app
+    /// lock. A prune that deletes the helper in between breaks the backup or the restore. A
+    /// helper that no job uses any more is garbage.
+    #[tokio::test]
+    async fn a_prune_keeps_the_helper_of_a_volume_backup() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let (id, _) = deployed(&setup.platform, None).await?;
+        let app = setup.platform.app(id).await?;
+        let mount = VolumeMount {
+            volume: "shop-data".parse()?,
+            target: "/data".parse()?,
+            read_only: false,
+        };
+        let runtime = setup.platform.runtime(app.target);
+        let helper = setup
+            .platform
+            .start_volume_helper(&runtime, &app, &mount, true)
+            .await?;
+        let name = helper.name.to_string();
+        setup.platform.run_prune().await?;
+        drop(helper);
+        setup.platform.run_prune().await?;
+
+        let keeps = setup.runtime.state().prune_keeps.clone();
+        let kept: Vec<bool> = keeps
+            .iter()
+            .map(|keep| keep.keeps(&name, &BTreeMap::new()))
+            .collect();
+        assert_eq!(kept, [true, false], "{name}: {keeps:?}");
         Ok(())
     }
 
