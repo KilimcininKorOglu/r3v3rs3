@@ -14,7 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - The API reference of the proxy timeouts names the idle limit of upgraded connections, such as a WebSocket.
-- The Docker test that stops and starts a deployed app names the check that failed and prints the container state that the Docker Engine records.
+- The Docker test that stops and starts a deployed app names the check that failed, prints the container state that the Docker Engine records, and reads the state of the stopped container from inspect, because the container list of the engine can still show it running right after the stop.
 
 ## [3.9.5] - 2026-12-22
 

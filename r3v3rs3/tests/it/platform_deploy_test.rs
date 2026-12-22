@@ -119,14 +119,22 @@ async fn only_container(id: &str) -> anyhow::Result<r3v3rs3_api::container::Cont
 }
 
 /// Stops the app: the container exits but stays, and the domain answers 503.
+///
+/// The state comes from inspect, not from the container list: the Docker Engine answers a stop
+/// when the container exits, before it writes the new state into the copy that the list reads,
+/// so a list right after the stop can still show the container as running.
 async fn stop_and_check(ctx: &Context, id: &str, container: &str) -> anyhow::Result<()> {
     // The app stays busy until the job of its deployment removes the old container.
     let app = call_when_free(ctx, Method::POST, &format!("/api/apps/{id}/stop")).await?;
     ensure!(app["stopped"] == true, "{app}");
     let stopped = only_container(id).await?;
+    let info = runtime()?
+        .inspect_container(&stopped.name.parse()?)
+        .await?
+        .context("the stopped container is gone")?;
     ensure!(
-        stopped.id == container && stopped.state == "exited",
-        "after the stop, the container {container} must be exited: {stopped:?}\n{}",
+        stopped.id == container && !info.running,
+        "after the stop, the container {container} must be exited: {info:?}\n{}",
         docker_state(&stopped.name).await
     );
     wait_for_status(ctx, 503).await
