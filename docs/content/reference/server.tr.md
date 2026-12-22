@@ -65,16 +65,16 @@ r3v3rs3, çoklu çoğullanan (multiplexed) HTTP/2 ve HTTP/3 bağlantılarını o
 
 RFC 9218, önceliği `Priority` HTTP header'ı ile aciliyet (`u=0..7`) ve artımlı bayrak (`i`) kullanarak iletir. İstemcinin gönderdiği geçerli bir `Priority` header'ı aşağıdaki kurallardan önce gelir. RFC 9218'in istediği gibi r3v3rs3, aralık dışı ya da yanlış türde değer taşıyan üyeyi (örneğin `u=8` veya `i=1`) yok sayar. Geçerli üyesi olmayan header hiç gönderilmemiş sayılır.
 
-| Aciliyet (`u`) | Sınıf | Kaynak Türleri | Ağırlık | İletim Davranışı |
-|---|---|---|---|---|
-| `0` | Kritik | HTML başlangıç noktaları, kritik güvenlik/ödeme API'leri | 256 | Tam bant genişliğiyle derhal iletilir |
-| `1` | Yüksek | CSS stilleri, kritik JS, REST API | 128 | Yüksek eşzamanlılık, medyadan önce işlenir |
-| `2` | Orta-Yüksek | Web fontları (`woff2`), kritik veri çekme | 64 | Görsel medyadan önce teslim edilir |
-| `3` | Normal | Varsayılan HTTP istekleri, genel API | 32 | Standart eşit paylaşımlı çoğullama |
-| `4` | Orta-Düşük | Favicon'lar, kritik olmayan alt kaynaklar | 16 | Kapasite elverdikçe iletilir |
-| `5` | Düşük | Resimler (`png`, `webp`, `avif`, `jpg`) | 8 | Artımlı parçalama (`i=?1`) |
-| `6` | Arka Plan | Video ve ses akışları (`mp4`, `webm`) | 4 | Hız ayarlı akış parçaları |
-| `7` | En Düşük | Telemetri, arşivler, arka plan indirmeleri | 2 | Sistem sıkışıklığında hız kısıtlanır |
+| Aciliyet (`u`) | Sınıf       | Kaynak Türleri                                           | Ağırlık | İletim Davranışı                           |
+|----------------|-------------|----------------------------------------------------------|---------|--------------------------------------------|
+| `0`            | Kritik      | HTML başlangıç noktaları, kritik güvenlik/ödeme API'leri | 256     | Tam bant genişliğiyle derhal iletilir      |
+| `1`            | Yüksek      | CSS stilleri, kritik JS, REST API                        | 128     | Yüksek eşzamanlılık, medyadan önce işlenir |
+| `2`            | Orta-Yüksek | Web fontları (`woff2`), kritik veri çekme                | 64      | Görsel medyadan önce teslim edilir         |
+| `3`            | Normal      | Varsayılan HTTP istekleri, genel API                     | 32      | Standart eşit paylaşımlı çoğullama         |
+| `4`            | Orta-Düşük  | Favicon'lar, kritik olmayan alt kaynaklar                | 16      | Kapasite elverdikçe iletilir               |
+| `5`            | Düşük       | Resimler (`png`, `webp`, `avif`, `jpg`)                  | 8       | Artımlı parçalama (`i=?1`)                 |
+| `6`            | Arka Plan   | Video ve ses akışları (`mp4`, `webm`)                    | 4       | Hız ayarlı akış parçaları                  |
+| `7`            | En Düşük    | Telemetri, arşivler, arka plan indirmeleri               | 2       | Sistem sıkışıklığında hız kısıtlanır       |
 
 ### Öncelik Yapılandırması
 
@@ -112,7 +112,7 @@ Akış önceliklendirmesi doğrudan WebUI üzerinden yönetilebilir:
 - `r3v3rs3_http_requests_total`, `r3v3rs3_h3_requests_total`: TCP/TLS ve QUIC üzerinde proxy'lenen istekler, proxy ID (`proxy="..."`) ve route (`route="..."`) etiketleriyle.
 - `r3v3rs3_rx_bytes_total`, `r3v3rs3_tx_bytes_total`: tüm aktarım kodlamalarında istemcilerden alınan ve istemcilere iletilen toplam payload akış baytları.
 - `r3v3rs3_http_responses_by_status_total`: durum sınıfına göre ayrılmış HTTP yanıtları (`2xx`, `3xx`, `4xx`, `5xx`).
-- `r3v3rs3_upstream_errors_total`: başarılı bir upstream yanıtı olmadan yanıtlanan istekler, proxy ID (`proxy="..."`) ve route (`route="..."`) etiketleriyle.
+- `r3v3rs3_upstream_errors_total`: başarılı bir upstream yanıtı olmadan yanıtlanan istekler, proxy ID (`proxy="..."`) ve route (`route="..."`) etiketleriyle. İstemciden kaynaklanan hatalar sayılmaz: çok büyük (413), bozuk veya eksik (400) ya da çok yavaş gönderilen (408) bir istek gövdesi.
 - `r3v3rs3_upstream_errors_by_kind_total`: hata türüne göre ayrılmış upstream hataları (`timeout`, `connect`, `circuit_open`, `no_route`, `other`).
 - `r3v3rs3_http_request_duration_seconds`: proxy ID (`proxy="..."`) ve route (`route="..."`) etiketli, standart sepetlerle (`0.005s` - `10s`), toplam süre ve sayaç içeren istek gecikme histogramı.
 - `r3v3rs3_http_request_duration_quantiles_seconds`: son isteklerin saniye cinsinden gecikme dilimleri (`p50`, `p95`, `p99`).

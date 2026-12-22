@@ -925,7 +925,8 @@ fn is_dot_segment(segment: &str) -> bool {
     )
 }
 
-/// Logs a failed request, and returns the result.
+/// Logs a failed request, counts a failure of the upstream server, and returns the result. A
+/// failure of the client is not an upstream error.
 fn finish(
     result: Result<Response<ProxyBody>, SendError>,
     proxy: Option<&str>,
@@ -933,7 +934,7 @@ fn finish(
 ) -> Result<Response<ProxyBody>, anyhow::Error> {
     let result = result.map_err(|err| err.error);
     match &result {
-        Err(err) if is_request_timeout(err) => warn!("{err:#}"),
+        Err(err) if is_client_failure(err) => warn!("{err:#}"),
         Err(err) => {
             error!("{err:#}");
             crate::stats::count_upstream_error_with_kind(
@@ -951,14 +952,6 @@ fn finish(
 fn is_client_failure(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ProxyError>()
         .is_some_and(ProxyError::is_client_failure)
-}
-
-/// True when the client did not send the request body in time.
-fn is_request_timeout(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<ProxyError>(),
-        Some(ProxyError::RequestTimeout)
-    )
 }
 
 fn classify_upstream_error(

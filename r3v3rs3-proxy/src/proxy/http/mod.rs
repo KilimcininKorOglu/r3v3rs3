@@ -2278,7 +2278,10 @@ where
         }
         ProxiedRequest::Respond(resp) => Ok(resp.map(|b| BoxBody::new(b.map_err(Into::into)))),
         ProxiedRequest::Err(err) => {
-            crate::stats::count_upstream_error_kind(classify_proxy_error(&err));
+            // A failure of the client is not an upstream error.
+            if !err.is_client_failure() {
+                crate::stats::count_upstream_error_kind(classify_proxy_error(&err));
+            }
             Err(err.into())
         }
     }

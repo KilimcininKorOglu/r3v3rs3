@@ -1544,3 +1544,30 @@ async fn incomplete_small_bodies_do_not_count_as_failures_of_the_upstream() -> a
     })
     .await
 }
+
+/// A request body that is too large (RFC 9110 §15.5.14) or malformed (RFC 9110 §15.5.1) is the
+/// failure of the client. The upstream error counters of the metrics must not count it, or any
+/// client could raise the upstream error rate of a proxy at will.
+#[tokio::test]
+async fn client_body_failures_are_not_upstream_errors_in_the_metrics() -> anyhow::Result<()> {
+    let first = start_length_upstream(Duration::ZERO).await?;
+    let second = start_named_upstream("second").await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = two_server_proxy(first, second, 1024);
+    let config = storage(vec![("upstat", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        let oversized = post_chunked(proxy_port.socket_addr(), &chunk_of_4096()).await?;
+        assert!(oversized.starts_with("HTTP/1.1 413"), "{oversized}");
+        let malformed = post_chunked(proxy_port.socket_addr(), b"zz\r\n").await?;
+        assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
+        let counted: Vec<_> = r3v3rs3::stats::snapshot_upstream_error_totals()
+            .into_iter()
+            .filter(|(proxy, _, errors)| proxy == "upstat" && *errors > 0)
+            .collect();
+        assert!(counted.is_empty(), "{counted:?}");
+        Ok(())
+    })
+    .await
+}

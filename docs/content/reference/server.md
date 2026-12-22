@@ -65,16 +65,16 @@ r3v3rs3 implements the RFC 9218 Extensible Prioritization Scheme for HTTP to opt
 
 RFC 9218 signals priority using the `Priority` HTTP header with urgency (`u=0..7`) and an incremental flag (`i`). A valid `Priority` header of the client takes precedence over the rules below. As RFC 9218 requires, r3v3rs3 ignores a member with an out-of-range value or an unexpected type (for example `u=8` or `i=1`); a header without a valid member counts as absent.
 
-| Urgency (`u`) | Class | Resource Types | Weight | Delivery Behavior |
-|---|---|---|---|---|
-| `0` | Critical | HTML entrypoints, critical security/checkout APIs | 256 | Delivered immediately with full bandwidth |
-| `1` | High | CSS style bundles, critical JS, REST API | 128 | High concurrency, prioritized over media |
-| `2` | Medium-High | Web fonts (`woff2`), critical fetches | 64 | Prioritized before visual media |
-| `3` | Normal | Default HTTP requests, general API | 32 | Standard fair-share multiplexing |
-| `4` | Medium-Low | Favicons, non-critical sub-resources | 16 | Delivered as capacity allows |
-| `5` | Low | Images (`png`, `webp`, `avif`, `jpg`) | 8 | Incremental chunking (`i=?1`) |
-| `6` | Background | Video and audio streaming (`mp4`, `webm`) | 4 | Bandwidth-paced streaming chunks |
-| `7` | Lowest | Telemetry, archives, background downloads | 2 | Throttled under system congestion |
+| Urgency (`u`) | Class       | Resource Types                                    | Weight | Delivery Behavior                         |
+|---------------|-------------|---------------------------------------------------|--------|-------------------------------------------|
+| `0`           | Critical    | HTML entrypoints, critical security/checkout APIs | 256    | Delivered immediately with full bandwidth |
+| `1`           | High        | CSS style bundles, critical JS, REST API          | 128    | High concurrency, prioritized over media  |
+| `2`           | Medium-High | Web fonts (`woff2`), critical fetches             | 64     | Prioritized before visual media           |
+| `3`           | Normal      | Default HTTP requests, general API                | 32     | Standard fair-share multiplexing          |
+| `4`           | Medium-Low  | Favicons, non-critical sub-resources              | 16     | Delivered as capacity allows              |
+| `5`           | Low         | Images (`png`, `webp`, `avif`, `jpg`)             | 8      | Incremental chunking (`i=?1`)             |
+| `6`           | Background  | Video and audio streaming (`mp4`, `webm`)         | 4      | Bandwidth-paced streaming chunks          |
+| `7`           | Lowest      | Telemetry, archives, background downloads         | 2      | Throttled under system congestion         |
 
 ### Priority Configuration
 
@@ -112,7 +112,7 @@ Stream prioritization can be managed directly from the WebUI:
 - `r3v3rs3_http_requests_total`, `r3v3rs3_h3_requests_total`: the proxied requests across TCP/TLS and QUIC, labeled by proxy ID (`proxy="..."`) and route (`route="..."`).
 - `r3v3rs3_rx_bytes_total`, `r3v3rs3_tx_bytes_total`: total network throughput in payload stream bytes received and transmitted to clients across all transfer encodings.
 - `r3v3rs3_http_responses_by_status_total`: HTTP responses partitioned by status class (`2xx`, `3xx`, `4xx`, `5xx`).
-- `r3v3rs3_upstream_errors_total`: the requests that were answered without a successful upstream response, labeled by proxy ID (`proxy="..."`) and route (`route="..."`).
+- `r3v3rs3_upstream_errors_total`: the requests that were answered without a successful upstream response, labeled by proxy ID (`proxy="..."`) and route (`route="..."`). A request that fails because of its client is not counted: a request body that is too large (413), malformed or incomplete (400), or sent too slowly (408).
 - `r3v3rs3_upstream_errors_by_kind_total`: upstream errors partitioned by failure kind (`timeout`, `connect`, `circuit_open`, `no_route`, `other`).
 - `r3v3rs3_http_request_duration_seconds`: request duration latency histogram labeled by proxy ID (`proxy="..."`) and route (`route="..."`) with standard buckets (`0.005s` to `10s`), sum, and count.
 - `r3v3rs3_http_request_duration_quantiles_seconds`: recent request duration quantiles (`p50`, `p95`, `p99`) in seconds.
