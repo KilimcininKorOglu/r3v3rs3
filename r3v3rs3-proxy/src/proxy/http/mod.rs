@@ -91,6 +91,7 @@ mod route;
 pub(crate) mod trace;
 
 pub use auth::SessionService;
+pub use drain::is_event_stream;
 
 const MAX_BUFFER_SIZE: usize = 4096;
 const HTTP2_MAX_FRAME_SIZE: usize = 16384;

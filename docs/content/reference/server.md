@@ -24,6 +24,8 @@ The master sends the current configuration and the descriptors of the listening 
 - A WebSocket does not delay the stop. It closes when the server ends.
 - A TCP connection stays open until it ends or the time is over.
 
+The WebUI, the admin API and the MCP endpoint follow the same rules, on their own address and behind a proxy. For example, a file upload to an app finishes before the server ends.
+
 An upgrade treats HTTP/3 differently. All HTTP/3 connections of a port use one UDP socket, and the new process takes it over. So the old process closes its HTTP/3 connections at once, also the ones with a running request, and the client connects to the new process.
 
 ## Zero-Downtime Upgrade

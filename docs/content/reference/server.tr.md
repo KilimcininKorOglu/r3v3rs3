@@ -24,6 +24,8 @@ Master, güncel yapılandırmayı ve dinleme socket'lerinin descriptor'larını 
 - WebSocket bağlantısı kapanmayı geciktirmez. Sunucu sona erdiğinde kapanır.
 - TCP bağlantısı, kendisi bitene veya süre dolana kadar açık kalır.
 
+WebUI, admin API ve MCP endpoint'i, hem kendi adreslerinde hem de bir proxy arkasında aynı kurallara uyar. Örneğin bir uygulamaya süren dosya yüklemesi, sunucu sona ermeden tamamlanır.
+
 Yükseltmede HTTP/3 farklı davranır. Bir portun bütün HTTP/3 bağlantıları tek bir UDP socket'ini kullanır ve bu socket'i yeni süreç devralır. Bu yüzden eski süreç, süren isteği olanlar da dahil HTTP/3 bağlantılarını hemen kapatır. İstemci yeni sürece bağlanır.
 
 ## Kesintisiz Yükseltme

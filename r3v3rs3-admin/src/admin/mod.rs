@@ -2,16 +2,21 @@ use crate::accounts::{AccountDirectory, AccountEntry, Caller};
 use crate::audit::{AuditLog, AuditRecord};
 use crate::command::ServerCommand;
 use crate::platform::PlatformHandle;
+use crate::proxy::http::is_event_stream;
 use crate::proxy::panel;
+use crate::running::RunningWork;
 use crate::security::ban::IpBanTracker;
 use crate::security::login_attempts::{LoginAttempts, TotpAttempts};
-use crate::server::rpc::auth::{GetAuditLog, GetPlatform, GetSessionBackend, GetSqlitePool};
+use crate::server::rpc::auth::{
+    GetAdminListeners, GetAuditLog, GetPlatform, GetSessionBackend, GetSqlitePool,
+};
 use crate::server::rpc::config::GetConfig;
 use crate::server::rpc::{ErasedRpcMethod, RpcCallback, RpcMethod, RpcWrapper};
 use crate::sessions::{LocalSessions, SessionBackend};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{
-    HeaderName, HeaderValue, StatusCode,
+    HeaderName, HeaderValue, Method, StatusCode,
     header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, RETRY_AFTER},
 };
 use axum::response::{IntoResponse, Response};
@@ -44,6 +49,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio_stream::wrappers::{ReceiverStream, WatchStream};
+use tokio_util::sync::CancellationToken;
 use tower_governor::governor::GovernorConfigBuilder;
 use tower_governor::{GovernorError, GovernorLayer};
 use tower_http::compression::CompressionLayer;
@@ -121,7 +127,9 @@ pub async fn start_admin(
 }
 
 /// The admin API on a listener that the caller bound, for example one that an upgrade
-/// inherited.
+/// inherited. When the server stops, it closes the listener and returns after the last running
+/// request got its answer. The server waits for this end, so the caller must not drop the future
+/// at a stop.
 pub async fn start_admin_on(
     app_info: AppInfo,
     listener: tokio::net::TcpListener,
@@ -132,10 +140,12 @@ pub async fn start_admin_on(
     upgrade: mpsc::Sender<()>,
 ) -> anyhow::Result<()> {
     let event_recv = event.subscribe();
-    let app = build_admin(app_info, command, callback, event, accounts, upgrade).await?;
+    let (app, listeners) =
+        build_admin(app_info, command, callback, event, accounts, upgrade).await?;
     let addr = listener.local_addr()?;
     panel::install(addr, app.clone());
     let _registered = PanelGuard(addr);
+    let _running = listeners.start();
 
     axum::serve(
         listener,
@@ -147,7 +157,8 @@ pub async fn start_admin_on(
 }
 
 /// The admin API without a TCP listener: only the proxy of this process serves it, in process,
-/// for the routes that point at `addr`. Returns when the server shuts down.
+/// for the routes that point at `addr`. Returns when the server shuts down. The running requests
+/// belong to the client connections of the proxy, and the server waits for those.
 pub async fn start_admin_in_process(
     app_info: AppInfo,
     addr: SocketAddr,
@@ -158,7 +169,7 @@ pub async fn start_admin_in_process(
     upgrade: mpsc::Sender<()>,
 ) -> anyhow::Result<()> {
     let event_recv = event.subscribe();
-    let app = build_admin(app_info, command, callback, event, accounts, upgrade).await?;
+    let (app, _) = build_admin(app_info, command, callback, event, accounts, upgrade).await?;
     panel::install(addr, app);
     let _registered = PanelGuard(addr);
     shutdown(event_recv).await;
@@ -188,7 +199,7 @@ impl Drop for PanelGuard {
 }
 
 /// Loads the state of the admin API, starts its background tasks and builds its router, apart
-/// from any listener.
+/// from any listener. Also returns the counter of the listeners that a stop waits for.
 async fn build_admin(
     app_info: AppInfo,
     command: mpsc::Sender<ServerCommand>,
@@ -196,7 +207,7 @@ async fn build_admin(
     event: broadcast::Sender<ServerEvent>,
     accounts: watch::Receiver<Arc<AccountDirectory>>,
     upgrade: mpsc::Sender<()>,
-) -> anyhow::Result<Router> {
+) -> anyhow::Result<(Router, RunningWork)> {
     let data = Data::new(app_info).await?;
     let data = Arc::new(Mutex::new(data));
     let app_state = AppState {
@@ -211,6 +222,10 @@ async fn build_admin(
 
     spawn_rpc_callbacks(callback, data.clone());
     load_server_state(&app_state).await?;
+    let listeners = app_state
+        .call_system(GetAdminListeners)
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to load the listener counter: {err}"))?;
     spawn_config_events(event, data.clone());
     spawn_login_attempts_pruner(data);
 
@@ -218,7 +233,7 @@ async fn build_admin(
     control::spawn(app_state.clone(), &config_dir);
     anomaly::ensure_anomaly_monitor_running(app_state.clone(), config_dir.clone());
     ct::ensure_ct_monitor_running(app_state.clone(), config_dir);
-    admin_router(app_state)
+    Ok((admin_router(app_state)?, *listeners))
 }
 
 fn spawn_rpc_callbacks(mut callback: mpsc::Receiver<RpcCallback>, data: Arc<Mutex<Data>>) {
@@ -229,6 +244,8 @@ fn spawn_rpc_callbacks(mut callback: mpsc::Receiver<RpcCallback>, data: Arc<Mute
                 let _ = tx.send(cb.result);
             }
         }
+        // The server stopped, so the calls that still wait get an error.
+        data.lock().await.rpc_callbacks.clear();
     });
 }
 
@@ -405,18 +422,49 @@ fn admin_router(app_state: AppState) -> anyhow::Result<Router> {
     // release version instead.
     openapi.info.version = crate::release::version()?.to_string();
     spawn_rate_limiter_pruner(pruners);
+    let stopping = middleware::from_fn_with_state(stop_token(&app_state), end_event_streams);
     Ok(api
         .merge(docs_and_mcp_routes(&app_state, openapi))
         // The rejection mapper reads the plain-text body, so it must run inside the compression
         // layer, and inside the request id layer, which adds the id to the JSON it produces.
         .layer(middleware::from_fn(map_extractor_rejections))
         .layer(middleware::from_fn(request_id_middleware))
+        .layer(stopping)
         .layer(CompressionLayer::new())
         // Every admin response carries the config of the server, so no cache may keep it. The
         // layer sits above the fallback, which sets its own Cache-Control for the WebUI files.
         .layer(middleware::map_response(no_store))
         .fallback(static_file::fallback)
         .with_state(app_state))
+}
+
+/// A token that is cancelled when the server stops.
+fn stop_token(app_state: &AppState) -> CancellationToken {
+    let token = CancellationToken::new();
+    let stopped = shutdown(app_state.event.subscribe());
+    let stopping = token.clone();
+    tokio::spawn(async move {
+        stopped.await;
+        stopping.cancel();
+    });
+    token
+}
+
+/// Ends the event streams when the server stops. Such a stream has no end of its own, and its
+/// client connects again. An event stream that answers another method than `GET`, for example an
+/// MCP call, ends with its answer, so it is a running request.
+async fn end_event_streams(
+    State(stopping): State<CancellationToken>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let is_get = req.method() == Method::GET;
+    let res = next.run(req).await;
+    if !is_get || !is_event_stream(res.headers()) {
+        return res;
+    }
+    let stopped = stopping.cancelled_owned();
+    res.map(|body| Body::from_stream(body.into_data_stream().take_until(stopped)))
 }
 
 /// The Swagger UI with the OpenAPI document, behind a session, and the MCP endpoint, behind a
@@ -1520,14 +1568,15 @@ impl AppState {
         std::mem::drop(data);
 
         let arg = Box::new(RpcWrapper::new(method)) as Box<dyn ErasedRpcMethod>;
-        let _ = self
-            .sender
-            .send(ServerCommand::CallMethod {
-                id,
-                arg,
-                caller: caller.clone(),
-            })
-            .await;
+        let command = ServerCommand::CallMethod {
+            id,
+            arg,
+            caller: caller.clone(),
+        };
+        if self.sender.send(command).await.is_err() {
+            // The server stopped, so no answer comes and `rx` must not wait for one.
+            self.data.lock().await.rpc_callbacks.remove(&id);
+        }
 
         match rx.await {
             Ok(v) => match v {
@@ -1710,6 +1759,67 @@ mod tests {
         assert_eq!(key, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The state of an admin API whose server reads the other end of `sender`, and its directory.
+    async fn state_with(
+        sender: mpsc::Sender<ServerCommand>,
+    ) -> anyhow::Result<(AppState, std::path::PathBuf)> {
+        let dir = std::env::temp_dir().join(format!(
+            "r3-admin-state-{}",
+            r3v3rs3_api::id::ShortId::new()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        crate::log::open_database(&dir.join("log.db")).await?;
+        let app_info = crate::config::app_info("0.0.0-test", &dir, &dir);
+        let state = AppState {
+            sender,
+            event: broadcast::channel(1).0,
+            event_listener_counter: Arc::new(AtomicUsize::new(0)),
+            accounts: watch::channel(Arc::new(Default::default())).1,
+            upgrade: mpsc::channel(1).0,
+            upgrade_stage: Arc::new(std::sync::Mutex::new(None)),
+            data: Arc::new(Mutex::new(Data::new(app_info).await?)),
+        };
+        Ok((state, dir))
+    }
+
+    /// The longest time that a request to a stopped server may wait for its error.
+    const STOPPED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// The requirement: a request that reaches the panel after the server stopped gets an error.
+    #[tokio::test]
+    async fn a_call_to_a_stopped_server_fails() -> anyhow::Result<()> {
+        let (sender, commands) = mpsc::channel(1);
+        drop(commands);
+        let (state, dir) = state_with(sender).await?;
+        let call = state.call_system(GetConfig);
+        let result = tokio::time::timeout(STOPPED_TIMEOUT, call).await;
+        std::fs::remove_dir_all(&dir)?;
+        assert!(matches!(result?, Err(Error::FailedToInvokeRpc)));
+        Ok(())
+    }
+
+    /// The requirement: a request whose command the server took but did not answer before it
+    /// stopped gets an error.
+    #[tokio::test]
+    async fn a_call_that_the_stopping_server_drops_fails() -> anyhow::Result<()> {
+        let (sender, mut commands) = mpsc::channel(1);
+        let (answers, callback) = mpsc::channel(1);
+        let (state, dir) = state_with(sender).await?;
+        spawn_rpc_callbacks(callback, state.data.clone());
+        let server = async {
+            let command = commands.recv().await;
+            drop(answers);
+            command
+        };
+        let calls = async { tokio::join!(state.call_system(GetConfig), server) };
+        let ended = tokio::time::timeout(STOPPED_TIMEOUT, calls).await;
+        std::fs::remove_dir_all(&dir)?;
+        let (result, command) = ended?;
+        assert!(matches!(command, Some(ServerCommand::CallMethod { .. })));
+        assert!(matches!(result, Err(Error::FailedToInvokeRpc)));
+        Ok(())
     }
 
     #[tokio::test]

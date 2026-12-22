@@ -8,6 +8,7 @@ use common::{
     alloc_tcp_port, alloc_udp_port, http_proxy_entry, http_route,
     pki::{Pki, tls_port},
     port_entry,
+    process::{send_signal, wait_for_exit},
     quic::{H3Client, h3_get, quic_endpoint, wait_for_quic},
     serve_http_upstream,
 };
@@ -256,7 +257,7 @@ async fn check_http3_handover(
         .await
         .context("the request did not reach the upstream server")?;
 
-    send_upgrade_signal(&first);
+    send_signal(&first, libc::SIGUSR2);
     let closed = tokio::time::timeout(HANDOVER_LIMIT, client.quic.closed()).await;
     // This stops a process that does not end, so its result comes after the check of the connection.
     let exit = wait_for_exit(&mut first).await;
@@ -278,7 +279,7 @@ async fn start_and_fail_upgrade(
         .spawn()?;
     drop(wait_for_proxy(proxy_addr).await?);
     std::fs::rename(dir.join("r3v3rs3.key"), dir.join("moved.key"))?;
-    send_upgrade_signal(&server);
+    send_signal(&server, libc::SIGUSR2);
     wait_for_failed_upgrade(&mut server, &output).await?;
     Ok(server)
 }
@@ -326,7 +327,7 @@ async fn upgrade_with_pending_restore(
     drop(wait_for_proxy(&live_port).await?);
     let staged = stage_backup_restore(dir, backup, Some("passphrase")).await?;
     staged.commit()?;
-    send_upgrade_signal(&first);
+    send_signal(&first, libc::SIGUSR2);
     let status = wait_for_exit(&mut first).await?;
     assert!(status.success(), "{status}");
     Ok(())
@@ -357,12 +358,6 @@ async fn stop_new_process(exe: &str, dir: &std::path::Path) -> anyhow::Result<()
     anyhow::bail!("the new process did not exit within 15 s")
 }
 
-fn send_upgrade_signal(process: &std::process::Child) {
-    // SAFETY: kill sends a signal to the server process and touches no memory.
-    let sent = unsafe { libc::kill(process.id() as i32, libc::SIGUSR2) };
-    assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
-}
-
 /// Starts the server binary without the WebUI on the config directory.
 fn start_server(exe: &str, dir: &std::path::Path) -> anyhow::Result<std::process::Child> {
     Ok(server_command(exe, dir).spawn()?)
@@ -389,7 +384,7 @@ async fn check_handover(
     expect_echo(&mut open, b"before").await?;
 
     // The upgrade: the old process hands the listeners over and drains.
-    send_upgrade_signal(&first);
+    send_signal(&first, libc::SIGUSR2);
 
     // The port keeps serving while the old process drains.
     let mut client = wait_for_proxy(&proxy_addr).await?;
@@ -404,22 +399,6 @@ async fn check_handover(
     let status = wait_for_exit(&mut first).await?;
     assert!(status.success(), "{status}");
     Ok(())
-}
-
-/// Waits for the old process to end its drain. A process that did not hand over keeps serving
-/// and never exits, so it is killed and the test fails instead of waiting without end.
-async fn wait_for_exit(
-    process: &mut std::process::Child,
-) -> anyhow::Result<std::process::ExitStatus> {
-    for _ in 0..150 {
-        if let Some(status) = process.try_wait()? {
-            return Ok(status);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    process.kill().ok();
-    process.wait()?;
-    anyhow::bail!("the old process did not exit within 15 s after the SIGUSR2")
 }
 
 /// The old process is gone, so only the new process can answer this connection.

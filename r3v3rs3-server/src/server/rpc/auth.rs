@@ -2,6 +2,7 @@ use super::RpcMethod;
 use crate::accounts::Permission;
 use crate::audit::AuditLog;
 use crate::platform::PlatformHandle;
+use crate::running::RunningWork;
 use crate::server::state::ServerState;
 use crate::sessions::SessionBackend;
 use r3v3rs3_api::{
@@ -43,6 +44,19 @@ impl RpcMethod for GetPlatform {
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
         Ok(state.platform())
+    }
+}
+
+/// Counts the listeners of the admin API. A stop of the server waits until they answered their
+/// running requests.
+pub struct GetAdminListeners;
+
+impl RpcMethod for GetAdminListeners {
+    type Output = RunningWork;
+    const PERMISSION: Permission = Permission::Admin;
+
+    async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
+        Ok(state.admin_listeners())
     }
 }
 

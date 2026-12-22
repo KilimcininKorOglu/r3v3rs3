@@ -91,7 +91,7 @@ pub(super) fn end_event_stream(
 }
 
 /// Whether the content type is the one of server-sent events.
-pub(super) fn is_event_stream(headers: &HeaderMap) -> bool {
+pub fn is_event_stream(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())

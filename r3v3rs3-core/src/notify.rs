@@ -5,6 +5,7 @@ use crate::cdn::fetch::build_client;
 use crate::certs::acme::AcmeTarget;
 use crate::certs::dns::api::{ApiClient, ApiRequest};
 use crate::clock::unix_ms;
+use crate::running::{RunningWork, WorkGuard};
 use anyhow::{anyhow, bail};
 use hyper::Method;
 use r3v3rs3_api::acme::webhook_url_allowed;
@@ -15,7 +16,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{error, warn};
 
 /// The attempts of one notification.
@@ -267,30 +268,15 @@ struct NotificationTask {
     webhook: WebhookConfig,
     notification: Notification,
     on_success: Option<SuccessCallback>,
-    _undelivered: Undelivered,
-}
-
-/// Counts one notification until its delivery ends.
-struct Undelivered(Arc<watch::Sender<usize>>);
-
-impl Undelivered {
-    fn new(count: &Arc<watch::Sender<usize>>) -> Self {
-        count.send_modify(|count| *count += 1);
-        Self(count.clone())
-    }
-}
-
-impl Drop for Undelivered {
-    fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
-    }
+    /// Counts the notification until its delivery ends.
+    _undelivered: WorkGuard,
 }
 
 /// Sends the notifications in the background, so a slow webhook does not delay the server.
 #[derive(Clone)]
 pub struct Notifier {
     sender: mpsc::Sender<NotificationTask>,
-    undelivered: Arc<watch::Sender<usize>>,
+    undelivered: RunningWork,
 }
 
 impl Notifier {
@@ -312,17 +298,13 @@ impl Notifier {
         });
         Self {
             sender,
-            undelivered: Arc::default(),
+            undelivered: RunningWork::default(),
         }
     }
 
     /// Ends when the delivery of every queued notification ended.
     pub fn delivered(&self) -> impl Future<Output = ()> + Send + use<> {
-        let mut undelivered = self.undelivered.subscribe();
-        async move {
-            // An error means that the notifier and all its notifications are gone.
-            let _ = undelivered.wait_for(|count| *count == 0).await;
-        }
+        self.undelivered.ended()
     }
 
     fn enqueue_or_spawn(&self, task: NotificationTask) {
@@ -358,7 +340,7 @@ impl Notifier {
             webhook: webhook.clone(),
             notification,
             on_success: None,
-            _undelivered: Undelivered::new(&self.undelivered),
+            _undelivered: self.undelivered.start(),
         });
     }
 
@@ -375,7 +357,7 @@ impl Notifier {
             webhook: webhook.clone(),
             notification,
             on_success: Some(Box::new(on_success)),
-            _undelivered: Undelivered::new(&self.undelivered),
+            _undelivered: self.undelivered.start(),
         });
     }
 }
@@ -539,7 +521,7 @@ mod tests {
         let (sender, _receiver) = mpsc::channel::<NotificationTask>(1);
         let notifier = Notifier {
             sender,
-            undelivered: Arc::default(),
+            undelivered: RunningWork::default(),
         };
         let webhook = WebhookConfig {
             url: "http://127.0.0.1:9/nowhere".to_string(),

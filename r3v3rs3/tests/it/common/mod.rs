@@ -3,6 +3,7 @@
 pub mod dns;
 pub mod e2e;
 pub mod pki;
+pub mod process;
 pub mod quic;
 
 use futures::Future;
@@ -616,8 +617,17 @@ pub async fn session_cookie(
     username: &str,
     password: &str,
 ) -> anyhow::Result<String> {
+    session_cookie_from(&format!("http://{addr}"), username, password).await
+}
+
+/// Signs in to the admin API at the URL `panel` and returns the session cookie.
+pub async fn session_cookie_from(
+    panel: &str,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<String> {
     let res = reqwest::Client::new()
-        .post(format!("http://{addr}/api/login"))
+        .post(format!("{panel}/api/login"))
         .json(&LoginRequest {
             username: username.to_string(),
             method: LoginMethod::Password {

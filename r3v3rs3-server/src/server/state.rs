@@ -24,6 +24,7 @@ use crate::notify::{Notification, Notifier, certificate_notifications};
 use crate::platform::PlatformHandle;
 use crate::proxy::http::SessionService;
 use crate::proxy::tls::upstream_client_config;
+use crate::running::RunningWork;
 use crate::sessions::{self, SessionBackend};
 use crate::{
     command::ServerCommand,
@@ -111,6 +112,8 @@ pub struct ServerState {
     /// True while the background SQLite log cleanup task is running.
     log_cleanup_running: Arc<AtomicBool>,
     platform: PlatformHandle,
+    /// The listeners of the admin API that still answer a request.
+    admin_listeners: RunningWork,
     /// The directory that holds the config files, the platform database and its key.
     config_dir: PathBuf,
     /// What the supervised worker serves, as its supervisor reports it.
@@ -433,6 +436,7 @@ impl ServerState {
             notification_attempts: HashMap::new(),
             log_cleanup_running: Arc::new(AtomicBool::new(false)),
             platform,
+            admin_listeners: RunningWork::default(),
             config_dir: config_dir.to_path_buf(),
             worker_status: None,
             worker_link: None,
@@ -748,6 +752,10 @@ impl ServerState {
 
     pub fn platform(&self) -> PlatformHandle {
         self.platform.clone()
+    }
+
+    pub fn admin_listeners(&self) -> RunningWork {
+        self.admin_listeners.clone()
     }
 
     pub fn sqlite_pool(&self) -> Option<sqlx::SqlitePool> {
@@ -2316,12 +2324,21 @@ impl ServerState {
         self.held = None;
     }
 
-    /// Ends when the platform jobs and the open client connections end, or after the graceful
-    /// timeout of the config. The server loop answers commands meanwhile, so the future borrows
-    /// nothing of the state.
+    /// Ends when the platform jobs, the requests of the admin API and the open client connections
+    /// end, or after the graceful timeout of the config. The server loop answers commands
+    /// meanwhile, so the future borrows nothing of the state.
     pub fn drained(&self) -> impl Future<Output = ()> + Send + use<> {
         let timeout = self.config.shutdown_graceful_timeout;
         let platform = self.platform.clone();
+        let admin_ended = self.admin_listeners.ended();
+        let admin_drain = async move {
+            if tokio::time::timeout(timeout, admin_ended).await.is_err() {
+                warn!(
+                    ?timeout,
+                    "graceful drain timed out with running requests of the admin API"
+                );
+            }
+        };
         let network_drain = async move {
             let started = std::time::Instant::now();
             while crate::stats::open_connections() > 0 {
@@ -2338,7 +2355,7 @@ impl ServerState {
             info!("drained every open connection");
         };
         async move {
-            tokio::join!(platform.shutdown(timeout), network_drain);
+            tokio::join!(platform.shutdown(timeout), admin_drain, network_drain);
         }
     }
 

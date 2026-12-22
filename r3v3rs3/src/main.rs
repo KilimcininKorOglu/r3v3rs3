@@ -432,7 +432,9 @@ fn spawn_supervisor(
 }
 
 /// Runs the admin API as `start` chose, until it fails or the process gets SIGINT, or hands the
-/// listeners to a new process. Without the admin API it waits for a signal only.
+/// listeners to a new process. Without the admin API it waits for a signal only. The admin API
+/// keeps running after a signal: it answers its running requests when the server stops, and the
+/// server waits for them.
 async fn serve_admin(
     app_info: AppInfo,
     channels: ServerChannels,
@@ -484,8 +486,8 @@ async fn serve_admin(
         return Ok(signals.await);
     };
     tokio::select! {
-        r = api => {
-            if let Err(err) = r {
+        ended = tokio::spawn(api) => {
+            if let Err(err) = ended.unwrap_or_else(|err| Err(err.into())) {
                 error!(?addr, %err, "admin API stopped with an error");
                 let msg = match addr {
                     Some(a) => format!("admin API failed on {a}"),

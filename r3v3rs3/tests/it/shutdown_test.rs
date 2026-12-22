@@ -3,6 +3,7 @@
 
 use crate::common;
 use anyhow::Context as _;
+use common::process::{PASSWORD, PanelServer, USERNAME, localhost_url, wait_for_panel_stop};
 use common::{TestPort, alloc_tcp_port, port_entry, wait_for_listener, wait_until, with_server};
 use r3v3rs3::command::ServerCommand;
 use r3v3rs3::config::new_appinfo;
@@ -265,6 +266,151 @@ async fn a_platform_enabled_during_the_drain_does_not_start() -> anyhow::Result<
     std::fs::remove_dir_all(&dir)?;
     assert!(!opened, "the draining server opened a platform");
     Ok(())
+}
+
+/// The interim response that a server sends when it wants the body (RFC 9110, 15.2.1).
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// Sends the head of a sign-in. The server asks for the body once the panel handles the request,
+/// so the request runs when this returns.
+async fn begin_sign_in(port: &TestPort) -> anyhow::Result<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut client = tokio::net::TcpStream::connect(port.socket_addr()).await?;
+    client
+        .write_all(
+            b"POST /api/login HTTP/1.1\r\n\
+              Host: localhost\r\n\
+              Content-Type: application/json\r\n\
+              Transfer-Encoding: chunked\r\n\
+              Expect: 100-continue\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await?;
+    let mut interim = [0u8; CONTINUE.len()];
+    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut interim)).await??;
+    assert_eq!(&interim, CONTINUE);
+    Ok(client)
+}
+
+/// Sends the body of the sign-in and returns the status line of the answer.
+async fn finish_sign_in(mut client: tokio::net::TcpStream) -> anyhow::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = serde_json::json!({
+        "username": USERNAME,
+        "method": "password",
+        "password": PASSWORD,
+        "insecure": true,
+    })
+    .to_string();
+    let chunks = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
+    client.write_all(chunks.as_bytes()).await?;
+    let mut answer = String::new();
+    let read = client.read_to_string(&mut answer);
+    tokio::time::timeout(Duration::from_secs(10), read).await??;
+    Ok(answer.lines().next().unwrap_or_default().to_string())
+}
+
+/// Stops the server while a sign-in runs. The sign-in needs the database and the server loop, so
+/// both must live until its answer.
+async fn stop_during_sign_in(mut server: PanelServer) -> anyhow::Result<()> {
+    let client = begin_sign_in(&server.port).await?;
+    server.terminate();
+    wait_for_panel_stop(&server.port).await?;
+    assert_eq!(finish_sign_in(client).await?, "HTTP/1.1 200 OK");
+    server.wait_for_success().await
+}
+
+/// The requirement: a graceful stop takes no new request and answers the running ones, on the
+/// listener of the panel as on the ports.
+#[tokio::test]
+async fn a_stop_answers_the_running_request_of_the_panel() -> anyhow::Result<()> {
+    let server = PanelServer::start("stop-panel", &AppConfig::default()).await?;
+    stop_during_sign_in(server).await
+}
+
+/// The same requirement for a panel that only a proxy of the server serves.
+#[tokio::test]
+async fn a_stop_answers_the_running_request_of_a_proxied_panel() -> anyhow::Result<()> {
+    let server = PanelServer::start_proxied("stop-proxied", &AppConfig::default()).await?;
+    stop_during_sign_in(server).await
+}
+
+/// Stops the server while a client reads the server events, and expects a complete response.
+async fn stop_during_event_stream(mut server: PanelServer) -> anyhow::Result<()> {
+    let cookie = server.session_cookie().await?;
+    let events = reqwest::Client::new()
+        .get(localhost_url(&server.port, "/api/events"))
+        .header("cookie", cookie)
+        .header("connection", "close")
+        .send()
+        .await?
+        .error_for_status()?;
+    server.terminate();
+    // A stream that the server cut has no last chunk, and reading it fails.
+    tokio::time::timeout(Duration::from_secs(10), events.text())
+        .await
+        .context("the event stream did not end with the stop")??;
+    server.wait_for_success().await
+}
+
+/// The requirement: an event stream has no end of its own, so the stop ends it. An open browser
+/// tab must not hold the server for the whole graceful timeout.
+#[tokio::test]
+async fn a_stop_ends_the_event_stream_of_the_panel() -> anyhow::Result<()> {
+    let server = PanelServer::start("stop-events", &AppConfig::default()).await?;
+    stop_during_event_stream(server).await
+}
+
+/// The same requirement for a panel that only a proxy of the server serves.
+#[tokio::test]
+async fn a_stop_ends_the_event_stream_of_a_proxied_panel() -> anyhow::Result<()> {
+    let server = PanelServer::start_proxied("stop-proxied-events", &AppConfig::default()).await?;
+    stop_during_event_stream(server).await
+}
+
+/// The graceful timeout of the tests with a client that never sends its body.
+const STALLED_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn stalled_config() -> AppConfig {
+    AppConfig {
+        shutdown_graceful_timeout: STALLED_TIMEOUT,
+        ..Default::default()
+    }
+}
+
+/// Stops the server while a client holds back the body of its request.
+async fn stop_during_stalled_request(mut server: PanelServer) -> anyhow::Result<()> {
+    let client = begin_sign_in(&server.port).await?;
+    let started = std::time::Instant::now();
+    server.terminate();
+    server.wait_for_success().await?;
+    let took = started.elapsed();
+    drop(client);
+    assert!(
+        took >= STALLED_TIMEOUT,
+        "the stop did not wait for the running request: {took:?}"
+    );
+    assert!(
+        took < STALLED_TIMEOUT * 2,
+        "the stop waited too long: {took:?}"
+    );
+    Ok(())
+}
+
+/// The requirement: `shutdown_graceful_timeout` is the longest time that a stop waits, also for a
+/// hostile client that never sends the body of its panel request.
+#[tokio::test]
+async fn a_stalled_panel_request_delays_the_stop_for_one_timeout() -> anyhow::Result<()> {
+    let server = PanelServer::start("stop-stalled", &stalled_config()).await?;
+    stop_during_stalled_request(server).await
+}
+
+/// The same requirement for a panel that only a proxy of the server serves.
+#[tokio::test]
+async fn a_stalled_request_of_a_proxied_panel_delays_the_stop_for_one_timeout() -> anyhow::Result<()>
+{
+    let server = PanelServer::start_proxied("stop-proxied-stalled", &stalled_config()).await?;
+    stop_during_stalled_request(server).await
 }
 
 fn new_config_dir() -> anyhow::Result<PathBuf> {
