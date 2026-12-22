@@ -15,7 +15,7 @@ use crate::certs::cert_list::CertList;
 use crate::certs::challenges::ServedChallenges;
 use crate::clock::unix_ms;
 use crate::config::storage::Storage;
-use crate::discovery::DiscoverySnapshot;
+use crate::discovery::{DiscoveredProxy, DiscoverySnapshot};
 use crate::ipc::QuarantineChange;
 use crate::kv::http::ApiClient;
 use crate::log::DatabaseLayer;
@@ -574,6 +574,10 @@ impl ServerState {
             ServerCommand::SetDiscovery { snapshot } => {
                 self.set_discovery(snapshot).await;
             }
+            ServerCommand::CheckDiscoveredProxy { proxy, reply } => {
+                // A caller that went away needs no answer.
+                let _ = reply.send(self.check_discovered_proxy(&proxy));
+            }
             ServerCommand::SrvUpdated { name } => {
                 info!(name, "reloading the proxies for the new SRV targets");
                 self.reload_proxies().await;
@@ -1121,6 +1125,15 @@ impl ServerState {
             .chain(self.ports.entries().map(|port| port.id))
             .chain(other_proxies.map(|entry| entry.id))
             .collect()
+    }
+
+    /// Whether [`Self::apply_discovery`] would add this proxy, or the reason why not.
+    fn check_discovered_proxy(&self, proxy: &DiscoveredProxy) -> Result<(), String> {
+        let ports = self.ports.entries().cloned().collect::<Vec<_>>();
+        discovery::build_proxy(proxy, &ports, &|proxy| {
+            self.validate_discovered_proxy(proxy)
+        })
+        .map(|_| ())
     }
 
     fn validate_discovered_proxy(&self, proxy: &Proxy) -> Result<(), Error> {

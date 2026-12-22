@@ -463,8 +463,8 @@ pub async fn update_app_hooks(
     update_app(State(state), Extension(caller), Path(id), Json(request)).await
 }
 
-/// Replaces the name, the target and the spec of an app. The running containers change at the
-/// next deployment.
+/// Replaces the name, the target and the spec of an app. The proxy settings of the spec apply at
+/// once, and the running containers change at the next deployment.
 #[utoipa::path(
     put,
     path = "/{id}",
@@ -1533,8 +1533,8 @@ pub async fn get_deployment(
     Ok(Json(platform.deployment(id).await.map_err(platform_error)?))
 }
 
-/// Starts a deployment that repeats the image digest, the spec and the environment of an earlier
-/// deployment.
+/// Starts a deployment that repeats the image digest, the container settings and the environment
+/// of an earlier deployment. The proxy settings of the app stay as they were saved last.
 #[utoipa::path(
     post,
     path = "/{id}/rollback",

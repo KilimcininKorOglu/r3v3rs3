@@ -1474,6 +1474,68 @@ fn parse_env_value(val: &str) -> String {
 }
 
 impl AppSpec {
+    /// Takes over the settings of `saved` that the proxy of a running app follows without a
+    /// deployment. Every other field keeps the value that the running containers were started
+    /// with.
+    ///
+    /// The pattern names every field, so a new field does not compile before it gets its place
+    /// here.
+    pub fn apply_live_fields(&mut self, saved: &Self) {
+        let Self {
+            domains,
+            canonical_domain,
+            ports,
+            load_balancing,
+            sticky,
+            bot_blocker,
+            grpc_web,
+            frame_protection,
+            compression,
+            request_timeout,
+            // The containers use these, so a change needs a deployment. The deployment probes
+            // `health_check_path` too: a path that only the new image serves would mark the
+            // running container as unhealthy.
+            source: _,
+            port: _,
+            health_check_path: _,
+            volumes: _,
+            restart: _,
+            limits: _,
+            host_port: _,
+            host_ports: _,
+            targets: _,
+            database: _,
+            uses_database: _,
+            replica_of: _,
+            git_config: _,
+            env_groups: _,
+            buildkit: _,
+            project_id: _,
+            environment_id: _,
+            // These say when and how a deployment starts, and what the platform watches.
+            auto_deploy: _,
+            require_approval: _,
+            deploy_window: _,
+            tag_trigger: _,
+            watch_paths: _,
+            store_app_id: _,
+            alert_rules: _,
+            preview: _,
+            preview_of: _,
+            lifecycle_hooks: _,
+        } = saved;
+        self.domains.clone_from(domains);
+        self.canonical_domain.clone_from(canonical_domain);
+        self.ports.clone_from(ports);
+        self.load_balancing = *load_balancing;
+        self.sticky.clone_from(sticky);
+        self.bot_blocker = *bot_blocker;
+        self.grpc_web = *grpc_web;
+        self.frame_protection = *frame_protection;
+        self.compression = *compression;
+        self.request_timeout = *request_timeout;
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         if self.port == 0 {
             return Err(invalid("the port must be between 1 and 65535"));

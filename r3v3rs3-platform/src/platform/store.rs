@@ -368,6 +368,8 @@ pub struct RunningDeployment {
     /// The target of the app, which runs the container.
     pub target: ShortId,
     pub app_name: AppName,
+    /// The spec that started the containers, with the proxy settings of the app as they were
+    /// last saved ([`AppSpec::apply_live_fields`]).
     pub spec: AppSpec,
     /// Whether an account stopped the app, whose containers then do not run.
     pub stopped: bool,
@@ -1127,8 +1129,8 @@ impl PlatformStore {
     /// The running deployment of every app, with the app name.
     pub async fn running_deployments(&self) -> anyhow::Result<Vec<RunningDeployment>> {
         let rows = sqlx::query(
-            "SELECT d.id, d.app_id, a.target_id, a.name, a.stopped, d.spec FROM deployments d
-            JOIN apps a ON a.id = d.app_id
+            "SELECT d.id, d.app_id, a.target_id, a.name, a.stopped, d.spec, a.spec AS saved_spec
+            FROM deployments d JOIN apps a ON a.id = d.app_id
             WHERE d.status = 'running' ORDER BY a.name",
         )
         .fetch_all(&self.pool)
@@ -1140,7 +1142,7 @@ impl PlatformStore {
                     app: id_of(row, "app_id")?,
                     target: id_of(row, "target_id")?,
                     app_name: row.try_get::<&str, _>("name")?.parse()?,
-                    spec: serde_json::from_str(row.try_get("spec")?)?,
+                    spec: running_spec(row)?,
                     stopped: row.try_get("stopped")?,
                 })
             })
@@ -1260,6 +1262,12 @@ fn target_of(row: &SqliteRow) -> anyhow::Result<TargetEntry> {
         latency_samples: Vec::new(),
         region,
     })
+}
+
+fn running_spec(row: &SqliteRow) -> anyhow::Result<AppSpec> {
+    let mut spec: AppSpec = serde_json::from_str(row.try_get("spec")?)?;
+    spec.apply_live_fields(&serde_json::from_str(row.try_get("saved_spec")?)?);
+    Ok(spec)
 }
 
 fn unfinished_of(row: &SqliteRow) -> anyhow::Result<UnfinishedDeployment> {

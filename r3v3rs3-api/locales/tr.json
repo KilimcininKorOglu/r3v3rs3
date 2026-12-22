@@ -1953,7 +1953,7 @@
   "apps.health_check_path": "Sağlık kontrolü yolu",
   "apps.health_check_path_hint": "Uygulama hazır olunca 2xx veya 3xx dönen bir yol. Boş bırakılırsa port bağlantı kabul edene kadar beklenir.",
   "apps.request_timeout": "İstek Timeout'u",
-  "apps.request_timeout_hint": "İstek gövdesi bittikten sonra uygulamanın proxy'si yanıt header'larını en fazla bu süre kadar bekler. İstek gövdesi ve WebSocket bağlantısı da en fazla bu süre boyunca boşta kalabilir. 90s veya 5m gibi bir süre girin. Boş bırakılırsa 60s kullanılır, 0s sınırı kaldırır. Değişiklik sonraki deployment'ta geçerli olur.",
+  "apps.request_timeout_hint": "İstek gövdesi bittikten sonra uygulamanın proxy'si yanıt header'larını en fazla bu süre kadar bekler. İstek gövdesi ve WebSocket bağlantısı da en fazla bu süre boyunca boşta kalabilir. 90s veya 5m gibi bir süre girin. Boş bırakılırsa 60s kullanılır, 0s sınırı kaldırır.",
   "apps.invalid_request_timeout": "İstek timeout'u 90s veya 5m gibi bir süre olmalıdır.",
   "apps.host_ports": "Host Portları",
   "apps.host_ports_hint": "Uygulama çalışırken sunucunun güvenlik duvarının açtığı portlar, virgülle ayrılmış. Örneğin udp/3478 veya udp/49160-49240. Host ağındaki bir servis için gereklidir.",

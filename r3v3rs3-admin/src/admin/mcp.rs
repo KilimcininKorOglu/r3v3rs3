@@ -3253,7 +3253,7 @@ impl McpServer {
 
     /// Update an application's specification.
     #[tool(
-        description = "Replace the name, the target and the whole spec of an app (`id`, `app` in the form of POST /api/apps). Start from `get_app`, because fields you leave out fall back to their defaults; `canonical_domain` must stay one of `domains`. The running containers and the proxy settings of the spec (such as `compression`, `canonical_domain` and `request_timeout`) change only at the next deployment; call `deploy_app` to apply the change. Returns the updated app. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Replace the name, the target and the whole spec of an app (`id`, `app` in the form of POST /api/apps). Start from `get_app`, because fields you leave out fall back to their defaults; `canonical_domain` must stay one of `domains`. The proxy settings of the spec (`domains`, `canonical_domain`, `ports`, `load_balancing`, `sticky`, `bot_blocker`, `grpc_web`, `compression`, `request_timeout`, `frame_protection`) apply at once, and a value the proxy cannot run with is refused. The settings of the container (such as the image, `port`, `health_check_path` and `volumes`) change only at the next deployment; call `deploy_app` to apply them. Returns the updated app. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn update_app(
         &self,
@@ -3638,7 +3638,7 @@ impl McpServer {
 
     /// Roll back an application to a prior deployment.
     #[tool(
-        description = "Start a new deployment that repeats an earlier one (`deployment_id` from `list_app_deployments`): the same image digest, spec and environment. Use it to go back to the last working version. Returns the queued deployment. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Start a new deployment that repeats an earlier one (`deployment_id` from `list_app_deployments`): the same image digest, container settings and environment. The domains and the other proxy settings of the app stay as they were saved last. Use it to go back to the last working version. Returns the queued deployment. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn rollback_deployment(
         &self,

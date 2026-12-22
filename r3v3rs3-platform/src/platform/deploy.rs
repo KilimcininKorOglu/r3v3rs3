@@ -3266,6 +3266,46 @@ mod tests {
         Ok(())
     }
 
+    /// The decision of the user: a rollback restores the containers of an earlier deployment,
+    /// and the domains stay as they were saved last. The domain list of the old deployment would
+    /// take a domain that was added later off the air.
+    #[tokio::test]
+    async fn a_rollback_keeps_the_domains_that_were_saved_last() -> anyhow::Result<()> {
+        let mut shop = request("shop");
+        shop.spec.domains = vec!["old.example.com".parse()?];
+        let setup = setup_with(shop).await?;
+        let first = deploy(&setup).await?;
+        store_domain(&setup, "new.example.com").await?;
+        deploy(&setup).await?;
+
+        let rollback = setup.platform.rollback(first.id, "bob").await?;
+        let rollback = finished(&setup, rollback.id).await?;
+        assert_eq!(rollback.status, DeploymentStatus::Running);
+        assert_eq!(
+            served_domains(&setup).await?,
+            ["old.example.com", "new.example.com"]
+        );
+        Ok(())
+    }
+
+    /// Adds a domain to the stored spec of the app.
+    async fn store_domain(setup: &Setup, domain: &str) -> anyhow::Result<()> {
+        let mut app = setup.platform.app(setup.app.id).await?;
+        app.spec.domains.push(domain.parse()?);
+        setup.platform.store.update_app(&app).await?;
+        Ok(())
+    }
+
+    /// The domains of the proxy that the platform publishes for the app.
+    async fn served_domains(setup: &Setup) -> anyhow::Result<Vec<String>> {
+        let (proxies, _) = setup.platform.read_proxies().await?;
+        let proxy = proxies.first().context("the app has no proxy")?;
+        let r3v3rs3_api::proxy::ProxyKind::Http(http) = &proxy.definition.kind else {
+            bail!("not an HTTP proxy");
+        };
+        Ok(http.vhosts.iter().map(ToString::to_string).collect())
+    }
+
     #[tokio::test]
     async fn a_deployment_without_an_image_cannot_be_rolled_back() -> anyhow::Result<()> {
         let setup = setup().await?;

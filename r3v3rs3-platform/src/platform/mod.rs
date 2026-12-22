@@ -633,6 +633,31 @@ impl Platform {
         Err(anyhow!("no free app id"))
     }
 
+    /// Locks an app that `target` moves to another target, which only an app without a
+    /// deployment can do.
+    async fn lock_for_target(
+        &self,
+        current: &AppEntry,
+        target: ShortId,
+    ) -> anyhow::Result<Option<deploy::AppLock>> {
+        if target == current.target {
+            return Ok(None);
+        }
+        let lock = self.lock_app(current)?;
+        if !self.store.deployments(current.id, 1).await?.is_empty() {
+            return Err(Error::AppTargetFixed {
+                name: current.name.to_string(),
+            }
+            .into());
+        }
+        Ok(Some(lock))
+    }
+
+    /// Saves the name, the target and the spec of an app. The proxy of a running app follows
+    /// its own settings of the spec at once ([`AppSpec::apply_live_fields`]); the containers
+    /// change at the next deployment.
+    ///
+    /// The server loop must not call it, because it waits for the server loop.
     pub async fn update_app(
         &self,
         id: ShortId,
@@ -643,18 +668,8 @@ impl Platform {
         request.spec.preview_of = current.spec.preview_of.clone();
         request.spec.replica_of = current.spec.replica_of;
         let hook = self.check_request_for(Some(id), &request).await?;
-        let _lock = if request.target != current.target {
-            let lock = self.lock_app(&current)?;
-            if !self.store.deployments(id, 1).await?.is_empty() {
-                return Err(Error::AppTargetFixed {
-                    name: current.name.to_string(),
-                }
-                .into());
-            }
-            Some(lock)
-        } else {
-            None
-        };
+        let _lock = self.lock_for_target(&current, request.target).await?;
+        let proxy_changed = self.check_live_fields(&current, &request).await?;
         let app = AppEntry {
             id,
             name: request.name,
@@ -670,6 +685,9 @@ impl Platform {
             updated_at: now,
         };
         written(self.store.update_app(&app).await?, &app)?;
+        if proxy_changed {
+            self.publish().await;
+        }
         sync_running_limits(self, &app).await;
         self.sync_app_hook(id, hook, now).await?;
         self.app(id).await

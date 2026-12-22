@@ -7,13 +7,16 @@ use crate::agent::forward::ForwardKey;
 use crate::agent::remote::RemoteRuntime;
 use crate::command::ServerCommand;
 use crate::discovery::DiscoveredProxy;
+use anyhow::Context as _;
 use r3v3rs3_api::discovery::DiscoveryIssue;
+use r3v3rs3_api::error::Error;
 use r3v3rs3_api::firewall::HostPort;
 use r3v3rs3_api::id::ShortId;
-use r3v3rs3_api::platform::AgentLinkQuality;
+use r3v3rs3_api::platform::{AgentLinkQuality, AppEntry, AppRequest};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 /// The time between two reads of the running containers. A restart of the Docker Engine can give
 /// a container a new published port, and the next read sends it to the server.
@@ -92,6 +95,49 @@ impl Platform {
             .send(ServerCommand::SetDiscovery { snapshot })
             .await
             .is_ok()
+    }
+
+    /// Whether `request` changes a setting that the proxy of `current` follows as soon as it is
+    /// saved.
+    ///
+    /// The server must accept the changed proxy first: it drops an invalid proxy of a snapshot,
+    /// and the domains of a running app would stop answering.
+    pub(super) async fn check_live_fields(
+        &self,
+        current: &AppEntry,
+        request: &AppRequest,
+    ) -> anyhow::Result<bool> {
+        let mut live = current.spec.clone();
+        live.apply_live_fields(&request.spec);
+        if live == current.spec {
+            return Ok(false);
+        }
+        let app = LiveApp {
+            id: current.id,
+            name: request.name.as_str(),
+            spec: &live,
+            // The check does not reach the container, so its port stands for the published one.
+            host_ports: vec![live.port.into()],
+        };
+        if let Some(proxy) = proxy::app_proxy(&app, &self.config)? {
+            self.check_proxy(proxy).await?;
+        }
+        Ok(true)
+    }
+
+    async fn check_proxy(&self, proxy: DiscoveredProxy) -> anyhow::Result<()> {
+        let (reply, answer) = oneshot::channel();
+        let command = ServerCommand::CheckDiscoveredProxy {
+            proxy: Box::new(proxy),
+            reply,
+        };
+        self.command
+            .send(command)
+            .await
+            .ok()
+            .context("the server stopped")?;
+        let accepted = answer.await.context("the server stopped")?;
+        Ok(accepted.map_err(|reason| Error::InvalidContainerSpec { reason })?)
     }
 
     /// Sends the host ports of the local target to the server and those of each agent target to
@@ -388,6 +434,155 @@ mod tests {
         let snapshot = take(&mut setup.commands).expect("a snapshot");
         assert_eq!(resources(&snapshot), ["blog", "shop"]);
         assert!(snapshot.issues.is_empty());
+        Ok(())
+    }
+
+    /// Runs a server that answers every proxy check with `refusal`, or accepts the proxy without
+    /// one, and passes on the snapshots it gets.
+    fn serve(
+        mut commands: mpsc::Receiver<ServerCommand>,
+        refusal: Option<&'static str>,
+    ) -> mpsc::UnboundedReceiver<DiscoverySnapshot> {
+        let (snapshots, received) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                match command {
+                    ServerCommand::SetDiscovery { snapshot } => {
+                        snapshots.send(snapshot).expect("the test reads snapshots");
+                    }
+                    ServerCommand::CheckDiscoveredProxy { reply, .. } => {
+                        let answer = refusal.map_or(Ok(()), |reason| Err(reason.to_string()));
+                        reply.send(answer).expect("the platform waits");
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        });
+        received
+    }
+
+    /// The only proxy of the next snapshot.
+    async fn next_proxy(
+        snapshots: &mut mpsc::UnboundedReceiver<DiscoverySnapshot>,
+    ) -> anyhow::Result<DiscoveredProxy> {
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), snapshots.recv())
+            .await
+            .context("no snapshot was sent")?
+            .context("the server stopped")?;
+        let mut proxies = snapshot.proxies.context("a failed read")?;
+        anyhow::ensure!(proxies.len() == 1, "{} proxies", proxies.len());
+        Ok(proxies.remove(0))
+    }
+
+    fn http(proxy: &DiscoveredProxy) -> &r3v3rs3_api::proxy::HttpProxy {
+        match &proxy.definition.kind {
+            r3v3rs3_api::proxy::ProxyKind::Http(http) => http,
+            _ => panic!("not an HTTP proxy"),
+        }
+    }
+
+    /// The only app of the platform with the request that saves it unchanged.
+    async fn saved(platform: &Platform) -> anyhow::Result<(ShortId, AppRequest)> {
+        let app = platform.apps().await?.pop().context("no app")?;
+        let request = AppRequest {
+            name: app.name,
+            target: app.target,
+            spec: app.spec,
+        };
+        Ok((app.id, request))
+    }
+
+    /// The request of the user: the settings of an app that concern only its proxy apply when
+    /// they are saved, without a deployment.
+    #[tokio::test]
+    async fn a_saved_domain_and_timeout_apply_without_a_deployment() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let shop = deploy(&setup.platform, "shop").await?;
+        setup.runtime.set(&shop, true, &[(80, 49153)]);
+        let mut snapshots = serve(setup.commands, None);
+
+        let (id, mut change) = saved(&setup.platform).await?;
+        change.spec.domains = vec!["new.example.com".parse()?];
+        change.spec.request_timeout = Some(Duration::from_secs(300));
+        setup.platform.update_app(id, change, 5).await?;
+
+        let proxy = next_proxy(&mut snapshots).await?;
+        assert_eq!(http(&proxy).vhosts, ["new.example.com".parse()?]);
+        assert_eq!(http(&proxy).timeouts.request, Duration::from_secs(300));
+        Ok(())
+    }
+
+    /// The request of the user: a setting of the container waits for the deployment. The proxy
+    /// must keep the port that the running container publishes and the health check path that
+    /// its image serves, or a save would take the app off the air.
+    #[tokio::test]
+    async fn a_saved_container_setting_waits_for_the_deployment() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let shop = deploy(&setup.platform, "shop").await?;
+        setup.runtime.set(&shop, true, &[(80, 49153)]);
+        let mut snapshots = serve(setup.commands, None);
+
+        let (id, mut change) = saved(&setup.platform).await?;
+        change.spec.domains = vec!["new.example.com".parse()?];
+        change.spec.port = 8080;
+        change.spec.health_check_path = Some("/only-in-the-new-image".into());
+        setup.platform.update_app(id, change, 5).await?;
+
+        let proxy = next_proxy(&mut snapshots).await?;
+        assert_eq!(http(&proxy).vhosts, ["new.example.com".parse()?]);
+        assert_eq!(
+            crate::discovery::first_route_servers(&proxy),
+            ["http://127.0.0.1:49153/"]
+        );
+        assert_eq!(http(&proxy).health_check.path, "");
+        Ok(())
+    }
+
+    /// The server drops a proxy it cannot take, and the domains of the app would stop
+    /// answering. So a save that leads to one is refused, and nothing changes.
+    #[tokio::test]
+    async fn a_setting_the_server_refuses_is_not_saved() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let shop = deploy(&setup.platform, "shop").await?;
+        setup.runtime.set(&shop, true, &[(80, 49153)]);
+        let mut snapshots = serve(setup.commands, Some("port not found: nowhere"));
+        assert!(setup.platform.publish().await);
+        next_proxy(&mut snapshots).await?;
+
+        let (id, before) = saved(&setup.platform).await?;
+        let mut change = before.clone();
+        change.spec.ports = vec!["nowhere".into()];
+        let refused = setup.platform.update_app(id, change, 5).await;
+        let err = refused.expect_err("the save passed").downcast::<Error>()?;
+        assert!(
+            matches!(&err, Error::InvalidContainerSpec { reason } if reason.contains("nowhere")),
+            "{err:?}"
+        );
+        assert_eq!(saved(&setup.platform).await?.1.spec, before.spec);
+
+        // The next read finds the proxy that is live already, so it sends nothing.
+        assert!(setup.platform.publish().await);
+        assert!(snapshots.try_recv().is_err(), "the proxy changed");
+        Ok(())
+    }
+
+    /// A stopped app takes a new domain at once too, and the domain answers the 503 page of a
+    /// stopped app instead of reaching a container that does not run.
+    #[tokio::test]
+    async fn a_domain_saved_for_a_stopped_app_answers_503() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        deploy(&setup.platform, "shop").await?;
+        let mut snapshots = serve(setup.commands, None);
+        let (id, mut change) = saved(&setup.platform).await?;
+        assert!(setup.platform.store.set_app_stopped(id, true).await?);
+
+        change.spec.domains = vec!["new.example.com".parse()?];
+        setup.platform.update_app(id, change, 5).await?;
+
+        let proxy = next_proxy(&mut snapshots).await?;
+        assert_eq!(http(&proxy).vhosts, ["new.example.com".parse()?]);
+        assert!(http(&proxy).maintenance.enabled);
+        assert!(crate::discovery::first_route_servers(&proxy).is_empty());
         Ok(())
     }
 

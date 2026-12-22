@@ -465,7 +465,8 @@ pub fn build(
     built
 }
 
-fn build_proxy(
+/// Builds one proxy with its ports resolved, or returns the reason why the list cannot take it.
+pub fn build_proxy(
     proxy: &DiscoveredProxy,
     ports: &[PortEntry],
     validate: &impl Fn(&Proxy) -> Result<(), Error>,

@@ -130,6 +130,47 @@ async fn check_main_domain(addr: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The requirement: the proxy of an app follows a saved port at once, and the server drops a
+/// proxy whose port it does not know, so the domains would stop answering. The server refuses
+/// such a save with the name of the port, and the stored app stays as it was.
+#[tokio::test]
+async fn an_app_cannot_be_saved_with_a_port_the_server_does_not_have() -> anyhow::Result<()> {
+    let dir = TempDir::new("platform-unknown-port")?;
+    let mut config = AppConfig::default();
+    config.platform.enabled = true;
+    let storage = TestStorage::builder()
+        .config(config)
+        .account("admin", "admin-secret", Role::Admin, None)
+        .build();
+    with_admin(&dir.0, storage, check_unknown_port).await
+}
+
+async fn check_unknown_port(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, "admin", "admin-secret").await?;
+    let body = Some(app("shop", "local"));
+    let (status, text) = send(addr, Method::POST, APPS, &admin, body).await?;
+    assert_eq!(status, 200, "{text}");
+    let created: Value = serde_json::from_str(&text)?;
+    let id = created["id"].as_str().expect("the id of the new app");
+    let item = format!("{APPS}/{id}");
+
+    let mut unknown = app("shop", "local");
+    unknown["spec"]["ports"] = json!(["nowhere"]);
+    let (status, text) = send(addr, Method::PUT, &item, &admin, Some(unknown)).await?;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("nowhere"), "{text}");
+    assert_eq!(get(addr, &item, &admin).await?["spec"], created["spec"]);
+
+    // The server accepts a valid change of the same kind.
+    let mut valid = app("shop", "local");
+    valid["spec"]["domains"] = json!(["new.example.com"]);
+    let (status, text) = send(addr, Method::PUT, &item, &admin, Some(valid)).await?;
+    assert_eq!(status, 200, "{text}");
+    let stored = get(addr, &item, &admin).await?;
+    assert_eq!(stored["spec"]["domains"], json!(["new.example.com"]));
+    Ok(())
+}
+
 async fn get(addr: SocketAddr, path: &str, cookie: &str) -> anyhow::Result<Value> {
     let (status, body) = send(addr, Method::GET, path, cookie, None).await?;
     anyhow::ensure!(status == 200, "{path}: {status} {body}");

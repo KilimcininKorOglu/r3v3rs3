@@ -6,7 +6,7 @@ use crate::{
         Cert,
         acme::{AcmeOrder, AcmeTarget},
     },
-    discovery::DiscoverySnapshot,
+    discovery::{DiscoveredProxy, DiscoverySnapshot},
     notify::Notification,
 };
 use r3v3rs3_api::{error::Error, id::ShortId};
@@ -77,6 +77,12 @@ pub enum ServerCommand {
     /// Replaces the state and the proxies of a discovery provider.
     SetDiscovery {
         snapshot: DiscoverySnapshot,
+    },
+    /// Asks whether the proxy list would take this proxy of a discovery provider, and changes
+    /// nothing. The answer of a refused proxy is the reason.
+    CheckDiscoveredProxy {
+        proxy: Box<DiscoveredProxy>,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     /// The targets of a DNS SRV name changed, so the proxies must be reloaded.
     SrvUpdated {
@@ -174,6 +180,10 @@ impl std::fmt::Debug for ServerCommand {
                 .field("provider", &snapshot.provider)
                 .field("state", &snapshot.state)
                 .field("proxies", &snapshot.proxies.as_ref().map(Vec::len))
+                .finish(),
+            Self::CheckDiscoveredProxy { proxy, .. } => f
+                .debug_struct("CheckDiscoveredProxy")
+                .field("source", &proxy.source)
                 .finish(),
             Self::SrvUpdated { name } => f.debug_struct("SrvUpdated").field("name", name).finish(),
             Self::Notify { notification } => f
