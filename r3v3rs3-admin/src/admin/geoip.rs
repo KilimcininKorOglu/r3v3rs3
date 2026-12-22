@@ -5,6 +5,7 @@ use super::{AppError, AppState};
 use crate::accounts::Caller;
 use crate::server::rpc::geoip::{GetGeoIpStatus, RefreshGeoIpDatabase, UpdateGeoIpConfig};
 use axum::{Extension, Json, extract::State};
+use r3v3rs3_api::error::Error;
 use r3v3rs3_api::geoip::{GeoIpStatus, UpdateGeoIpConfigRequest};
 
 /// Gets the current status and metadata of the loaded GeoIP database.
@@ -62,5 +63,8 @@ pub async fn update_database(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
 ) -> Result<Json<Box<GeoIpStatus>>, AppError> {
-    Ok(Json(state.call(&caller, RefreshGeoIpDatabase).await?))
+    let update = *state.call(&caller, RefreshGeoIpDatabase).await?;
+    // The download runs outside the server loop, so only this request waits for it.
+    let status = update.await.map_err(|_| Error::FailedToInvokeRpc)??;
+    Ok(Json(Box::new(status)))
 }

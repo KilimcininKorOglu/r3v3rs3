@@ -1,11 +1,13 @@
 use super::RpcMethod;
-use crate::accounts::Permission;
+use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
 use crate::server::state::ServerState;
 use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::geoip::{GeoIpStatus, UpdateGeoIpConfigRequest};
 use r3v3rs3_api::webhook::WebhookEvent;
+use tokio::sync::{oneshot, watch};
+use tracing::warn;
 
 /// Retrieves the status and metadata of the currently loaded GeoIP database.
 pub struct GetGeoIpStatus;
@@ -67,54 +69,134 @@ impl RpcMethod for UpdateGeoIpConfig {
     }
 }
 
-/// Triggers a download and hot-reload of the latest MaxMind GeoLite2 database.
-pub struct RefreshGeoIpDatabase;
+/// The result of a database update. It is `None` while the update runs.
+pub type GeoIpUpdate = watch::Receiver<Option<Result<GeoIpStatus, Error>>>;
 
-impl RpcMethod for RefreshGeoIpDatabase {
-    type Output = GeoIpStatus;
-    const MUTATES: bool = true;
-    const PERMISSION: Permission = Permission::Edit;
+/// What started an update, for the texts of its webhook events.
+#[derive(Clone, Copy)]
+enum UpdateTrigger {
+    Request,
+    Schedule,
+}
 
-    async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
-        let config = state.config().geoip.clone();
-        let status_res = state
-            .registries
-            .geoip
-            .update_database(state.config_dir(), &config)
-            .await;
-
-        let platform = state.platform();
-        match status_res {
-            Ok(status) => {
-                let summary = "GeoIP database updated successfully".to_string();
-                let payload = serde_json::json!({
-                    "loaded": status.loaded,
-                    "path": status.database_path,
-                    "size_bytes": status.file_size_bytes,
-                    "build_epoch": status.build_epoch,
-                });
-                platform
-                    .dispatch_webhook_event(WebhookEvent::SystemGeoipUpdated, summary, payload)
-                    .await;
-                Ok(status)
-            }
-            Err(err) => {
-                let summary = format!("GeoIP database update failed: {err}");
-                let payload = serde_json::json!({
-                    "error": err.to_string(),
-                });
-                platform
-                    .dispatch_webhook_event(WebhookEvent::SystemGeoipUpdateFailed, summary, payload)
-                    .await;
-                Err(Error::GeoIpUpdateFailed {
-                    reason: err.to_string(),
-                })
-            }
+impl UpdateTrigger {
+    fn success_summary(self) -> &'static str {
+        match self {
+            Self::Request => "GeoIP database updated successfully",
+            Self::Schedule => "Automatic GeoIP database update succeeded",
         }
     }
 
-    fn audit(&self) -> Option<AuditRecord> {
-        Some(AuditRecord::new(AuditAction::UpdateGeoipDatabase))
+    fn failure_summary(self, err: &anyhow::Error) -> String {
+        match self {
+            Self::Request => format!("GeoIP database update failed: {err}"),
+            Self::Schedule => format!("Automatic GeoIP database update failed: {err}"),
+        }
+    }
+}
+
+/// Returns the update that runs, or starts one. The download can take minutes, so it runs in its
+/// own task and the server loop goes on. A task that stopped without a result does not run.
+fn join_or_start_update(state: &mut ServerState, trigger: UpdateTrigger) -> GeoIpUpdate {
+    if let Some(update) = &state.geoip_update
+        && update.borrow().is_none()
+        && update.has_changed().is_ok()
+    {
+        return update.clone();
+    }
+    let (sender, update) = watch::channel(None);
+    state.geoip_update = Some(update.clone());
+
+    let resolver = state.registries.geoip.clone();
+    let config = state.config().geoip.clone();
+    let config_dir = state.config_dir().to_path_buf();
+    let platform = state.platform();
+    tokio::spawn(async move {
+        let result = resolver.update_database(&config_dir, &config).await;
+        let (event, summary, payload) = webhook_event(trigger, &result);
+        sender.send_replace(Some(result.map_err(|err| Error::GeoIpUpdateFailed {
+            reason: err.to_string(),
+        })));
+        platform
+            .dispatch_webhook_event(event, summary, payload)
+            .await;
+    });
+    update
+}
+
+fn webhook_event(
+    trigger: UpdateTrigger,
+    result: &anyhow::Result<GeoIpStatus>,
+) -> (WebhookEvent, String, serde_json::Value) {
+    match result {
+        Ok(status) => (
+            WebhookEvent::SystemGeoipUpdated,
+            trigger.success_summary().to_string(),
+            serde_json::json!({
+                "loaded": status.loaded,
+                "path": status.database_path,
+                "size_bytes": status.file_size_bytes,
+                "build_epoch": status.build_epoch,
+            }),
+        ),
+        Err(err) => {
+            // The answer to a request names the reason, but nobody waits for a scheduled update.
+            if matches!(trigger, UpdateTrigger::Schedule) {
+                warn!(%err, "automatic GeoIP database update failed");
+            }
+            (
+                WebhookEvent::SystemGeoipUpdateFailed,
+                trigger.failure_summary(err),
+                serde_json::json!({ "error": err.to_string() }),
+            )
+        }
+    }
+}
+
+/// Waits for the result of an update. An update that stops without one failed.
+async fn update_result(mut update: GeoIpUpdate) -> Result<GeoIpStatus, Error> {
+    let result = match update.wait_for(Option::is_some).await {
+        Ok(result) => (*result).clone(),
+        Err(_) => None,
+    };
+    result.unwrap_or_else(|| {
+        Err(Error::GeoIpUpdateFailed {
+            reason: "the update stopped before it ended".to_string(),
+        })
+    })
+}
+
+/// Triggers a download and hot-reload of the latest MaxMind GeoLite2 database. A request during a
+/// download waits for that one. The output gives the result, which the caller awaits outside the
+/// server loop.
+pub struct RefreshGeoIpDatabase;
+
+impl RpcMethod for RefreshGeoIpDatabase {
+    type Output = oneshot::Receiver<Result<GeoIpStatus, Error>>;
+    const MUTATES: bool = true;
+    const PERMISSION: Permission = Permission::Edit;
+
+    async fn call_with_caller(
+        self,
+        state: &mut ServerState,
+        caller: &Caller,
+    ) -> Result<Self::Output, Error> {
+        let update = join_or_start_update(state, UpdateTrigger::Request);
+        let audit = state.audit_log();
+        let caller = caller.clone();
+        let (reply, result) = oneshot::channel();
+        // The call returns before the update ends, so the audit log entry of a successful update
+        // comes from here. It does not depend on a client that still waits.
+        tokio::spawn(async move {
+            let result = update_result(update).await;
+            if result.is_ok() && !caller.username.is_empty() {
+                let record = AuditRecord::new(AuditAction::UpdateGeoipDatabase);
+                audit.record(&caller.username, caller.client, record);
+            }
+            // A client that went away needs no answer.
+            let _ = reply.send(result);
+        });
+        Ok(result)
     }
 }
 
@@ -123,6 +205,7 @@ impl RpcMethod for RefreshGeoIpDatabase {
 pub struct PeriodicGeoIpUpdateCheck;
 
 impl RpcMethod for PeriodicGeoIpUpdateCheck {
+    /// Whether an update runs now.
     type Output = bool;
     const MUTATES: bool = true;
     const PERMISSION: Permission = Permission::Admin;
@@ -142,35 +225,7 @@ impl RpcMethod for PeriodicGeoIpUpdateCheck {
             return Ok(false);
         }
 
-        let platform = state.platform();
-        match state
-            .registries
-            .geoip
-            .update_database(state.config_dir(), &config)
-            .await
-        {
-            Ok(new_status) => {
-                let summary = "Automatic GeoIP database update succeeded".to_string();
-                let payload = serde_json::json!({
-                    "loaded": new_status.loaded,
-                    "path": new_status.database_path,
-                    "size_bytes": new_status.file_size_bytes,
-                    "build_epoch": new_status.build_epoch,
-                });
-                platform
-                    .dispatch_webhook_event(WebhookEvent::SystemGeoipUpdated, summary, payload)
-                    .await;
-                Ok(true)
-            }
-            Err(err) => {
-                tracing::warn!(%err, "automatic GeoIP database update failed");
-                let summary = format!("Automatic GeoIP database update failed: {err}");
-                let payload = serde_json::json!({ "error": err.to_string() });
-                platform
-                    .dispatch_webhook_event(WebhookEvent::SystemGeoipUpdateFailed, summary, payload)
-                    .await;
-                Ok(false)
-            }
-        }
+        join_or_start_update(state, UpdateTrigger::Schedule);
+        Ok(true)
     }
 }

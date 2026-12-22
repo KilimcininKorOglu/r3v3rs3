@@ -516,6 +516,7 @@ r3v3rs3 includes an autonomous, zero-downtime updater for MaxMind GeoLite2-Count
 
 - **MaxMind Account & License Integration**: Configure your MaxMind Account ID and License Key in Settings or via API/CLI/MCP. Secrets are safely sealed and masked in responses.
 - **Configurable Background Schedule**: Set `auto_update = true` and `update_interval_days = 7` (1–90 days). The leader node checks for new releases every 12 hours in the background without impacting proxy throughput.
+- **Downloads outside the server loop**: The ports, the panel and the API keep answering while a database downloads. Only one download runs at a time: an update request during a download waits for that one and gets its result. If the database path changes during a download, the update fails and the database of the new path stays loaded.
 - **Outbound Webhook Alerts**:
   - `system.geoip_updated`: Dispatched when a new database is downloaded, verified, and hot-swapped into memory.
   - `system.geoip_update_failed`: Dispatched with error details if the download, checksum verification, or decompression fails.

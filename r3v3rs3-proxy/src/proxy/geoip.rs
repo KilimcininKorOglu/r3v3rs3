@@ -1,15 +1,16 @@
 //! MaxMind MMDB GeoIP country lookup and automated database updater.
 
+use anyhow::Context as _;
 use arc_swap::ArcSwapOption;
 use flate2::read::GzDecoder;
 use maxminddb::{Reader, geoip2::Country};
 use r3v3rs3_api::app::GeoIpConfig;
 use r3v3rs3_api::geoip::GeoIpStatus;
 use sha2::{Digest, Sha256};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::net::IpAddr;
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use tar::Archive;
 use tracing::{info, warn};
 
@@ -27,6 +28,9 @@ pub struct GeoIpLoadedMeta {
 pub struct GeoIpResolver {
     reader: ArcSwapOption<Reader<Vec<u8>>>,
     meta: RwLock<GeoIpLoadedMeta>,
+    /// The database path of the settings that apply now. The lock is held while a database is
+    /// loaded or replaced, so a download for older settings never replaces a newer database.
+    configured: Mutex<Option<PathBuf>>,
 }
 
 impl Default for GeoIpResolver {
@@ -48,6 +52,7 @@ impl GeoIpResolver {
         Self {
             reader: ArcSwapOption::from(None),
             meta: RwLock::new(GeoIpLoadedMeta::default()),
+            configured: Mutex::new(None),
         }
     }
 
@@ -112,6 +117,11 @@ impl GeoIpResolver {
 
     /// Tries loading from configured path, or falls back to standard filenames in config_dir.
     pub fn reload_or_fallback(&self, configured: Option<&Path>, config_dir: &Path) {
+        let mut current = self
+            .configured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *current = configured.map(Path::to_path_buf);
         if let Some(path) = configured {
             match self.load_file(path) {
                 Ok(()) => return,
@@ -174,17 +184,14 @@ impl GeoIpResolver {
     }
 
     /// Downloads the latest GeoLite2-Country database from MaxMind, verifies SHA256,
-    /// unpacks tar.gz and hot-reloads it.
+    /// unpacks tar.gz and hot-reloads it. The download can take minutes, so the server loop must
+    /// not wait for it.
     pub async fn update_database(
-        &self,
+        self: &Arc<Self>,
         config_dir: &Path,
         config: &GeoIpConfig,
     ) -> Result<GeoIpStatus, anyhow::Error> {
-        let license_key = match &config.license_key {
-            Some(key) if !key.trim().is_empty() => key.trim(),
-            _ => anyhow::bail!("MaxMind license key is required for GeoIP database updates"),
-        };
-
+        let license_key = license_key(config)?;
         let dest_path = config
             .database
             .clone()
@@ -194,22 +201,70 @@ impl GeoIpResolver {
             .timeout(std::time::Duration::from_secs(60))
             .build()?;
 
-        let tar_bytes = download_and_verify_archive(&client, license_key).await?;
-        let mmdb_bytes = extract_mmdb_bytes(&tar_bytes)?;
-        let reader = save_and_verify_mmdb(&dest_path, &mmdb_bytes)?;
-        let file_meta = std::fs::metadata(&dest_path).ok();
+        let (archive, checksum) = download_archive(&client, license_key).await?;
+        let resolver = self.clone();
+        let configured = config.database.clone();
+        // The checksum, the unpacking and the file write hold a thread, so they run apart from
+        // the async tasks.
+        tokio::task::spawn_blocking(move || {
+            verify_sha256(&checksum, &archive)?;
+            let mmdb = extract_mmdb_bytes(&archive)?;
+            resolver.install_database(mmdb, configured.as_deref(), &dest_path)
+        })
+        .await??;
+        Ok(self.status(config_dir, config))
+    }
 
+    /// Writes the database to `dest` and loads it. A failure keeps the old file and the loaded
+    /// database.
+    fn install_database(
+        &self,
+        mmdb: Vec<u8>,
+        configured: Option<&Path>,
+        dest: &Path,
+    ) -> Result<(), anyhow::Error> {
+        let temp = dest.with_extension("tmp");
+        let result = write_database(&temp, &mmdb)
+            .and_then(|()| self.replace_database(mmdb, configured, &temp, dest));
+        if result.is_err()
+            && let Err(err) = std::fs::remove_file(&temp)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(%err, path = %temp.display(), "failed to remove the temporary GeoIP database");
+        }
+        result
+    }
+
+    /// Moves the written database into its place, unless the settings name another path since the
+    /// download started.
+    fn replace_database(
+        &self,
+        mmdb: Vec<u8>,
+        configured: Option<&Path>,
+        temp: &Path,
+        dest: &Path,
+    ) -> Result<(), anyhow::Error> {
+        let file_size_bytes = Some(mmdb.len() as u64);
+        let reader = Reader::from_source(mmdb)?;
         let meta = GeoIpLoadedMeta {
-            path: Some(dest_path.display().to_string()),
-            file_size_bytes: file_meta.as_ref().map(|m| m.len()),
+            path: Some(dest.display().to_string()),
+            file_size_bytes,
             last_updated_ms: Some(crate::clock::unix_ms()),
             build_epoch: Some(reader.metadata().build_epoch),
             database_type: Some(reader.metadata().database_type.clone()),
         };
 
+        let current = self
+            .configured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current.as_deref() != configured {
+            anyhow::bail!("the path of the GeoIP database changed during the download");
+        }
+        std::fs::rename(temp, dest)?;
         self.reload(reader, meta);
-        info!(path = %dest_path.display(), "successfully downloaded and hot-reloaded GeoIP database");
-        Ok(self.status(config_dir, config))
+        info!(path = %dest.display(), "successfully downloaded and hot-reloaded GeoIP database");
+        Ok(())
     }
 
     /// Looks up the two-letter ISO country code (e.g. "TR", "US", "DE") for the IP address.
@@ -246,21 +301,53 @@ pub fn spawn_periodic_update_task(
     });
 }
 
-async fn download_and_verify_archive(
+const DOWNLOAD_URL: &str = "https://download.maxmind.com/app/geoip_download";
+
+/// Set by the integration tests, which serve the archive from a local server.
+#[cfg(feature = "test-util")]
+static TEST_DOWNLOAD_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Downloads the database from a local server. Only the `test-util` feature, a dev-dependency
+/// feature, compiles it, so a release build always downloads from MaxMind.
+#[cfg(feature = "test-util")]
+pub fn set_download_url_for_tests(url: String) -> Result<(), String> {
+    TEST_DOWNLOAD_URL.set(url)
+}
+
+#[cfg(feature = "test-util")]
+fn download_url() -> &'static str {
+    TEST_DOWNLOAD_URL.get().map_or(DOWNLOAD_URL, String::as_str)
+}
+
+#[cfg(not(feature = "test-util"))]
+fn download_url() -> &'static str {
+    DOWNLOAD_URL
+}
+
+fn license_key(config: &GeoIpConfig) -> Result<&str, anyhow::Error> {
+    config
+        .license_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .context("MaxMind license key is required for GeoIP database updates")
+}
+
+/// Downloads the archive and the text of its SHA256 checksum file.
+async fn download_archive(
     client: &reqwest::Client,
     license_key: &str,
-) -> Result<Vec<u8>, anyhow::Error> {
-    let tar_url = format!(
-        "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-Country&license_key={license_key}&suffix=tar.gz"
-    );
+) -> Result<(Vec<u8>, String), anyhow::Error> {
+    let base = download_url();
+    let tar_url =
+        format!("{base}?edition_id=GeoLite2-Country&license_key={license_key}&suffix=tar.gz");
     let sha_url = format!(
-        "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-Country&license_key={license_key}&suffix=tar.gz.sha256"
+        "{base}?edition_id=GeoLite2-Country&license_key={license_key}&suffix=tar.gz.sha256"
     );
 
     let tar_bytes = fetch_url_bytes(client, &tar_url).await?;
     let sha_text = fetch_url_text(client, &sha_url).await?;
-    verify_sha256(&sha_text, &tar_bytes)?;
-    Ok(tar_bytes)
+    Ok((tar_bytes, sha_text))
 }
 
 async fn fetch_url_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, anyhow::Error> {
@@ -308,15 +395,14 @@ fn extract_mmdb_bytes(bytes: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
     anyhow::bail!("no .mmdb file found in archive")
 }
 
-fn save_and_verify_mmdb(dest_path: &Path, bytes: &[u8]) -> Result<Reader<Vec<u8>>, anyhow::Error> {
-    let reader = Reader::from_source(bytes.to_vec())?;
-    let tmp_path = dest_path.with_extension("tmp");
-    if let Some(parent) = dest_path.parent() {
+fn write_database(path: &Path, bytes: &[u8]) -> Result<(), anyhow::Error> {
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&tmp_path, bytes)?;
-    std::fs::rename(&tmp_path, dest_path)?;
-    Ok(reader)
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -516,6 +516,7 @@ r3v3rs3; MaxMind GeoLite2-Country veritabanları için SHA256 bütünlük doğru
 
 - **MaxMind Hesap ve Lisans Entegrasyonu**: Ayarlar üzerinden veya API/CLI/MCP ile MaxMind Hesap ID'nizi ve Lisans Anahtarınızı yapılandırın. Secret'lar güvenli bir biçimde mühürlenir ve yanıtlarda maskelenir.
 - **Yapılandırılabilir Arka Plan Zamanlaması**: `auto_update = true` ve `update_interval_days = 7` (1-90 gün) olarak belirleyin. Leader node, proxy performansını etkilemeden her 12 saatte bir arka planda güncelleme kontrolü gerçekleştirir.
+- **İndirme sırasında kesintisiz çalışma**: Veritabanı indirilirken portlar, panel ve API yanıt vermeye devam eder. Aynı anda yalnızca bir indirme çalışır. İndirme sürerken gelen güncelleme isteği bu indirmeyi bekler ve onun sonucunu alır. İndirme sırasında veritabanı yolu değişirse güncelleme başarısız olur ve yeni yoldaki veritabanı yüklü kalır.
 - **Giden Webhook Bildirimleri**:
   - `system.geoip_updated`: Yeni bir veritabanı indirilip doğrulandığında ve belleğe hot-swap yapıldığında tetiklenir.
   - `system.geoip_update_failed`: İndirme, checksum doğrulaması veya arşiv açma başarısız olduğunda hata detaylarıyla tetiklenir.

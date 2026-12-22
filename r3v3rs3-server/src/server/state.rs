@@ -109,6 +109,8 @@ pub struct ServerState {
     worker_status: Option<WorkerEntry>,
     /// Carries the quarantine changes of the master to its worker in the workers mode.
     worker_link: Option<mpsc::Sender<QuarantineChange>>,
+    /// The last GeoIP database update, which can still run.
+    pub(super) geoip_update: Option<super::rpc::geoip::GeoIpUpdate>,
     /// The tag of the newest release, when it is newer than this build.
     update_available: Option<String>,
     /// The check interval that the update check task reads again on every round.
@@ -389,6 +391,7 @@ impl ServerState {
             config_dir: config_dir.to_path_buf(),
             worker_status: None,
             worker_link: None,
+            geoip_update: None,
             update_available: None,
             update_interval: watch::Sender::new(check_interval),
             firewall: leader
