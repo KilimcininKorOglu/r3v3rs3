@@ -104,8 +104,10 @@ fn recv_message(stream: &UnixStream, max_fds: usize) -> Result<(u8, Vec<OwnedFd>
     message.msg_control = control.as_mut_ptr() as *mut libc::c_void;
     message.msg_controllen = control.len() as _;
     unsafe {
-        if recvmsg(stream.as_raw_fd(), &mut message, MSG_CMSG_CLOEXEC) < 0 {
-            return Err(std::io::Error::last_os_error());
+        match recvmsg(stream.as_raw_fd(), &mut message, MSG_CMSG_CLOEXEC) {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            read if read < 0 => return Err(std::io::Error::last_os_error()),
+            _ => {}
         }
         let mut header = CMSG_FIRSTHDR(&message);
         while let Some(current) = header.as_ref() {
@@ -128,10 +130,8 @@ fn recv_message(stream: &UnixStream, max_fds: usize) -> Result<(u8, Vec<OwnedFd>
             header = CMSG_NXTHDR(&message, current);
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::UnexpectedEof,
-        "the message carried no descriptors",
-    ))
+    // Linux leaves the control message of an empty list out.
+    Ok((data[0], Vec::new()))
 }
 
 #[cfg(test)]
@@ -209,6 +209,15 @@ mod tests {
         let mut rest = [0u8; 14];
         receiver.read_exact(&mut rest).unwrap();
         assert_eq!(&rest, b"the next frame");
+    }
+
+    /// A server without a port and without a WebUI listener has an empty list to hand over. An
+    /// error here would end the new process after the old one counted the handover as done.
+    #[test]
+    fn an_empty_list_arrives_as_an_empty_list() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        send_fds(&sender, &[]).unwrap();
+        assert!(recv_fds(&receiver, 1024).unwrap().is_empty());
     }
 
     #[test]

@@ -38,10 +38,23 @@ pub async fn child_handover(ipc_fd: i32) -> anyhow::Result<Vec<ListenerFd>> {
     if handshake.protocol != crate::ipc::PROTOCOL_VERSION {
         bail!("the previous process speaks another upgrade protocol");
     }
-    Ok(handshake
-        .listeners
+    pair_listeners(&handshake.listeners, fds)
+}
+
+/// Joins the metadata of the listeners with their descriptors. Both lists have the same order.
+pub(super) fn pair_listeners(
+    listeners: &[crate::ipc::ListenerMeta],
+    fds: Vec<OwnedFd>,
+) -> anyhow::Result<Vec<ListenerFd>> {
+    if fds.len() != listeners.len() {
+        bail!(
+            "received {} descriptors for {} listeners",
+            fds.len(),
+            listeners.len()
+        );
+    }
+    Ok(listeners
         .iter()
-        .cloned()
         .zip(fds)
         .map(|(meta, fd)| ListenerFd::new(meta.proto, meta.addr, fd))
         .collect())
@@ -157,6 +170,27 @@ fn write_handover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::IntoRawFd as _;
+
+    /// A port without its descriptor would stay closed after the upgrade, so the new process
+    /// must refuse a list that is shorter than its metadata.
+    #[tokio::test]
+    async fn a_handover_with_a_missing_descriptor_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let meta = crate::ipc::ListenerMeta {
+            proto: crate::fdmanifest::ListenerProto::Tcp,
+            addr: listener.local_addr().unwrap(),
+        };
+        let (mut old, new) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            write_handover(&mut old, &[meta.clone(), meta], &[listener.as_raw_fd()])
+        });
+
+        let result = child_handover(new.into_raw_fd()).await;
+        sender.join().unwrap().unwrap();
+        let err = result.err().unwrap().to_string();
+        assert!(err.contains("1 descriptors for 2 listeners"), "{err}");
+    }
 
     #[test]
     fn a_replaced_binary_path_loses_its_deleted_marker() {

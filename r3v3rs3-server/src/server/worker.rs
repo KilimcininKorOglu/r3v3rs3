@@ -78,19 +78,7 @@ fn receive_handover(ipc: &mut UnixStream) -> anyhow::Result<(WorkerConfig, Vec<L
     }
     let config: WorkerConfig = read_frame(ipc)?;
     let fds = recv_fds(ipc, handshake.listeners.len())?;
-    if fds.len() != handshake.listeners.len() {
-        bail!(
-            "the master sent {} descriptors for {} listeners",
-            fds.len(),
-            handshake.listeners.len()
-        );
-    }
-    let listeners = handshake
-        .listeners
-        .iter()
-        .zip(fds)
-        .map(|(meta, fd)| ListenerFd::new(meta.proto, meta.addr, fd))
-        .collect();
+    let listeners = super::upgrade::pair_listeners(&handshake.listeners, fds)?;
     Ok((config, listeners))
 }
 
