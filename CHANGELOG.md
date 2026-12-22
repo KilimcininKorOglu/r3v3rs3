@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.6] - 2026-12-22
+
+### Added
+- An app sets the request timeout of its proxy (`request_timeout`, for example `5m`). The panel app form, the API, MCP and the CLI take it, and an empty value keeps the proxy default of 60 s. It applies from the next deployment.
+
+### Fixed
+- A duration beyond the range of the clock no longer ends the request or stops the server with a panic: the request timeout and the TCP connect timeout of a proxy then set no limit, and a quarantine, an IP ban, a sign-in block, the fail timeout of a server and the open time of a circuit breaker last at most 100 years.
+
+### Changed
+- The API reference of the proxy timeouts names the idle limit of upgraded connections, such as a WebSocket.
+- The Docker test that stops and starts a deployed app names the check that failed and prints the container state that the Docker Engine records.
+
 ## [3.9.5] - 2026-12-22
 
 ### Fixed
