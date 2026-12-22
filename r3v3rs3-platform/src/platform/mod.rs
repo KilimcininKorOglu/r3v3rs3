@@ -1879,18 +1879,23 @@ async fn inspect_service_status(
     }
 }
 
-/// Dynamically syncs updated resource limits to the running container, if one exists.
+/// Gives the running container of an app its saved limits, if one exists. The app is saved
+/// already, so a failure does not fail the save: the next deployment sets the limits.
 async fn sync_running_limits(platform: &Platform, app: &AppEntry) {
-    let Ok(Some(deployment)) = platform.store.running_deployment(app.id).await else {
-        return;
+    if let Err(err) = update_running_limits(platform, app).await {
+        error!(app = %app.id, "failed to change the limits of the running container: {err:#}");
+    }
+}
+
+async fn update_running_limits(platform: &Platform, app: &AppEntry) -> anyhow::Result<()> {
+    let Some(deployment) = platform.store.running_deployment(app.id).await? else {
+        return Ok(());
     };
-    let Ok(container) = proxy::container_name(app.id, deployment) else {
-        return;
-    };
-    let runtime = platform.runtime(app.target);
-    let _ = runtime
+    let container = proxy::container_name(app.id, deployment)?;
+    platform
+        .runtime(app.target)
         .update_container_limits(&container, &app.spec.limits)
-        .await;
+        .await
 }
 
 #[cfg(test)]
