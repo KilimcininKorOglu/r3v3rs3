@@ -3,11 +3,12 @@
 //! The quinn of `h3_quinn` is the one the server uses, so the client and the server always share
 //! one quinn version.
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use h3_quinn::quinn::{self, crypto::rustls::QuicClientConfig};
 use hyper::http::{Request, StatusCode};
 use r3v3rs3::certs::Cert;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{sync::Notify, task::JoinHandle};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 /// Builds a client endpoint that trusts `root`. `identity` sends a client certificate.
@@ -41,6 +42,71 @@ pub fn client_tls(root: &Cert, identity: Option<&Cert>) -> anyhow::Result<Client
     Ok(tls)
 }
 
+/// The stream of one request that the client sent completely.
+pub type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
+/// An HTTP/3 connection that stays open until the test drops it.
+pub struct H3Client {
+    /// The QUIC connection below HTTP/3.
+    pub quic: quinn::Connection,
+    requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    /// Reads the control stream of the server, which carries the GOAWAY frame.
+    driver: JoinHandle<()>,
+    /// Stops the reads of the driver.
+    pause: Arc<Notify>,
+}
+
+impl H3Client {
+    pub async fn connect(
+        endpoint: &quinn::Endpoint,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> anyhow::Result<Self> {
+        let quic = endpoint.connect(addr, server_name)?.await?;
+        let (mut driver, requests) =
+            h3::client::new(h3_quinn::Connection::new(quic.clone())).await?;
+        let pause = Arc::new(Notify::new());
+        let paused = pause.clone();
+        let driver = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                // The driver owns the control stream of the client, and its close ends the
+                // connection (RFC 9114 section 6.2.1). So a paused driver stays alive.
+                () = paused.notified() => std::future::pending().await,
+                _ = std::future::poll_fn(|cx| driver.poll_close(cx)) => {}
+            }
+        });
+        Ok(Self {
+            quic,
+            requests,
+            driver,
+            pause,
+        })
+    }
+
+    /// Sends a GET request. The caller reads the response from the stream.
+    pub async fn get(&mut self, url: &str, headers: &[(&str, &str)]) -> anyhow::Result<H3Stream> {
+        let mut builder = Request::get(url);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut stream = self.requests.send_request(builder.body(())?).await?;
+        stream.finish().await?;
+        Ok(stream)
+    }
+
+    /// Stops reading the control stream, so the client does not learn that the server stops.
+    pub fn ignore_goaway(&self) {
+        self.pause.notify_one();
+    }
+}
+
+impl Drop for H3Client {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
 /// Sends one HTTP/3 GET request and returns the status and the body.
 pub async fn h3_get(
     endpoint: &quinn::Endpoint,
@@ -49,28 +115,13 @@ pub async fn h3_get(
     url: &str,
     headers: &[(&str, &str)],
 ) -> anyhow::Result<(StatusCode, String)> {
-    let conn = endpoint.connect(addr, server_name)?.await?;
-    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
-    // The driver moves the connection forward while the request runs.
-    let driver =
-        tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
-
-    let mut builder = Request::get(url);
-    for (name, value) in headers {
-        builder = builder.header(*name, *value);
-    }
-    let mut stream = send_request.send_request(builder.body(())?).await?;
-    let response = read_response(&mut stream).await?;
-    drop(send_request);
-    driver.abort();
-    Ok(response)
+    let mut client = H3Client::connect(endpoint, addr, server_name).await?;
+    let mut stream = client.get(url, headers).await?;
+    read_answer(&mut stream).await
 }
 
-/// Finishes the request stream, then reads the status and the whole body of the response.
-async fn read_response(
-    stream: &mut h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>,
-) -> anyhow::Result<(StatusCode, String)> {
-    stream.finish().await?;
+/// Reads the status and the whole body of the response.
+pub async fn read_answer(stream: &mut H3Stream) -> anyhow::Result<(StatusCode, String)> {
     let response = stream.recv_response().await?;
     let mut body = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await? {

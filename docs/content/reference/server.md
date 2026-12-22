@@ -18,11 +18,13 @@ The master sends the current configuration and the descriptors of the listening 
 
 `systemctl stop r3-server`, a restart and the end of the old process after an upgrade follow the same steps. The ports close first, so no new connection arrives. Then the server waits for the running work, up to `shutdown_graceful_timeout` (30 seconds by default):
 
-- A running HTTP/1.1 or HTTP/2 request gets its complete answer. Then its connection closes.
-- An HTTP/1.1 or HTTP/2 connection without a running request closes at once.
+- A running HTTP request gets its complete answer. Then its connection closes.
+- An HTTP/1.1 or HTTP/2 connection without a running request closes at once, and an HTTP/3 connection after about one second. An HTTP/3 port refuses the new requests of an open connection, so the client can send them again on a new one.
 - An event stream (`text/event-stream`) that answers a `GET` request ends at once, because it has no end of its own. A browser connects to it again by itself.
 - A WebSocket does not delay the stop. It closes when the server ends.
 - A TCP connection stays open until it ends or the time is over.
+
+An upgrade treats HTTP/3 differently. All HTTP/3 connections of a port use one UDP socket, and the new process takes it over. So the old process closes its HTTP/3 connections at once, also the ones with a running request, and the client connects to the new process.
 
 ## Zero-Downtime Upgrade
 

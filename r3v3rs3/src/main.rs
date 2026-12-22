@@ -10,6 +10,7 @@ use r3v3rs3::agent::token::EnrollmentToken;
 use r3v3rs3::args::StartArgs;
 use r3v3rs3::args::{AgentArgs, Command};
 use r3v3rs3::build::compose::DockerCompose;
+use r3v3rs3::command::ServerCommand;
 use r3v3rs3::config::new_appinfo;
 use r3v3rs3::config::sqlite::SqliteStorage;
 use r3v3rs3::config::storage::Storage;
@@ -216,11 +217,11 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
         Some(manifest_with_webui(&server, webui_listener.listener())?)
     };
     let server_task = tokio::spawn(server.start());
-    let event_send = channels.event.clone();
+    let (event_send, command_send) = (channels.event.clone(), channels.command.clone());
     // The listeners are bound, so systemd may mark the service active (Type=notify).
     r3v3rs3::server::notify::ready();
 
-    serve_admin(
+    let stop = serve_admin(
         app_info,
         channels,
         exe_args,
@@ -231,10 +232,22 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
     )
     .await?;
 
+    // A failed send means that the server ended, and its task gives the reason below.
+    if let Stop::HandedOver = stop {
+        let _ = command_send.send(ServerCommand::ListenersHandedOver).await;
+    }
     let _ = event_send.send(r3v3rs3_api::event::ServerEvent::Shutdown);
     server_task.await??;
 
     Ok(())
+}
+
+/// Why the process stops.
+enum Stop {
+    /// A signal ended it, or the admin API.
+    Requested,
+    /// A new process serves the ports.
+    HandedOver,
 }
 
 /// The listeners of an upgrade: the ports of the server plus the listener of the WebUI.
@@ -428,7 +441,7 @@ async fn serve_admin(
     admin: AdminServe,
     upgrade_sender: tokio::sync::mpsc::Sender<()>,
     mut upgrade_requests: UpgradeRequests,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Stop> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("failed to install the SIGTERM handler")?;
     // The signal loop outlives failed upgrades: a failed handover returns to the loop and
@@ -439,7 +452,7 @@ async fn serve_admin(
                 _ = upgrade_requests.signal.recv() => {
                     info!("received the upgrade signal");
                     if try_hand_over(&exe_args, manifest.as_deref()).await {
-                        return;
+                        return Stop::HandedOver;
                     }
                 }
                 // A closed channel (no panel, `--no-webui`) turns this branch off instead of
@@ -447,16 +460,16 @@ async fn serve_admin(
                 Some(()) = upgrade_requests.panel.recv() => {
                     info!("received the upgrade request of the panel");
                     if try_hand_over(&exe_args, manifest.as_deref()).await {
-                        return;
+                        return Stop::HandedOver;
                     }
                 }
                 _ = tokio::signal::ctrl_c() => {
                     info!("received ctrl-c signal");
-                    return;
+                    return Stop::Requested;
                 }
                 _ = sigterm.recv() => {
                     info!("received sigterm signal");
-                    return;
+                    return Stop::Requested;
                 }
             }
         }
@@ -468,8 +481,7 @@ async fn serve_admin(
         AdminServe::Off => None,
     };
     let Some(api) = admin_api(app_info, channels, admin, upgrade_sender) else {
-        (&mut signals).await;
-        return Ok(());
+        return Ok(signals.await);
     };
     tokio::select! {
         r = api => {
@@ -481,10 +493,10 @@ async fn serve_admin(
                 };
                 return Err(err).context(msg);
             }
+            Ok(Stop::Requested)
         }
-        _ = &mut signals => {}
+        stop = &mut signals => Ok(stop),
     }
-    Ok(())
 }
 
 type AdminApi = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>;

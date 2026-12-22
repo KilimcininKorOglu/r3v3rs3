@@ -262,7 +262,7 @@ impl PortContext {
     /// Lets the running requests of the port finish and closes the connections without one. A
     /// connection of another protocol has no requests, so it stays open.
     pub fn drain(&self) {
-        if let PortContextKind::Http(ctx) = &self.kind {
+        if let PortContextKind::Http(ctx) | PortContextKind::Http3(ctx) = &self.kind {
             ctx.drain();
         }
     }

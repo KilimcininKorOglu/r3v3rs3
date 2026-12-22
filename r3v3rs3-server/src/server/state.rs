@@ -671,6 +671,7 @@ impl ServerState {
             ServerCommand::SetQuarantineNotifier { sender } => {
                 self.registries.quarantine.set_notifier(sender);
             }
+            ServerCommand::ListenersHandedOver => self.quic_pool = QuicListenerPool::new(),
             // `handle_command` handles the other commands before it calls this method.
             _ => {}
         }
@@ -2302,14 +2303,16 @@ impl ServerState {
         self.update_interval.subscribe()
     }
 
-    /// Stops accepting new connections and requests. The listeners drop, so the kernel refuses the
-    /// new connections while the running requests finish. No later command opens a listener again.
+    /// Stops accepting new connections and requests. The TCP listeners drop, so the kernel refuses
+    /// the new connections while the running requests finish. The HTTP/3 connections share the
+    /// socket of their listener, so these stay and refuse the new connections themselves. No later
+    /// command opens a listener again.
     pub fn stop_accepting(&mut self) {
         self.draining = true;
         self.ports.as_slice().iter().for_each(PortContext::drain);
         self.tcp_pool = TcpListenerPool::new();
         self.udp_pool = UdpListenerPool::new();
-        self.quic_pool = QuicListenerPool::new();
+        self.quic_pool.drain();
         self.held = None;
     }
 

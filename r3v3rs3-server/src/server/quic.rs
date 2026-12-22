@@ -105,6 +105,15 @@ impl QuicListenerPool {
         }
     }
 
+    /// Refuses every new connection. The running connections use the sockets of the listeners, so
+    /// they stay open until the pool drops.
+    pub fn drain(&mut self) {
+        for listener in &mut self.listeners {
+            listener.inner.close();
+            while listener.inner.try_recv().is_ok() {}
+        }
+    }
+
     pub fn has_active_listeners(&self) -> bool {
         !self.listeners.is_empty()
     }
@@ -202,9 +211,9 @@ fn spawn_accept_loop(endpoint: quinn::Endpoint, fd: OwnedFd) -> io::Result<QuicL
     let accepting = endpoint.clone();
     tokio::spawn(async move {
         while let Some(conn) = accepting.accept().await {
-            if send.send(conn).await.is_err() {
-                break;
-            }
+            // A pool that drains takes no connection. The drop of the returned one refuses it
+            // (RFC 9000 section 5.2.2).
+            drop(send.send(conn).await);
         }
     });
     Ok(QuicListenerStream {

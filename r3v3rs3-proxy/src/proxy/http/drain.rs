@@ -13,6 +13,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     sync::Notify,
     task::JoinHandle,
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -54,6 +55,23 @@ pub(super) async fn last_request(answered: Option<Arc<Notify>>, draining: Cancel
 pub(super) async fn finish_pipe(pipe: JoinHandle<()>) {
     if tokio::time::timeout(CLOSE_LINGER, pipe).await.is_err() {
         debug!("the client connection stays open after its last answer");
+    }
+}
+
+/// Ends when no request holds a clone of `running` and the client got the answers. QUIC keeps the
+/// bytes that a slow client did not take yet, and the close of the connection drops them, so the
+/// end comes after a time without a sent stream frame.
+pub(super) async fn answers_sent(running: &Arc<()>, conn: &quinn::Connection) {
+    const INTERVAL: Duration = Duration::from_millis(50);
+    let mut sent = conn.stats().frame_tx.stream;
+    let mut quiet_since = Instant::now();
+    while quiet_since.elapsed() < CLOSE_LINGER {
+        tokio::time::sleep(INTERVAL).await;
+        let now_sent = conn.stats().frame_tx.stream;
+        if Arc::strong_count(running) > 1 || now_sent != sent {
+            sent = now_sent;
+            quiet_since = Instant::now();
+        }
     }
 }
 

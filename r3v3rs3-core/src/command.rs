@@ -143,6 +143,9 @@ pub enum ServerCommand {
     SetQuarantineNotifier {
         sender: tokio::sync::mpsc::UnboundedSender<r3v3rs3_api::quarantine::QuarantinedIpEntry>,
     },
+    /// A new process serves the ports now. Both processes would read the packets of a shared UDP
+    /// socket, so this one closes its HTTP/3 connections and leaves the sockets.
+    ListenersHandedOver,
 }
 
 impl std::fmt::Debug for ServerCommand {
@@ -239,6 +242,7 @@ impl std::fmt::Debug for ServerCommand {
                 .field("notify", notify)
                 .finish(),
             Self::SetQuarantineNotifier { .. } => f.debug_struct("SetQuarantineNotifier").finish(),
+            Self::ListenersHandedOver => f.debug_struct("ListenersHandedOver").finish(),
         }
     }
 }

@@ -18,11 +18,13 @@ Master, güncel yapılandırmayı ve dinleme socket'lerinin descriptor'larını 
 
 `systemctl stop r3-server`, yeniden başlatma ve yükseltmeden sonra eski sürecin kapanması aynı adımları izler. Önce portlar kapanır, bu yüzden yeni bağlantı gelmez. Ardından sunucu, süren işleri en fazla `shutdown_graceful_timeout` (varsayılan 30 saniye) kadar bekler:
 
-- Süren bir HTTP/1.1 veya HTTP/2 isteği yanıtını eksiksiz alır. Ardından bağlantısı kapanır.
-- Süren isteği olmayan bir HTTP/1.1 veya HTTP/2 bağlantısı hemen kapanır.
+- Süren bir HTTP isteği yanıtını eksiksiz alır. Ardından bağlantısı kapanır.
+- Süren isteği olmayan bir HTTP/1.1 veya HTTP/2 bağlantısı hemen, HTTP/3 bağlantısı ise yaklaşık bir saniye sonra kapanır. HTTP/3 portu, açık bir bağlantıdan gelen yeni istekleri reddeder. Böylece istemci bu istekleri yeni bir bağlantıdan yeniden gönderebilir.
 - `GET` isteğini yanıtlayan bir event stream (`text/event-stream`) hemen sonlanır, çünkü kendiliğinden bitmez. Tarayıcı bu akışa kendisi yeniden bağlanır.
 - WebSocket bağlantısı kapanmayı geciktirmez. Sunucu sona erdiğinde kapanır.
 - TCP bağlantısı, kendisi bitene veya süre dolana kadar açık kalır.
+
+Yükseltmede HTTP/3 farklı davranır. Bir portun bütün HTTP/3 bağlantıları tek bir UDP socket'ini kullanır ve bu socket'i yeni süreç devralır. Bu yüzden eski süreç, süren isteği olanlar da dahil HTTP/3 bağlantılarını hemen kapatır. İstemci yeni sürece bağlanır.
 
 ## Kesintisiz Yükseltme
 

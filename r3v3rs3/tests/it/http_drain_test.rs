@@ -1,6 +1,7 @@
 //! The stop of a server with open HTTP connections. The requirement is the graceful shutdown of
-//! RFC 9112 section 9.6 (HTTP/1.1) and RFC 9113 section 6.8 (HTTP/2): the server takes no new
-//! request, answers every request that runs, and closes the connection.
+//! RFC 9112 section 9.6 (HTTP/1.1), RFC 9113 section 6.8 (HTTP/2) and RFC 9114 section 5.2
+//! (HTTP/3): the server takes no new request, answers every request that runs, and closes the
+//! connection.
 
 use crate::common;
 use anyhow::Context as _;
@@ -10,14 +11,24 @@ use axum::{
     response::sse::{Event, Sse},
     routing::get,
 };
+use bytes::Buf as _;
 use common::{
-    TestPort, TestStorage, alloc_tcp_port, http_port_entry, http_proxy_entry, http_route,
+    TestPort, TestStorage, alloc_tcp_port, alloc_udp_port, http_port_entry, http_proxy_entry,
+    http_route,
+    pki::{Pki, tls_port},
+    quic::{H3Client, quic_endpoint, read_answer, wait_for_quic},
     serve_http_upstream, wait_for_listener, wait_until,
 };
-use futures::{SinkExt, StreamExt, stream};
+use futures::{FutureExt, SinkExt, StreamExt, stream};
+use h3::error::{Code, StreamError};
+use h3_quinn::quinn;
 use r3v3rs3::config::new_appinfo;
 use r3v3rs3::server::{Server, ServerChannels};
-use r3v3rs3_api::{app::AppConfig, proxy::HttpProxy};
+use r3v3rs3_api::{
+    app::AppConfig,
+    proxy::{HttpProxy, ProxyEntry},
+    tls::ClientAuthMode,
+};
 use reqwest::StatusCode;
 use std::{convert::Infallible, path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -32,6 +43,10 @@ use url::Url;
 /// The longest time that a stop may take when no request runs. The graceful timeout of these
 /// tests is the default of 30 seconds, so a stop that waits for its end fails.
 const STOP_LIMIT: Duration = Duration::from_secs(5);
+
+/// The size of `/large`: more than the client takes without reading it, and less than the server
+/// holds for a slow client.
+const LARGE: usize = 6 * 1024 * 1024;
 
 /// Holds the answer of `/slow` back until the test releases it.
 #[derive(Default)]
@@ -76,6 +91,7 @@ async fn start_upstream(gate: Arc<Gate>) -> anyhow::Result<Url> {
     let answer_gate = gate.clone();
     let app = Router::new()
         .route("/fast", get(|| async { "ok" }))
+        .route("/large", get(|| async { vec![b'x'; LARGE] }))
         .route("/slow", get(move || slow(gate.clone())))
         .route(
             "/events",
@@ -101,23 +117,13 @@ impl ProxyServer {
     }
 
     async fn start_with(gate: Arc<Gate>, config: AppConfig) -> anyhow::Result<Self> {
-        let upstream = start_upstream(gate).await?;
         let port = alloc_tcp_port().await?;
-        let proxy = HttpProxy {
-            vhosts: vec!["localhost".parse()?],
-            routes: vec![http_route("/", upstream.as_str(), None)],
-            ..Default::default()
-        };
         let storage = TestStorage::builder()
             .config(config)
             .ports(vec![http_port_entry("http", &port)])
-            .proxies(vec![http_proxy_entry("proxy", "http", proxy)])
+            .proxies(vec![proxy_on("http", gate).await?])
             .build();
-        let log_dir =
-            std::env::temp_dir().join(format!("r3v3rs3-test-logs-{}", std::process::id()));
-        std::fs::create_dir_all(&log_dir)?;
-        let (server, channels) = Server::new(new_appinfo(Path::new("."), &log_dir), storage).await;
-        let task = tokio::spawn(server.start());
+        let (channels, task) = start_server(storage).await?;
         wait_for_listener(port.socket_addr()).await?;
         Ok(Self {
             channels,
@@ -139,9 +145,103 @@ impl ProxyServer {
 
     /// Waits until the server ended.
     async fn ended(self) -> anyhow::Result<()> {
-        tokio::time::timeout(STOP_LIMIT, self.task)
-            .await
-            .context("a connection without a running request delayed the stop")??
+        ended(self.task).await
+    }
+}
+
+/// The proxy of the upstream on the port.
+async fn proxy_on(port_id: &str, gate: Arc<Gate>) -> anyhow::Result<ProxyEntry> {
+    let upstream = start_upstream(gate).await?;
+    let proxy = HttpProxy {
+        vhosts: vec!["localhost".parse()?],
+        routes: vec![http_route("/", upstream.as_str(), None)],
+        ..Default::default()
+    };
+    Ok(http_proxy_entry("proxy", port_id, proxy))
+}
+
+type ServerTask = JoinHandle<anyhow::Result<()>>;
+
+async fn start_server(storage: TestStorage) -> anyhow::Result<(ServerChannels, ServerTask)> {
+    let log_dir = std::env::temp_dir().join(format!("r3v3rs3-test-logs-{}", std::process::id()));
+    std::fs::create_dir_all(&log_dir)?;
+    let (server, channels) = Server::new(new_appinfo(Path::new("."), &log_dir), storage).await;
+    Ok((channels, tokio::spawn(server.start())))
+}
+
+/// Waits until the server ended.
+async fn ended(task: ServerTask) -> anyhow::Result<()> {
+    tokio::time::timeout(STOP_LIMIT, task)
+        .await
+        .context("a connection without a running request delayed the stop")??
+}
+
+/// Waits until the upstream server got the request to `/slow`.
+async fn request_started(gate: &Gate) -> anyhow::Result<()> {
+    tokio::time::timeout(STOP_LIMIT, gate.started.notified())
+        .await
+        .context("the request did not reach the upstream server")
+}
+
+/// A server with one HTTP/3 port in front of the upstream.
+struct Http3Server {
+    channels: ServerChannels,
+    task: ServerTask,
+    port: TestPort,
+    endpoint: quinn::Endpoint,
+}
+
+impl Http3Server {
+    async fn start(gate: Arc<Gate>) -> anyhow::Result<Self> {
+        let pki = Pki::new();
+        let port = alloc_udp_port().await?;
+        let listen = port.multiaddr_quic_https();
+        let storage = TestStorage::builder()
+            .ports(vec![tls_port("h3", listen, ClientAuthMode::Off, vec![])])
+            .proxies(vec![proxy_on("h3", gate).await?])
+            .certs(pki.certs())
+            .build();
+        let (channels, task) = start_server(storage).await?;
+        let endpoint = quic_endpoint(&pki.root, None)?;
+        wait_for_quic(&endpoint, port.socket_addr(), "localhost").await?;
+        Ok(Self {
+            channels,
+            task,
+            port,
+            endpoint,
+        })
+    }
+
+    async fn connect(&self) -> anyhow::Result<H3Client> {
+        H3Client::connect(&self.endpoint, self.port.socket_addr(), "localhost").await
+    }
+
+    fn url(&self, path: &str) -> String {
+        self.port.https_url(path).to_string()
+    }
+
+    /// Whether the server refuses a new connection (RFC 9000 section 5.2.2).
+    async fn refuses(&self) -> anyhow::Result<bool> {
+        let connecting = self
+            .endpoint
+            .connect(self.port.socket_addr(), "localhost")?;
+        let answer = tokio::time::timeout(Duration::from_millis(200), connecting).await;
+        Ok(matches!(
+            answer,
+            Ok(Err(quinn::ConnectionError::ConnectionClosed(close)))
+                if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
+        ))
+    }
+
+    /// Stops the server and waits until it refuses a new connection, or until it closed the
+    /// running one.
+    async fn stop(&self, running: &H3Client) -> anyhow::Result<()> {
+        self.channels.shutdown();
+        let failure = "the port does not refuse a new connection after the stop";
+        tokio::select! {
+            refused = wait_until(|| self.refuses(), failure) => refused,
+            _ = running.quic.closed() => Ok(()),
+        }
     }
 }
 
@@ -322,4 +422,136 @@ async fn a_websocket_does_not_delay_the_stop() -> anyhow::Result<()> {
     server.ended().await?;
     drop(socket);
     Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_answers_the_running_http3_request() -> anyhow::Result<()> {
+    let gate = Arc::new(Gate::default());
+    let server = Http3Server::start(gate.clone()).await?;
+    let mut client = server.connect().await?;
+    let mut stream = client.get(&server.url("/slow"), &[]).await?;
+    request_started(&gate).await?;
+
+    server.stop(&client).await?;
+    gate.release.notify_one();
+    let answer = read_answer(&mut stream).await;
+    let answer = answer.context("the stop cut the running request")?;
+    assert_eq!(answer, (StatusCode::OK, "finished".to_string()));
+    ended(server.task).await
+}
+
+/// A client that gets no answer waits for its own timeout before it tries another address.
+#[tokio::test]
+async fn a_stopping_http3_port_refuses_a_new_connection() -> anyhow::Result<()> {
+    let gate = Arc::new(Gate::default());
+    let server = Http3Server::start(gate.clone()).await?;
+    let mut client = server.connect().await?;
+    let stream = client.get(&server.url("/slow"), &[]).await?;
+    request_started(&gate).await?;
+
+    server.channels.shutdown();
+    let failure = "the port does not refuse a new connection after the stop";
+    wait_until(|| server.refuses(), failure).await?;
+    gate.release.notify_one();
+    drop(stream);
+    ended(server.task).await
+}
+
+/// The GOAWAY frame names the first request that the server does not process, and the client may
+/// send that request again on another connection (RFC 9114 section 5.2). A server that processes
+/// it as well runs it twice.
+#[tokio::test]
+async fn a_stopping_http3_port_does_not_process_a_new_request() -> anyhow::Result<()> {
+    let gate = Arc::new(Gate::default());
+    let server = Http3Server::start(gate.clone()).await?;
+    let mut client = server.connect().await?;
+    let running = client.get(&server.url("/slow"), &[]).await?;
+    request_started(&gate).await?;
+
+    // The client sends the request before it knows about the stop.
+    client.ignore_goaway();
+    server.stop(&client).await?;
+    let mut late = client.get(&server.url("/slow"), &[]).await?;
+    let answer = tokio::time::timeout(STOP_LIMIT, late.recv_response())
+        .await
+        .context("the late request got no answer")?;
+    assert!(
+        matches!(
+            answer,
+            Err(StreamError::RemoteTerminate { code, .. }) if code == Code::H3_REQUEST_REJECTED
+        ),
+        "{answer:?}"
+    );
+    let processed = gate.started.notified().now_or_never();
+    assert_eq!(processed, None, "the upstream server got the late request");
+
+    gate.release.notify_one();
+    drop(running);
+    ended(server.task).await
+}
+
+#[tokio::test]
+async fn an_idle_http3_connection_does_not_delay_the_stop() -> anyhow::Result<()> {
+    let server = Http3Server::start(Arc::default()).await?;
+    let mut client = server.connect().await?;
+    let mut stream = client.get(&server.url("/fast"), &[]).await?;
+    let answer = read_answer(&mut stream).await?;
+    assert_eq!(answer, (StatusCode::OK, "ok".to_string()));
+
+    server.channels.shutdown();
+    ended(server.task).await?;
+    // The client gets a regular end of the connection (RFC 9114 section 5.2).
+    let end = client.quic.closed().await;
+    assert!(
+        matches!(&end, quinn::ConnectionError::ApplicationClosed(close)
+            if close.error_code.into_inner() == Code::H3_NO_ERROR.value()),
+        "{end:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_ends_an_http3_event_stream() -> anyhow::Result<()> {
+    let server = Http3Server::start(Arc::default()).await?;
+    let mut client = server.connect().await?;
+    let mut stream = client.get(&server.url("/events"), &[]).await?;
+    assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+    let mut first = stream.recv_data().await?.context("no event")?;
+    let first = first.copy_to_bytes(first.remaining());
+    assert_eq!(first, "data: first\n\n");
+
+    server.channels.shutdown();
+    let end = tokio::time::timeout(STOP_LIMIT, stream.recv_data())
+        .await
+        .context("the stop did not end the event stream")?;
+    let end = end.context("the stop cut the event stream")?;
+    assert!(end.is_none(), "the event stream goes on after the stop");
+    ended(server.task).await
+}
+
+/// The proxy handed the whole answer to QUIC long before a slow client got it.
+#[tokio::test]
+async fn a_slow_http3_client_gets_its_whole_answer() -> anyhow::Result<()> {
+    let server = Http3Server::start(Arc::default()).await?;
+    let mut client = server.connect().await?;
+    let mut stream = client.get(&server.url("/large"), &[]).await?;
+    assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+
+    server.channels.shutdown();
+    let mut received = 0;
+    let mut pauses = 0;
+    while let Some(chunk) = stream
+        .recv_data()
+        .await
+        .with_context(|| format!("the stop cut the answer after {received} bytes"))?
+    {
+        received += chunk.remaining();
+        // The client reads the first half of the answer in about two seconds.
+        if received > (pauses + 1) * LARGE / 20 && pauses < 10 {
+            pauses += 1;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    assert_eq!(received, LARGE);
+    ended(server.task).await
 }

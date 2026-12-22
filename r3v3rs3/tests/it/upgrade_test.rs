@@ -2,17 +2,34 @@
 //! port while the old one drains.
 
 use crate::common;
-use common::{alloc_tcp_port, port_entry};
+use anyhow::Context as _;
+use axum::{Router, routing::get};
+use common::{
+    alloc_tcp_port, alloc_udp_port, http_proxy_entry, http_route,
+    pki::{Pki, tls_port},
+    port_entry,
+    quic::{H3Client, h3_get, quic_endpoint, wait_for_quic},
+    serve_http_upstream,
+};
+use h3_quinn::quinn;
 use r3v3rs3::config::sqlite::SqliteStorage;
 use r3v3rs3::config::storage::Storage as _;
 use r3v3rs3::platform::disaster_recovery::create_dr_backup;
 use r3v3rs3::platform::dr_restore::stage_backup_restore;
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::port::{PortEntry, UpstreamServer};
-use r3v3rs3_api::proxy::{Proxy, ProxyEntry, ProxyKind, TcpProxy};
+use r3v3rs3_api::proxy::{HttpProxy, Proxy, ProxyEntry, ProxyKind, TcpProxy};
+use r3v3rs3_api::tls::ClientAuthMode;
+use reqwest::StatusCode;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::Notify;
+
+/// The time that a handover may take, less than the default graceful timeout of 30 s, so a process
+/// that closes its connections only at that timeout fails the test.
+const HANDOVER_LIMIT: Duration = Duration::from_secs(15);
 
 /// Echoes every chunk back until the client closes the connection.
 async fn echo_upstream(mut socket: tokio::net::TcpStream) {
@@ -157,6 +174,97 @@ async fn a_failed_upgrade_keeps_the_old_process_serving() -> anyhow::Result<()> 
     first.kill()?;
     first.wait()?;
     std::fs::remove_dir_all(&dir).map_err(Into::into)
+}
+
+/// The requirement: after an upgrade the new process alone serves the port. All HTTP/3 connections
+/// of a port share one UDP socket, and an old process that still reads it takes the packets of the
+/// new clients. So the old process closes its connections at once, also one with a running request.
+#[tokio::test]
+async fn an_upgrade_moves_an_http3_port_to_the_new_process() -> anyhow::Result<()> {
+    // An error means that another test of this binary installed the provider first.
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let pki = Pki::new();
+    let port = alloc_udp_port().await?;
+    let started = Arc::new(Notify::new());
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-upgrade-h3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    write_http3_config(&dir, &port, &pki, started.clone()).await?;
+
+    let exe = env!("CARGO_BIN_EXE_r3-server");
+    let first = start_server(exe, &dir)?;
+    let endpoint = quic_endpoint(&pki.root, None)?;
+    check_http3_handover(first, &endpoint, &port, &started).await?;
+    let url = port.https_url("/fast").to_string();
+    let answer = h3_get(&endpoint, port.socket_addr(), "localhost", &url, &[]).await?;
+    assert_eq!(answer, (StatusCode::OK, "ok".to_string()));
+
+    stop_new_process(exe, &dir).await?;
+    std::fs::remove_dir_all(&dir).map_err(Into::into)
+}
+
+/// Writes the config of an HTTP/3 port in front of an upstream that never answers `/slow`.
+async fn write_http3_config(
+    dir: &std::path::Path,
+    port: &common::TestPort,
+    pki: &Pki,
+    started: Arc<Notify>,
+) -> anyhow::Result<()> {
+    let slow = move || {
+        started.notify_one();
+        std::future::pending::<&'static str>()
+    };
+    let app = Router::new()
+        .route("/fast", get(|| async { "ok" }))
+        .route("/slow", get(slow));
+    let upstream = serve_http_upstream(app).await?;
+    let proxy = HttpProxy {
+        vhosts: vec!["localhost".parse()?],
+        routes: vec![http_route("/", upstream.as_str(), None)],
+        ..Default::default()
+    };
+    let entry = tls_port(
+        "h3",
+        port.multiaddr_quic_https(),
+        ClientAuthMode::Off,
+        vec![],
+    );
+    let storage = SqliteStorage::open(dir).await?;
+    storage.save_app_config(&AppConfig::default()).await?;
+    storage.save_cert(&pki.server).await?;
+    storage.save_ports(&[entry]).await?;
+    storage
+        .save_proxies(&[http_proxy_entry("proxy", "h3", proxy)])
+        .await?;
+    storage.pool().close().await;
+    Ok(())
+}
+
+/// Checks that a SIGUSR2 ends the HTTP/3 connection of the old process and then the process.
+async fn check_http3_handover(
+    mut first: std::process::Child,
+    endpoint: &quinn::Endpoint,
+    port: &common::TestPort,
+    started: &Notify,
+) -> anyhow::Result<()> {
+    wait_for_quic(endpoint, port.socket_addr(), "localhost").await?;
+    let mut client = H3Client::connect(endpoint, port.socket_addr(), "localhost").await?;
+    let running = client
+        .get(port.https_url("/slow").as_str(), &[])
+        .await
+        .context("the request was not sent")?;
+    tokio::time::timeout(HANDOVER_LIMIT, started.notified())
+        .await
+        .context("the request did not reach the upstream server")?;
+
+    send_upgrade_signal(&first);
+    let closed = tokio::time::timeout(HANDOVER_LIMIT, client.quic.closed()).await;
+    // This stops a process that does not end, so its result comes after the check of the connection.
+    let exit = wait_for_exit(&mut first).await;
+    closed.context("the old process kept its HTTP/3 connection after the handover")?;
+    let status = exit?;
+    assert!(status.success(), "{status}");
+    drop(running);
+    Ok(())
 }
 
 /// Starts the server and asks for an upgrade while the key of the database is missing.

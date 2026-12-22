@@ -22,7 +22,10 @@ use anyhow::Context as _;
 use arc_swap::{ArcSwap, Cache};
 use bytes::{Buf, Bytes};
 use futures::{Stream, StreamExt};
-use h3::{quic::BidiStream, server::RequestStream};
+use h3::{
+    quic::{BidiStream, SendStream as _},
+    server::RequestStream,
+};
 use http_body_util::{BodyExt, BodyStream, Full, StreamBody, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
@@ -361,82 +364,107 @@ impl HttpPortContext {
         }
     }
 
-    async fn accept_quic(
-        conn: quinn::Incoming,
-        server_config: Arc<quinn::ServerConfig>,
-    ) -> anyhow::Result<quinn::Connection> {
-        Ok(conn.accept_with(server_config)?.await?)
-    }
-
     pub fn start_quic_proxy(&mut self, conn: quinn::Incoming) {
-        let span = self.span.clone();
-        let stop_notifier = self.stop_notifier.clone();
-        let span_cloned = span.clone();
-        let shared_cache = Cache::new(Arc::clone(&self.shared));
-
-        let server_config = if let Some(config) = &self.h3_server_config {
-            config.clone()
-        } else {
+        let Some(server_config) = self.h3_server_config.clone() else {
             return;
         };
+        let peer = conn.remote_address();
+        let shared_cache = Cache::new(Arc::clone(&self.shared));
+        let stop_notifier = self.stop_notifier.clone();
+        let draining = self.draining.clone();
+        let task = async move {
+            let (conn, h3) = tokio::select! {
+                () = draining.cancelled() => return Ok(()),
+                accepted = accept_quic(conn, server_config) => accepted?,
+            };
+            serve_quic(conn, h3, shared_cache, stop_notifier, draining).await
+        };
+        spawn_connection(self.span.clone(), Some(peer), task);
+    }
+}
 
+type H3Connection = h3::server::Connection<h3_quinn::Connection, Bytes>;
+
+async fn accept_quic(
+    conn: quinn::Incoming,
+    server_config: Arc<quinn::ServerConfig>,
+) -> anyhow::Result<(quinn::Connection, H3Connection)> {
+    let conn = conn.accept_with(server_config)?.await?;
+    let h3 = H3Connection::new(h3_quinn::Connection::new(conn.clone())).await?;
+    Ok((conn, h3))
+}
+
+/// Answers the requests of an HTTP/3 connection until the client or the port ends it. The
+/// connection closes after the client got the answers of all requests.
+async fn serve_quic(
+    conn: quinn::Connection,
+    mut h3: H3Connection,
+    shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
+    stop_notifier: Arc<Notify>,
+    draining: CancellationToken,
+) -> anyhow::Result<()> {
+    let ctx = QuickContext {
+        local: conn.local_ip(),
+        remote: conn.remote_address(),
+        client_cert: quic_client_cert(&conn),
+        draining: draining.clone(),
+    };
+    // Every request holds a clone while it runs.
+    let running = Arc::new(());
+    while let Some(resolver) = tokio::select! {
+        // The client first, so a request that already arrived gets its answer.
+        biased;
+        accepted = h3.accept() => accepted?,
+        () = draining.cancelled() => None,
+    } {
+        let (running, ctx) = (Arc::clone(&running), ctx.clone());
+        let (shared_cache, stop_notifier) = (shared_cache.clone(), stop_notifier.clone());
         tokio::spawn(
             async move {
-                let _lease = crate::stats::ConnectionLease::acquire();
-                match Self::accept_quic(conn, server_config).await {
-                    Ok(conn) => {
-                        let local = conn.local_ip();
-                        let remote = conn.remote_address();
-                        let client_cert = quic_client_cert(&conn);
-                        let h3_conn = h3::server::Connection::<_, Bytes>::new(
-                            h3_quinn::Connection::new(conn),
-                        )
-                        .await;
-                        match h3_conn {
-                            Ok(mut conn) => loop {
-                                match conn.accept().await {
-                                    Ok(Some(resolver)) => {
-                                        // h3 0.0.8 reads the request headers here, not in accept.
-                                        let (req, stream) = match resolver.resolve_request().await {
-                                            Ok(request) => request,
-                                            Err(err) => {
-                                                error!("{err}");
-                                                break;
-                                            }
-                                        };
-                                        spawn_quic_stream(
-                                            req,
-                                            stream,
-                                            shared_cache.clone(),
-                                            QuickContext {
-                                                local,
-                                                remote,
-                                                client_cert: client_cert.clone(),
-                                            },
-                                            span_cloned.clone(),
-                                            stop_notifier.clone(),
-                                        );
-                                    }
-                                    Ok(None) => break,
-                                    Err(err) => {
-                                        error!("{err}");
-                                        break;
-                                    }
-                                }
-                            },
-                            Err(err) => {
-                                error!("{err}");
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error!("{err}");
-                    }
+                let _running = running;
+                if let Err(err) = answer_quic(resolver, shared_cache, ctx, stop_notifier).await {
+                    error!("{err}");
                 }
             }
-            .instrument(span),
+            .in_current_span(),
         );
     }
+    // The GOAWAY frame names the request after the last accepted one (RFC 9114 section 5.2).
+    h3.shutdown(1).await?;
+    reject_requests(&mut h3, drain::answers_sent(&running, &conn)).await
+}
+
+/// Rejects every further request of the connection until `finished` ends, so the client can send
+/// it again on another connection (RFC 9114 section 5.2).
+async fn reject_requests(
+    h3: &mut H3Connection,
+    finished: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    tokio::pin!(finished);
+    loop {
+        let accepted = tokio::select! {
+            () = &mut finished => return Ok(()),
+            accepted = h3.accept() => accepted?,
+        };
+        let Some(mut rejected) = accepted else {
+            finished.await;
+            return Ok(());
+        };
+        rejected
+            .frame_stream
+            .reset(h3::error::Code::H3_REQUEST_REJECTED.value());
+    }
+}
+
+/// Reads the headers of a request, which h3 0.0.8 does not do in `accept`, and answers it.
+async fn answer_quic(
+    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
+    ctx: QuickContext,
+    stop_notifier: Arc<Notify>,
+) -> anyhow::Result<()> {
+    let (req, stream) = resolver.resolve_request().await?;
+    start_quic(req, stream, shared_cache, ctx, stop_notifier).await
 }
 
 /// The unidirectional streams that a client must be able to create: the control stream and the two
@@ -1289,10 +1317,12 @@ fn get_secure_uri(
     Ok(Uri::from_parts(parts)?)
 }
 
+#[derive(Clone)]
 struct QuickContext {
     local: Option<std::net::IpAddr>,
     remote: SocketAddr,
     client_cert: Option<Arc<ClientCertInfo>>,
+    draining: CancellationToken,
 }
 
 /// Connection details that the TCP and QUIC paths pass to [`route_request`].
@@ -2135,31 +2165,11 @@ fn upgrade_redirect<B>(
         .ok()
 }
 
-fn spawn_quic_stream<T>(
-    req: Request<()>,
-    stream: RequestStream<T, Bytes>,
-    shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
-    ctx: QuickContext,
-    span: Span,
-    stop_notifier: Arc<Notify>,
-) where
-    T: BidiStream<Bytes> + Send + 'static,
-    <T as BidiStream<Bytes>>::RecvStream: Send + Sync,
-    <T as BidiStream<Bytes>>::SendStream: Send + 'static,
-{
-    tokio::spawn(async move {
-        if let Err(err) = start_quic(req, stream, shared_cache, ctx, span, stop_notifier).await {
-            error!("{err}");
-        }
-    });
-}
-
 async fn start_quic<T>(
     req: Request<()>,
     stream: RequestStream<T, Bytes>,
     mut shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
     ctx: QuickContext,
-    span: Span,
     stop_notifier: Arc<Notify>,
 ) -> anyhow::Result<()>
 where
@@ -2167,9 +2177,6 @@ where
     <T as BidiStream<Bytes>>::RecvStream: Send + Sync,
     <T as BidiStream<Bytes>>::SendStream: Send + 'static,
 {
-    let enter = span.clone();
-    let _enter = enter.enter();
-
     let shared = shared_cache.load();
     let info = RequestInfo {
         remote: ctx.remote,
@@ -2181,6 +2188,7 @@ where
         early_data: false,
     };
     let start = std::time::Instant::now();
+    let is_get = req.method() == Method::GET;
     let method = req.method().to_string();
     let uri = req.uri().to_string();
     let host = req
@@ -2232,7 +2240,7 @@ where
         duration,
         &mapped,
     );
-    let (parts, body) = mapped?.into_parts();
+    let (parts, body) = drain::end_event_stream(is_get, mapped?, &ctx.draining).into_parts();
     let body = counted_body(body, line);
     let mut res = Response::from_parts(parts, ());
     res.headers_mut().remove("transfer-encoding");
