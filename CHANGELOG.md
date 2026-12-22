@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.5] - 2026-12-22
+
+### Fixed
+- The request timeout of a proxy (`timeouts.request`, 60 s by default) starts when the request body ends, not when the request starts, so an upload that takes longer than the timeout no longer ends with 504. While the body streams, the request ends only when no part of it moves for the timeout: with 408 when the proxy waits for the client, and with 504 when the upstream server does not read the body. `0s` turns both limits off, as before.
+- A request body of up to 16 KiB, which the proxy reads whole before it routes the request, and the copy of a body that the proxy keeps for retries (`replay_body_limit`) are read under the same limit, so a client that stops sending no longer holds the request open forever.
+- A malformed or incomplete request body gets 400 and does not reach the upstream server.
+- A client that stops or breaks its request body no longer counts against the health of the upstream server or in the upstream error metrics, so slow clients cannot take a server out of service.
+- A small request body that fails is answered through its route: the custom error page, the hidden branding, the page language, the proxy in the traffic log and the metrics, and the client address that a trusted proxy forwards apply as for any other request.
+
+### Changed
+- The proxy reference says that an upgraded connection, such as a WebSocket, closes when no byte passes in either direction for the request timeout.
+- The metrics test checks only the route labels of its own proxy, and the MongoDB point-in-time recovery tests take the time of a document from the oplog, so these tests no longer fail because of other tests or a write that commits in the next second.
+
 ## [3.9.4] - 2026-12-10
 
 ### Changed
