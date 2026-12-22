@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.7] - 2026-12-22
+
+### Changed
+- The RSA library that the tests use to make test keys is upgraded to 0.10, which fixes RUSTSEC-2023-0071 (Marvin Attack), and the supply-chain policy no longer ignores this advisory. The released binaries do not contain the RSA library. The same dependency update moves `spki` to 0.8.1 and `ctutils` to 0.4.9 in the server binary.
+
 ## [3.9.6] - 2026-12-22
 
 ### Added
