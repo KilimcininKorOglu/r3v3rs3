@@ -63,9 +63,12 @@ test-discovery-e2e:
 		status=$$?; $(DISCOVERY_COMPOSE) down -v; exit $$status
 
 # Runs the Docker runtime and the deployment platform against the local Docker Engine. The tests
-# remove their containers, networks and images.
+# remove their containers, networks and images. The prune test deletes the stopped containers of
+# the platform, so it runs apart from the tests that create them (.config/nextest.toml in CI).
+PRUNE_TEST := runtime_docker_test::the_agent_prune_keeps_the_containers_outside_the_platform
 test-runtime-docker:
-	CARGO_INCREMENTAL=0 $(CARGO) test -p r3v3rs3 --test it -- --ignored runtime_docker_test:: platform_deploy_test::
+	CARGO_INCREMENTAL=0 $(CARGO) test -p r3v3rs3 --test it -- --ignored --skip $(PRUNE_TEST) runtime_docker_test:: platform_deploy_test::
+	CARGO_INCREMENTAL=0 $(CARGO) test -p r3v3rs3 --test it -- --ignored --exact $(PRUNE_TEST)
 	CARGO_INCREMENTAL=0 $(CARGO) test -p r3v3rs3-platform --test docker -- --ignored
 	CARGO_INCREMENTAL=0 $(CARGO) test -p r3v3rs3-platform --lib on_the_docker_engine -- --ignored
 

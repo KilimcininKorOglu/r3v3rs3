@@ -1,0 +1,5 @@
+# The prune of the platform deletes every container of the host that has the app label and does not
+# run. The other Docker tests create such containers, so this test runs while no other test runs.
+[[profile.default.overrides]]
+filter = 'test(=runtime_docker_test::the_agent_prune_keeps_the_containers_outside_the_platform)'
+threads-required = "num-test-threads"
