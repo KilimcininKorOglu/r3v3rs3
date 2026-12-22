@@ -348,7 +348,7 @@ mod tests {
 
     /// A new RSA private key in PKCS#1 PEM, as GitHub returns it.
     fn private_key() -> anyhow::Result<String> {
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
+        let key = rsa::PrivateKey::new(&mut rand::rng(), 2048)?;
         Ok(key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)?.to_string())
     }
 

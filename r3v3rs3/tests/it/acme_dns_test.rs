@@ -627,7 +627,7 @@ fn google_challenge_only(call: &Call) -> (StatusCode, String) {
 /// Checks the form and the signed JWT of a Google token request with the public key of `key`.
 fn verify_google_assertion(
     call: &Call,
-    key: &rsa::RsaPrivateKey,
+    key: &rsa::PrivateKey,
     audience: &str,
 ) -> anyhow::Result<()> {
     let form: HashMap<String, String> = url::form_urlencoded::parse(call.body.as_bytes())
@@ -666,7 +666,7 @@ fn verify_google_assertion(
 async fn google_cloud_signs_its_token_request_skips_private_zones_and_keeps_other_values()
 -> anyhow::Result<()> {
     // The test creates its own key, so no key file is stored in the repository.
-    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
+    let key = rsa::PrivateKey::new(&mut rand::rng(), 2048)?;
     let key_file = json!({
         "type": "service_account",
         "project_id": "key-project",
@@ -699,7 +699,7 @@ fn google_rrset(rrdatas: serde_json::Value) -> serde_json::Value {
 /// Checks that an add skips the private zones, creates the record set and sends a signed token
 /// request. Returns the added record.
 async fn check_google_add_signs_the_token_request(
-    key: &rsa::RsaPrivateKey,
+    key: &rsa::PrivateKey,
     key_file: &str,
 ) -> anyhow::Result<dns::TxtRecord> {
     let (base, calls) = start_mock(google_missing).await?;
