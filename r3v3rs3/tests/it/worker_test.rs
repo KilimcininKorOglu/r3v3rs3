@@ -14,7 +14,7 @@ use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::port::UpstreamServer;
 use r3v3rs3_api::proxy::{Proxy, ProxyEntry, ProxyKind, TcpProxy};
 use std::net::SocketAddr;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsRawFd;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -131,7 +131,7 @@ fn send_handshake(
     master: &mut std::os::unix::net::UnixStream,
     proxy_addr: SocketAddr,
     config: &WorkerConfig,
-    child_fd: i32,
+    listener_fd: i32,
 ) -> anyhow::Result<()> {
     write_frame(
         master,
@@ -144,7 +144,7 @@ fn send_handshake(
         },
     )?;
     write_frame(master, config)?;
-    send_fds(master, &[child_fd])?;
+    send_fds(master, &[listener_fd])?;
     Ok(())
 }
 
@@ -236,29 +236,22 @@ fn start_worker(
 ) -> anyhow::Result<(std::os::unix::net::UnixStream, std::process::Child)> {
     let (mut master, worker_end) = std::os::unix::net::UnixStream::pair()?;
 
-    let child_fd = worker_end.as_fd().try_clone_to_owned()?;
     let child = spawn_worker(&worker_end, log_dir)?;
-
-    send_handshake(&mut master, proxy_addr, config, child_fd.as_raw_fd())?;
     // The worker holds its own copy now. Without this close a worker that exits leaves the
     // channel open, and the test waits for an answer forever instead of failing.
-    drop(child_fd);
+    drop(worker_end);
 
+    send_handshake(&mut master, proxy_addr, config, listener.as_raw_fd())?;
     // The kernel keeps the listener alive through the descriptor of the worker only, so every
     // connection reaches the worker.
     drop(listener);
-    std::mem::drop(worker_end);
     Ok((master, child))
 }
 
-/// Connects through the worker, checks the echo of the payload and returns the open connection.
-async fn connect_and_echo(
-    proxy_addr: &SocketAddr,
-    payload: &[u8],
-) -> anyhow::Result<tokio::net::TcpStream> {
-    let mut client = wait_for_proxy(proxy_addr).await?;
-    expect_echo(&mut client, payload).await?;
-    Ok(client)
+/// Checks that the worker answers a connection that waited in the backlog of the listener before
+/// the worker started. A worker that opens the port itself never gets that connection.
+async fn expect_queued_echo(client: &mut tokio::net::TcpStream) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), expect_echo(client, b"first")).await?
 }
 
 /// Checks the heartbeat, the status request and a configuration change of the worker.
@@ -295,10 +288,10 @@ async fn a_worker_serves_the_listeners_of_the_master() -> anyhow::Result<()> {
     std::fs::create_dir_all(&log_dir)?;
 
     let config = worker_config(&proxy_port, &upstream_port.socket_addr());
-    let (mut master, child) = start_worker(listener, proxy_addr, &config, &log_dir)?;
-
     // The first connection stays open until the worker stops.
-    let client = connect_and_echo(&proxy_addr, b"first").await?;
+    let mut client = tokio::net::TcpStream::connect(proxy_addr).await?;
+    let (mut master, child) = start_worker(listener, proxy_addr, &config, &log_dir)?;
+    expect_queued_echo(&mut client).await?;
 
     check_commands(&mut master, &config, proxy_addr, child.id()).await?;
     stop_worker(master, child).await?;
