@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.9] - 2026-12-22
+
+### Added
+- The proxy of a platform app takes the proxy settings of the app as soon as they are saved, without a deployment: the domains, the main domain, the ports, compression, the request timeout, load balancing, sticky sessions, the bot blocker, gRPC-Web and the frame protection. A setting of the container, such as the image, the container port, the health check path or a volume, still applies at the next deployment.
+- Saving an app checks its proxy with the server first. A setting that the server cannot use, such as the name of a port that does not exist, answers `400 invalid_container_spec` and changes nothing.
+
+### Changed
+- A rollback restores the image or commit, the container settings and the environment variables of the earlier deployment. The domains and the other proxy settings stay as they were saved last; before, a rollback also brought back the old ones.
+- `require_approval` and `deploy_window` hold back only deployments, so a domain or proxy setting of such an app applies when it is saved.
+
 ## [3.9.8] - 2026-12-22
 
 ### Fixed
