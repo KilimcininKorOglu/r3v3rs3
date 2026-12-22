@@ -26,6 +26,9 @@ pub struct BodyProgress {
     last_frame: AtomicU64,
     /// True while the body waits for the client to send more data.
     waits_on_client: AtomicBool,
+    /// True when the body of the client failed, for example because it was malformed, ended
+    /// early or passed the size limit.
+    client_failed: AtomicBool,
     done: AtomicBool,
     finished: Notify,
 }
@@ -37,6 +40,7 @@ impl BodyProgress {
             start: Instant::now(),
             last_frame: AtomicU64::new(0),
             waits_on_client: AtomicBool::new(false),
+            client_failed: AtomicBool::new(false),
             done: AtomicBool::new(req.body().is_end_stream()),
             finished: Notify::new(),
         });
@@ -51,6 +55,11 @@ impl BodyProgress {
             })
         });
         (req, progress)
+    }
+
+    /// True when the body of the client failed.
+    pub fn client_failed(&self) -> bool {
+        self.client_failed.load(Ordering::Acquire)
     }
 
     /// True when the whole body was sent.
@@ -154,7 +163,8 @@ impl Body for ProgressBody {
                 }
             }
             Poll::Ready(None) => progress.finish(),
-            Poll::Ready(Some(Err(_))) | Poll::Pending => {}
+            Poll::Ready(Some(Err(_))) => progress.client_failed.store(true, Ordering::Release),
+            Poll::Pending => {}
         }
         poll
     }

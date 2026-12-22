@@ -287,6 +287,8 @@ HTTP / HTTPS proxy'sinde `max_body_size` değeri istek gövdesini byte cinsinden
 
 r3v3rs3 `Content-Length` header'ını kimlik doğrulamadan önce kontrol eder. Bu yüzden limitten büyük bir istek 413 Payload Too Large alır ve upstream sunucuya ulaşmaz. r3v3rs3, `Content-Length` taşımayan bir gövdeyi (örneğin chunked gövde) upstream sunucuya gönderirken sayar. Gövde, upstream sunucu yanıt vermeden limiti geçerse r3v3rs3 upstream isteğini durdurur ve istemci 413 alır. Upstream sunucu böyle bir gövdenin başını alabilir. Limit HTTP/1.1, HTTP/2 ve HTTP/3 isteklerine uygulanır.
 
+İstemcinin istek gövdesi bozuksa veya `Content-Length` değerine ulaşmadan biterse istemci 400 Bad Request alır. Geçersiz chunk boyutu taşıyan bir chunked gövde buna bir örnektir.
+
 ```toml
 [uploads]
 protocol = "http"

@@ -280,7 +280,8 @@ impl ConnectionPool {
             None => self.client_for(&req, upgrading_req.is_some()).request(req),
         };
         let res = response_headers(sending, request_timeout, &body)
-            .await?
+            .await
+            .map_err(|err| client_body_error(err, &body))?
             .map(|body| BoxBody::new(body.map_err(Into::into)));
 
         match upgrading_req {
@@ -452,6 +453,17 @@ where
         }
     }
     None
+}
+
+/// A request whose body failed on the side of the client fails with
+/// [`ProxyError::InvalidRequestBody`], because it is the failure of the client, not of the
+/// upstream server. Another error stays unchanged.
+fn client_body_error(err: SendError, body: &BodyProgress) -> SendError {
+    if body.client_failed() {
+        SendError::other(ProxyError::InvalidRequestBody)
+    } else {
+        err
+    }
 }
 
 /// The result of the upstream request. A timeout of the connection becomes

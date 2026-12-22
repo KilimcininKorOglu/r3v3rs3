@@ -1410,3 +1410,83 @@ async fn stalled_uploads_do_not_count_as_failures_of_the_upstream() -> anyhow::R
     })
     .await
 }
+
+/// An HTTP proxy for `localhost` with one route to two servers, the first server policy, a
+/// passive health check that takes a server out of service after two failures, and the body
+/// size limit.
+fn two_server_proxy(first: Url, second: Url, max_body_size: u64) -> ProxyKind {
+    http(HttpProxy {
+        vhosts: vec!["localhost".parse().unwrap()],
+        routes: vec![Route {
+            servers: vec![
+                Server::new(first.as_str().parse().unwrap()),
+                Server::new(second.as_str().parse().unwrap()),
+            ],
+            ..Default::default()
+        }],
+        load_balancing: LoadBalancing::First,
+        timeouts: timeouts(Duration::from_secs(10), Duration::from_secs(10)),
+        health_check: HealthCheck {
+            max_fails: 2,
+            fail_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+        max_body_size,
+        ..Default::default()
+    })
+}
+
+/// Sends a chunked `POST /` with the raw chunked `body` and reads the response until the server
+/// closes the connection.
+async fn post_chunked(addr: SocketAddr, body: &[u8]) -> anyhow::Result<String> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let head = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    read_until_close(&mut stream).await
+}
+
+/// A chunked body with an invalid chunk size line is malformed request syntax, so the client
+/// gets 400 Bad Request (RFC 9110 §15.5.1), not a gateway error that blames the upstream server.
+#[tokio::test]
+async fn a_malformed_body_gets_bad_request() -> anyhow::Result<()> {
+    let upstream = start_length_upstream(Duration::ZERO).await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = upload_proxy(&[upstream], no_passive_check());
+    let config = storage(vec![("upsyn", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        let response = post_chunked(proxy_port.socket_addr(), b"zz\r\n").await?;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        Ok(())
+    })
+    .await
+}
+
+/// A client that closes its side of the connection in the middle of a small body sent an
+/// incomplete request (RFC 9112 §8), so it gets 400 Bad Request. The proxy must not send the
+/// request to the upstream server without its body: the server would wait for the rest of the
+/// body, and the failed request would take it out of service for every other client.
+#[tokio::test]
+async fn incomplete_small_bodies_do_not_count_as_failures_of_the_upstream() -> anyhow::Result<()> {
+    let first = start_length_upstream(Duration::ZERO).await?;
+    let second = start_named_upstream("second").await?;
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = two_server_proxy(first, second, 0);
+    let config = storage(vec![("upcut", proxy_port.multiaddr_http(), proxy)]);
+
+    with_server(config, |_| async move {
+        wait_for_ports(&[&proxy_port]).await?;
+        for _ in 0..3 {
+            let mut stream = post_head(proxy_port.socket_addr(), 1000, true).await?;
+            stream.write_all(&[b'a'; 100]).await?;
+            stream.shutdown().await?;
+            let response = read_until_close(&mut stream).await?;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
+        assert_eq!(get_body(proxy_port.http_url("/")).await?, "0");
+        Ok(())
+    })
+    .await
+}

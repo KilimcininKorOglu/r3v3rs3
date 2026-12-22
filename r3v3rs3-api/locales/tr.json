@@ -729,6 +729,7 @@
   "error.git_provider_failed": "Git sağlayıcısı hata verdi: {reason}",
   "error.git_connection_in_use": "{name} uygulaması bu Git sağlayıcı bağlantısını kullanıyor.",
   "error.public_url_missing": "Webhook kurulmadan önce platformun genel adresini ayarlayın.",
+  "error_page.400": "Hatalı İstek",
   "error_page.401": "Yetkisiz Erişim",
   "error_page.403": "Erişim Engellendi",
   "error_page.408": "İstek Timeout'u",

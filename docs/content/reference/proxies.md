@@ -287,6 +287,8 @@ connect_timeout = "3s"
 
 r3v3rs3 checks the `Content-Length` header before authentication, so a larger request receives 413 Payload Too Large and does not reach an upstream server. A body without `Content-Length`, such as a chunked body, is counted while r3v3rs3 sends it to the upstream server. When the body passes the limit before the upstream server answers, r3v3rs3 stops the upstream request and the client receives 413. The upstream server can receive the start of such a body. The limit applies to HTTP/1.1, HTTP/2 and HTTP/3 requests.
 
+A client whose request body is malformed or ends before its `Content-Length`, for example a chunked body with an invalid chunk size, receives 400 Bad Request.
+
 ```toml
 [uploads]
 protocol = "http"

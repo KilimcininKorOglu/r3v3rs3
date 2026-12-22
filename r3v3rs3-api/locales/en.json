@@ -729,6 +729,7 @@
   "error.git_provider_failed": "The Git provider failed: {reason}",
   "error.git_connection_in_use": "The app {name} uses this Git provider connection.",
   "error.public_url_missing": "Set the public address of the platform before a webhook is installed.",
+  "error_page.400": "Bad Request",
   "error_page.401": "Unauthorized",
   "error_page.403": "Forbidden",
   "error_page.408": "Request Timeout",

@@ -42,6 +42,9 @@ pub enum ProxyError {
     #[error("the client did not send the request body in time")]
     RequestTimeout,
 
+    #[error("the client sent a malformed or incomplete request body")]
+    InvalidRequestBody,
+
     #[error("every upstream server of the route has an open circuit")]
     NoUpstreamAvailable,
 
@@ -70,6 +73,7 @@ impl ProxyError {
         match self {
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
+            Self::InvalidRequestBody => StatusCode::BAD_REQUEST,
             Self::NoUpstreamAvailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::DomainFrontingDetected => StatusCode::MISDIRECTED_REQUEST,
             Self::NoRouteFound => StatusCode::BAD_GATEWAY,
@@ -188,7 +192,8 @@ pub fn map_error(err: anyhow::Error) -> StatusCode {
 }
 
 /// The `error_page.<code>` key of every status code that [`map_error`] returns.
-const ERROR_PAGE_KEYS: [(u16, &str); 9] = [
+const ERROR_PAGE_KEYS: [(u16, &str); 10] = [
+    (400, "error_page.400"),
     (401, "error_page.401"),
     (403, "error_page.403"),
     (408, "error_page.408"),
@@ -247,7 +252,11 @@ mod tests {
             assert_eq!(status_text(code, Locale::Tr), Locale::Tr.t(key));
             assert_ne!(status_text(code, Locale::Tr), key);
         }
-        for code in [StatusCode::FORBIDDEN, StatusCode::REQUEST_TIMEOUT] {
+        for code in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
+            StatusCode::REQUEST_TIMEOUT,
+        ] {
             assert_ne!(status_text(code, Locale::Tr), status_text(code, Locale::En));
         }
     }

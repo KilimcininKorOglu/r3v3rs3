@@ -844,7 +844,8 @@ fn unrouted<R>(
 
 /// Reads a body of up to 16 KiB whole, so the traffic log can show it. The read fails with
 /// [`ProxyError::RequestTimeout`] when no part of the body arrives for the request timeout of
-/// the route. A larger body and a WebSocket request stream to the upstream server.
+/// the route, and with [`ProxyError::InvalidRequestBody`] when the body fails. A larger body
+/// and a WebSocket request stream to the upstream server.
 async fn buffer_request_body(
     shared: &SharedContext,
     mut req: Request<Incoming>,
@@ -867,10 +868,9 @@ async fn buffer_request_body(
             let preview = sanitize_body_preview(String::from_utf8(bytes.to_vec()).ok());
             (Ok(Request::from_parts(parts, full_body(bytes))), preview)
         }
-        Ok(Err(_)) => (
-            Ok(Request::from_parts(parts, full_body(Bytes::new()))),
-            None,
-        ),
+        // The body is malformed or ended early, so the request must not reach the upstream
+        // server without it.
+        Ok(Err(_)) => (Err(ProxyError::InvalidRequestBody), None),
         Err(err) => (Err(err), None),
     }
 }
