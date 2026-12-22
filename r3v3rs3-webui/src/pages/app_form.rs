@@ -89,6 +89,8 @@ pub struct AppForm {
     /// One extra port name or id on each line, beyond the port list.
     pub custom_ports: String,
     pub health_check_path: String,
+    /// The request timeout of the proxy in the text form of a duration; empty for the default.
+    pub request_timeout: String,
     /// One mount on each line: `volume:/path` or `volume:/path:ro`.
     pub volumes: String,
     pub restart: RestartPolicy,
@@ -163,6 +165,7 @@ impl Default for AppForm {
             ports: Vec::new(),
             custom_ports: String::new(),
             health_check_path: String::new(),
+            request_timeout: String::new(),
             volumes: String::new(),
             restart: RestartPolicy::default(),
             memory_mb: String::new(),
@@ -260,6 +263,7 @@ impl AppForm {
             ports: spec.ports.clone(),
             custom_ports: String::new(),
             health_check_path: spec.health_check_path.clone().unwrap_or_default(),
+            request_timeout: optional(spec.request_timeout.map(r3v3rs3_api::duration::format)),
             volumes: lines(spec.volumes.iter().map(mount_line)),
             restart: spec.restart,
             memory_mb: optional(spec.limits.memory_bytes.map(|bytes| bytes / BYTES_PER_MB)),
@@ -491,12 +495,13 @@ impl AppForm {
         let (targets, load_balancing) = self.parse_replica_settings(locale)?;
         let (domains, canonical_domain) = self.domains(locale)?;
         let alert_rules = self.parse_alert_rules()?;
+        let (ports, request_timeout) = self.proxy_settings(locale)?;
         Ok(AppSpec {
             source: self.source(locale)?,
             port: self.port(locale)?,
             domains,
             canonical_domain,
-            ports: self.spec_ports(locale)?,
+            ports,
             health_check_path: non_empty(&self.health_check_path).map(str::to_string),
             volumes,
             restart,
@@ -535,7 +540,26 @@ impl AppForm {
                 .as_deref()
                 .and_then(|id| id.parse().ok()),
             lifecycle_hooks: self.parse_lifecycle_hooks(),
+            request_timeout,
         })
+    }
+
+    /// The ports that serve the app and the request timeout of its proxy.
+    fn proxy_settings(&self, locale: Locale) -> Result<(Vec<String>, Option<Duration>), String> {
+        Ok((
+            self.spec_ports(locale)?,
+            self.parse_request_timeout(locale)?,
+        ))
+    }
+
+    /// The request timeout of the proxy. An empty field keeps the default of the proxy.
+    fn parse_request_timeout(&self, locale: Locale) -> Result<Option<Duration>, String> {
+        non_empty(&self.request_timeout)
+            .map(|text| {
+                r3v3rs3_api::duration::parse(text)
+                    .map_err(|_| locale.t("apps.invalid_request_timeout").to_string())
+            })
+            .transpose()
     }
 
     fn parse_lifecycle_hooks(&self) -> Option<r3v3rs3_api::platform::DeploymentLifecycleHooks> {
@@ -963,6 +987,7 @@ pub fn fields_view(
             { canonical_domain_select(locale, form) }
             { ports_view(locale, form, options.ports) }
             { text_field(locale, form, "apps.health_check_path", Some("apps.health_check_path_hint"), |f| &mut f.health_check_path) }
+            { text_field(locale, form, "apps.request_timeout", Some("apps.request_timeout_hint"), |f| &mut f.request_timeout) }
             { text_field(locale, form, "apps.host_ports", Some("apps.host_ports_hint"), |f| &mut f.host_ports) }
             { database_select(locale, form, options.databases) }
             { env_groups_view(locale, form, options.env_groups) }
@@ -1991,6 +2016,54 @@ mod tests {
         let edited = AppForm::edit(&entry);
         assert!(!edited.compression);
         assert!(!edited.parse(Locale::En).unwrap().spec.compression);
+    }
+
+    /// The saved app of `request`.
+    fn entry_of(request: AppRequest) -> AppEntry {
+        AppEntry {
+            id: "abc-def".parse().unwrap(),
+            name: request.name,
+            target: request.target,
+            spec: request.spec,
+            git_token_set: false,
+            webhook_secret_set: false,
+            hook: None,
+            update: None,
+            catalog_update: None,
+            stopped: false,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// The requirement: the request timeout field takes the text form of a duration, as the
+    /// spec of the API, MCP and the CLI does. An empty field keeps the proxy default and `0s`
+    /// is no limit. An edit shows a saved value, so a save of the form keeps it, also a value
+    /// that only the API sets, such as `500ms` or more than a day. A malformed value stops the
+    /// save with a message in the selected language.
+    #[test]
+    fn the_request_timeout_field_takes_a_duration() {
+        let with = |value: &str| AppForm {
+            request_timeout: value.into(),
+            ..image_form()
+        };
+        let read = |form: AppForm| form.parse(Locale::En).unwrap().spec.request_timeout;
+        assert_eq!(read(with(" ")), None);
+        assert_eq!(read(with(" 5m ")), Some(Duration::from_secs(300)));
+        assert_eq!(read(with("0s")), Some(Duration::ZERO));
+        for saved in [
+            Duration::ZERO,
+            Duration::from_millis(500),
+            Duration::from_secs(90_000),
+        ] {
+            let mut request = image_form().parse(Locale::En).unwrap();
+            request.spec.request_timeout = Some(saved);
+            assert_eq!(read(AppForm::edit(&entry_of(request))), Some(saved));
+        }
+        assert_eq!(
+            with("soon").parse(Locale::Tr).unwrap_err(),
+            Locale::Tr.t("apps.invalid_request_timeout")
+        );
     }
 
     /// The requirement (Golden Rule 6): every option of a dynamic select has a unique `key`, so a

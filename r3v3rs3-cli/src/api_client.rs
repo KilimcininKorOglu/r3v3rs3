@@ -1591,6 +1591,7 @@ fn build_store_spec(
         project_id: None,
         environment_id: None,
         lifecycle_hooks: None,
+        request_timeout: None,
     })
 }
 

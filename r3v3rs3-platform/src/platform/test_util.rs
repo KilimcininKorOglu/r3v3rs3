@@ -101,6 +101,7 @@ pub fn request(name: &str) -> AppRequest {
             project_id: None,
             environment_id: None,
             lifecycle_hooks: None,
+            request_timeout: None,
         },
     }
 }

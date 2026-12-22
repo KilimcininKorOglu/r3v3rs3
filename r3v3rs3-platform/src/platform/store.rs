@@ -1487,6 +1487,7 @@ mod tests {
                 project_id: None,
                 environment_id: None,
                 lifecycle_hooks: None,
+                request_timeout: None,
             },
             git_token_set: false,
             webhook_secret_set: false,

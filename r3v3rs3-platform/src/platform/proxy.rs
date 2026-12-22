@@ -10,7 +10,9 @@ use r3v3rs3_api::header_rules::HeaderRules;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{AppSpec, PlatformConfig};
 use r3v3rs3_api::proxy::{HttpProxy, MaintenanceConfig, ProxyKind, Route, Server, ServerUrl};
-use r3v3rs3_api::upstream::{CircuitBreaker, HealthCheck};
+use r3v3rs3_api::upstream::{
+    CircuitBreaker, DEFAULT_REQUEST_TIMEOUT, HealthCheck, UpstreamTimeouts,
+};
 use r3v3rs3_api::vhost::VirtualHost;
 use std::time::Duration;
 
@@ -144,6 +146,10 @@ fn app_http(spec: &AppSpec, servers: Vec<Server>) -> HttpProxy {
             HeaderRules::default()
         },
         compression: app_compression(spec),
+        timeouts: UpstreamTimeouts {
+            request: spec.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -303,7 +309,56 @@ mod tests {
             project_id: None,
             environment_id: None,
             lifecycle_hooks: None,
+            request_timeout: None,
         }
+    }
+
+    /// The running and the stopped proxy of an app with `spec`.
+    fn running_and_stopped(spec: &AppSpec) -> anyhow::Result<Vec<HttpProxy>> {
+        let app = LiveApp {
+            id: "abc-def".parse()?,
+            name: "shop",
+            spec,
+            host_ports: vec![HostServer::from(49153)],
+        };
+        let config = PlatformConfig::default();
+        let running = app_proxy(&app, &config)?.context("a running proxy")?;
+        let stopped =
+            stopped_app_proxy(app.id, "shop", spec, &config).context("a stopped proxy")?;
+        [running, stopped]
+            .into_iter()
+            .map(|proxy| match proxy.definition.kind {
+                ProxyKind::Http(http) => Ok(*http),
+                _ => anyhow::bail!("an HTTP proxy"),
+            })
+            .collect()
+    }
+
+    /// The requirement: the request timeout of an app becomes `timeouts.request` of its proxy,
+    /// so an app that takes long uploads or answers slowly is not cut at the 60 s default. `0s`
+    /// stays zero, which is no limit. The connect timeout keeps its default, no route replaces
+    /// the value, and a stopped app keeps it for its start. An app without the value gets the
+    /// default timeouts of a proxy.
+    #[test]
+    fn an_app_proxy_takes_the_request_timeout_of_the_app() -> anyhow::Result<()> {
+        for request in [Duration::from_secs(300), Duration::ZERO] {
+            let slow = AppSpec {
+                request_timeout: Some(request),
+                ..spec(&["shop.example.com"])
+            };
+            for http in running_and_stopped(&slow)? {
+                let expected = UpstreamTimeouts {
+                    request,
+                    ..UpstreamTimeouts::default()
+                };
+                assert_eq!(http.timeouts, expected);
+                assert!(http.routes.iter().all(|route| route.timeouts.is_none()));
+            }
+        }
+        for http in running_and_stopped(&spec(&["shop.example.com"]))? {
+            assert_eq!(http.timeouts, UpstreamTimeouts::default());
+        }
+        Ok(())
     }
 
     #[test]

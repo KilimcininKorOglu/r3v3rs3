@@ -17,6 +17,7 @@ use crate::upstream::{LoadBalancing, StickyCookie};
 use serde_default::DefaultFromSerde;
 use serde_derive::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 use utoipa::{IntoParams, ToSchema};
 
 /// The id of the target that runs the containers on the server of r3v3rs3 itself.
@@ -1285,6 +1286,19 @@ pub struct AppSpec {
     /// gzip, so the app needs no compression of its own behind the proxy.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub compression: bool,
+
+    /// `timeouts.request` of the generated proxy: the wait for the response headers after the
+    /// request body ends, the time that the request body may go without a new part, and the
+    /// time that an upgraded connection such as a WebSocket may pass no byte. `0s` disables
+    /// these limits. Without a value the proxy uses its default of 60 s.
+    #[serde(
+        default,
+        with = "crate::duration::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<String>, example = "5m")]
+    #[schemars(with = "Option<String>")]
+    pub request_timeout: Option<Duration>,
 
     /// Optional deployment lifecycle hooks (pre-deploy migration, post-deploy cache warmup, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2956,6 +2970,48 @@ mod tests {
         assert_eq!(stored["compression"], json!(false));
         let reloaded: AppSpec = serde_json::from_value(stored).unwrap();
         assert!(!reloaded.compression);
+    }
+
+    /// The requirement: the request timeout of an app is the text form of a duration, as the
+    /// timeouts of a proxy are. A spec without it keeps the proxy default, `0s` stays zero (no
+    /// limit) through a save and a reload, and an empty, malformed, negative or oversized value
+    /// is refused instead of read as a default. The JSON schema that MCP clients read names a
+    /// text value.
+    #[test]
+    fn the_request_timeout_of_an_app_is_the_text_form_of_a_duration() {
+        let read = |timeout: serde_json::Value| {
+            serde_json::from_value::<AppSpec>(json!({
+                "source": {"type": "image", "image": "nginx:1.27"},
+                "port": 80,
+                "request_timeout": timeout,
+            }))
+        };
+        let saved = serde_json::from_value::<AppSpec>(json!({
+            "source": {"type": "image", "image": "nginx:1.27"},
+            "port": 80,
+        }))
+        .unwrap();
+        assert_eq!(saved.request_timeout, None);
+        assert!(serde_json::to_value(&saved).unwrap()["request_timeout"].is_null());
+        assert_eq!(
+            read(json!("5m")).unwrap().request_timeout,
+            Some(Duration::from_secs(300))
+        );
+        let stored = serde_json::to_value(read(json!("0s")).unwrap()).unwrap();
+        assert_eq!(stored["request_timeout"], json!("0s"));
+        let reloaded: AppSpec = serde_json::from_value(stored).unwrap();
+        assert_eq!(reloaded.request_timeout, Some(Duration::ZERO));
+        for invalid in ["", "soon", "-1s", "600000000000y"] {
+            assert!(read(json!(invalid)).is_err(), "{invalid:?}");
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(AppSpec)).unwrap();
+        let types = &schema["properties"]["request_timeout"]["type"];
+        assert!(
+            types
+                .as_array()
+                .is_some_and(|t| t.contains(&json!("string"))),
+            "{schema}"
+        );
     }
 
     #[test]

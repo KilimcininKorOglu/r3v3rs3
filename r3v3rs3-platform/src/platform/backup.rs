@@ -1153,6 +1153,7 @@ fn create_database_spec(
         project_id: None,
         environment_id: None,
         lifecycle_hooks: None,
+        request_timeout: None,
     })
 }
 

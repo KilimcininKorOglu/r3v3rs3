@@ -389,6 +389,7 @@ fn replica_app_request(
             project_id: request.project_id,
             environment_id: request.environment_id,
             lifecycle_hooks: None,
+            request_timeout: None,
         },
     })
 }
@@ -649,6 +650,7 @@ fn app_request(
             project_id: request.project_id,
             environment_id: request.environment_id,
             lifecycle_hooks: None,
+            request_timeout: None,
         },
     })
 }

@@ -1451,6 +1451,7 @@ fn build_store_app_request(
         project_id: None,
         environment_id: None,
         lifecycle_hooks: None,
+        request_timeout: None,
     };
 
     Ok(r3v3rs3_api::platform::AppRequest { name, target, spec })
@@ -3231,7 +3232,7 @@ impl McpServer {
 
     /// Create a new PaaS application.
     #[tool(
-        description = "Create an app on the deployment platform without starting it. `app` is the body of POST /api/apps: `name`, `target` (`local` for the Docker engine of this server, or an agent target id from `list_targets`) and `spec` with `source` ({\"type\": \"image\", \"image\": \"nginx:1.27\"}, {\"type\": \"git\", \"repository\": \"https://...\", \"branch\": \"main\"} or {\"type\": \"compose\", ...}), the container `port`, `domains` and the listener `ports` that route to it. The optional `canonical_domain`, one of `domains`, redirects the other domains with 301 to it. `compression` (default true) makes the proxy compress text responses with zstd, br or gzip; set it to false to pass the responses of the app unchanged. Returns the new app with its id. Set environment variables with `update_app_env`, then start it with `deploy_app`. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Create an app on the deployment platform without starting it. `app` is the body of POST /api/apps: `name`, `target` (`local` for the Docker engine of this server, or an agent target id from `list_targets`) and `spec` with `source` ({\"type\": \"image\", \"image\": \"nginx:1.27\"}, {\"type\": \"git\", \"repository\": \"https://...\", \"branch\": \"main\"} or {\"type\": \"compose\", ...}), the container `port`, `domains` and the listener `ports` that route to it. The optional `canonical_domain`, one of `domains`, redirects the other domains with 301 to it. `compression` (default true) makes the proxy compress text responses with zstd, br or gzip; set it to false to pass the responses of the app unchanged. `request_timeout` (a duration such as \"5m\"; default 60s, \"0s\" for no limit) sets how long the proxy waits for the response headers after the request body ends, and how long the request body or a WebSocket may stay idle. Returns the new app with its id. Set environment variables with `update_app_env`, then start it with `deploy_app`. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn create_app(
         &self,
@@ -3252,7 +3253,7 @@ impl McpServer {
 
     /// Update an application's specification.
     #[tool(
-        description = "Replace the name, the target and the whole spec of an app (`id`, `app` in the form of POST /api/apps). Start from `get_app`, because fields you leave out fall back to their defaults; `canonical_domain` must stay one of `domains`. The running containers and the proxy settings of the spec (such as `compression` and `canonical_domain`) change only at the next deployment; call `deploy_app` to apply the change. Returns the updated app. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Replace the name, the target and the whole spec of an app (`id`, `app` in the form of POST /api/apps). Start from `get_app`, because fields you leave out fall back to their defaults; `canonical_domain` must stay one of `domains`. The running containers and the proxy settings of the spec (such as `compression`, `canonical_domain` and `request_timeout`) change only at the next deployment; call `deploy_app` to apply the change. Returns the updated app. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn update_app(
         &self,
