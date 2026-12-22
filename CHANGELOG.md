@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.8] - 2026-12-22
+
+### Fixed
+- A zero-downtime upgrade (SIGUSR2) and the start of a worker work with more than 253 listeners. Linux takes at most 253 descriptors in one message, so the handover failed before; it now sends them in several messages.
+- A handover has no limit of 1024 listeners any more. The ports behind the listeners above that number stayed closed after an upgrade.
+- A server without ports and without a WebUI listener can upgrade with SIGUSR2. An upgrade that receives fewer listeners than the old process announced now fails instead of leaving their ports closed.
+- The buffer of the descriptor messages has the alignment that the kernel structures in it need.
+
+### Changed
+- The MCP server uses `rmcp` 3.16 without `chrono`, which is unmaintained (RUSTSEC-2026-0543). A malformed request body gets 400 and an unknown MCP session gets 404.
+- Compose files and CLI manifests are read with `yaml_serde` instead of `serde_yaml_ng`, whose parser `unsafe-libyaml` is unmaintained (RUSTSEC-2024-0449). The supply-chain policy no longer ignores these two advisories.
+- The command line client and the WebUI forbid unsafe code. The server takes over its sockets without unsafe code, and every unsafe block that stays states why it is sound.
+- The worker test hands the real listener to the worker and checks a connection that waited before the worker started. The test of the WebUI environment variables sets them in a child process.
+
 ## [3.9.7] - 2026-12-22
 
 ### Changed
