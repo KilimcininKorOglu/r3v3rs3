@@ -255,10 +255,6 @@ fn parse_boolish(value: &str) -> Result<bool, String> {
 mod tests {
     use super::*;
 
-    /// Serializes the tests that read or write the `R3V3RS3_*` environment, because
-    /// `cargo test` runs them as threads of one process that share it.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn test_parse_boolish() {
         assert_eq!(parse_boolish("1"), Ok(true));
@@ -275,9 +271,6 @@ mod tests {
 
     #[test]
     fn test_no_webui_cli_parsing() {
-        let _env = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let default_cli = Cli::try_parse_from(["r3-server", "start"]).unwrap();
         if let Command::Start(args) = default_cli.command {
             assert!(!args.no_webui);
@@ -345,24 +338,22 @@ mod tests {
         assert!(!start_args(&["r3-server", "start", "--webui-listen", "0"]).webui_listen);
     }
 
+    /// Runs itself again in a child process that has the variables. Setting them in this process
+    /// is unsound, because the SQLite of other test threads reads the environment with `getenv`.
     #[test]
     fn test_no_webui_env_parsing() {
-        let _env = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        unsafe {
-            std::env::set_var("R3V3RS3_NO_WEBUI", "1");
-            std::env::set_var("R3V3RS3_WEBUI", "127.0.0.1:46492");
+        if std::env::var_os("R3V3RS3_NO_WEBUI").is_some() {
+            assert!(start_args(&["r3-server", "start"]).no_webui);
+            return;
         }
-        let cli = Cli::try_parse_from(["r3-server", "start"]).unwrap();
-        if let Command::Start(args) = cli.command {
-            assert!(args.no_webui);
-        } else {
-            panic!("expected Start command");
-        }
-        unsafe {
-            std::env::remove_var("R3V3RS3_NO_WEBUI");
-            std::env::remove_var("R3V3RS3_WEBUI");
-        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "args::tests::test_no_webui_env_parsing"])
+            .env("R3V3RS3_NO_WEBUI", "1")
+            .env("R3V3RS3_WEBUI", "127.0.0.1:46492")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // A filter that matches no test also exits with success.
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 }
