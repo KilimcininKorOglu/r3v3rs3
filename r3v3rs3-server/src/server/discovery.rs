@@ -136,6 +136,14 @@ impl DiscoveryRegistry {
         (sealed, issues)
     }
 
+    /// Marks a provider whose latest snapshot could not be applied. Its proxies stay as they are.
+    pub fn set_error(&mut self, provider: DiscoveryProvider, message: String) {
+        if let Some(record) = self.providers.get_mut(&provider) {
+            record.state = DiscoveryState::Error;
+            record.error = Some(message);
+        }
+    }
+
     pub fn set_result(
         &mut self,
         provider: DiscoveryProvider,
@@ -573,10 +581,7 @@ mod tests {
     fn discovered(key: &str, ports: &[&str], kind: ProxyKind) -> DiscoveredProxy {
         DiscoveredProxy {
             key: key.into(),
-            source: DiscoverySource {
-                provider: DiscoveryProvider::Docker,
-                resource: "web-1".into(),
-            },
+            source: DiscoverySource::new(DiscoveryProvider::Docker, "web-1"),
             definition: ProxyDefinition {
                 key: "http.app".into(),
                 name: "app".into(),
@@ -623,10 +628,7 @@ mod tests {
     fn discovered_from(provider: DiscoveryProvider, key: &str, ports: &[&str]) -> DiscoveredProxy {
         DiscoveredProxy {
             key: key.into(),
-            source: DiscoverySource {
-                provider,
-                resource: "app".into(),
-            },
+            source: DiscoverySource::new(provider, "app"),
             definition: ProxyDefinition {
                 key: format!("http.{key}"),
                 name: "app".into(),

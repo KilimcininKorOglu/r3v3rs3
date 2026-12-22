@@ -223,10 +223,7 @@ mod tests {
                 kind,
                 ..Default::default()
             },
-            source: provider.map(|provider| DiscoverySource {
-                provider,
-                resource: id.into(),
-            }),
+            source: provider.map(|provider| DiscoverySource::new(provider, id)),
             status: None,
         }
     }

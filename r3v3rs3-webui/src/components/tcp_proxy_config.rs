@@ -132,7 +132,7 @@ pub fn tcp_proxy_config(props: &Props) -> Html {
         <>
             { servers_view(locale, &upstream_servers, &errors, true) }
 
-            { upstream_form_view(locale, &upstream, &errors, false) }
+            { upstream_form_view(locale, &upstream, &errors, false, false) }
 
             { circuit_breaker_view(locale, &circuit_breaker, &errors, "proxy_form.circuit_breaker_tcp_hint") }
 

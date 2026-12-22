@@ -97,6 +97,12 @@ impl Platform {
             .is_ok()
     }
 
+    /// Makes the next read send the proxies again even when they did not change. The server asks
+    /// for it when it could not use the last snapshot.
+    pub async fn resend_proxies(&self) {
+        *self.sent.lock().await = None;
+    }
+
     /// Whether `request` changes a setting that the proxy of `current` follows as soon as it is
     /// saved.
     ///

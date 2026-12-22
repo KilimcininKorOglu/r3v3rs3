@@ -31,6 +31,7 @@ use crate::{
 use quinn::Incoming;
 use r3v3rs3_api::access_list::{AccessListEntry, apply_access_lists};
 use r3v3rs3_api::app::{AppConfig, AppInfo, WorkerEntry, WorkerStatusEntry, WorkerStatusReport};
+use r3v3rs3_api::app_proxy::AppProxySettings;
 use r3v3rs3_api::discovery::{DiscoveryProvider, DiscoveryState, DiscoveryStatus};
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::event::ServerEvent;
@@ -151,6 +152,15 @@ fn manual_proxies(mut proxies: Vec<ProxyEntry>) -> Vec<ProxyEntry> {
         }
     }
     proxies
+}
+
+/// Puts the stored proxy settings of its app on a generated proxy. A preview uses the settings of
+/// the app that it previews, so it is not open when that app asks for a password.
+fn put_app_settings(settings: &HashMap<ShortId, AppProxySettings>, proxy: &mut DiscoveredProxy) {
+    let app = proxy.source.settings_app();
+    if let Some(settings) = app.and_then(|app| settings.get(&app)) {
+        settings.apply(&mut proxy.definition.kind);
+    }
 }
 
 /// Gives an HTTP proxy the IP filters and the authentication of its access lists.
@@ -576,7 +586,7 @@ impl ServerState {
             }
             ServerCommand::CheckDiscoveredProxy { proxy, reply } => {
                 // A caller that went away needs no answer.
-                let _ = reply.send(self.check_discovered_proxy(&proxy));
+                let _ = reply.send(self.check_discovered_proxy(*proxy).await);
             }
             ServerCommand::SrvUpdated { name } => {
                 info!(name, "reloading the proxies for the new SRV targets");
@@ -1043,10 +1053,70 @@ impl ServerState {
         let provider = snapshot.provider;
         self.discovery.update(snapshot);
         let certs_changed = self.apply_discovery_certs(provider).await;
-        let proxies_changed = self.apply_discovery(provider).await;
+        // A failure keeps the present proxies, and `apply_discovery` reports it.
+        let proxies_changed = self.apply_discovery(provider).await.unwrap_or(false);
         self.finish_discovery_update(proxies_changed, certs_changed)
             .await;
         self.start_http_challenges().await;
+    }
+
+    /// Saves the proxy settings of an app and puts them on its proxy at once.
+    pub async fn commit_app_proxy_settings(
+        &mut self,
+        app: ShortId,
+        settings: &AppProxySettings,
+    ) -> Result<(), Error> {
+        self.storage.save_app_proxy_settings(app, settings).await?;
+        let applied = self.apply_discovery(DiscoveryProvider::Platform).await;
+        self.finish_discovery_update(matches!(applied, Ok(true)), false)
+            .await;
+        applied.map(|_| ())
+    }
+
+    /// The proxy that the platform generated for an app, without the stored proxy settings.
+    pub fn generated_app_proxy(&self, app: ShortId) -> Option<ProxyKind> {
+        self.discovery
+            .proxies(DiscoveryProvider::Platform)
+            .into_iter()
+            .find(|proxy| proxy.source.editable_app() == Some(app))
+            .map(|proxy| proxy.definition.kind)
+    }
+
+    /// Whether the stored proxy settings of an app use a resource. An app without a running
+    /// deployment has no proxy in the list, but it uses its settings again at its next deployment.
+    pub async fn app_proxy_settings_use(
+        &self,
+        uses: impl Fn(&AppProxySettings) -> bool + Send,
+    ) -> Result<bool, Error> {
+        let settings = self.storage.load_app_proxy_settings().await?;
+        Ok(settings.values().any(uses))
+    }
+
+    /// The proxies of a provider with the stored proxy settings of their apps.
+    async fn discovered_proxies(
+        &self,
+        provider: DiscoveryProvider,
+    ) -> Result<Vec<DiscoveredProxy>, Error> {
+        let mut proxies = self.discovery.proxies(provider);
+        if provider == DiscoveryProvider::Platform {
+            let settings = self.storage.load_app_proxy_settings().await?;
+            for proxy in &mut proxies {
+                put_app_settings(&settings, proxy);
+            }
+        }
+        Ok(proxies)
+    }
+
+    /// Reports proxy settings that cannot be read. Without them an app could lose its
+    /// authentication, so its proxies stay as they are until the platform sends them again.
+    fn report_unread_settings(&mut self, provider: DiscoveryProvider, err: &Error) {
+        error!(%provider, %err, "the app proxies were not updated");
+        self.discovery.set_error(provider, err.to_string());
+        if let PlatformHandle::Ready(platform) = &self.platform {
+            // A publish holds the lock of the sent list while it waits for this loop.
+            let platform = platform.clone();
+            tokio::spawn(async move { platform.resend_proxies().await });
+        }
     }
 
     /// Sends the changed lists to the event subscribers and sets up the ports again.
@@ -1071,11 +1141,18 @@ impl ServerState {
         changed
     }
 
-    /// Builds the proxies of a provider from its latest snapshot and the current ports. Returns
-    /// true when the proxy list changed.
-    async fn apply_discovery(&mut self, provider: DiscoveryProvider) -> bool {
+    /// Builds the proxies of a provider from its latest snapshot, the stored proxy settings of the
+    /// apps and the current ports. Returns true when the proxy list changed. When the settings
+    /// cannot be read, the present proxies stay and the status of the provider shows the error.
+    async fn apply_discovery(&mut self, provider: DiscoveryProvider) -> Result<bool, Error> {
+        let proxies = match self.discovered_proxies(provider).await {
+            Ok(proxies) => proxies,
+            Err(err) => {
+                self.report_unread_settings(provider, &err);
+                return Err(err);
+            }
+        };
         let ports = self.ports.entries().cloned().collect::<Vec<_>>();
-        let proxies = self.discovery.proxies(provider);
         let built = discovery::build(
             provider,
             &proxies,
@@ -1097,7 +1174,7 @@ impl ServerState {
         }
         self.discovery
             .set_result(provider, added, issues, acme_targets);
-        update.changed
+        Ok(update.changed)
     }
 
     /// Rebuilds the proxies of every provider, because a port change can resolve a port name
@@ -1106,7 +1183,7 @@ impl ServerState {
         let providers = self.discovery.providers();
         let mut changed = false;
         for provider in &providers {
-            changed |= self.apply_discovery(*provider).await;
+            changed |= self.apply_discovery(*provider).await.unwrap_or(false);
         }
         if !providers.is_empty() {
             self.publish_discovery();
@@ -1128,9 +1205,11 @@ impl ServerState {
     }
 
     /// Whether [`Self::apply_discovery`] would add this proxy, or the reason why not.
-    fn check_discovered_proxy(&self, proxy: &DiscoveredProxy) -> Result<(), String> {
+    async fn check_discovered_proxy(&self, mut proxy: DiscoveredProxy) -> Result<(), String> {
+        let settings = self.storage.load_app_proxy_settings().await;
+        put_app_settings(&settings.map_err(|err| err.to_string())?, &mut proxy);
         let ports = self.ports.entries().cloned().collect::<Vec<_>>();
-        discovery::build_proxy(proxy, &ports, &|proxy| {
+        discovery::build_proxy(&proxy, &ports, &|proxy| {
             self.validate_discovered_proxy(proxy)
         })
         .map(|_| ())

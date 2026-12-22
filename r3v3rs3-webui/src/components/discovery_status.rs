@@ -139,10 +139,10 @@ mod tests {
         };
         let discovered = ProxyEntry {
             id: "dis-cov".parse().unwrap(),
-            source: Some(r3v3rs3_api::discovery::DiscoverySource {
-                provider: r3v3rs3_api::discovery::DiscoveryProvider::Platform,
-                resource: "web".into(),
-            }),
+            source: Some(r3v3rs3_api::discovery::DiscoverySource::new(
+                r3v3rs3_api::discovery::DiscoveryProvider::Platform,
+                "web",
+            )),
             status: None,
             proxy: Default::default(),
         };

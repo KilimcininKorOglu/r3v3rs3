@@ -255,6 +255,7 @@ mod tests {
             Error::ProxyReadOnly {
                 id: "abc".parse().unwrap(),
             },
+            Error::AppProxyFieldLocked { field: text() },
             Error::NotHttpProxy {
                 id: "abc".parse().unwrap(),
             },
@@ -329,6 +330,7 @@ mod tests {
             Error::Forbidden,
             Error::FailedToCreateAccount,
             Error::FailedToLoadAccounts,
+            Error::FailedToLoadAppProxySettings,
             Error::InvalidLoginCredentials,
             Error::TooManyLoginAttempts,
             Error::IpBanned { seconds: 0 },

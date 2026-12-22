@@ -1,10 +1,11 @@
 use crate::API_ENDPOINT;
-use crate::components::http_proxy_config::HttpProxyConfig;
+use crate::components::http_proxy_config::{HttpProxyConfig, app_fields};
 use crate::components::tcp_proxy_config::TcpProxyConfig;
 use crate::components::udp_proxy_config::UdpProxyConfig;
 use crate::i18n::use_locale;
 use crate::store::PortStore;
 use gloo_net::http::Request;
+use r3v3rs3_api::app_proxy::copy_app_fields;
 use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::proxy::{HttpProxy, ProxyKind, TcpProxy, UdpProxy};
@@ -38,6 +39,9 @@ const PROTOCOLS: &[ProxyProtocol] = &[ProxyProtocol::Http, ProxyProtocol::Tcp, P
 pub struct Props {
     #[prop_or_default]
     pub proxy: Proxy,
+    /// The proxy belongs to an app, so the fields that the app settings control are read-only.
+    #[prop_or_default]
+    pub from_app: bool,
     pub onchanged: Callback<Result<Proxy, HashMap<String, String>>>,
 }
 
@@ -84,13 +88,15 @@ pub fn proxy_config(props: &Props) -> Html {
 
     let prev_entry =
         use_state::<Result<Proxy, HashMap<String, String>>, _>(|| Err(Default::default()));
+    let from_app = props.from_app;
     let entry = get_site(
         *active,
         &name,
         &bound_ports,
         kinds.of(*protocol),
         &compatible_ports,
-    );
+    )
+    .map(|edited| keep_app_fields(props, edited));
 
     if entry != *prev_entry {
         prev_entry.set(entry.clone());
@@ -101,7 +107,7 @@ pub fn proxy_config(props: &Props) -> Html {
     let tcp_proxy = tcp_proxy_of(&props.proxy.kind);
     let udp_proxy = udp_proxy_of(&props.proxy.kind);
 
-    html! {
+    let general = html! {
         <>
             <label class="relative inline-flex items-center cursor-pointer mb-6">
                 <input onchange={active_onchange} type="checkbox" checked={*active} class="sr-only peer" />
@@ -125,9 +131,15 @@ pub fn proxy_config(props: &Props) -> Html {
             <ul class="h-32 pb-3 overflow-y-auto text-sm text-neutral-700 bg-neutral-50 dark:text-neutral-200 dark:bg-neutral-800 dark:border-neutral-600 border border-neutral-300 rounded-lg">
                 { compatible_ports.into_iter().map(|entry| port_item(entry, &bound_ports)).collect::<Html>() }
             </ul>
+        </>
+    };
+
+    html! {
+        <>
+            { app_fields(from_app, general) }
 
             if *protocol == ProxyProtocol::Http {
-                <HttpProxyConfig onchanged={http_proxy_onchanged} proxy={http_proxy} />
+                <HttpProxyConfig onchanged={http_proxy_onchanged} proxy={http_proxy} {from_app} />
             } else if *protocol == ProxyProtocol::Tcp {
                 <TcpProxyConfig onchanged={tcp_proxy_onchanged} proxy={tcp_proxy} />
             } else {
@@ -135,6 +147,14 @@ pub fn proxy_config(props: &Props) -> Html {
             }
         </>
     }
+}
+
+/// The edited proxy. The proxy of an app keeps the fields that the app settings control.
+fn keep_app_fields(props: &Props, mut edited: Proxy) -> Proxy {
+    if props.from_app {
+        copy_app_fields(&props.proxy, &mut edited);
+    }
+    edited
 }
 
 type KindResult = Result<ProxyKind, HashMap<String, String>>;

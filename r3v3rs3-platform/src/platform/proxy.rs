@@ -1,6 +1,7 @@
 //! The proxies of the deployment platform. The platform sends them to the server as the snapshot
-//! of the `Platform` discovery provider, so they are read-only and the server does not save them.
-//! The platform sends them again after each start.
+//! of the `Platform` discovery provider, and the server does not save them. The platform sends them
+//! again after each start. The server puts the stored proxy settings of the app on each of them
+//! ([`r3v3rs3_api::app_proxy::AppProxySettings`]).
 
 use crate::discovery::{DiscoveredProxy, DiscoverySnapshot, ProxyDefinition};
 use r3v3rs3_api::compression::{Compression, CompressionAlgorithm};
@@ -181,8 +182,9 @@ fn discovered(
     DiscoveredProxy {
         key: key.clone(),
         source: DiscoverySource {
-            provider: DiscoveryProvider::Platform,
-            resource: name.to_string(),
+            app: Some(id),
+            preview_of: spec.preview_of.as_ref().map(|preview| preview.parent_id),
+            ..DiscoverySource::new(DiscoveryProvider::Platform, name)
         },
         definition: ProxyDefinition {
             key,

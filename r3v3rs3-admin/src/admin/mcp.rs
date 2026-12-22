@@ -2407,7 +2407,7 @@ impl McpServer {
 
     /// An update of a proxy from the JSON form of the admin API.
     #[tool(
-        description = "Replace the whole configuration of a proxy. `entry` is the proxy object with its `id`, as `get_proxy` returns it, with your changes applied; a field you leave out falls back to its default and is lost, so always start from `get_proxy`. A basic auth user or a bearer token sent without a new secret keeps its stored hash. Applies at once. A proxy that discovery (Docker labels, etcd) created is read-only and is refused with `proxy_read_only`. Needs a token with the edit scope and an editor or admin account; an editor with a proxy list changes only the proxies on its list."
+        description = "Replace the whole configuration of a proxy. `entry` is the proxy object with its `id`, as `get_proxy` returns it, with your changes applied; a field you leave out falls back to its default and is lost, so always start from `get_proxy`. A basic auth user or a bearer token sent without a new secret keeps its stored hash. Applies at once. The proxy of a platform app takes the settings that the app does not set itself, such as `auth`, `ip_filter`, `rate_limit`, `headers`, `cache` and `maintenance`; they are stored with the app and stay after each deployment. A changed field that comes from the app, such as `vhosts`, `ports` or `compression`, is refused with `app_proxy_field_locked`: change it with `update_app`. A proxy from Docker labels or etcd and the proxy of a preview deployment are read-only and are refused with `proxy_read_only`. Needs a token with the edit scope and an editor or admin account; an editor with a proxy list changes only the proxies on its list."
     )]
     async fn update_proxy(
         &self,
@@ -2426,7 +2426,7 @@ impl McpServer {
 
     /// A deletion of a proxy.
     #[tool(
-        description = "Delete a proxy by its `id`; its sites stop being served at once. A proxy that discovery (Docker labels, etcd) created is refused with `proxy_read_only`. Needs a token with the edit scope and an editor or admin account; an editor with a proxy list deletes only the proxies on its list."
+        description = "Delete a proxy by its `id`; its sites stop being served at once. A proxy that a platform app, Docker labels or etcd created is refused with `proxy_read_only`. Needs a token with the edit scope and an editor or admin account; an editor with a proxy list deletes only the proxies on its list."
     )]
     async fn delete_proxy(
         &self,

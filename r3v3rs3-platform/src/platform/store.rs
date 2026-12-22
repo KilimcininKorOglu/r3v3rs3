@@ -1495,7 +1495,10 @@ fn parse_trigger(value: &str) -> anyhow::Result<DeploymentTrigger> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{sqlite::SqliteStorage, storage::Storage};
+    use r3v3rs3_api::app_proxy::AppProxySettings;
     use r3v3rs3_api::platform::AppSource;
+    use r3v3rs3_api::policy::{AuthPolicy, BasicAuth};
 
     async fn store() -> anyhow::Result<(PlatformStore, tempfile_path::TempPath)> {
         let path = tempfile_path::TempPath::new("platform-store");
@@ -1621,6 +1624,40 @@ mod tests {
             created_at: 10,
             updated_at: 10,
         }
+    }
+
+    /// The proxy settings of an app hold password hashes, so they end with the app. They stay for
+    /// every other app, also after a restart.
+    #[tokio::test]
+    async fn the_proxy_settings_of_an_app_end_with_the_app() -> anyhow::Result<()> {
+        let unique = hex::encode(rand::random::<[u8; 8]>());
+        let dir = std::env::temp_dir().join(format!("r3v3rs3-app-proxy-{unique}"));
+        let storage = SqliteStorage::open(&dir).await?;
+        let store = PlatformStore::open(&dir.join("r3v3rs3.db")).await?;
+        store.ensure_local_target(1).await?;
+        let (shop, blog) = (app("abc-def", "shop"), app("xyz-123", "blog"));
+        let settings = AppProxySettings {
+            auth: Some(AuthPolicy::Basic(BasicAuth::default())),
+            connect_timeout: Some(std::time::Duration::from_millis(1500)),
+            ..Default::default()
+        };
+        for app in [&shop, &blog] {
+            store.insert_app(app).await?;
+            storage.save_app_proxy_settings(app.id, &settings).await?;
+        }
+
+        assert!(store.delete_app(shop.id).await?);
+        let kept = proxy_settings_after_a_restart(&dir).await?;
+        assert_eq!(kept, HashMap::from([(blog.id, settings)]));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    async fn proxy_settings_after_a_restart(
+        dir: &Path,
+    ) -> anyhow::Result<HashMap<ShortId, AppProxySettings>> {
+        let storage = SqliteStorage::open(dir).await?;
+        Ok(storage.load_app_proxy_settings().await?)
     }
 
     #[tokio::test]

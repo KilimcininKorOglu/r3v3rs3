@@ -110,7 +110,12 @@ impl RpcMethod for DeleteErrorPageTheme {
                 ProxyKind::Http(h) => h.error_page_theme == Some(self.id),
                 _ => false,
             });
-        if in_use {
+        let id = self.id;
+        if in_use
+            || state
+                .app_proxy_settings_use(|settings| settings.error_page_theme == Some(id))
+                .await?
+        {
             return Err(Error::ErrorPageThemeInUse { id: self.id });
         }
         let mut config = state.config().clone();

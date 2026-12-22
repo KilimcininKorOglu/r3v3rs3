@@ -30,6 +30,15 @@ pub fn toggle(
     }
 }
 
+/// Inputs whose values come from the settings of an app. The proxy form of the app shows them, but
+/// only the app changes them.
+pub fn app_fields(from_app: bool, content: Html) -> Html {
+    if !from_app {
+        return content;
+    }
+    html! { <fieldset disabled={true} class="min-w-0 opacity-60">{content}</fieldset> }
+}
+
 pub fn error_view(error: Option<&String>) -> Html {
     match error {
         Some(error) => html! { <p class={ERROR_CLASS}>{error.clone()}</p> },

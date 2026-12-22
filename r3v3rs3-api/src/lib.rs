@@ -2,6 +2,7 @@ pub mod access_list;
 pub mod acme;
 pub mod anomaly;
 pub mod app;
+pub mod app_proxy;
 pub mod audit;
 pub mod auth;
 pub mod cache;

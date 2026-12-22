@@ -1,3 +1,4 @@
+use crate::id::ShortId;
 use serde_derive::{Deserialize, Serialize};
 use std::fmt;
 use utoipa::ToSchema;
@@ -56,6 +57,38 @@ pub struct DiscoverySource {
     /// of a platform app.
     #[schema(example = "web-1")]
     pub resource: String,
+    /// The platform app of the proxy. The settings of its proxy that do not come from the app can
+    /// be changed in the proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, example = "abc-def")]
+    pub app: Option<ShortId>,
+    /// The app whose pull request preview `app` is. The proxy of a preview uses the proxy settings
+    /// of that app and is read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, example = "abc-def")]
+    pub preview_of: Option<ShortId>,
+}
+
+impl DiscoverySource {
+    pub fn new(provider: DiscoveryProvider, resource: impl Into<String>) -> Self {
+        Self {
+            provider,
+            resource: resource.into(),
+            app: None,
+            preview_of: None,
+        }
+    }
+
+    /// The app whose stored proxy settings the proxy uses.
+    pub fn settings_app(&self) -> Option<ShortId> {
+        self.preview_of.or(self.app)
+    }
+
+    /// The app whose stored proxy settings a change of the proxy writes. A preview and a proxy of
+    /// Docker or etcd have none, so they are read-only.
+    pub fn editable_app(&self) -> Option<ShortId> {
+        self.app.filter(|_| self.preview_of.is_none())
+    }
 }
 
 /// The connection state of a discovery provider.
@@ -343,10 +376,7 @@ mod tests {
         assert!(!entry.is_discovered());
 
         let discovered = ProxyEntry {
-            source: Some(DiscoverySource {
-                provider: DiscoveryProvider::Docker,
-                resource: "web-1".into(),
-            }),
+            source: Some(DiscoverySource::new(DiscoveryProvider::Docker, "web-1")),
             ..entry
         };
         let json = serde_json::to_value(&discovered).unwrap();

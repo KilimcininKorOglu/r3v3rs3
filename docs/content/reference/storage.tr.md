@@ -20,6 +20,7 @@ r3v3rs3 tüm yapılandırmasını (ayarlar, portlar, proxy'ler, erişim listeler
 
 - **Gizli anahtarlar maskeli**: Webhook belirteçleri, proxy ve erişim listesi parola özetleri ve ACME sağlayıcı API anahtarları gibi hassas bilgiler yedek dosyasında maskelenir; böylece yedekler güvenle saklanabilir ve taşınabilir.
 - **Hesaplar hariç**: Kullanıcı hesapları yapılandırma yedekleme ve geri yükleme işlemlerine kesinlikle dahil edilmez. Bir sunucuya yedek geri yüklendiğinde mevcut yönetici hesapları ve parolaları değişmeden korunur.
+- **Platform uygulamaları hariç**: Dosya, deployment platformunun uygulamalarını ve [uygulamanın proxy ayarlarını](@/reference/platform.tr.md#uygulamanin-proxy-ayarlari) içermez. İkisi de [felaket kurtarma yedeğinde](#felaket-kurtarma-sifreli-platform-yedekleri-s3) bulunur.
 
 ### WebUI
 

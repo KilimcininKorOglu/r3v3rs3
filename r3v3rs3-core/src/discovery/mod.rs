@@ -136,10 +136,7 @@ impl ProxyGroups {
                 let key = entry.key().clone();
                 entry.insert(DiscoveredProxy {
                     key,
-                    source: DiscoverySource {
-                        provider: self.provider,
-                        resource: resource.to_string(),
-                    },
+                    source: DiscoverySource::new(self.provider, resource),
                     definition,
                 });
             }

@@ -13,7 +13,8 @@ This page is the reference. To build a working setup with Docker labels, follow 
 
 ## Discovered Proxies
 
-- A discovered proxy is read-only. The admin API returns `proxy_read_only` for an update or a delete. The WebUI shows the proxy with its source and without the edit actions. To change the proxy, change its definition in the source.
+- A proxy from Docker labels or etcd is read-only. The admin API returns `proxy_read_only` for an update or a delete. The WebUI shows the proxy with its source and without the edit actions. To change the proxy, change its definition in the source.
+- The proxy of a platform app cannot be deleted, but the settings that do not come from the app can be changed in the proxy: see [Proxy Settings of an App](@/reference/platform.md#proxy-settings-of-an-app).
 - r3v3rs3 does not save discovered proxies to `proxies.toml`. The provider sends them again after a restart.
 - The id of a discovered proxy comes from the provider and the key of the definition. The proxy keeps its id after a restart, so the logs and the status keep the same id.
 - A provider does not open ports. A definition names existing ports in `ports`, by port name or by port id. A port name must select exactly one port, and the port must accept the protocol of the proxy. When you rename or delete a port, r3v3rs3 resolves the port names again.
@@ -57,7 +58,7 @@ r3v3rs3.<protocol>.<name>.<field>=<value>
 | `active`         | `false` adds the proxy as inactive. The default is `true`.                                                                                                                   |
 | `port`           | The port of the upstream server on the address of the resource.                                                                                                              |
 | `scheme`         | `http` or `https` for `port` of an HTTP proxy. The default is `http`.                                                                                                        |
-| `acme`           | The id of an ACME entry that orders a certificate for the `vhosts` of an HTTP proxy. See [ACME Certificates](@/reference/discovery.md#acme-certificates).                              |
+| `acme`           | The id of an ACME entry that orders a certificate for the `vhosts` of an HTTP proxy. See [ACME Certificates](@/reference/discovery.md#acme-certificates).                    |
 
 ## Values
 

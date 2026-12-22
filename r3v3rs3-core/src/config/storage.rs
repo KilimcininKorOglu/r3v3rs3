@@ -8,6 +8,7 @@ use r3v3rs3_api::{
     access_list::AccessListEntry,
     acme::{DnsCredentialInfo, DnsProvider},
     app::AppConfig,
+    app_proxy::AppProxySettings,
     auth::{Account, LoginRequest, LoginResponse, Role},
     error::Error,
     id::ShortId,
@@ -40,6 +41,21 @@ pub trait Storage: Send + Sync + 'static {
     async fn load_ports(&self) -> Vec<PortEntry>;
     async fn load_proxies(&self) -> Vec<ProxyEntry>;
     async fn save_proxies(&self, proxies: &[ProxyEntry]) -> Result<(), Error>;
+
+    /// The stored proxy settings of the platform apps by app id. Settings that cannot be read are
+    /// an error, because an app proxy without them could lose its authentication.
+    async fn load_app_proxy_settings(&self) -> Result<HashMap<ShortId, AppProxySettings>, Error> {
+        Ok(HashMap::new())
+    }
+
+    /// Replaces the stored proxy settings of one app. Empty settings remove them.
+    async fn save_app_proxy_settings(
+        &self,
+        _app: ShortId,
+        _settings: &AppProxySettings,
+    ) -> Result<(), Error> {
+        Err(Error::FailedToSaveConfig)
+    }
 
     /// The access lists in their saved order. A list that cannot be loaded is left out.
     async fn load_access_lists(&self) -> Vec<AccessListEntry>;

@@ -124,6 +124,9 @@ pub enum Error {
     #[error("proxy is managed by service discovery and cannot be changed: {id}")]
     ProxyReadOnly { id: ShortId },
 
+    #[error("the field comes from the app settings and cannot be changed in the proxy: {field}")]
+    AppProxyFieldLocked { field: String },
+
     #[error("the proxy is not an HTTP proxy: {id}")]
     NotHttpProxy { id: ShortId },
 
@@ -333,6 +336,9 @@ pub enum Error {
 
     #[error("failed to load the accounts")]
     FailedToLoadAccounts,
+
+    #[error("failed to load the proxy settings of the apps")]
+    FailedToLoadAppProxySettings,
 
     #[error("invalid login credentials")]
     InvalidLoginCredentials,
@@ -678,6 +684,7 @@ impl Error {
             | Self::ReleaseVersionNotSet
             | Self::FailedToHashPassword
             | Self::FailedToLoadAccounts
+            | Self::FailedToLoadAppProxySettings
             | Self::FailedToCreateCertificateArchive
             | Self::FailedToListNetworkInterfaces
             | Self::FailedToGenerateSelfSignedCertificate

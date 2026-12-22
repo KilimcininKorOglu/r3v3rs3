@@ -763,7 +763,7 @@ Outbound webhooks are dispatched concurrently across endpoints to eliminate head
 
 ## Routing
 
-The platform adds one proxy for each running app that has at least one domain. The proxies come from the `Platform` provider, so they are read-only like the proxies of [service discovery](@/reference/discovery.md), and the proxy list shows the provider status. Each proxy:
+The platform adds one proxy for each running app that has at least one domain. The proxies come from the `Platform` provider of [service discovery](@/reference/discovery.md), and the proxy list shows the provider status. Each proxy:
 
 - listens on the ports that the app selects in its **Ports** fields, or the ports of `proxy_ports` when it selects none, or every HTTP and HTTPS port when that setting is also empty,
 - answers the domains of the app,
@@ -772,6 +772,22 @@ The platform adds one proxy for each running app that has at least one domain. T
 - gets its certificate from the ACME entry of `acme`, with the account, the challenge and the DNS provider of the entry. The rules of [ACME Certificates](@/reference/discovery.md#acme-certificates) apply.
 
 An app without a domain gets no proxy. A running deployment whose container is missing or stopped appears as an issue in the provider status. r3v3rs3 reads the containers every 15 seconds, so a container that Docker restarts on a new port gets its route back.
+
+### Proxy Settings of an App
+
+The settings of the proxy of an app come from two places:
+
+- **The app** sets the name, the domains, the main domain, the ports, the routes, the load balancing, the sticky sessions, the bot blocker, gRPC-Web, the compression, the request timeout and the health check path. These fields are read-only in the proxy. Change them on the app page, with `update_app` or with `r3 app update`.
+- **The proxy** takes every other setting: the IP filter, the authentication, the access list, the rate limit, the concurrency limit, the header rules, the cache, the redirect rules, the maximum body size, the retries, the circuit breaker, the connect timeout, the times and limits of the health check, the maintenance mode, the error pages, the client IP, the redirect to HTTPS, h2c and the stream priority. Change them on the page of the proxy, with `PUT /api/proxies/{id}`, with the MCP tool `update_proxy` or with `r3 proxy update`.
+
+A change of the proxy applies at once and needs no deployment. r3v3rs3 stores it with the app and adds it to the proxy each time it publishes the app, so a deployment, a rollback and a restart keep it. When you delete the app, its proxy settings are deleted too.
+
+- An update that changes a field of the app is refused with `400 app_proxy_field_locked`, and the message names the field. A client certificate for the upstream is refused the same way.
+- The frame protection of the app adds header rules to the proxy. Your own rule that sets or removes the same header replaces the rule of the app.
+- The proxy of a [pull request preview](#ephemeral-preview-deployments-pull-requests) uses the proxy settings of its app, so the preview of a password-protected app asks for the password too. It is read-only.
+- A stopped app shows its maintenance page, whatever the maintenance mode of the proxy is. Your own maintenance mode applies again after the start.
+- An access list or an error page theme that the proxy settings of an app use cannot be deleted, even while the app has no running deployment.
+- When r3v3rs3 cannot read the stored settings, it does not publish the app without them. The present proxies stay as they are, and the provider status shows the error.
 
 ## Deleting an App
 

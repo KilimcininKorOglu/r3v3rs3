@@ -18,6 +18,7 @@ mod admin_login_test;
 mod admin_openapi_test;
 mod anomaly_test;
 mod api_token_test;
+mod app_proxy_settings_test;
 mod audit_log_test;
 mod auth_basic_test;
 mod auth_bearer_test;

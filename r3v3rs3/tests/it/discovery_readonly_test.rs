@@ -31,10 +31,7 @@ fn discovered(name: &str, port: &str, upstream: &str) -> DiscoveredProxy {
     };
     DiscoveredProxy {
         key: format!("{name}/http.app"),
-        source: DiscoverySource {
-            provider: DiscoveryProvider::Docker,
-            resource: name.into(),
-        },
+        source: DiscoverySource::new(DiscoveryProvider::Docker, name),
         definition: ProxyDefinition {
             key: "http.app".into(),
             name: name.into(),

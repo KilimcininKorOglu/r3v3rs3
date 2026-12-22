@@ -618,7 +618,8 @@ pub struct ProxyEntry {
     #[serde(flatten)]
     pub proxy: Proxy,
     /// The service discovery provider that created the proxy. A proxy without a source was added
-    /// manually. A discovered proxy is read-only and is not saved.
+    /// manually. A discovered proxy is not saved and is read-only, except the proxy of a platform
+    /// app, whose settings that do not come from the app can be changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<DiscoverySource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -628,6 +629,14 @@ pub struct ProxyEntry {
 impl ProxyEntry {
     pub fn is_discovered(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// Whether an update can change the proxy: a manual proxy, or the proxy of a platform app that
+    /// is not a preview.
+    pub fn is_editable(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_none_or(|source| source.editable_app().is_some())
     }
 }
 

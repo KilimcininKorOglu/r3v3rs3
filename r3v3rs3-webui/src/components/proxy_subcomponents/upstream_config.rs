@@ -101,16 +101,24 @@ impl TimeoutsForm {
     }
 }
 
+/// The timeout inputs. The request timeout of an app proxy comes from the app (`from_app`).
 pub fn timeouts_view(
     locale: Locale,
     form: &TimeoutsForm,
+    from_app: bool,
     on_connect: Callback<Event>,
     on_request: Callback<Event>,
 ) -> Html {
+    let request = seconds_input(
+        locale.t("proxy_form.request_timeout"),
+        &form.request,
+        0,
+        on_request,
+    );
     html! {
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4">
             <div>{ seconds_input(locale.t("proxy_form.connect_timeout"), &form.connect, 1, on_connect) }</div>
-            <div>{ seconds_input(locale.t("proxy_form.request_timeout"), &form.request, 0, on_request) }</div>
+            <div>{ app_fields(from_app, request) }</div>
         </div>
     }
 }
@@ -265,12 +273,14 @@ pub fn health_check_target_input(locale: Locale, form: &UseStateHandle<UpstreamF
 }
 
 /// The load balancing policy select element and the health check inputs of a proxy. `with_path`
-/// shows the health check path input of an HTTP proxy.
+/// shows the health check path input of an HTTP proxy. The policy and the path of an app proxy come
+/// from the app (`from_app`).
 pub fn upstream_form_view(
     locale: Locale,
     form: &UseStateHandle<UpstreamForm>,
     errors: &HashMap<String, String>,
     with_path: bool,
+    from_app: bool,
 ) -> Html {
     let options = html! {
         { for LoadBalancing::ALL.iter().map(|value| html! {
@@ -279,12 +289,12 @@ pub fn upstream_form_view(
     };
     html! {
         <>
-            { select_field(
+            { app_fields(from_app, select_field(
                 locale.t("proxy_form.load_balancing"),
                 state_input(form, load_balancing, |form, value| form.load_balancing = value),
                 options,
                 Some(locale.t("proxy_form.load_balancing_hint")),
-            ) }
+            )) }
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4">
                 <div>
                     <label class={LABEL_CLASS}>{locale.t("proxy_form.max_fails")}</label>
@@ -298,7 +308,7 @@ pub fn upstream_form_view(
                 <div>{ seconds_input(locale.t("proxy_form.check_timeout"), &form.timeout, 1, state_input(form, text, |form, value| form.timeout = value)) }</div>
             </div>
             if with_path {
-                { health_check_target_input(locale, form) }
+                { app_fields(from_app, health_check_target_input(locale, form)) }
             }
             { error_view(errors.get(UPSTREAM_KEY)) }
             <p class={HINT_CLASS}>{locale.t(if with_path { "proxy_form.active_check_http_hint" } else { "proxy_form.active_check_hint" })}</p>

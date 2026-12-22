@@ -20,6 +20,7 @@ use r3v3rs3::{
 };
 use r3v3rs3_api::{
     app::AppConfig,
+    app_proxy::AppProxySettings,
     auth::{Account, LoginMethod, LoginRequest, LoginResponse, Role},
     discovery::DiscoveryStatus,
     error::Error,
@@ -223,6 +224,9 @@ struct Inner {
             r3v3rs3_api::acme::DnsProvider,
         ),
     >,
+    pub app_proxy_settings: HashMap<ShortId, AppProxySettings>,
+    /// The error of `load_app_proxy_settings`.
+    pub app_proxy_settings_error: Option<Error>,
     /// The error of `ensure_writable`.
     pub write_error: Option<Error>,
     /// The error of every save and delete.
@@ -263,6 +267,10 @@ impl TestStorage {
     pub async fn set_save_error(&self, error: Option<Error>) {
         self.inner.lock().await.save_error = error;
     }
+
+    pub async fn set_app_proxy_settings_error(&self, error: Option<Error>) {
+        self.inner.lock().await.app_proxy_settings_error = error;
+    }
 }
 
 #[async_trait::async_trait]
@@ -297,6 +305,26 @@ impl Storage for TestStorage {
 
     async fn load_access_lists(&self) -> Vec<r3v3rs3_api::access_list::AccessListEntry> {
         self.inner.lock().await.access_lists.clone()
+    }
+
+    async fn load_app_proxy_settings(&self) -> Result<HashMap<ShortId, AppProxySettings>, Error> {
+        let inner = self.inner.lock().await;
+        fail_with(&inner.app_proxy_settings_error)?;
+        Ok(inner.app_proxy_settings.clone())
+    }
+
+    async fn save_app_proxy_settings(
+        &self,
+        app: ShortId,
+        settings: &AppProxySettings,
+    ) -> Result<(), Error> {
+        self.save(|inner| {
+            inner.app_proxy_settings.remove(&app);
+            if !settings.is_empty() {
+                inner.app_proxy_settings.insert(app, settings.clone());
+            }
+        })
+        .await
     }
 
     async fn save_access_lists(

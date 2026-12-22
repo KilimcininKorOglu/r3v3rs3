@@ -763,7 +763,7 @@ Giden webhook'lar, yavaş uç noktaların neden olabileceği sıra başı engell
 
 ## Yönlendirme
 
-Platform, en az bir alan adı olan her çalışan uygulama için bir proxy ekler. Bu proxy'ler `Platform` sağlayıcısından gelir. Bu yüzden [servis keşfi](@/reference/discovery.tr.md) proxy'leri gibi salt okunurdur ve proxy listesi sağlayıcının durumunu gösterir. Her proxy:
+Platform, en az bir alan adı olan her çalışan uygulama için bir proxy ekler. Bu proxy'ler [servis keşfinin](@/reference/discovery.tr.md) `Platform` sağlayıcısından gelir ve proxy listesi sağlayıcının durumunu gösterir. Her proxy:
 
 - uygulamanın **Portlar** alanlarında seçtiği portlarda dinler; seçim yoksa `proxy_ports` portlarını, o ayar da boşsa tüm HTTP ve HTTPS portlarını kullanır,
 - uygulamanın alan adlarına yanıt verir,
@@ -772,6 +772,22 @@ Platform, en az bir alan adı olan her çalışan uygulama için bir proxy ekler
 - sertifikasını `acme` ACME kaydından, kaydın hesabı, challenge'ı ve DNS sağlayıcısı ile alır. [ACME sertifikaları](@/reference/discovery.tr.md#acme-sertifikalari) kuralları geçerlidir.
 
 Alan adı olmayan bir uygulama proxy almaz. Container'ı olmayan veya durmuş olan çalışan bir deployment, sağlayıcı durumunda bir sorun olarak görünür. r3v3rs3 container'ları 15 saniyede bir okur. Bu yüzden Docker'ın yeni bir portta yeniden başlattığı container yönlendirmesini geri alır.
+
+### Uygulamanın proxy ayarları
+
+Uygulama proxy'sinin ayarları iki yerden gelir:
+
+- **Uygulama**; adı, alan adlarını, ana alan adını, portları, route'ları, yük dengelemeyi, sticky session'ı, bot engelleyiciyi, gRPC-Web'i, sıkıştırmayı, istek timeout'unu ve sağlık kontrolü yolunu belirler. Bu alanlar proxy'de salt okunurdur. Bunları uygulama sayfasından, `update_app` aracıyla veya `r3 app update` komutuyla değiştirin.
+- **Proxy** diğer bütün ayarları alır: IP filtresi, kimlik doğrulama, erişim listesi, rate limit, eşzamanlı istek sınırı, header kuralları, cache, yönlendirme kuralları, maksimum gövde boyutu, yeniden deneme, circuit breaker, bağlantı timeout'u, sağlık kontrolünün süreleri ve sınırları, bakım modu, hata sayfaları, istemci IP'si, HTTPS'e yönlendirme, h2c ve akış önceliklendirme. Bunları proxy'nin sayfasından, `PUT /api/proxies/{id}` isteğiyle, `update_proxy` MCP aracıyla veya `r3 proxy update` komutuyla değiştirin.
+
+Proxy'deki bir değişiklik hemen uygulanır ve deployment gerektirmez. r3v3rs3 değişikliği uygulamayla birlikte saklar ve uygulamayı her yayınladığında proxy'ye ekler. Bu yüzden ayar; deployment, geri alma ve yeniden başlatma sonrasında kalır. Uygulamayı sildiğinizde proxy ayarları da silinir.
+
+- Uygulamadan gelen bir alanı değiştiren güncelleme `400 app_proxy_field_locked` ile reddedilir ve mesaj alanın adını verir. Upstream için istemci sertifikası da aynı şekilde reddedilir.
+- Uygulamanın iframe koruması proxy'ye header kuralları ekler. Aynı header'ı ayarlayan veya kaldıran kendi kuralınız, uygulamanın kuralının yerini alır.
+- [Pull request önizlemesinin](#gecici-onizleme-ortamlari-pull-request-ler) proxy'si, ait olduğu uygulamanın proxy ayarlarını kullanır. Bu yüzden parola isteyen bir uygulamanın önizlemesi de parola ister. Önizlemenin proxy'si salt okunurdur.
+- Durdurulmuş bir uygulama, proxy'nin bakım modu ne olursa olsun kendi bakım sayfasını gösterir. Uygulama başlayınca sizin bakım modu ayarınız yeniden geçerli olur.
+- Bir uygulamanın proxy ayarlarının kullandığı erişim listesi veya hata sayfası teması silinemez. Bu kural, uygulamanın çalışan bir deployment'ı yokken de geçerlidir.
+- r3v3rs3 saklanan ayarları okuyamazsa uygulamayı bu ayarlar olmadan yayınlamaz. Mevcut proxy'ler olduğu gibi kalır ve sağlayıcı durumunda hata görünür.
 
 ## Uygulamayı silme
 

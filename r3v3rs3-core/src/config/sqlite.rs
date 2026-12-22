@@ -17,6 +17,7 @@ use r3v3rs3_api::{
     access_list::{AccessList, AccessListEntry},
     acme::{DnsCredentialInfo, DnsProvider},
     app::AppConfig,
+    app_proxy::AppProxySettings,
     auth::{Account, LoginRequest, LoginResponse, Role},
     cert::CertKind,
     error::Error,
@@ -99,6 +100,13 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS sent_notifications (
         id      TEXT PRIMARY KEY,
         sent_at INTEGER NOT NULL
+    )",
+    // The platform creates `apps` later. SQLite resolves the reference at the first write, and only
+    // a saved app gets a row here.
+    "CREATE TABLE IF NOT EXISTS app_proxy_settings (
+        app_id     TEXT PRIMARY KEY REFERENCES apps (id) ON DELETE CASCADE,
+        data       TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
     )",
 ];
 
@@ -613,6 +621,21 @@ async fn insert_cert_row(dir: &Path, pool: &SqlitePool, cert: &Cert) -> anyhow::
     Ok(())
 }
 
+fn app_proxy_settings_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<(ShortId, AppProxySettings), Error> {
+    let app: String = row.get(0);
+    let data: String = row.get(1);
+    let parsed = app
+        .parse::<ShortId>()
+        .map_err(anyhow::Error::from)
+        .and_then(|id| Ok((id, serde_json::from_str(&data)?)));
+    parsed.map_err(|err| {
+        error!(%app, %err, "corrupted proxy settings of an app in database");
+        Error::FailedToLoadAppProxySettings
+    })
+}
+
 #[async_trait::async_trait]
 impl Storage for SqliteStorage {
     async fn ensure_writable(&self) -> Result<(), Error> {
@@ -694,6 +717,43 @@ impl Storage for SqliteStorage {
 
     async fn load_proxies(&self) -> Vec<ProxyEntry> {
         load_json_list(&self.pool, "SELECT data FROM proxies ORDER BY rowid ASC").await
+    }
+
+    async fn load_app_proxy_settings(&self) -> Result<HashMap<ShortId, AppProxySettings>, Error> {
+        sqlx::query("SELECT app_id, data FROM app_proxy_settings")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| {
+                error!(%err, "failed to query app_proxy_settings table");
+                Error::FailedToLoadAppProxySettings
+            })?
+            .iter()
+            .map(app_proxy_settings_row)
+            .collect()
+    }
+
+    async fn save_app_proxy_settings(
+        &self,
+        app: ShortId,
+        settings: &AppProxySettings,
+    ) -> Result<(), Error> {
+        let query = if settings.is_empty() {
+            sqlx::query("DELETE FROM app_proxy_settings WHERE app_id = ?").bind(app.to_string())
+        } else {
+            let json = serde_json::to_string(settings).map_err(|_| Error::FailedToSaveConfig)?;
+            sqlx::query(
+                "INSERT INTO app_proxy_settings (app_id, data, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(app_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+            )
+            .bind(app.to_string())
+            .bind(json)
+            .bind(crate::clock::unix_ms() as i64)
+        };
+        query.execute(&self.pool).await.map_err(|err| {
+            error!(%app, %err, "failed to save the proxy settings of an app");
+            Error::FailedToSaveConfig
+        })?;
+        Ok(())
     }
 
     async fn save_access_lists(&self, lists: &[AccessListEntry]) -> Result<(), Error> {

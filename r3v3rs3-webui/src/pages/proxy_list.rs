@@ -391,10 +391,12 @@ struct ProxyRowContext<'a> {
 }
 
 /// A proxy row. A discovered proxy, or an account that cannot change the proxies, gets only the
-/// read actions.
+/// read actions. The proxy of an app also gets the edit and maintenance actions, but the app
+/// decides whether it exists and whether it is active.
 fn proxy_row(entry: &ProxyEntry, ctx: &ProxyRowContext) -> Row {
     let id = entry.id;
     let read_only = entry.is_discovered() || !ctx.can_edit;
+    let editable = entry.is_editable() && ctx.can_edit;
     let log_onclick = route_onclick(ctx.navigator, Route::ProxyLogView { id });
     let config_onclick = route_onclick(ctx.navigator, Route::ProxyView { id });
     let cache_enabled = matches!(&entry.proxy.kind, ProxyKind::Http(http) if http.cache.enabled);
@@ -406,24 +408,12 @@ fn proxy_row(entry: &ProxyEntry, ctx: &ProxyRowContext) -> Row {
     };
 
     let status = ctx.proxies.statuses.get(&id).cloned().unwrap_or_default();
-    let config_label = match read_only {
-        true => "common.view",
-        false => "common.edit",
+    let config_label = match editable {
+        true => "common.edit",
+        false => "common.view",
     };
     let distribution = distribution_callback(&title, &status.upstreams, ctx.active_distribution);
-    let maintenance = if !read_only && let ProxyKind::Http(http) = &entry.proxy.kind {
-        Some((
-            http.maintenance.enabled,
-            maintenance_onclick(
-                ctx.locale,
-                id,
-                !http.maintenance.enabled,
-                ctx.proxies_dispatcher.clone(),
-            ),
-        ))
-    } else {
-        None
-    };
+    let maintenance = maintenance_action(entry, ctx).filter(|_| editable);
     let purge = (cache_enabled && ctx.can_edit).then(|| purge_onclick(ctx.locale, id));
     let delete =
         (!read_only).then(|| delete_onclick(ctx.locale, id, ctx.proxies_dispatcher.clone()));
@@ -452,6 +442,20 @@ fn proxy_row(entry: &ProxyEntry, ctx: &ProxyRowContext) -> Row {
         ],
         actions,
     }
+}
+
+/// Whether the maintenance mode of an HTTP proxy is on, and the action that switches it.
+fn maintenance_action(
+    entry: &ProxyEntry,
+    ctx: &ProxyRowContext,
+) -> Option<(bool, Callback<MouseEvent>)> {
+    let ProxyKind::Http(http) = &entry.proxy.kind else {
+        return None;
+    };
+    let enabled = http.maintenance.enabled;
+    let dispatcher = ctx.proxies_dispatcher.clone();
+    let onclick = maintenance_onclick(ctx.locale, entry.id, !enabled, dispatcher);
+    Some((enabled, onclick))
 }
 
 fn route_onclick(navigator: &Navigator, route: Route) -> Callback<MouseEvent> {
@@ -792,10 +796,10 @@ mod tests {
         assert_eq!(source_label(Locale::En, &manual), "Manual");
 
         let discovered = ProxyEntry {
-            source: Some(DiscoverySource {
-                provider: DiscoveryProvider::Etcd,
-                resource: "r3v3rs3/http/app".into(),
-            }),
+            source: Some(DiscoverySource::new(
+                DiscoveryProvider::Etcd,
+                "r3v3rs3/http/app",
+            )),
             ..manual
         };
         assert_eq!(source_label(Locale::Tr, &discovered), "etcd");

@@ -707,6 +707,7 @@ pub fn route_timeouts_view(
         timeouts_view(
             locale,
             &route.timeouts,
+            false,
             route_input(routes, index, text, |route, value| {
                 route.timeouts.connect = value
             }),

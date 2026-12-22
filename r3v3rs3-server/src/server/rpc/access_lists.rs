@@ -78,7 +78,12 @@ impl RpcMethod for DeleteAccessList {
             .proxies
             .entries()
             .any(|entry| entry.proxy.kind.access_lists().contains(&self.id));
-        if in_use {
+        let id = self.id;
+        if in_use
+            || state
+                .app_proxy_settings_use(|settings| settings.access_list == Some(id))
+                .await?
+        {
             return Err(Error::AccessListInUse { id: self.id });
         }
         let mut lists = state.access_lists.clone();

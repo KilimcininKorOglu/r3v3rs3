@@ -39,7 +39,7 @@ pub fn udp_proxy_config(props: &Props) -> Html {
         <>
             { servers_view(locale, &upstream_servers, &errors, false) }
 
-            { upstream_form_view(locale, &upstream, &errors, false) }
+            { upstream_form_view(locale, &upstream, &errors, false, false) }
 
             { timeout_field_view(
                 locale,

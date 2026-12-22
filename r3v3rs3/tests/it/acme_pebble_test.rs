@@ -311,10 +311,7 @@ async fn send_running_snapshot(
     };
     let proxy = DiscoveredProxy {
         key: "app/http.app".into(),
-        source: DiscoverySource {
-            provider: DiscoveryProvider::Docker,
-            resource: "app".into(),
-        },
+        source: DiscoverySource::new(DiscoveryProvider::Docker, "app"),
         definition: ProxyDefinition {
             key: "http.app".into(),
             name: "app".into(),

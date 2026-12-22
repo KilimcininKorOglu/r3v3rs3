@@ -6,6 +6,7 @@ use crate::server::credentials::{mask_proxy, restore_secrets, seal};
 use crate::server::proxy_list::ProxyContext;
 use crate::server::state::ServerState;
 use r3v3rs3_api::audit::AuditAction;
+use r3v3rs3_api::discovery::DiscoverySource;
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::policy::AuthPolicy;
@@ -224,16 +225,10 @@ impl RpcMethod for UpdateProxy {
         state: &mut ServerState,
         caller: &Caller,
     ) -> Result<Self::Output, Error> {
-        let ctx = ensure_manual(state, self.entry.id)?;
+        let ctx = ensure_editable(state, self.entry.id)?;
         let mut proxy = self.entry.proxy;
         restore_secrets(&mut proxy, &ctx.entry.proxy);
-        validate_proxy_rules(&proxy, Some(self.entry.id), caller, state)?;
-        let proxy = seal(proxy).await?;
-        let previous = proxy_entries(state);
-        if state.proxies.set((self.entry.id, proxy).into()) {
-            state.commit_proxies(previous).await?;
-        }
-        Ok(())
+        save_proxy(state, self.entry.id, proxy, caller).await
     }
 
     fn proxy_scope(&self) -> Option<ShortId> {
@@ -297,19 +292,13 @@ impl RpcMethod for UpdateProxyStreamPriority {
         state: &mut ServerState,
         caller: &Caller,
     ) -> Result<Self::Output, Error> {
-        let ctx = ensure_manual(state, self.id)?;
+        let ctx = ensure_editable(state, self.id)?;
         let mut proxy = ctx.entry.proxy.clone();
         match &mut proxy.kind {
             ProxyKind::Http(http) => self.mutation.apply(&mut http.stream_priority),
             _ => return Err(Error::NotHttpProxy { id: self.id }),
         }
-        validate_proxy_rules(&proxy, Some(self.id), caller, state)?;
-        let proxy = seal(proxy).await?;
-        let previous = proxy_entries(state);
-        if state.proxies.set((self.id, proxy).into()) {
-            state.commit_proxies(previous).await?;
-        }
-        Ok(())
+        save_proxy(state, self.id, proxy, caller).await
     }
 
     fn proxy_scope(&self) -> Option<ShortId> {
@@ -341,7 +330,7 @@ impl RpcMethod for ApplyProxySecurityHeadersProfile {
         state: &mut ServerState,
         caller: &Caller,
     ) -> Result<Self::Output, Error> {
-        let ctx = ensure_manual(state, self.id)?;
+        let ctx = ensure_editable(state, self.id)?;
         let mut proxy = ctx.entry.proxy.clone();
         let audit = match &mut proxy.kind {
             ProxyKind::Http(http) => {
@@ -351,12 +340,7 @@ impl RpcMethod for ApplyProxySecurityHeadersProfile {
             }
             _ => return Err(Error::NotHttpProxy { id: self.id }),
         };
-        validate_proxy_rules(&proxy, Some(self.id), caller, state)?;
-        let proxy = seal(proxy).await?;
-        let previous = proxy_entries(state);
-        if state.proxies.set((self.id, proxy).into()) {
-            state.commit_proxies(previous).await?;
-        }
+        save_proxy(state, self.id, proxy, caller).await?;
         Ok(audit)
     }
 
@@ -380,7 +364,62 @@ fn proxy_entries(state: &ServerState) -> Vec<ProxyEntry> {
     state.proxies.entries().cloned().collect()
 }
 
-/// Service discovery owns a discovered proxy, so the API cannot change or delete it.
+/// Refuses a change of a proxy of Docker or etcd and of a preview app. The proxy of another
+/// platform app takes a change of the settings that do not come from the app.
+fn ensure_editable(state: &ServerState, id: ShortId) -> Result<&ProxyContext, Error> {
+    match state.proxies.get(id) {
+        Some(ctx) if ctx.entry.is_editable() => Ok(ctx),
+        _ => ensure_manual(state, id),
+    }
+}
+
+/// Validates a changed proxy, hashes its new secrets, saves it and applies it to the ports.
+async fn save_proxy(
+    state: &mut ServerState,
+    id: ShortId,
+    proxy: Proxy,
+    caller: &Caller,
+) -> Result<(), Error> {
+    let app = ensure_editable(state, id)?
+        .entry
+        .source
+        .as_ref()
+        .and_then(DiscoverySource::editable_app);
+    if let Some(app) = app {
+        return save_app_proxy(state, (id, app), proxy, caller).await;
+    }
+    validate_proxy_rules(&proxy, Some(id), caller, state)?;
+    let proxy = seal(proxy).await?;
+    let previous = proxy_entries(state);
+    if state.proxies.set((id, proxy).into()) {
+        state.commit_proxies(previous).await?;
+    }
+    Ok(())
+}
+
+/// Saves the changed settings of the proxy of a platform app. The next publish of the platform
+/// builds the proxy again, so only the difference from the generated proxy is stored.
+async fn save_app_proxy(
+    state: &mut ServerState,
+    (id, app): (ShortId, ShortId),
+    proxy: Proxy,
+    caller: &Caller,
+) -> Result<(), Error> {
+    let not_found = || Error::IdNotFound { id: id.to_string() };
+    let shown = state.proxies.get(id).ok_or_else(not_found)?;
+    let shown = shown.entry.proxy.clone();
+    let base = state.generated_app_proxy(app).ok_or_else(not_found)?;
+    let stored = state.storage.load_app_proxy_settings().await?;
+    let stored = stored.get(&app).cloned().unwrap_or_default();
+    // A locked field is refused before the other checks, so the error names the real reason.
+    stored.updated(&base, &shown, &proxy)?;
+    validate_proxy_rules(&proxy, Some(id), caller, state)?;
+    let proxy = seal(proxy).await?;
+    let settings = stored.updated(&base, &shown, &proxy)?;
+    state.commit_app_proxy_settings(app, &settings).await
+}
+
+/// Service discovery owns a discovered proxy, so the API cannot delete it.
 fn ensure_manual(state: &ServerState, id: ShortId) -> Result<&ProxyContext, Error> {
     match state.proxies.get(id) {
         Some(ctx) if ctx.entry.is_discovered() => Err(Error::ProxyReadOnly { id }),
@@ -389,8 +428,8 @@ fn ensure_manual(state: &ServerState, id: ShortId) -> Result<&ProxyContext, Erro
     }
 }
 
-/// Rejects a proxy that uses an access list that does not exist. A discovered proxy skips this
-/// check, and its routes with a missing access list reject every client.
+/// Rejects an edited proxy that uses an access list that does not exist. A proxy that discovery
+/// publishes skips this check, and its routes with a missing access list reject every client.
 fn ensure_access_lists(proxy: &Proxy, state: &ServerState) -> Result<(), Error> {
     let missing = proxy
         .kind

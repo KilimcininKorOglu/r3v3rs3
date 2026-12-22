@@ -196,7 +196,8 @@ pub enum ProxyCommand {
     Get { id: String },
     /// Adds a proxy from inline JSON/YAML, a file path, or stdin ('-').
     Create { payload: String },
-    /// Updates a proxy from inline JSON/YAML, a file path, or stdin ('-').
+    /// Updates a proxy from inline JSON/YAML, a file path, or stdin ('-'). The proxy of a platform
+    /// app takes only the settings that do not come from the app.
     Update { id: String, payload: String },
     /// Shows live status of a proxy.
     GetStatus { id: String },

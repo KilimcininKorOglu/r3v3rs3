@@ -13,7 +13,8 @@ Bu sayfa referanstır. Docker etiketleriyle çalışan bir kurulum için [Docker
 
 ## Keşfedilen proxy'ler
 
-- Keşfedilen proxy salt okunurdur. Yönetim API'si, güncelleme ve silme isteğine `proxy_read_only` döner. WebUI proxy'yi kaynağıyla gösterir ve düzenleme işlemlerini göstermez. Proxy'yi değiştirmek için kaynaktaki tanımı değiştirin.
+- Docker etiketlerinden veya etcd'den gelen proxy salt okunurdur. Yönetim API'si, güncelleme ve silme isteğine `proxy_read_only` döner. WebUI proxy'yi kaynağıyla gösterir ve düzenleme işlemlerini göstermez. Proxy'yi değiştirmek için kaynaktaki tanımı değiştirin.
+- Platform uygulamasının proxy'si silinemez. Ancak uygulamadan gelmeyen ayarları proxy'de değiştirilebilir. Ayrıntılar için [Uygulamanın proxy ayarları](@/reference/platform.tr.md#uygulamanin-proxy-ayarlari) bölümüne bakın.
 - r3v3rs3 keşfedilen proxy'leri `proxies.toml` dosyasına yazmaz. r3v3rs3 yeniden başlayınca sağlayıcı onları tekrar gönderir.
 - Keşfedilen proxy'nin id'si sağlayıcıdan ve tanımın key'inden gelir. Proxy yeniden başlatmadan sonra aynı id'yi alır, bu yüzden log ve durum kayıtları aynı id'yi kullanır.
 - Sağlayıcı port açmaz. Tanım, `ports` alanında mevcut portları port adı veya port id'si ile verir. Port adı tam olarak bir portu seçmelidir. Port, proxy'nin protokolünü kabul etmelidir. Bir portun adını değiştirdiğinizde veya portu sildiğinizde r3v3rs3 port adlarını yeniden çözer.
@@ -49,14 +50,14 @@ r3v3rs3.<protocol>.<name>.<field>=<value>
 
 ## Proxy key'leri
 
-| Key              | Değer                                                                                                                                             |
-|------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
-| `r3v3rs3.enable` | Sağlayıcı her kaynağı okumuyorsa `true` kaynağı seçer. Başka her değer, örneğin `false`, kaynağı `exposed_by_default = true` iken de atlar.       |
-| `ports`          | Zorunlu. Virgülle ayrılmış port adları veya port id'leri.                                                                                         |
-| `name`           | Proxy listesindeki ad. Varsayılan değer `<name>` olur.                                                                                            |
-| `active`         | `false` proxy'yi pasif olarak ekler. Varsayılan değer `true` olur.                                                                                |
-| `port`           | Kaynağın adresindeki upstream sunucunun portu.                                                                                                    |
-| `scheme`         | HTTP proxy'nin `port` alanı için `http` veya `https`. Varsayılan değer `http` olur.                                                               |
+| Key              | Değer                                                                                                                                                       |
+|------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `r3v3rs3.enable` | Sağlayıcı her kaynağı okumuyorsa `true` kaynağı seçer. Başka her değer, örneğin `false`, kaynağı `exposed_by_default = true` iken de atlar.                 |
+| `ports`          | Zorunlu. Virgülle ayrılmış port adları veya port id'leri.                                                                                                   |
+| `name`           | Proxy listesindeki ad. Varsayılan değer `<name>` olur.                                                                                                      |
+| `active`         | `false` proxy'yi pasif olarak ekler. Varsayılan değer `true` olur.                                                                                          |
+| `port`           | Kaynağın adresindeki upstream sunucunun portu.                                                                                                              |
+| `scheme`         | HTTP proxy'nin `port` alanı için `http` veya `https`. Varsayılan değer `http` olur.                                                                         |
 | `acme`           | HTTP proxy'nin `vhosts` alanı için sertifika alan ACME kaydının id'si. [ACME sertifikaları](@/reference/discovery.tr.md#acme-sertifikalari) bölümüne bakın. |
 
 ## Değerler

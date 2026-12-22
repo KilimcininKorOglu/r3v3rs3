@@ -3,6 +3,7 @@ use super::domain_ssl_status::DomainCertCoverage;
 use super::grpc_tester::GrpcTester;
 use super::proxy_dry_run::ProxyDryRun;
 use crate::i18n::use_locale;
+use r3v3rs3_api::app_proxy::copy_app_http_fields;
 use r3v3rs3_api::cidr::{format_cidr_list, parse_cidr_list};
 use r3v3rs3_api::client_ip::ClientIpConfig;
 use r3v3rs3_api::header_rules::{format_header_rules, parse_header_rules};
@@ -26,6 +27,9 @@ pub use super::proxy_subcomponents::upstream_config::*;
 pub struct Props {
     #[prop_or_default]
     pub proxy: HttpProxy,
+    /// The proxy belongs to an app, so the fields that the app settings control are read-only.
+    #[prop_or_default]
+    pub from_app: bool,
     pub onchanged: Callback<Result<HttpProxy, HashMap<String, String>>>,
 }
 
@@ -165,7 +169,12 @@ pub fn http_proxy_config(props: &Props) -> Html {
         }
     });
 
-    let parsed_proxy = get_proxy(locale, &form, &routes, &upstream, &circuit_breaker);
+    let from_app = props.from_app;
+    let parsed_proxy = if from_app {
+        get_app_proxy(locale, &props.proxy, &form, &upstream, &circuit_breaker)
+    } else {
+        get_proxy(locale, &form, &routes, &upstream, &circuit_breaker)
+    };
     let current_proxy = parsed_proxy.as_ref().ok().cloned();
     let errors = use_entry_errors(parsed_proxy, props.onchanged.clone());
 
@@ -184,14 +193,18 @@ pub fn http_proxy_config(props: &Props) -> Html {
         <>
             { toggle(state_input(&form, checked, |form, value| form.upgrade_insecure = value), form.upgrade_insecure, locale.t("http_form.upgrade_insecure"), "my-6") }
 
-            { toggle(state_input(&form, checked, |form, value| form.bot_blocker = value), form.bot_blocker, locale.t("http_form.bot_blocker"), "my-6") }
-            <p class={HINT_CLASS}>{locale.t("http_form.bot_blocker_hint")}</p>
+            { app_fields(from_app, html! {
+                <>
+                    { toggle(state_input(&form, checked, |form, value| form.bot_blocker = value), form.bot_blocker, locale.t("http_form.bot_blocker"), "my-6") }
+                    <p class={HINT_CLASS}>{locale.t("http_form.bot_blocker_hint")}</p>
 
-            { toggle(state_input(&form, checked, |form, value| form.grpc_web = value), form.grpc_web, locale.t("http_form.grpc_web"), "my-6") }
-            <p class={HINT_CLASS}>{locale.t("http_form.grpc_web_hint")}</p>
+                    { toggle(state_input(&form, checked, |form, value| form.grpc_web = value), form.grpc_web, locale.t("http_form.grpc_web"), "my-6") }
+                    <p class={HINT_CLASS}>{locale.t("http_form.grpc_web_hint")}</p>
 
-            { toggle(state_input(&form, checked, |form, value| form.preserve_host = value), form.preserve_host, locale.t("http_form.preserve_host"), "my-6") }
-            <p class={HINT_CLASS}>{locale.t("http_form.preserve_host_hint")}</p>
+                    { toggle(state_input(&form, checked, |form, value| form.preserve_host = value), form.preserve_host, locale.t("http_form.preserve_host"), "my-6") }
+                    <p class={HINT_CLASS}>{locale.t("http_form.preserve_host_hint")}</p>
+                </>
+            }) }
 
             { toggle(state_input(&form, checked, |form, value| form.stream_priority.enabled = value), form.stream_priority.enabled, locale.t("proxies.stream_priority"), "my-6") }
             <p class={HINT_CLASS}>{locale.t("proxies.stream_priority_hint")}</p>
@@ -202,10 +215,14 @@ pub fn http_proxy_config(props: &Props) -> Html {
                 state_input(&form, checked, |form, value| form.stream_priority.adaptive_concurrency = value),
             ) }
 
-            <label class={LABEL_CLASS}>{locale.t("http_form.vhosts")}</label>
-            <input type="text" autocapitalize="off" value={form.vhosts.clone()} onchange={state_input(&form, text, |form, value| form.vhosts = value)} class={INPUT_CLASS} placeholder="example.com" />
-            { error_view(errors.get("vhosts")) }
-            <p class={HINT_CLASS}>{locale.t("http_form.vhosts_hint")}</p>
+            { app_fields(from_app, html! {
+                <>
+                    <label class={LABEL_CLASS}>{locale.t("http_form.vhosts")}</label>
+                    <input type="text" autocapitalize="off" value={form.vhosts.clone()} onchange={state_input(&form, text, |form, value| form.vhosts = value)} class={INPUT_CLASS} placeholder="example.com" />
+                    { error_view(errors.get("vhosts")) }
+                    <p class={HINT_CLASS}>{locale.t("http_form.vhosts_hint")}</p>
+                </>
+            }) }
             <DomainCertCoverage domains={split_vhosts(&form.vhosts)} />
 
             { toggle(state_input(&form, checked, |form, value| form.trust_cdn = value), form.trust_cdn, locale.t("http_form.trust_cdn"), "mt-6") }
@@ -297,10 +314,14 @@ pub fn http_proxy_config(props: &Props) -> Html {
             { error_view(errors.get("redirects")) }
             <p class={HINT_CLASS}>{locale.t("http_form.redirects_hint")}</p>
 
-            <label class={SECTION_CLASS}>{locale.t("http_form.compression")}</label>
-            { compression_view(locale, &form.compression, state_update(&form, |form, value| form.compression = value)) }
-            { error_view(errors.get("compression")) }
-            <p class={HINT_CLASS}>{locale.t("http_form.compression_hint")}</p>
+            { app_fields(from_app, html! {
+                <>
+                    <label class={SECTION_CLASS}>{locale.t("http_form.compression")}</label>
+                    { compression_view(locale, &form.compression, state_update(&form, |form, value| form.compression = value)) }
+                    { error_view(errors.get("compression")) }
+                    <p class={HINT_CLASS}>{locale.t("http_form.compression_hint")}</p>
+                </>
+            }) }
 
             <label class={SECTION_CLASS}>{locale.t("http_form.cache")}</label>
             { cache_view(locale, &form.cache, state_update(&form, |form, value| form.cache = value)) }
@@ -327,17 +348,18 @@ pub fn http_proxy_config(props: &Props) -> Html {
                 { toggle(state_input(&form, checked, |form, value| form.h2c = value), form.h2c, locale.t("http_form.h2c"), "mt-4") }
             </div>
             <p class={HINT_CLASS}>{locale.t("http_form.h2c_hint")}</p>
-            { client_cert_view(
+            { app_fields(from_app, client_cert_view(
                 locale,
                 state_input(&form, select_value, |form, value| form.client_cert = parse_optional_id(&value)),
                 form.client_cert,
                 &client_certs,
-            ) }
+            )) }
 
             <label class={SECTION_CLASS}>{locale.t("http_form.timeouts")}</label>
             { timeouts_view(
                 locale,
                 &form.timeouts,
+                from_app,
                 state_input(&form, text, |form, value| form.timeouts.connect = value),
                 state_input(&form, text, |form, value| form.timeouts.request = value),
             ) }
@@ -354,27 +376,35 @@ pub fn http_proxy_config(props: &Props) -> Html {
             { error_view(errors.get("retry")) }
             <p class={HINT_CLASS}>{locale.t("http_form.retries_hint")}</p>
 
-            <label class={SECTION_CLASS}>{locale.t("http_form.sticky_sessions")}</label>
-            { sticky_view(
-                locale,
-                &form.sticky,
-                state_input(&form, checked, |form, value| form.sticky.enabled = value),
-                state_input(&form, text, |form, value| form.sticky.name = value),
-                state_input(&form, text, |form, value| form.sticky.max_age = value),
-            ) }
-            { error_view(errors.get("sticky")) }
-            <p class={HINT_CLASS}>{locale.t("http_form.sticky_hint")}</p>
+            { app_fields(from_app, html! {
+                <>
+                    <label class={SECTION_CLASS}>{locale.t("http_form.sticky_sessions")}</label>
+                    { sticky_view(
+                        locale,
+                        &form.sticky,
+                        state_input(&form, checked, |form, value| form.sticky.enabled = value),
+                        state_input(&form, text, |form, value| form.sticky.name = value),
+                        state_input(&form, text, |form, value| form.sticky.max_age = value),
+                    ) }
+                    { error_view(errors.get("sticky")) }
+                    <p class={HINT_CLASS}>{locale.t("http_form.sticky_hint")}</p>
+                </>
+            }) }
 
-            { upstream_form_view(locale, &upstream, &errors, true) }
+            { upstream_form_view(locale, &upstream, &errors, true, from_app) }
 
             { circuit_breaker_view(locale, &circuit_breaker, &errors, "proxy_form.circuit_breaker_hint") }
 
-            <label class={SECTION_CLASS}>{locale.t("http_form.routes")}</label>
-            <p class={HINT_CLASS}>{locale.t("http_form.routes_hint")}</p>
+            { app_fields(from_app, html! {
+                <>
+                    <label class={SECTION_CLASS}>{locale.t("http_form.routes")}</label>
+                    <p class={HINT_CLASS}>{locale.t("http_form.routes_hint")}</p>
 
-            { routes.iter().enumerate().map(|(i, route)| {
-                route_view(locale, &routes, i, route, &access_lists, errors.get(&format!("routes_{i}")))
-            }).collect::<Html>() }
+                    { routes.iter().enumerate().map(|(i, route)| {
+                        route_view(locale, &routes, i, route, &access_lists, errors.get(&format!("routes_{i}")))
+                    }).collect::<Html>() }
+                </>
+            }) }
 
             <ProxyDryRun proxy={current_proxy.clone()} />
             <GrpcTester default_target={default_grpc_target(&current_proxy)} />
@@ -390,6 +420,28 @@ pub fn default_grpc_target(proxy: &Option<HttpProxy>) -> Option<String> {
             .map(|s| s.url.to_string())
             .next()
     })
+}
+
+/// The proxy of an app from the form. The fields that the app controls keep the values of `shown`,
+/// because the form does not hold every value of a generated proxy: a stopped app has a route
+/// without servers, and the app can set a request timeout above the limit of the form.
+pub fn get_app_proxy(
+    locale: Locale,
+    shown: &HttpProxy,
+    form: &ProxyForm,
+    upstream: &UpstreamForm,
+    circuit_breaker: &CircuitBreakerForm,
+) -> Result<HttpProxy, HashMap<String, String>> {
+    let form = ProxyForm {
+        timeouts: TimeoutsForm {
+            connect: form.timeouts.connect.clone(),
+            request: "0".into(),
+        },
+        ..form.clone()
+    };
+    let mut edited = get_proxy(locale, &form, &[], upstream, circuit_breaker)?;
+    copy_app_http_fields(shown, &mut edited);
+    Ok(edited)
 }
 
 pub fn get_proxy(
@@ -491,11 +543,13 @@ pub fn get_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use r3v3rs3_api::app_proxy::AppProxySettings;
     use r3v3rs3_api::error::Error;
     use r3v3rs3_api::fixed_response::{FixedRedirect, FixedResponse, FixedStatus};
+    use r3v3rs3_api::header_rules::HeaderRules;
     use r3v3rs3_api::mirror::Mirror;
     use r3v3rs3_api::policy::ConcurrencyLimit;
-    use r3v3rs3_api::proxy::{Route, Server};
+    use r3v3rs3_api::proxy::{Proxy, ProxyKind, Route, Server};
     use r3v3rs3_api::redirect::RedirectStatus;
     use r3v3rs3_api::rewrite::PathRewrite;
     use r3v3rs3_api::upstream::{
@@ -1030,5 +1084,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved.canonical_domain, proxy.canonical_domain);
+    }
+
+    /// The generated proxy of an app. A stopped app has a route without servers.
+    fn generated(servers: Vec<Server>) -> HttpProxy {
+        HttpProxy {
+            vhosts: vec!["app.example.com".parse().unwrap()],
+            routes: vec![Route {
+                servers,
+                ..Default::default()
+            }],
+            headers: HeaderRules::default_frame_protection(),
+            preserve_host: true,
+            timeouts: UpstreamTimeouts {
+                request: Duration::from_millis(1500),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn app_form_output(shown: &HttpProxy, form: &ProxyForm) -> HttpProxy {
+        get_app_proxy(
+            Locale::En,
+            shown,
+            form,
+            &UpstreamForm::new(shown.load_balancing, &shown.health_check),
+            &CircuitBreakerForm::new(&shown.circuit_breaker),
+        )
+        .unwrap()
+    }
+
+    fn http(proxy: HttpProxy) -> Proxy {
+        Proxy {
+            kind: ProxyKind::Http(Box::new(proxy)),
+            ..Default::default()
+        }
+    }
+
+    /// The user's request: the settings of an app proxy change on the proxy page. Saving the form
+    /// without a change must keep the stored settings, and a change must add only itself, although
+    /// the form cannot show a request timeout of 1.5 seconds or a route without servers.
+    #[test]
+    fn the_form_of_an_app_proxy_changes_only_the_edited_setting() {
+        let stored = AppProxySettings {
+            ip_filter: Some(IpFilter {
+                allow: vec!["192.0.2.0/24".parse().unwrap()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let running = vec![Server::new("http://127.0.0.1:3000/".parse().unwrap())];
+        for servers in [running, Vec::new()] {
+            let base = http(generated(servers));
+            let mut shown = base.clone();
+            stored.apply(&mut shown.kind);
+            let ProxyKind::Http(shown_http) = &shown.kind else {
+                panic!("not an HTTP proxy");
+            };
+
+            let mut form = ProxyForm::new(shown_http);
+            let unchanged = http(app_form_output(shown_http, &form));
+            let kept = stored.updated(&base.kind, &shown, &unchanged).unwrap();
+            assert_eq!(kept, stored);
+
+            form.max_body_size = "1048576".into();
+            let changed = http(app_form_output(shown_http, &form));
+            let expected = AppProxySettings {
+                max_body_size: Some(1_048_576),
+                ..stored.clone()
+            };
+            let updated = stored.updated(&base.kind, &shown, &changed).unwrap();
+            assert_eq!(updated, expected);
+        }
     }
 }
