@@ -162,8 +162,24 @@ async fn a_port_that_moves_to_every_address_is_served_by_the_worker() -> anyhow:
     listen_on_every_address(&mut master.channels, addr.port()).await?;
     wait_for_echo(&addr).await?;
     let pid = worker_pid(&mut master.channels).await?;
-    check_only_the_worker_accepts(pid, &addr).await?;
+    check_after_the_move(pid, &addr).await?;
     master.stop().await
+}
+
+/// macOS lets both sockets listen at once. Then the check can reach the old one, and the kernel
+/// resets the connections in its queue when the worker closes it. A client connects again and
+/// reaches the new socket. An answer while the worker is frozen is no reset, so it still fails.
+async fn check_after_the_move(pid: u32, addr: &SocketAddr) -> anyhow::Result<()> {
+    let checked = check_only_the_worker_accepts(pid, addr).await;
+    if checked.as_ref().is_err_and(is_reset) {
+        return check_only_the_worker_accepts(pid, addr).await;
+    }
+    checked
+}
+
+fn is_reset(err: &anyhow::Error) -> bool {
+    let err = err.downcast_ref::<std::io::Error>();
+    err.is_some_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset)
 }
 
 /// Moves the port "test" of the master to every address and waits until it listens.
