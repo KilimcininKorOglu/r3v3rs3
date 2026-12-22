@@ -34,7 +34,7 @@ use url::Url;
 
 use super::affinity::{Affinity, CookieSlot};
 use super::body_limit::BodyLimit;
-use super::body_progress::BodyProgress;
+use super::body_progress::{BodyProgress, read_whole};
 use super::client_ip::ProxiedClient;
 use super::mirror::Mirror;
 use super::rewrite::Rewrite;
@@ -703,7 +703,8 @@ impl Upstream {
         let Some(target) = req.extensions().get::<UpstreamTarget>().cloned() else {
             return self.pool.send(req, self.request_timeout).await;
         };
-        let replay = Replay::prepare(req, self.retry.replay_body_limit).await?;
+        let replay =
+            Replay::prepare(req, self.retry.replay_body_limit, self.request_timeout).await?;
         self.send_with_retries(replay, &target).await
     }
 
@@ -995,9 +996,14 @@ struct Replay {
 
 impl Replay {
     /// Keeps a copy of a request without a body, and of a request whose body length is known and
-    /// at most `limit` bytes. The body of such a request is read into memory. An upgrade request
-    /// and a request with a longer or an unknown body length have no copy.
-    async fn prepare(req: Request<ProxyBody>, limit: u64) -> Result<Self, SendError> {
+    /// at most `limit` bytes. The body of such a request is read into memory, and the read fails
+    /// with [`ProxyError::RequestTimeout`] when no part of the body arrives for `timeout`. An
+    /// upgrade request and a request with a longer or an unknown body length have no copy.
+    async fn prepare(
+        req: Request<ProxyBody>,
+        limit: u64,
+        timeout: Duration,
+    ) -> Result<Self, SendError> {
         let method = req.method().clone();
         let length = body_length(&req).filter(|length| *length <= limit);
         if req.headers().contains_key(UPGRADE) || length.is_none() {
@@ -1017,11 +1023,10 @@ impl Replay {
         }
         let (parts, body) = req.into_parts();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let body = Limited::new(body, limit)
-            .collect()
+        let body = read_whole(Limited::new(body, limit), timeout)
             .await
-            .map_err(|err| SendError::other(anyhow::anyhow!(err)))?
-            .to_bytes();
+            .map_err(SendError::other)?
+            .map_err(|err| SendError::other(anyhow::anyhow!(err)))?;
         let copy = Request::from_parts(parts, body);
         Ok(Self {
             first: Some(copy_request(&copy, full_body(copy.body().clone()))),
@@ -1305,7 +1310,7 @@ mod tests {
     }
 
     async fn prepared(req: Request<ProxyBody>, limit: u64) -> Replay {
-        match Replay::prepare(req, limit).await {
+        match Replay::prepare(req, limit, Duration::ZERO).await {
             Ok(replay) => replay,
             Err(err) => panic!("{}", err.error),
         }
