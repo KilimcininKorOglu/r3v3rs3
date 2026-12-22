@@ -82,8 +82,12 @@ log = "0.4.19"
 maxminddb = "0.32.0"
 mime_guess = "2.0.4"
 mockito = "1.6.1"
-rmcp = { version = "3.5.1", features = [
+# The default features without `chrono`, which is unmaintained (RUSTSEC-2026-0543).
+rmcp = { version = "3.16.0", default-features = false, features = [
+    "base64",
+    "macros",
     "server",
+    "skill-digest",
     "transport-streamable-http-server",
 ] }
 schemars = "1.1.0"
