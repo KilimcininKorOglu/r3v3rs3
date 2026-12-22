@@ -522,6 +522,8 @@ Bir uygulama manuel onay gerektirebilir veya dağıtımları planlı bir bakım 
 - `require_approval` (`bool`): `true` olduğunda, her yeni dağıtım (manuel, webhook, otomatik dağıtım veya geri alma) `pending_approval` durumuyla başlar ve `Edit` yetkisine sahip bir kullanıcı onaylayana kadar bekler.
 - `deploy_window` (`Option<String>`): `HH:MM-HH:MM` formatında izin verilen UTC saat aralığı (ör. `02:00-05:00`). Tanımlandığında, bu aralık dışında tetiklenen dağıtımlar `pending_approval` durumuna geçer. `require_approval` `false` ise, UTC saati pencereye girdiğinde arka plan zamanlayıcısı dağıtımı otomatik olarak onaylar ve başlatır.
 
+Bu iki ayar yalnızca dağıtımları bekletir. Alan adlarının veya diğer [proxy ayarlarının](#uygulamalar) değişikliği dağıtım gerektirmez. Bu yüzden `Edit` yetkisine sahip bir kullanıcı kaydettiği anda geçerli olur.
+
 `POST /api/deployments/{id}/approve` bekleyen bir dağıtımı onaylar ve sürecini başlatır.
 `POST /api/deployments/{id}/reject` bekleyen dağıtımı reddederek durumunu `cancelled` yapar.
 

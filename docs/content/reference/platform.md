@@ -522,6 +522,8 @@ An app can require manual approval or restrict deployments to a scheduled mainte
 - `require_approval` (`bool`): when `true`, every new deployment (manual, webhook, auto-deploy, or rollback) starts with status `pending_approval` and waits until an account with `Edit` permission approves it.
 - `deploy_window` (`Option<String>`): an allowed UTC time window in `HH:MM-HH:MM` format (e.g. `02:00-05:00`). When set, any deployment triggered outside the window pauses with status `pending_approval`. If `require_approval` is `false`, the platform's background scheduler automatically approves and starts the deployment once the UTC time enters the window.
 
+Both settings hold back only deployments. A change of the domains or of another [setting of the proxy](#apps) needs no deployment, so it applies as soon as an account with `Edit` permission saves it.
+
 `POST /api/deployments/{id}/approve` approves a `pending_approval` deployment and starts its pipeline.
 `POST /api/deployments/{id}/reject` rejects the deployment, setting its status to `cancelled`.
 
