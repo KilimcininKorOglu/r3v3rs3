@@ -765,7 +765,7 @@ pub struct AcmeInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, schemars::JsonSchema)]
 pub struct DnsCredentialInfo {
     pub id: ShortId,
-    #[schema(example = "Cloudflare - hermestech")]
+    #[schema(example = "Cloudflare - example.com")]
     pub name: String,
     /// The `provider` name of the stored credentials, for example `cloudflare`.
     #[schema(example = "cloudflare")]
@@ -776,7 +776,7 @@ pub struct DnsCredentialInfo {
 /// `dns_provider` keeps the stored credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, schemars::JsonSchema)]
 pub struct DnsCredentialRequest {
-    #[schema(example = "Cloudflare - hermestech")]
+    #[schema(example = "Cloudflare - example.com")]
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_provider: Option<DnsProvider>,
