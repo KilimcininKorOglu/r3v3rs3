@@ -370,14 +370,22 @@ impl HttpPortContext {
         };
         let peer = conn.remote_address();
         let shared_cache = Cache::new(Arc::clone(&self.shared));
-        let stop_notifier = self.stop_notifier.clone();
+        // Created before the task, so it also gets a reset that comes before the task runs.
+        let reset = Arc::clone(&self.stop_notifier).notified_owned();
         let draining = self.draining.clone();
         let task = async move {
-            let (conn, h3) = tokio::select! {
-                () = draining.cancelled() => return Ok(()),
-                accepted = accept_quic(conn, server_config) => accepted?,
+            let served = async {
+                let (conn, h3) = tokio::select! {
+                    () = draining.cancelled() => return Ok(()),
+                    accepted = accept_quic(conn, server_config) => accepted?,
+                };
+                serve_quic(conn, h3, shared_cache, draining).await
             };
-            serve_quic(conn, h3, shared_cache, stop_notifier, draining).await
+            tokio::select! {
+                // The drop of the connection closes it, and its requests end with it.
+                () = reset => Ok(()),
+                served = served => served,
+            }
         };
         spawn_connection(self.span.clone(), Some(peer), task);
     }
@@ -400,7 +408,6 @@ async fn serve_quic(
     conn: quinn::Connection,
     mut h3: H3Connection,
     shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
-    stop_notifier: Arc<Notify>,
     draining: CancellationToken,
 ) -> anyhow::Result<()> {
     let ctx = QuickContext {
@@ -418,12 +425,12 @@ async fn serve_quic(
         () = draining.cancelled() => None,
     } {
         let (running, ctx, conn) = (Arc::clone(&running), ctx.clone(), conn.clone());
-        let (shared_cache, stop_notifier) = (shared_cache.clone(), stop_notifier.clone());
+        let shared_cache = shared_cache.clone();
         tokio::spawn(
             async move {
                 let _running = running;
                 tokio::select! {
-                    answered = answer_quic(resolver, shared_cache, ctx, stop_notifier) => {
+                    answered = answer_quic(resolver, shared_cache, ctx) => {
                         if let Err(err) = answered {
                             error!("{err}");
                         }
@@ -467,10 +474,9 @@ async fn answer_quic(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
     ctx: QuickContext,
-    stop_notifier: Arc<Notify>,
 ) -> anyhow::Result<()> {
     let (req, stream) = resolver.resolve_request().await?;
-    start_quic(req, stream, shared_cache, ctx, stop_notifier).await
+    start_quic(req, stream, shared_cache, ctx).await
 }
 
 /// The unidirectional streams that a client must be able to create: the control stream and the two
@@ -2176,7 +2182,6 @@ async fn start_quic<T>(
     stream: RequestStream<T, Bytes>,
     mut shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
     ctx: QuickContext,
-    stop_notifier: Arc<Notify>,
 ) -> anyhow::Result<()>
 where
     T: BidiStream<Bytes> + Send + 'static,
@@ -2254,18 +2259,10 @@ where
 
     send.send_response(res).await?;
 
-    loop {
-        tokio::select! {
-            frame = res_stream.next() => {
-                if send_frame(&mut send, frame).await?.is_break() {
-                    break;
-                }
-            },
-            _ = stop_notifier.notified() => {
-                debug!("stop");
-            },
-        }
-    }
+    while send_frame(&mut send, res_stream.next().await)
+        .await?
+        .is_continue()
+    {}
 
     Ok(send.finish().await?)
 }

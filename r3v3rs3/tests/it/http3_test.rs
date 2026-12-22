@@ -2,6 +2,7 @@ use anyhow::Context as _;
 use axum::{Router, routing::get};
 use h3_quinn::quinn;
 use r3v3rs3::certs::Cert;
+use r3v3rs3::server::{ServerChannels, rpc::ports::ResetPort};
 use r3v3rs3_api::{
     header_rules::{HeaderRule, HeaderRules},
     port::PortEntry,
@@ -21,7 +22,9 @@ use crate::common;
 use common::{
     TestPort, TestStorage, alloc_udp_port, http_proxy_entry, http_route,
     pki::{Pki, foreign_client_cert, start_echo_upstream, tls_port},
-    quic::{H3Client, client_tls, h3_get, quic_endpoint, quic_endpoint_with, wait_for_quic},
+    quic::{
+        H3Client, H3Stream, client_tls, h3_get, quic_endpoint, quic_endpoint_with, wait_for_quic,
+    },
     serve_http_upstream, with_server,
 };
 
@@ -227,7 +230,7 @@ impl Drop for SignalOnDrop {
     }
 }
 
-/// An upstream server that never answers a request of `/slow`.
+/// An upstream server that answers `ok` to `/fast` and never answers a request of `/slow`.
 struct SlowUpstream {
     url: Url,
     started: Arc<Notify>,
@@ -247,12 +250,30 @@ impl SlowUpstream {
                 std::future::pending::<&'static str>().await
             }
         };
-        let app = Router::new().route("/slow", get(slow));
+        let app = Router::new()
+            .route("/fast", get(|| async { "ok" }))
+            .route("/slow", get(slow));
         Ok(Self {
             url: serve_http_upstream(app).await?,
             started,
             ended,
         })
+    }
+
+    /// Sends a request of `/slow` through the port and returns once the upstream server has it.
+    async fn begin_request(
+        &self,
+        endpoint: &quinn::Endpoint,
+        port: &TestPort,
+    ) -> anyhow::Result<(H3Client, H3Stream)> {
+        let addr = port.socket_addr();
+        wait_for_quic(endpoint, addr, "localhost").await?;
+        let mut client = H3Client::connect(endpoint, addr, "localhost").await?;
+        let request = client.get(port.https_url("/slow").as_str(), &[]).await?;
+        tokio::time::timeout(LIMIT, self.started.notified())
+            .await
+            .context("the request did not reach the upstream server")?;
+        Ok((client, request))
     }
 }
 
@@ -275,18 +296,45 @@ async fn a_closed_http3_connection_ends_its_upstream_requests() -> anyhow::Resul
 
     with_server(storage, |_| async move {
         let endpoint = quic_endpoint(&pki.root, None)?;
-        let addr = port.socket_addr();
-        wait_for_quic(&endpoint, addr, "localhost").await?;
-        let mut client = H3Client::connect(&endpoint, addr, "localhost").await?;
-        let _running = client.get(port.https_url("/slow").as_str(), &[]).await?;
-        tokio::time::timeout(LIMIT, upstream.started.notified())
-            .await
-            .context("the request did not reach the upstream server")?;
+        let (client, _running) = upstream.begin_request(&endpoint, &port).await?;
 
         client.quic.close(0u32.into(), b"");
         tokio::time::timeout(LIMIT, upstream.ended.notified())
             .await
             .context("the upstream request goes on without its client")?;
+        Ok(())
+    })
+    .await
+}
+
+async fn reset_port(channels: &mut ServerChannels, id: &str) -> anyhow::Result<()> {
+    common::call(channels, ResetPort { id: id.parse()? }).await??;
+    Ok(())
+}
+
+/// The requirement: a port reset ends the open connections of the port at once, as on a TCP port,
+/// so no client goes on with the old settings. The port itself keeps serving.
+#[tokio::test]
+async fn a_port_reset_closes_the_http3_connections() -> anyhow::Result<()> {
+    let upstream = SlowUpstream::start().await?;
+    let pki = Pki::new();
+    let port = alloc_udp_port().await?;
+    let storage = open_h3_storage(&pki, &port, &upstream.url);
+
+    with_server(storage, |mut channels| async move {
+        let endpoint = quic_endpoint(&pki.root, None)?;
+        let (client, _running) = upstream.begin_request(&endpoint, &port).await?;
+
+        reset_port(&mut channels, "h3").await?;
+        tokio::time::timeout(LIMIT, client.quic.closed())
+            .await
+            .context("the reset left the connection open")?;
+        tokio::time::timeout(LIMIT, upstream.ended.notified())
+            .await
+            .context("the reset left the upstream request open")?;
+        let url = port.https_url("/fast").to_string();
+        let answer = h3_get(&endpoint, port.socket_addr(), "localhost", &url, &[]).await?;
+        assert_eq!(answer, (StatusCode::OK, "ok".to_string()));
         Ok(())
     })
     .await
