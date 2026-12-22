@@ -115,7 +115,9 @@ Bir uygulama bir image'ı, container'ın dinlediği portu ve uygulamaya yönlene
 
 Yalnızca uygulamanın proxy'sini ilgilendiren ayarlar, uygulamayı kaydettiğinizde deployment olmadan hemen uygulanır: `domains`, `canonical_domain`, `ports`, `load_balancing`, `sticky`, `bot_blocker`, `grpc_web`, `compression`, `request_timeout` ve `frame_protection`. r3v3rs3 uygulamayı kaydetmeden önce yeni proxy'yi kontrol eder. Proxy çalışamayacaksa, örneğin `ports` var olmayan bir portun adını içeriyorsa, istek nedeniyle birlikte `400 invalid_container_spec` yanıtını alır. Uygulama eski ayarlarını korur.
 
-Container'ın kullandığı bir ayarın değişikliği sonraki deployment'ta geçerli olur. Image, container portu, sağlık kontrolü yolu, volume'lar ve ortam değişkenleri bu ayarlardandır.
+Container'ın kullandığı bir ayarın değişikliği sonraki deployment'ta geçerli olur. Image, container portu, sağlık kontrolü yolu, volume'lar ve ortam değişkenleri bu ayarlardandır. Deployment'a kadar uygulamanın genel bakış ve ayarlar sayfalarında **Deploy et** butonlu bir bildirim görünür. Uygulamanın `deploy_needed` alanı `GET /api/apps` ve `GET /api/apps/{id}` yanıtlarında, `list_apps`, `get_app` ve `update_app` MCP araçlarında ve `r3 app get` çıktısında `true` olur. `r3 app list`, **DEPLOY** sütununa `needed` yazar. Çalışan deployment'ı olmayan bir uygulamada değer `false` olur.
+
+Paylaşılan bir değişken grubunda veya bir proje ortamında değişen değer `deploy_needed` alanını `true` yapmaz. Ancak sonraki deployment bu değeri kullanır. Çalışan deployment'ı r3v3rs3 3.9.9 veya daha eski bir sürümde bir tag'den başlatılan uygulamada değer, sonraki deployment'a kadar `true` olur.
 
 ### Image Güncellemeleri
 
@@ -512,6 +514,8 @@ Uygulama durdurulmuşken r3v3rs3 uygulamanın otomatik işlerini başlatmaz. Web
 
 `POST /api/deployments/{id}/rollback`, önceki bir deployment'ın image özeti, container ayarları ve ortam değişkenleriyle yeni bir deployment başlatır. Alan adları ve diğer [proxy ayarları](#uygulamalar) geri alınmaz, son kaydettiğiniz gibi kalır. Image'ı tag değil özet seçer. Bu yüzden tag değişse bile geri alma aynı image'ı çalıştırır. Image'ını çekmeden önce başarısız olan bir deployment'ın özeti yoktur. Bu deployment için geri alma isteği `400 rollback_unavailable` alır.
 
+Geri alma, uygulamanın kaydedilen ayarlarını değiştirmez. Bu ayarlar çalışan deployment'ın ayarlarından farklıysa uygulama sayfasındaki bildirim, eski bir deployment'ın çalıştığını söyler. Uygulamanın `deploy_needed` ve `running_rollback` alanları `true` olur. Sonraki deployment kaydedilen ayarları yeniden çalıştırır.
+
 Bir Git uygulamasını geri alma build yapmaz, build edilmiş image'ı yeniden başlatır. r3v3rs3, bir uygulamanın en yeni 5 deployment'ının ve çalışan deployment'ının image'larını saklar, daha eskilerini siler. Image'ı silinmiş bir deployment'a geri alma `the image ... is no longer present` mesajıyla başarısız olur.
 
 Bir Compose uygulamasını geri alma, önceki deployment'ın kaydedilmiş commit'ini clone eder ve `docker compose up --build` komutunu o deployment'ın container ayarları ve ortam değişkenleriyle yeniden çalıştırır. Commit'ini kaydetmeden önce başarısız olan bir Compose deployment'ı için geri alma isteği `400 rollback_unavailable` alır.
@@ -649,7 +653,7 @@ Uygulamalar ve veritabanları, bellek sızıntılarının veya aşırı CPU tük
 - **Bellek Sınırı (MB)** (`memory_mb`): Container için azami bellek tahsisi. Boş bırakıldığında sınır konmaz.
 - **Swap Sınırı (MB)** (`swap_mb`): Bellek sınırına ek olarak izin verilen swap bellek miktarı. `0` girildiğinde container için swap tamamen devre dışı bırakılır. Boş bırakıldığında Docker motoru varsayılanı geçerlidir.
 - **CPU Sınırı** (`cpus`): Kesirli veya tam CPU çekirdek kotası, örneğin 1.5 çekirdek için `1.5`.
-- **Dinamik Dikey Ölçekleme (Vertical Scaling)**: WebUI veya `PUT /api/apps/{id}` üzerinden kaynak sınırları güncellendiğinde, r3v3rs3 çalışan container'ın cgroup ayarlarını kesinti olmadan veya container'ı yeniden başlatmadan anında günceller.
+- **Dinamik Dikey Ölçekleme (Vertical Scaling)**: WebUI veya `PUT /api/apps/{id}` üzerinden kaynak sınırları güncellendiğinde, r3v3rs3 çalışan container'ın cgroup ayarlarını kesinti olmadan veya container'ı yeniden başlatmadan anında günceller. Bu, yerel target'ta yeni veya değişen bir sınır için geçerlidir. Kaldırılan bir sınır ve agent target'ındaki bir uygulama için deployment gerekir.
 - **OOM Koruması ve Eşik Uyarıları**: Bir container'a bellek sınırı tanımlandığında, r3v3rs3 30 saniyelik periyodik kontrollerde bellek doluluğunu izler ve kullanım %90'a ulaştığında webhook'a `app_alert` (OOM uyarısı) iletir. Container çekirdek OOM killer tarafından sonlandırılırsa anında `oom_killed` uyarısı gönderilir.
 
 ### Konteyner Kaynak Kısıtlama & OOM Teşhisleri

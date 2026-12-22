@@ -3145,7 +3145,7 @@ impl McpServer {
 
     /// List all PaaS applications. Database servers are listed by `list_databases`.
     #[tool(
-        description = "List every app of the deployment platform with its id, name, target, spec (image, Git or Compose source, domains, ports), the image update status, the Git push webhook and, for App Store apps, whether the catalog has a newer version. The state of the deployments comes from `list_app_deployments`. Managed databases are not included; `list_databases` lists them. Takes no arguments. Read-only; any account without a proxy list. The platform must be enabled in the settings."
+        description = "List every app of the deployment platform with its id, name, target, spec (image, Git or Compose source, domains, ports), the image update status, the Git push webhook and, for App Store apps, whether the catalog has a newer version. `deploy_needed` is true when saved container settings or environment variables differ from those of the running deployment, and `running_rollback` is true when that deployment is a rollback. The state of the deployments comes from `list_app_deployments`. Managed databases are not included; `list_databases` lists them. Takes no arguments. Read-only; any account without a proxy list. The platform must be enabled in the settings."
     )]
     async fn list_apps(
         &self,
@@ -3168,7 +3168,7 @@ impl McpServer {
 
     /// Get detailed configuration and status of an application.
     #[tool(
-        description = "Show one app by its `id` (from `list_apps`): name, target, the full spec, the image update status, the Git push webhook and whether a Git token and a webhook secret are set (never their values), plus the catalog update status of App Store apps. Use the output as the starting point of `update_app`, because that tool replaces the whole spec. Read-only; any account without a proxy list."
+        description = "Show one app by its `id` (from `list_apps`): name, target, the full spec, the image update status, the Git push webhook and whether a Git token and a webhook secret are set (never their values), plus the catalog update status of App Store apps. `deploy_needed` is true when saved container settings or environment variables differ from those of the running deployment, so only `deploy_app` applies them; when `running_rollback` is also true, a deployment ends the rollback and runs the saved settings again. Use the output as the starting point of `update_app`, because that tool replaces the whole spec. Read-only; any account without a proxy list."
     )]
     async fn get_app(
         &self,
@@ -3253,7 +3253,7 @@ impl McpServer {
 
     /// Update an application's specification.
     #[tool(
-        description = "Replace the name, the target and the whole spec of an app (`id`, `app` in the form of POST /api/apps). Start from `get_app`, because fields you leave out fall back to their defaults; `canonical_domain` must stay one of `domains`. The proxy settings of the spec (`domains`, `canonical_domain`, `ports`, `load_balancing`, `sticky`, `bot_blocker`, `grpc_web`, `compression`, `request_timeout`, `frame_protection`) apply at once, and a value the proxy cannot run with is refused. The settings of the container (such as the image, `port`, `health_check_path` and `volumes`) change only at the next deployment; call `deploy_app` to apply them. Returns the updated app. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Replace the name, the target and the whole spec of an app (`id`, `app` in the form of POST /api/apps). Start from `get_app`, because fields you leave out fall back to their defaults; `canonical_domain` must stay one of `domains`. The proxy settings of the spec (`domains`, `canonical_domain`, `ports`, `load_balancing`, `sticky`, `bot_blocker`, `grpc_web`, `compression`, `request_timeout`, `frame_protection`) apply at once, and a value the proxy cannot run with is refused. The settings of the container (such as the image, `port`, `health_check_path` and `volumes`) change only at the next deployment; call `deploy_app` to apply them. Returns the updated app, whose `deploy_needed` says whether a deployment is necessary. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn update_app(
         &self,
@@ -3523,7 +3523,7 @@ impl McpServer {
 
     /// Update environment variables of an application.
     #[tool(
-        description = "Replace the whole list of environment variables of an app (`id`) with `entries`, a list of {\"key\": \"FOO\", \"value\": \"bar\", \"secret\": false}. A variable missing from the list is deleted, so start from `get_app_env`. A secret variable sent without a value keeps its stored value. The containers get the new values only at the next deployment; call `deploy_app`. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Replace the whole list of environment variables of an app (`id`) with `entries`, a list of {\"key\": \"FOO\", \"value\": \"bar\", \"secret\": false}. A variable missing from the list is deleted, so start from `get_app_env`. A secret variable sent without a value keeps its stored value. The containers get the new values only at the next deployment; call `deploy_app`. Until then `get_app` shows `deploy_needed: true`. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn update_app_env(
         &self,

@@ -7,6 +7,7 @@ mod access_lists;
 mod accounts;
 mod app_commands;
 mod app_dashboard;
+mod app_deploy_needed;
 mod app_deployments;
 mod app_env;
 mod app_files;

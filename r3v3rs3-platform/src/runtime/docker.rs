@@ -1213,9 +1213,9 @@ impl ContainerRuntime for DockerRuntime {
         &self,
         name: &ContainerName,
         limits: &ResourceLimits,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let Some(found) = self.find_container(name).await? else {
-            return Ok(());
+            return Ok(false);
         };
         let mut body = json!({});
         if let Some(memory) = limits.memory_bytes {
@@ -1231,7 +1231,8 @@ impl ContainerRuntime for DockerRuntime {
             body["PidsLimit"] = json!(pids);
         }
         let path = format!("/containers/{}/update", found.id);
-        self.call(Method::POST, &path, Some(&body), &[]).await
+        self.call(Method::POST, &path, Some(&body), &[]).await?;
+        Ok(true)
     }
 
     async fn list_project_containers(

@@ -16,6 +16,7 @@ mod connections;
 pub mod database_env;
 mod db_access;
 pub mod deploy;
+mod deploy_needed;
 pub mod disaster_recovery;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
@@ -592,11 +593,16 @@ impl Platform {
     }
 
     pub async fn apps(&self) -> anyhow::Result<Vec<AppEntry>> {
-        self.store.apps().await
+        let mut apps = self.store.apps().await?;
+        self.mark_deploy_needed(&mut apps, None).await?;
+        Ok(apps)
     }
 
     pub async fn app(&self, id: ShortId) -> anyhow::Result<AppEntry> {
-        self.store.app(id).await?.ok_or_else(|| not_found(id))
+        let mut app = self.store.app(id).await?.ok_or_else(|| not_found(id))?;
+        self.mark_deploy_needed(std::slice::from_mut(&mut app), Some(id))
+            .await?;
+        Ok(app)
     }
 
     /// Adds an app. An app with a Git provider connection gets its webhook when the platform has
@@ -614,6 +620,8 @@ impl Platform {
             update: None,
             catalog_update: None,
             stopped: false,
+            deploy_needed: false,
+            running_rollback: false,
             created_at: now,
             updated_at: now,
         };
@@ -681,6 +689,8 @@ impl Platform {
             update: current.update,
             catalog_update: None,
             stopped: current.stopped,
+            deploy_needed: false,
+            running_rollback: false,
             created_at: current.created_at,
             updated_at: now,
         };
@@ -688,7 +698,7 @@ impl Platform {
         if proxy_changed {
             self.publish().await;
         }
-        sync_running_limits(self, &app).await;
+        self.sync_running_limits(&app).await;
         self.sync_app_hook(id, hook, now).await?;
         self.app(id).await
     }
@@ -1877,25 +1887,6 @@ async fn inspect_service_status(
         health,
         exit_code,
     }
-}
-
-/// Gives the running container of an app its saved limits, if one exists. The app is saved
-/// already, so a failure does not fail the save: the next deployment sets the limits.
-async fn sync_running_limits(platform: &Platform, app: &AppEntry) {
-    if let Err(err) = update_running_limits(platform, app).await {
-        error!(app = %app.id, "failed to change the limits of the running container: {err:#}");
-    }
-}
-
-async fn update_running_limits(platform: &Platform, app: &AppEntry) -> anyhow::Result<()> {
-    let Some(deployment) = platform.store.running_deployment(app.id).await? else {
-        return Ok(());
-    };
-    let container = proxy::container_name(app.id, deployment)?;
-    platform
-        .runtime(app.target)
-        .update_container_limits(&container, &app.spec.limits)
-        .await
 }
 
 #[cfg(test)]

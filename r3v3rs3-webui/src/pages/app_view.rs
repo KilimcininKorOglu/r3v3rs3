@@ -2,6 +2,7 @@
 //! environment variables.
 
 use super::Route;
+use super::app_deploy_needed::deploy_needed_notice;
 use super::app_env::AppEnv;
 use super::app_form::{AppForm, FormOptions, fields_view};
 use super::app_git_token::AppGitToken;
@@ -20,7 +21,9 @@ use gloo_net::http::Request;
 use r3v3rs3_api::git_connection::GitConnectionEntry;
 use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::id::ShortId;
-use r3v3rs3_api::platform::{AppEntry, AppRequest, AppSource, EnvEntry, TargetEntry};
+use r3v3rs3_api::platform::{
+    AppEntry, AppRequest, AppSource, DeploymentEntry, EnvEntry, TargetEntry,
+};
 use r3v3rs3_api::port::PortEntry;
 use r3v3rs3_api::store::StoreResponse;
 use wasm_bindgen_futures::spawn_local;
@@ -127,6 +130,7 @@ pub fn app_view(props: &Props) -> Html {
             }
             if let Some(entry) = (*app).as_ref().filter(|_| can_edit) {
                 { catalog_upgrade_banner(locale, entry, &on_upgrade) }
+                { deploy_needed_notice(locale, entry, deploy_callback(locale, entry, &notice, &navigator)) }
             }
             { form_view(locale, &form, inputs, &notice, (*app).as_ref(), saved) }
             if let Some(entry) = (*app).clone().filter(|_| can_edit) {
@@ -240,8 +244,8 @@ fn edit_extras(
             if uses_git {
                 <AppGitToken app={entry.clone()} {locale} onchanged={onchanged.clone()} />
             }
-            <AppWebhook app={entry.clone()} {locale} {onchanged} />
-            <AppEnv id={entry.id} {locale} />
+            <AppWebhook app={entry.clone()} {locale} onchanged={onchanged.clone()} />
+            <AppEnv id={entry.id} {locale} {onchanged} />
             <div class="mt-8 pt-4 border-t border-neutral-200 dark:border-neutral-700 flex justify-end">
                 <a class={DANGER_LINK_CLASS} onclick={delete}>{locale.t("apps.delete")}</a>
             </div>
@@ -297,6 +301,30 @@ fn catalog_upgrade_banner(
             </crate::components::button::Button>
         </div>
     }
+}
+
+/// Asks for a confirmation, starts a deployment and opens the dashboard, which shows its
+/// progress.
+fn deploy_callback(
+    locale: Locale,
+    app: &AppEntry,
+    notice: &AppNotice,
+    navigator: &Navigator,
+) -> Callback<MouseEvent> {
+    let (id, name) = (app.id, app.name.clone());
+    let (notice, navigator) = (notice.clone(), navigator.clone());
+    Callback::from(move |event: MouseEvent| {
+        event.prevent_default();
+        let question = locale.tf("apps.confirm_deploy", &[("name", name.as_str())]);
+        let (notice, navigator) = (notice.clone(), navigator.clone());
+        dialog::confirm_then(locale, question, async move {
+            let path = format!("{API_ENDPOINT}/apps/{id}/deploy");
+            match fetch_json::<DeploymentEntry>(locale, Request::post(&path)).await {
+                Ok(_) => navigator.push(&Route::AppDashboard { id }),
+                Err(message) => notice.set(Some(Notice::Failed(message))),
+            }
+        });
+    })
 }
 
 fn upgrade_catalog_callback(

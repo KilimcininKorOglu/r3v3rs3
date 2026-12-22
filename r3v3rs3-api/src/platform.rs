@@ -1478,9 +1478,24 @@ impl AppSpec {
     /// deployment. Every other field keeps the value that the running containers were started
     /// with.
     ///
-    /// The pattern names every field, so a new field does not compile before it gets its place
-    /// here.
+    /// The pattern of `take_over` names every field, so a new field does not compile before it
+    /// gets its place there.
     pub fn apply_live_fields(&mut self, saved: &Self) {
+        self.take_over(saved, false);
+    }
+
+    /// Whether the running containers, which were started with `running`, need a deployment to
+    /// get these saved settings. A setting that applies at once, or that only decides when a
+    /// deployment starts, needs none.
+    pub fn needs_deployment(&self, running: &Self) -> bool {
+        let mut running = running.clone();
+        running.take_over(self, true);
+        running != *self
+    }
+
+    /// Takes over the live settings of `saved`, and with `policy` also the settings that no
+    /// container uses.
+    fn take_over(&mut self, saved: &Self, policy: bool) {
         let Self {
             domains,
             canonical_domain,
@@ -1513,16 +1528,16 @@ impl AppSpec {
             project_id: _,
             environment_id: _,
             // These say when and how a deployment starts, and what the platform watches.
-            auto_deploy: _,
-            require_approval: _,
-            deploy_window: _,
-            tag_trigger: _,
-            watch_paths: _,
-            store_app_id: _,
-            alert_rules: _,
-            preview: _,
-            preview_of: _,
-            lifecycle_hooks: _,
+            auto_deploy,
+            require_approval,
+            deploy_window,
+            tag_trigger,
+            watch_paths,
+            store_app_id,
+            alert_rules,
+            preview,
+            preview_of,
+            lifecycle_hooks,
         } = saved;
         self.domains.clone_from(domains);
         self.canonical_domain.clone_from(canonical_domain);
@@ -1534,6 +1549,35 @@ impl AppSpec {
         self.frame_protection = *frame_protection;
         self.compression = *compression;
         self.request_timeout = *request_timeout;
+        if !policy {
+            return;
+        }
+        self.auto_deploy = *auto_deploy;
+        self.require_approval = *require_approval;
+        self.deploy_window.clone_from(deploy_window);
+        self.tag_trigger.clone_from(tag_trigger);
+        self.watch_paths.clone_from(watch_paths);
+        self.store_app_id.clone_from(store_app_id);
+        self.alert_rules.clone_from(alert_rules);
+        self.preview.clone_from(preview);
+        self.preview_of.clone_from(preview_of);
+        self.lifecycle_hooks.clone_from(lifecycle_hooks);
+    }
+
+    /// The branch or tag that a Git or Compose app deploys.
+    pub fn source_branch(&self) -> Option<&GitRef> {
+        match &self.source {
+            AppSource::Git { branch, .. } | AppSource::Compose { branch, .. } => Some(branch),
+            AppSource::Image { .. } => None,
+        }
+    }
+
+    /// Replaces the branch or tag of a Git or Compose app. An image app has none.
+    pub fn set_source_branch(&mut self, new: GitRef) {
+        match &mut self.source {
+            AppSource::Git { branch, .. } | AppSource::Compose { branch, .. } => *branch = new,
+            AppSource::Image { .. } => {}
+        }
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -2173,6 +2217,15 @@ pub struct AppEntry {
     /// and automatic deployments and scheduled commands are skipped until it starts again.
     #[serde(default)]
     pub stopped: bool,
+    /// Whether the saved settings of the containers or the saved environment variables differ
+    /// from those of the running deployment, so they apply only at the next deployment. An app
+    /// without a running deployment answers `false`.
+    #[serde(default)]
+    pub deploy_needed: bool,
+    /// Whether the running deployment is a rollback. A deployment then ends the rollback: it
+    /// runs the saved settings again.
+    #[serde(default)]
+    pub running_rollback: bool,
     /// The Unix time in milliseconds.
     pub created_at: u64,
     /// The Unix time in milliseconds.
@@ -3825,6 +3878,8 @@ EMPTY_VAL=
             update: None,
             catalog_update: None,
             stopped: false,
+            deploy_needed: false,
+            running_rollback: false,
             created_at: 1000,
             updated_at: 1000,
         };

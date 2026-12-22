@@ -3,7 +3,7 @@
 //! binds its values.
 
 use anyhow::{Context as _, anyhow};
-use r3v3rs3_api::container::AppName;
+use r3v3rs3_api::container::{AppName, ResourceLimits};
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{
     AppEntry, AppHook, AppSpec, DeploymentEntry, DeploymentStatus, DeploymentTrigger,
@@ -12,6 +12,7 @@ use r3v3rs3_api::platform::{
 use serde_derive::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteRow, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The OAuth clients of the MCP endpoint.
@@ -309,6 +310,8 @@ pub struct NewDeployment<'a> {
     pub image_digest: Option<&'a str>,
     pub commit_sha: Option<&'a str>,
     pub message: Option<&'a str>,
+    /// The branch of the saved app, when the deployment runs another branch or a tag.
+    pub app_branch: Option<&'a str>,
     pub started_at: u64,
 }
 
@@ -331,8 +334,14 @@ impl<'a> NewDeployment<'a> {
             image_digest: None,
             commit_sha: None,
             message: None,
+            app_branch: None,
             started_at: crate::clock::unix_ms(),
         })
+    }
+
+    pub fn with_app_branch(mut self, branch: Option<&'a str>) -> Self {
+        self.app_branch = branch;
+        self
     }
 
     pub fn with_source_info(mut self, digest: Option<&'a str>, commit: Option<&'a str>) -> Self {
@@ -373,6 +382,29 @@ pub struct RunningDeployment {
     pub spec: AppSpec,
     /// Whether an account stopped the app, whose containers then do not run.
     pub stopped: bool,
+}
+
+/// The running deployment of an app as the database holds it, to compare it with the saved app.
+pub struct RunningSnapshot {
+    spec: String,
+    env: Vec<u8>,
+    app_branch: Option<String>,
+    /// Whether the deployment is a rollback.
+    pub rollback: bool,
+}
+
+impl RunningSnapshot {
+    /// The spec and the sealed environment of the containers. A branch or tag that only this
+    /// deployment ran is replaced by the branch that the app had. `None` when a part is not
+    /// readable.
+    pub fn content(&self) -> Option<(AppSpec, Vec<StoredEnv>)> {
+        let mut spec: AppSpec = serde_json::from_str(&self.spec).ok()?;
+        let env = serde_json::from_slice(&self.env).ok()?;
+        if let Some(branch) = &self.app_branch {
+            spec.set_source_branch(branch.parse().ok()?);
+        }
+        Some((spec, env))
+    }
 }
 
 /// The outcome of a write that a unique app name or host port can refuse.
@@ -474,6 +506,11 @@ const ADDED_COLUMNS: &[AddedColumn] = &[
         "apps",
         "stopped",
         "ALTER TABLE apps ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0",
+    ),
+    added(
+        "deployments",
+        "app_branch",
+        "ALTER TABLE deployments ADD COLUMN app_branch TEXT",
     ),
 ];
 
@@ -823,15 +860,26 @@ impl PlatformStore {
                 .bind(app.to_string())
                 .fetch_all(&self.pool)
                 .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(StoredEnv {
-                    key: row.try_get("key")?,
-                    sealed: row.try_get("value")?,
-                    secret: row.try_get("secret")?,
-                })
-            })
-            .collect()
+        rows.iter().map(env_of).collect()
+    }
+
+    /// The saved environment variables of every app, or of `only` that app.
+    pub async fn saved_env(
+        &self,
+        only: Option<ShortId>,
+    ) -> anyhow::Result<HashMap<ShortId, Vec<StoredEnv>>> {
+        let rows = sqlx::query(
+            "SELECT app_id, key, value, secret FROM app_env WHERE ?1 IS NULL OR app_id = ?1",
+        )
+        .bind(only.map(|id| id.to_string()))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut saved: HashMap<ShortId, Vec<StoredEnv>> = HashMap::new();
+        for row in &rows {
+            let app = id_of(row, "app_id")?;
+            saved.entry(app).or_default().push(env_of(row)?);
+        }
+        Ok(saved)
     }
 
     /// Replaces every environment variable of an app in one transaction.
@@ -890,8 +938,8 @@ impl PlatformStore {
     pub async fn insert_deployment(&self, deployment: &NewDeployment<'_>) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO deployments (id, app_id, status, trigger, image_digest, commit_sha, spec, env,
-                username, message, started_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                username, message, app_branch, started_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(deployment.id.to_string())
         .bind(deployment.app.to_string())
@@ -903,6 +951,7 @@ impl PlatformStore {
         .bind(serde_json::to_vec(deployment.env)?)
         .bind(deployment.username)
         .bind(deployment.message)
+        .bind(deployment.app_branch)
         .bind(sql_int(deployment.started_at))
         .execute(&self.pool)
         .await?;
@@ -1114,6 +1163,60 @@ impl PlatformStore {
         .transpose()
     }
 
+    /// The branch that the app had when a deployment ran another branch or a tag.
+    pub async fn deployment_app_branch(&self, id: ShortId) -> anyhow::Result<Option<String>> {
+        let row = sqlx::query("SELECT app_branch FROM deployments WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row
+            .map(|row| row.try_get("app_branch"))
+            .transpose()?
+            .flatten())
+    }
+
+    /// Records the limits that the running containers of a deployment took.
+    pub async fn set_deployment_limits(
+        &self,
+        id: ShortId,
+        limits: &ResourceLimits,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE deployments SET spec = json_set(spec, '$.limits', json(?)) WHERE id = ?",
+        )
+        .bind(serde_json::to_string(limits)?)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The running deployment of every app, or of `only` that app.
+    pub async fn running_snapshots(
+        &self,
+        only: Option<ShortId>,
+    ) -> anyhow::Result<HashMap<ShortId, RunningSnapshot>> {
+        let rows = sqlx::query(
+            "SELECT app_id, spec, env, app_branch, trigger FROM deployments
+            WHERE status = 'running' AND (?1 IS NULL OR app_id = ?1) ORDER BY started_at",
+        )
+        .bind(only.map(|id| id.to_string()))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let trigger: &str = row.try_get("trigger")?;
+                let snapshot = RunningSnapshot {
+                    spec: row.try_get("spec")?,
+                    env: row.try_get("env")?,
+                    app_branch: row.try_get("app_branch")?,
+                    rollback: trigger == DeploymentTrigger::Rollback.as_str(),
+                };
+                Ok((id_of(row, "app_id")?, snapshot))
+            })
+            .collect()
+    }
+
     /// The id of the running deployment of an app.
     pub async fn running_deployment(&self, app: ShortId) -> anyhow::Result<Option<ShortId>> {
         let row = sqlx::query(
@@ -1264,6 +1367,14 @@ fn target_of(row: &SqliteRow) -> anyhow::Result<TargetEntry> {
     })
 }
 
+fn env_of(row: &SqliteRow) -> anyhow::Result<StoredEnv> {
+    Ok(StoredEnv {
+        key: row.try_get("key")?,
+        sealed: row.try_get("value")?,
+        secret: row.try_get("secret")?,
+    })
+}
+
 fn running_spec(row: &SqliteRow) -> anyhow::Result<AppSpec> {
     let mut spec: AppSpec = serde_json::from_str(row.try_get("spec")?)?;
     spec.apply_live_fields(&serde_json::from_str(row.try_get("saved_spec")?)?);
@@ -1303,6 +1414,8 @@ fn app_of(row: &SqliteRow) -> anyhow::Result<AppEntry> {
         update,
         catalog_update: None,
         stopped: row.try_get("stopped")?,
+        deploy_needed: false,
+        running_rollback: false,
         created_at: time_of(row, "created_at")?,
         updated_at: time_of(row, "updated_at")?,
     })
@@ -1503,6 +1616,8 @@ mod tests {
             update: None,
             catalog_update: None,
             stopped: false,
+            deploy_needed: false,
+            running_rollback: false,
             created_at: 10,
             updated_at: 10,
         }
@@ -1808,6 +1923,7 @@ mod tests {
             image_digest: None,
             commit_sha: None,
             message: None,
+            app_branch: None,
             started_at: 5,
         }
     }

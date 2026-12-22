@@ -125,8 +125,8 @@ fn create_callback(
     })
 }
 
-/// Reads the app again after a change of its webhook.
-async fn reload_app(locale: Locale, id: ShortId, onchanged: &Callback<AppEntry>) {
+/// Reads the app again after a change outside its form.
+pub(super) async fn reload_app(locale: Locale, id: ShortId, onchanged: &Callback<AppEntry>) {
     let path = format!("{API_ENDPOINT}/apps/{id}");
     match fetch_json::<AppEntry>(locale, Request::get(&path)).await {
         Ok(app) => onchanged.emit(app),

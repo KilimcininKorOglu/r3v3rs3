@@ -371,6 +371,18 @@ pub struct ResourceLimits {
     pub pids_limit: Option<i64>,
 }
 
+impl ResourceLimits {
+    /// These limits, with the value of `other` for each limit that is not set here.
+    pub fn or(self, other: Self) -> Self {
+        Self {
+            memory_bytes: self.memory_bytes.or(other.memory_bytes),
+            nano_cpus: self.nano_cpus.or(other.nano_cpus),
+            memory_swap_bytes: self.memory_swap_bytes.or(other.memory_swap_bytes),
+            pids_limit: self.pids_limit.or(other.pids_limit),
+        }
+    }
+}
+
 /// A container to create. The image runs its own entrypoint and command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContainerSpec {

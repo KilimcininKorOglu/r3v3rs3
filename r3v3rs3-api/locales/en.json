@@ -1581,6 +1581,8 @@
   "apps.last_deployment": "Last Deployment",
   "apps.never_deployed": "Not deployed",
   "apps.deploy": "Deploy",
+  "apps.deploy_needed": "Some saved settings are not in use yet. Deploy the app to apply them.",
+  "apps.deploy_needed_rollback": "The app runs an earlier deployment after a rollback, so its settings differ from the saved ones. A deployment applies the saved settings again.",
   "apps.confirm_deploy": "Deploy {name}?",
   "apps.bulk_deploy": "Deploy selected",
   "apps.bulk_confirm_deploy": "Deploy {count} selected apps?",

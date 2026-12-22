@@ -235,7 +235,7 @@ impl ContainerRuntime for BoundedRuntime {
         &self,
         name: &ContainerName,
         limits: &ResourceLimits,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.inner.update_container_limits(name, limits).await
     }
 

@@ -1667,6 +1667,8 @@ mod tests {
             update: None,
             catalog_update: None,
             stopped: false,
+            deploy_needed: false,
+            running_rollback: false,
             created_at: 0,
             updated_at: 0,
         };
@@ -1703,6 +1705,8 @@ mod tests {
             update: None,
             catalog_update: None,
             stopped: false,
+            deploy_needed: false,
+            running_rollback: false,
             created_at: 0,
             updated_at: 0,
         };

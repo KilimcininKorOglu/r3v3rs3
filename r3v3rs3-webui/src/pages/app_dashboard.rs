@@ -1,6 +1,7 @@
 //! The dedicated dashboard and unified overview console for an application.
 
 use super::Route;
+use super::app_deploy_needed::deploy_needed_notice;
 use super::app_deployments::back_header;
 use super::app_list::{FAST_REFRESH_MS, SLOW_REFRESH_MS, is_unfinished};
 use super::app_metrics::AppMetrics;
@@ -188,6 +189,10 @@ fn render_dashboard_content(p: DashboardParams) -> Html {
                 domains={p.summary.app.spec.domains.clone()}
                 is_database={p.summary.app.spec.database.is_some()}
             />
+
+            if p.can_edit && !p.busy {
+                { deploy_needed_notice(p.locale, &p.summary.app, deploy_click_callback(&p)) }
+            }
 
             { render_quick_actions(&p) }
 

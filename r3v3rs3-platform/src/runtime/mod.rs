@@ -158,14 +158,15 @@ pub trait ContainerRuntime: Send + Sync {
     /// The containers of an app, running or not.
     async fn list_containers(&self, app: &AppName) -> anyhow::Result<Vec<ContainerSummary>>;
 
-    /// Dynamically updates the resource limits of a running container.
+    /// Changes the resource limits of a running container without a restart. Returns `false` when
+    /// the container kept its limits, because it does not exist or the runtime cannot change them.
     async fn update_container_limits(
         &self,
         name: &ContainerName,
         limits: &ResourceLimits,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let _ = (name, limits);
-        Ok(())
+        Ok(false)
     }
 
     /// The containers of a Compose project.

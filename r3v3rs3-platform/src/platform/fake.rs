@@ -7,7 +7,7 @@ use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, bail};
 use r3v3rs3_api::container::{
     APP_LABEL, AppName, COMPOSE_PROJECT_LABEL, ContainerInfo, ContainerName, ContainerSpec,
-    ContainerSummary, ImageInfo, ImageRef, NetworkName, ProjectName,
+    ContainerSummary, ImageInfo, ImageRef, NetworkName, ProjectName, ResourceLimits,
 };
 use r3v3rs3_api::git::{RelPath, RepoUrl};
 use r3v3rs3_api::platform::BuildKitConfig;
@@ -46,6 +46,8 @@ pub struct FakeState {
     pub pruned: Vec<(String, bool)>,
     /// The spec of every created container.
     pub specs: Vec<ContainerSpec>,
+    /// The last limits that each running container took, keyed by its name.
+    pub limits: BTreeMap<String, ResourceLimits>,
     /// The container, the command and the environment of every captured command.
     pub execs: Vec<(String, Vec<String>, Vec<String>)>,
     /// The files inside the containers, keyed by the container and the path.
@@ -505,6 +507,19 @@ impl ContainerRuntime for FakeRuntime {
         name: &ContainerName,
     ) -> anyhow::Result<Option<ContainerInfo>> {
         Ok(self.check()?.containers.get(name.as_str()).cloned())
+    }
+
+    async fn update_container_limits(
+        &self,
+        name: &ContainerName,
+        limits: &ResourceLimits,
+    ) -> anyhow::Result<bool> {
+        let mut state = self.check()?;
+        if !state.containers.contains_key(name.as_str()) {
+            return Ok(false);
+        }
+        state.limits.insert(name.to_string(), *limits);
+        Ok(true)
     }
 
     async fn list_containers(&self, app: &AppName) -> anyhow::Result<Vec<ContainerSummary>> {

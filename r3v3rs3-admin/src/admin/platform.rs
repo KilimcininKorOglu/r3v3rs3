@@ -464,7 +464,8 @@ pub async fn update_app_hooks(
 }
 
 /// Replaces the name, the target and the spec of an app. The proxy settings of the spec apply at
-/// once, and the running containers change at the next deployment.
+/// once, and the running containers change at the next deployment. `deploy_needed` of the answer
+/// says whether a deployment is necessary.
 #[utoipa::path(
     put,
     path = "/{id}",

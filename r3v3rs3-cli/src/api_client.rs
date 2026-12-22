@@ -1251,8 +1251,11 @@ impl ApiClient {
 
     pub async fn list_apps(&self) -> anyhow::Result<()> {
         let entries: Vec<r3v3rs3_api::platform::AppEntry> = self.get_json("/api/apps").await?;
-        println!("{:<26} {:<20} {:<14} DOMAINS", "ID", "NAME", "TARGET");
-        println!("{:-<26} {:-<20} {:-<14} {:-<20}", "", "", "", "");
+        println!(
+            "{:<26} {:<20} {:<14} {:<8} DOMAINS",
+            "ID", "NAME", "TARGET", "DEPLOY"
+        );
+        println!("{:-<26} {:-<20} {:-<14} {:-<8} {:-<20}", "", "", "", "", "");
         for item in &entries {
             let domains = item
                 .spec
@@ -1261,9 +1264,10 @@ impl ApiClient {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let deploy = if item.deploy_needed { "needed" } else { "-" };
             println!(
-                "{:<26} {:<20} {:<14} {}",
-                item.id, item.name, item.target, domains
+                "{:<26} {:<20} {:<14} {:<8} {}",
+                item.id, item.name, item.target, deploy, domains
             );
         }
         Ok(())
@@ -1454,7 +1458,7 @@ impl ApiClient {
             Some(&serde_json::to_value(&entries)?),
         )
         .await?;
-        println!("app/{id} environment variables updated");
+        println!("app/{id} environment variables updated; the next deployment uses them");
         Ok(())
     }
 

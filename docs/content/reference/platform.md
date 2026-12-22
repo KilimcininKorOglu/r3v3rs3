@@ -115,7 +115,9 @@ An app names an image, the port that the container listens on and the domains th
 
 The settings that concern only the proxy of the app apply as soon as you save the app, without a deployment: `domains`, `canonical_domain`, `ports`, `load_balancing`, `sticky`, `bot_blocker`, `grpc_web`, `compression`, `request_timeout` and `frame_protection`. r3v3rs3 checks the new proxy before it saves the app. When the proxy cannot run, for example because `ports` names a port that does not exist, the request gets `400 invalid_container_spec` with the reason, and the app keeps its old settings.
 
-A change of a setting that the container uses, such as the image, the container port, the health check path, the volumes or the environment variables, takes effect at the next deployment.
+A change of a setting that the container uses, such as the image, the container port, the health check path, the volumes or the environment variables, takes effect at the next deployment. Until then the overview and the settings page of the app show a notice with a **Deploy** button. The field `deploy_needed` of the app is `true` in `GET /api/apps` and `GET /api/apps/{id}`, in the MCP tools `list_apps`, `get_app` and `update_app`, and in `r3 app get`. `r3 app list` writes `needed` in the **DEPLOY** column. An app without a running deployment has `false`.
+
+A new value in a shared variable group or in a project environment does not set `deploy_needed`, although the next deployment uses it. An app whose running deployment was started from a tag by r3v3rs3 3.9.9 or earlier has `true` until its next deployment.
 
 ### Image Updates
 
@@ -512,6 +514,8 @@ While an app is stopped, r3v3rs3 starts none of its automatic jobs: a webhook pu
 
 `POST /api/deployments/{id}/rollback` starts a new deployment with the image digest, the container settings and the environment variables of an earlier deployment. The domains and the other [settings of the proxy](#apps) do not go back: they stay as you saved them last. The digest, not the tag, selects the image, so a rollback runs the same image even after the tag moved. A deployment that failed before it pulled its image has no digest and answers `400 rollback_unavailable`.
 
+A rollback does not change the saved settings of the app. When they differ from the settings of the deployment that runs, the notice of the app page says that the app runs an earlier deployment, and the app has `deploy_needed: true` and `running_rollback: true`. The next deployment runs the saved settings again.
+
 A rollback of a Git app starts the built image again and does not build. r3v3rs3 keeps the images of the 5 newest deployments of an app and of its running deployment, and removes older ones. A rollback to a deployment whose image is removed fails with the message `the image ... is no longer present`.
 
 A rollback of a Compose app clones the recorded commit of the earlier deployment and runs `docker compose up --build` again, with the container settings and the environment variables of that deployment. A Compose deployment that failed before it recorded its commit answers `400 rollback_unavailable`.
@@ -649,7 +653,7 @@ Applications and databases can enforce fine-grained hardware resource quotas to 
 - **Memory Limit (MB)** (`memory_mb`): Maximum memory allocation for the container. Empty sets no limit.
 - **Swap Limit (MB)** (`swap_mb`): Additional swap memory allowance beyond the memory limit. Setting `0` disables swap completely for the container. Empty leaves swap behavior at the Docker engine default.
 - **CPU Limit** (`cpus`): Fractional or whole CPU quota, for example `1.5` for 1.5 CPU cores.
-- **Dynamic Vertical Scaling**: Updating resource limits in the WebUI or via `PUT /api/apps/{id}` instantly adjusts the running container's cgroups in-place on the Docker runtime without downtime or container restarts.
+- **Dynamic Vertical Scaling**: Updating resource limits in the WebUI or via `PUT /api/apps/{id}` instantly adjusts the running container's cgroups in-place on the Docker runtime without downtime or container restarts. This works for a new or changed limit on the local target. A removed limit and an app on an agent target need a deployment.
 - **OOM Protection & Threshold Alerts**: When a container has a memory limit configured, r3v3rs3 monitors memory saturation during periodic 30-second sweeps and sends an `app_alert` webhook if usage reaches 90% (OOM warning). If a container is terminated by the kernel OOM killer, an instant `oom_killed` alert is delivered.
 
 ### Container Resource Throttling & OOM Diagnostics

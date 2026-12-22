@@ -2,6 +2,7 @@
 //! variable, so an unchanged secret row sends no value and keeps the stored one.
 
 use super::accounts::{HINT_CLASS, INPUT_CLASS};
+use super::app_webhook::reload_app;
 use super::resource_page::{FormCard, Notice, form_card, notice_view};
 use super::settings::{fetch_json, send_json};
 use crate::API_ENDPOINT;
@@ -9,7 +10,7 @@ use crate::components::data_list::{DANGER_LINK_CLASS, LINK_CLASS};
 use gloo_net::http::Request;
 use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::id::ShortId;
-use r3v3rs3_api::platform::EnvEntry;
+use r3v3rs3_api::platform::{AppEntry, EnvEntry};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 use yew::prelude::*;
@@ -74,6 +75,8 @@ type Rows = UseStateHandle<Option<Vec<EnvRow>>>;
 pub struct Props {
     pub id: ShortId,
     pub locale: Locale,
+    /// Gets the app after a save, because the save can make a deployment necessary.
+    pub onchanged: Callback<AppEntry>,
 }
 
 #[function_component(AppEnv)]
@@ -90,7 +93,7 @@ pub fn app_env(props: &Props) -> Html {
         return html! { { notice_view(&notice, |_: &()| html! {}) } };
     };
     let parsed = parse_rows(locale, &current);
-    let onsubmit = submit(locale, id, &rows, &notice);
+    let onsubmit = submit(locale, id, &rows, &notice, &props.onchanged);
     let fields = html! {
         <>
             <p class={HINT_CLASS}>{locale.t("apps.env_hint")}</p>
@@ -240,20 +243,22 @@ fn submit(
     id: ShortId,
     rows: &Rows,
     notice: &UseStateHandle<Option<Notice<()>>>,
+    onchanged: &Callback<AppEntry>,
 ) -> Callback<SubmitEvent> {
-    let (rows, notice) = (rows.clone(), notice.clone());
+    let (rows, notice, onchanged) = (rows.clone(), notice.clone(), onchanged.clone());
     Callback::from(move |event: SubmitEvent| {
         event.prevent_default();
         let Ok(entries) = parse_rows(locale, (*rows).as_deref().unwrap_or_default()) else {
             return;
         };
-        let (rows, notice) = (rows.clone(), notice.clone());
+        let (rows, notice, onchanged) = (rows.clone(), notice.clone(), onchanged.clone());
         spawn_local(async move {
             let path = format!("{API_ENDPOINT}/apps/{id}/env");
             match send_json(locale, Request::put(&path), &entries).await {
                 Ok(()) => {
                     notice.set(Some(Notice::Saved(())));
                     load(locale, id, rows, notice);
+                    reload_app(locale, id, &onchanged).await;
                 }
                 Err(message) => notice.set(Some(Notice::Failed(message))),
             }
