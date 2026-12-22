@@ -124,7 +124,33 @@ async fn worker(args: r3v3rs3::args::WorkerArgs) -> anyhow::Result<()> {
     let log_dir = get_log_dir(args.log_dir)?;
     r3v3rs3::server::worker::ensure_dirs(&config_dir, &log_dir)?;
     info!("the worker starts");
-    r3v3rs3::server::worker::run(args.ipc, &config_dir, &log_dir).await
+    let stopped = stop_signal_without_master()?;
+    tokio::select! {
+        result = r3v3rs3::server::worker::run(args.ipc, &config_dir, &log_dir) => result,
+        () = stopped => {
+            info!("received a stop signal, and the master is gone");
+            Ok(())
+        }
+    }
+}
+
+/// systemd and a terminal send their stop signal to the worker too, and its default action ends the
+/// running requests. The master orders the worker down, so the signal counts only without a master.
+/// Then the worker ends at once, because systemd starts the service again after its last process.
+fn stop_signal_without_master() -> anyhow::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let master = std::os::unix::process::parent_id();
+    let mut interrupt =
+        signal(SignalKind::interrupt()).context("failed to install the SIGINT handler")?;
+    let mut terminate =
+        signal(SignalKind::terminate()).context("failed to install the SIGTERM handler")?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        wait_for_end_of(master).await;
+    })
 }
 
 /// Reads the server config. Uses SqliteStorage if present or migrates from config.toml.
@@ -206,7 +232,7 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
         channels.command.clone(),
         server.update_check_interval(),
     );
-    spawn_supervisor(&app_info, &local, &channels)?;
+    let supervisor = spawn_supervisor(&app_info, &local, &channels)?;
     // The workers serve the ports, so the worker master hands no ports to a new process. The
     // listener of the WebUI travels with the ports of a master upgrade, so the
     // new process serves the panel without a bind that the old one holds. A process that
@@ -232,14 +258,25 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
     )
     .await?;
 
-    // A failed send means that the server ended, and its task gives the reason below.
+    // A failed send means that the server ended, and its task gives the reason.
     if let Stop::HandedOver = stop {
         let _ = command_send.send(ServerCommand::ListenersHandedOver).await;
     }
     let _ = event_send.send(r3v3rs3_api::event::ServerEvent::Shutdown);
-    server_task.await??;
+    wait_for_drain(server_task, supervisor).await
+}
 
-    Ok(())
+/// Waits until this process and its worker finished their requests.
+async fn wait_for_drain(
+    server_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    supervisor: Option<tokio::task::JoinHandle<()>>,
+) -> anyhow::Result<()> {
+    let result = server_task.await;
+    // The worker finishes its requests, also when the server of this process failed.
+    if let Some(supervisor) = supervisor {
+        supervisor.await?;
+    }
+    result?
 }
 
 /// Why the process stops.
@@ -317,9 +354,9 @@ async fn load_state(
     Ok((read_local_config(config_dir).await?, listeners))
 }
 
-/// Waits until the previous process of an upgrade ended. The kernel then gives this process
-/// another parent. The wait has no limit of its own, because `shutdown_graceful_timeout` limits
-/// the drain of the previous process and nothing else serves the listeners after a failure here.
+/// Waits until the parent process ended. The kernel then gives this process another parent. The
+/// wait has no limit of its own: `shutdown_graceful_timeout` limits the drain of the previous
+/// process of an upgrade, and nothing else serves the listeners after a failure here.
 async fn wait_for_end_of(parent: u32) {
     while std::os::unix::process::parent_id() == parent {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -408,14 +445,15 @@ async fn inherit_listeners(webui: SocketAddr) -> anyhow::Result<InheritedListene
     Ok((ports, webui_listener))
 }
 
-/// Runs the worker supervisor in the background when the worker mode is on.
+/// Runs the worker supervisor in the background when the worker mode is on. Its task ends after the
+/// worker finished its requests at the stop.
 fn spawn_supervisor(
     app_info: &AppInfo,
     local: &r3v3rs3_api::app::AppConfig,
     channels: &ServerChannels,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
     if local.worker_mode != r3v3rs3_api::app::WorkerMode::Workers {
-        return Ok(());
+        return Ok(None);
     }
     let supervisor = r3v3rs3::server::supervisor::run(
         channels.event.clone(),
@@ -423,12 +461,11 @@ fn spawn_supervisor(
         std::env::current_exe()?,
         app_info.clone(),
     );
-    tokio::spawn(async move {
+    Ok(Some(tokio::spawn(async move {
         if let Err(err) = supervisor.await {
             error!(%err, "the worker supervisor stopped");
         }
-    });
-    Ok(())
+    })))
 }
 
 /// Runs the admin API as `start` chose, until it fails or the process gets SIGINT, or hands the

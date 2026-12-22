@@ -36,6 +36,15 @@ impl ServerDir {
         storage.pool().close().await;
         Ok(dir)
     }
+
+    /// Saves one HTTP port and its proxy.
+    pub async fn save_http_proxy(&self, port: &TestPort, proxy: ProxyEntry) -> anyhow::Result<()> {
+        let storage = SqliteStorage::open(&self.0).await?;
+        storage.save_ports(&[http_port_entry("http", port)]).await?;
+        storage.save_proxies(&[proxy]).await?;
+        storage.pool().close().await;
+        Ok(())
+    }
 }
 
 impl Drop for ServerDir {
@@ -120,12 +129,8 @@ impl PanelServer {
         let panel = alloc_tcp_port().await?.socket_addr();
         let port = alloc_tcp_port().await?;
         let dir = ServerDir::new(name, config).await?;
-        let storage = SqliteStorage::open(&dir.0).await?;
-        storage
-            .save_ports(&[http_port_entry("http", &port)])
+        dir.save_http_proxy(&port, panel_proxy("http", panel))
             .await?;
-        storage.save_proxies(&[panel_proxy("http", panel)]).await?;
-        storage.pool().close().await;
         let process = ServerProcess::start(&dir.0, panel, false)?;
         wait_for_panel(&port).await?;
         Ok(Self {
@@ -175,7 +180,7 @@ async fn panel_answers(port: &TestPort) -> anyhow::Result<bool> {
     Ok(answer.is_ok_and(|response| response.status() == 200))
 }
 
-async fn wait_for_panel(port: &TestPort) -> anyhow::Result<()> {
+pub async fn wait_for_panel(port: &TestPort) -> anyhow::Result<()> {
     wait_until(|| panel_answers(port), "the panel does not answer").await
 }
 

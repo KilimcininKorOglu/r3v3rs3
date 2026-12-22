@@ -96,6 +96,7 @@ mod update_check_test;
 mod upgrade_test;
 mod upstream_test;
 mod worker_ports_test;
+mod worker_shutdown_test;
 mod worker_test;
 mod ws_test;
 mod wss_test;
