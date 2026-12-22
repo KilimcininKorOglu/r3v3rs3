@@ -30,6 +30,14 @@ fn cmsg_data_len(fds: &[RawFd]) -> usize {
     std::mem::size_of_val(fds)
 }
 
+/// A zeroed buffer for one control message with `data_len` bytes of data, and its length in bytes.
+/// The buffer consists of `u64` values, because the headers in it need their alignment.
+fn control_buffer(data_len: usize) -> (Vec<u64>, usize) {
+    // SAFETY: CMSG_SPACE only computes a size.
+    let len = unsafe { libc::CMSG_SPACE(data_len as _) } as usize;
+    (vec![0; len.div_ceil(std::mem::size_of::<u64>())], len)
+}
+
 /// Sends the duplicates of the descriptors to the other end of `stream`, in as many messages
 /// as they need.
 pub fn send_fds(stream: &UnixStream, fds: &[RawFd]) -> Result<()> {
@@ -49,13 +57,16 @@ fn send_message(stream: &UnixStream, marker: u8, fds: &[RawFd]) -> Result<()> {
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    let mut control = vec![0u8; unsafe { libc::CMSG_SPACE(cmsg_data_len(fds) as _) as usize }];
+    let (mut control, control_len) = control_buffer(cmsg_data_len(fds));
     // A struct literal would not compile on musl, where msghdr has extra padding fields.
+    // SAFETY: an all-zero msghdr is valid, with null pointers and zero lengths.
     let mut message: msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut io;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    message.msg_controllen = control.len() as _;
+    message.msg_controllen = control_len as _;
+    // SAFETY: `control` is aligned for a header and holds one header with the bytes of `fds`.
+    // `message` points to `io`, `data` and `control`, which live until sendmsg returns.
     unsafe {
         let header = message.msg_control as *mut libc::cmsghdr;
         (*header).cmsg_level = SOL_SOCKET;
@@ -92,18 +103,19 @@ fn recv_message(stream: &UnixStream) -> Result<(u8, Vec<OwnedFd>)> {
         iov_base: data.as_mut_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    let mut control = vec![
-        0u8;
-        unsafe {
-            libc::CMSG_SPACE(std::mem::size_of::<[RawFd; MAX_FDS_PER_MESSAGE]>() as _) as usize
-        }
-    ];
+    let (mut control, control_len) =
+        control_buffer(std::mem::size_of::<[RawFd; MAX_FDS_PER_MESSAGE]>());
     // A struct literal would not compile on musl, where msghdr has extra padding fields.
+    // SAFETY: an all-zero msghdr is valid, with null pointers and zero lengths.
     let mut message: msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut io;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    message.msg_controllen = control.len() as _;
+    message.msg_controllen = control_len as _;
+    // SAFETY: `message` points to `io`, `data` and `control`, which outlive this block, and
+    // `control` is aligned for the headers. The kernel writes whole headers with their data and
+    // sets msg_controllen to the written length, which the CMSG macros respect. Each received
+    // descriptor is new in this process, so the OwnedFd is its only owner.
     unsafe {
         match recvmsg(stream.as_raw_fd(), &mut message, MSG_CMSG_CLOEXEC) {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
@@ -151,9 +163,7 @@ mod tests {
         std::mem::drop(listener);
         let mut passed = recv_fds(&receiver).unwrap();
         assert_eq!(passed.len(), 1);
-        let inherited = unsafe {
-            TcpListener::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(passed.remove(0)))
-        };
+        let inherited = TcpListener::from(passed.remove(0));
 
         let mut client = std::net::TcpStream::connect(addr).unwrap();
         let (mut conn, _) = inherited.accept().unwrap();
@@ -227,6 +237,7 @@ mod tests {
         send_fds(&sender, &[listener.as_raw_fd()]).unwrap();
         let passed = recv_fds(&receiver).unwrap();
         assert_eq!(passed.len(), 1);
+        // SAFETY: F_GETFD reads the flags of an open descriptor and touches no memory.
         let flags = unsafe { libc::fcntl(passed[0].as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0);
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
