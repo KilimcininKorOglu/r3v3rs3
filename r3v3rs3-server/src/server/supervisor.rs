@@ -77,7 +77,7 @@ async fn supervise(
     let mut awaiting_status = false;
     let (events_tx, mut events_rx) = mpsc::channel::<WorkerEvent>(16);
     let (mut ipc_tx, _ipc_rx) = mpsc::channel::<IpcMessage>(16);
-    let (link_tx, mut link_rx) = mpsc::channel::<QuarantineChange>(64);
+    let (link_tx, mut link_rx) = mpsc::channel::<WorkerCommand>(64);
     command
         .send(ServerCommand::SetWorkerLink { sender: link_tx })
         .await?;
@@ -122,8 +122,8 @@ async fn supervise(
                 )
                 .await;
             }
-            Some(change) = link_rx.recv() => {
-                let _ = ipc_tx.send(IpcMessage::Command(worker_command_of(change))).await;
+            Some(command) = link_rx.recv() => {
+                let _ = ipc_tx.send(IpcMessage::Command(command)).await;
             }
         }
     }
@@ -243,14 +243,6 @@ async fn handle_worker_event(
                 .await;
         }
         Some(WorkerEvent::Pong) | None => {}
-    }
-}
-
-/// The command that carries a quarantine change of the master to the worker.
-fn worker_command_of(change: QuarantineChange) -> WorkerCommand {
-    match change {
-        QuarantineChange::Add(entry) => WorkerCommand::Quarantine(entry),
-        QuarantineChange::Remove(ip) => WorkerCommand::Unquarantine(ip),
     }
 }
 

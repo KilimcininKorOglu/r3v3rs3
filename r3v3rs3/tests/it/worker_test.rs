@@ -586,11 +586,11 @@ fn quarantine_entry(ip: std::net::IpAddr) -> r3v3rs3_api::quarantine::Quarantine
     }
 }
 
-/// A master server without ports whose quarantine changes go to the returned channel, as they
-/// go to its worker in the workers mode.
+/// A master server without ports whose worker commands go to the returned channel, as they go to
+/// its worker in the workers mode.
 async fn master_with_link() -> anyhow::Result<(
     r3v3rs3::server::ServerChannels,
-    tokio::sync::mpsc::Receiver<r3v3rs3::ipc::QuarantineChange>,
+    tokio::sync::mpsc::Receiver<WorkerCommand>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 )> {
     let storage = common::TestStorage::builder().build();
@@ -612,7 +612,6 @@ async fn master_with_link() -> anyhow::Result<(
 /// to the worker.
 #[tokio::test]
 async fn the_quarantine_changes_of_the_master_go_to_the_worker() -> anyhow::Result<()> {
-    use r3v3rs3::ipc::QuarantineChange;
     use r3v3rs3::server::rpc::quarantine::{QuarantineIp, UnquarantineIp};
 
     let (mut channels, mut link, server_task) = master_with_link().await?;
@@ -623,9 +622,9 @@ async fn the_quarantine_changes_of_the_master_go_to_the_worker() -> anyhow::Resu
         duration_seconds: 60,
     };
     common::call(&mut channels, quarantine).await??;
-    assert!(matches!(link.recv().await, Some(QuarantineChange::Add(entry)) if entry.ip == ip));
+    assert!(matches!(link.recv().await, Some(WorkerCommand::Quarantine(entry)) if entry.ip == ip));
     common::call(&mut channels, UnquarantineIp { ip }).await??;
-    assert_eq!(link.recv().await, Some(QuarantineChange::Remove(ip)));
+    assert_eq!(link.recv().await, Some(WorkerCommand::Unquarantine(ip)));
     channels.shutdown();
     server_task.await?
 }

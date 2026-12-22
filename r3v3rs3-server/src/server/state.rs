@@ -16,7 +16,7 @@ use crate::certs::challenges::ServedChallenges;
 use crate::clock::unix_ms;
 use crate::config::storage::Storage;
 use crate::discovery::{DiscoveredProxy, DiscoverySnapshot};
-use crate::ipc::QuarantineChange;
+use crate::ipc::{QuarantineChange, WorkerCommand};
 use crate::kv::http::ApiClient;
 use crate::log::DatabaseLayer;
 use crate::notify::{Notification, Notifier, certificate_notifications};
@@ -107,8 +107,8 @@ pub struct ServerState {
     config_dir: PathBuf,
     /// What the supervised worker serves, as its supervisor reports it.
     worker_status: Option<WorkerEntry>,
-    /// Carries the quarantine changes of the master to its worker in the workers mode.
-    worker_link: Option<mpsc::Sender<QuarantineChange>>,
+    /// Carries the commands of the master to its worker in the workers mode.
+    worker_link: Option<mpsc::Sender<WorkerCommand>>,
     /// The last GeoIP database update, which can still run.
     pub(super) geoip_update: Option<super::rpc::geoip::GeoIpUpdate>,
     /// The tag of the newest release, when it is newer than this build.
@@ -599,14 +599,22 @@ impl ServerState {
             ServerCommand::CertificateNotificationDelivered { key } => {
                 self.record_certificate_notification_sent(key).await;
             }
-            other => self.handle_quarantine_command(other),
+            other => self.handle_worker_command(other),
         }
     }
 
-    /// Handles the commands that keep the quarantine of the master and its worker equal.
-    fn handle_quarantine_command(&mut self, cmd: ServerCommand) {
+    /// Handles the commands that keep the quarantine and the GeoIP database of the master and its
+    /// worker equal.
+    fn handle_worker_command(&mut self, cmd: ServerCommand) {
         match cmd {
             ServerCommand::SetWorkerLink { sender } => self.worker_link = Some(sender),
+            ServerCommand::GeoIpUpdated if self.leader => {
+                self.forward_to_worker(WorkerCommand::ReloadGeoIp);
+            }
+            ServerCommand::GeoIpUpdated => self
+                .registries
+                .geoip
+                .reload_or_fallback(self.config.geoip.database.as_deref(), &self.config_dir),
             ServerCommand::ApplyQuarantine { change, notify } => {
                 self.apply_quarantine_change(change, notify);
             }
@@ -629,16 +637,21 @@ impl ServerState {
         }
     }
 
-    /// Passes a quarantine change of the master to its worker. The worker serves the ports in
-    /// the workers mode, so a ban or a release that stays in the master changes nothing.
-    pub fn forward_to_worker(&self, change: QuarantineChange) {
+    /// Passes a command of the master to its worker. The worker serves the ports in the workers
+    /// mode, so a ban or a GeoIP database that stays in the master changes nothing.
+    pub fn forward_to_worker(&self, command: WorkerCommand) {
         let Some(link) = &self.worker_link else {
             return;
         };
-        // The server loop must not wait, so a full channel drops the change and logs it.
-        if let Err(err) = link.try_send(change) {
-            error!(%err, "failed to pass a quarantine change to the worker");
+        // The server loop must not wait, so a full channel drops the command and logs it.
+        if let Err(err) = link.try_send(command) {
+            error!(%err, "failed to pass a command to the worker");
         }
+    }
+
+    /// The channel of the server loop, for a task that reports its end.
+    pub(super) fn command_sender(&self) -> mpsc::Sender<ServerCommand> {
+        self.command_sender.clone()
     }
 
     async fn record_certificate_notification_sent(&mut self, key: String) {

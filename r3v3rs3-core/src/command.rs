@@ -113,10 +113,13 @@ pub enum ServerCommand {
     },
     /// Master key was rotated, so cached encryption keys in storage must be invalidated.
     InvalidateStorageSecrets,
-    /// A supervisor gives the master the channel that carries quarantine changes to its worker.
+    /// A supervisor gives the master the channel that carries commands to its worker.
     SetWorkerLink {
-        sender: tokio::sync::mpsc::Sender<crate::ipc::QuarantineChange>,
+        sender: tokio::sync::mpsc::Sender<crate::ipc::WorkerCommand>,
     },
+    /// An update replaced the file of the GeoIP database. The master, which loaded it already,
+    /// tells its worker, and the worker loads it again.
+    GeoIpUpdated,
     /// Applies a quarantine change of another process of this server. `notify` sends the
     /// webhook of a new quarantine, which only the master does.
     ApplyQuarantine {
@@ -207,6 +210,7 @@ impl std::fmt::Debug for ServerCommand {
                 )
                 .finish(),
             Self::SetWorkerLink { .. } => f.debug_struct("SetWorkerLink").finish(),
+            Self::GeoIpUpdated => f.debug_struct("GeoIpUpdated").finish(),
             Self::ApplyQuarantine { change, notify } => f
                 .debug_struct("ApplyQuarantine")
                 .field("change", change)

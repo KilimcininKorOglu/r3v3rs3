@@ -1,6 +1,7 @@
 use super::RpcMethod;
 use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
+use crate::command::ServerCommand;
 use crate::server::state::ServerState;
 use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::error::Error;
@@ -111,12 +112,18 @@ fn join_or_start_update(state: &mut ServerState, trigger: UpdateTrigger) -> GeoI
     let config = state.config().geoip.clone();
     let config_dir = state.config_dir().to_path_buf();
     let platform = state.platform();
+    let command = state.command_sender();
     tokio::spawn(async move {
         let result = resolver.update_database(&config_dir, &config).await;
         let (event, summary, payload) = webhook_event(trigger, &result);
+        let updated = result.is_ok();
         sender.send_replace(Some(result.map_err(|err| Error::GeoIpUpdateFailed {
             reason: err.to_string(),
         })));
+        // A server that stops has no worker that needs the database.
+        if updated {
+            let _ = command.send(ServerCommand::GeoIpUpdated).await;
+        }
         platform
             .dispatch_webhook_event(event, summary, payload)
             .await;

@@ -180,6 +180,11 @@ async fn handle_command(
         WorkerCommand::Unquarantine(ip) => {
             apply_quarantine(channels, QuarantineChange::Remove(ip)).await?;
         }
+        WorkerCommand::ReloadGeoIp => channels
+            .command
+            .send(ServerCommand::GeoIpUpdated)
+            .await
+            .context("the server of the worker is gone")?,
     }
     Ok(true)
 }

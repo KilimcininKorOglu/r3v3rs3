@@ -52,6 +52,8 @@ pub enum WorkerCommand {
     Quarantine(Box<QuarantinedIpEntry>),
     /// Releases an address that the master released.
     Unquarantine(IpAddr),
+    /// Loads the GeoIP database again, because the master replaced its file.
+    ReloadGeoIp,
 }
 
 /// The configuration that a worker needs. It reads nothing from the storage.
@@ -161,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn the_quarantine_commands_round_trip() {
+    fn the_forwarded_commands_round_trip() {
         let entry = QuarantinedIpEntry {
             ip: "203.0.113.83".parse().unwrap(),
             reason: "manual".into(),
@@ -173,6 +175,7 @@ mod tests {
         for command in [
             WorkerCommand::Quarantine(Box::new(entry.clone())),
             WorkerCommand::Unquarantine(entry.ip),
+            WorkerCommand::ReloadGeoIp,
         ] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &command).unwrap();

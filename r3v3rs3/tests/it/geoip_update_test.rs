@@ -6,11 +6,13 @@ use async_compression::tokio::write::GzipEncoder;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use r3v3rs3::server::rpc::geoip::RefreshGeoIpDatabase;
 use r3v3rs3::{
     admin::start_admin, command::ServerCommand, config::new_appinfo, log::DatabaseLayer,
 };
 use r3v3rs3_api::app::{AppConfig, GeoIpConfig};
 use r3v3rs3_api::auth::Role;
+use r3v3rs3_api::policy::IpFilter;
 use r3v3rs3_api::proxy::HttpProxy;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -24,6 +26,7 @@ use tokio::{io::AsyncWriteExt, sync::Semaphore, sync::mpsc, task::JoinHandle};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
+use crate::worker_test::{Supervised, served, start_http_supervised};
 use common::{
     TestPort, TestStorage, alloc_tcp_port, http_port_entry, http_proxy_entry, http_route,
     login_when_allowed, send, serve_http_upstream, wait_for_listener, wait_until, with_server,
@@ -436,6 +439,50 @@ async fn an_update_ends_after_its_client_went_away() -> anyhow::Result<()> {
         panel.wait_for_audited("update_geoip_database", 1).await
     })
     .await
+}
+
+/// Starts a master without a database whose worker serves a proxy for clients in GB only.
+async fn start_british_site(name: &str) -> anyhow::Result<Supervised> {
+    let storage = TestStorage::builder().config(AppConfig {
+        geoip: GeoIpConfig {
+            license_key: Some(name.to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let rules = HttpProxy {
+        ip_filter: IpFilter {
+            allow_countries: vec!["GB".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    start_http_supervised(name, storage, rules).await
+}
+
+/// Updates the database of the master and waits until the master has it.
+async fn update_master_database(master: &mut Supervised) -> anyhow::Result<()> {
+    let update = common::call(&mut master.channels, RefreshGeoIpDatabase).await??;
+    assert!(update.await??.loaded);
+    Ok(())
+}
+
+/// In the workers mode another process serves the ports. A rule by country must hold there with
+/// the new database, without a restart of that process.
+#[tokio::test]
+async fn the_worker_uses_the_updated_database() -> anyhow::Result<()> {
+    let name = "geoip-worker";
+    add_download(name).await?.gate.add_permits(1);
+    let mut master = start_british_site(name).await?;
+    let url = master.url()?;
+    // The test database of MaxMind has this address in GB.
+    let british = || async { Ok(served(&url, "81.2.69.160").await) };
+    assert!(!british().await?, "a country is known without a database");
+
+    update_master_database(&mut master).await?;
+    wait_until(british, "the worker does not use the new database").await?;
+    assert!(!served(&url, "1.2.3.4").await);
+    master.stop().await
 }
 
 /// An archive that does not match its checksum can be damaged or forged.
