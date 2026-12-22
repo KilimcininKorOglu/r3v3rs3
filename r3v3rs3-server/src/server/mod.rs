@@ -255,7 +255,33 @@ async fn start_server(
         }
     }
 
-    server.drain().await;
+    let stopped_at = std::time::Instant::now();
+    server.stop_accepting();
+    let drained = server.drained();
+    handle_commands_until(&mut server, &mut command_recv, drained).await;
+    let delivered = server.notifications_delivered(stopped_at);
+    handle_commands_until(&mut server, &mut command_recv, delivered).await;
+    // A command that comes now gets an error instead of waiting without end.
+    drop(command_recv);
     server.shutdown().await;
     Ok(())
+}
+
+/// Answers the commands until `end`, so the jobs and the requests that still run can finish.
+async fn handle_commands_until(
+    server: &mut ServerState,
+    command_recv: &mut mpsc::Receiver<ServerCommand>,
+    end: impl Future<Output = ()>,
+) {
+    tokio::pin!(end);
+    loop {
+        tokio::select! {
+            () = &mut end => break,
+            Some(cmd) = command_recv.recv() => server.handle_command(cmd).await,
+        }
+    }
+    // The last job ends when its command is in the channel, not when the server handled it.
+    while let Ok(cmd) = command_recv.try_recv() {
+        server.handle_command(cmd).await;
+    }
 }

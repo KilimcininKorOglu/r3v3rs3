@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{error, warn};
 
 /// The attempts of one notification.
@@ -267,12 +267,30 @@ struct NotificationTask {
     webhook: WebhookConfig,
     notification: Notification,
     on_success: Option<SuccessCallback>,
+    _undelivered: Undelivered,
+}
+
+/// Counts one notification until its delivery ends.
+struct Undelivered(Arc<watch::Sender<usize>>);
+
+impl Undelivered {
+    fn new(count: &Arc<watch::Sender<usize>>) -> Self {
+        count.send_modify(|count| *count += 1);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Undelivered {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 /// Sends the notifications in the background, so a slow webhook does not delay the server.
 #[derive(Clone)]
 pub struct Notifier {
     sender: mpsc::Sender<NotificationTask>,
+    undelivered: Arc<watch::Sender<usize>>,
 }
 
 impl Notifier {
@@ -288,11 +306,23 @@ impl Notifier {
                 };
                 tokio::spawn(async move {
                     let _permit = permit;
-                    deliver_with_retry(&task.webhook, &task.notification, task.on_success).await;
+                    deliver_with_retry(task).await;
                 });
             }
         });
-        Self { sender }
+        Self {
+            sender,
+            undelivered: Arc::default(),
+        }
+    }
+
+    /// Ends when the delivery of every queued notification ended.
+    pub fn delivered(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut undelivered = self.undelivered.subscribe();
+        async move {
+            // An error means that the notifier and all its notifications are gone.
+            let _ = undelivered.wait_for(|count| *count == 0).await;
+        }
     }
 
     fn enqueue_or_spawn(&self, task: NotificationTask) {
@@ -305,10 +335,7 @@ impl Notifier {
                         event = ?task.notification.event,
                         "notification queue full; dispatching critical alert in background task"
                     );
-                    tokio::spawn(async move {
-                        deliver_with_retry(&task.webhook, &task.notification, task.on_success)
-                            .await;
-                    });
+                    tokio::spawn(deliver_with_retry(task));
                 } else {
                     error!(
                         event = ?task.notification.event,
@@ -331,6 +358,7 @@ impl Notifier {
             webhook: webhook.clone(),
             notification,
             on_success: None,
+            _undelivered: Undelivered::new(&self.undelivered),
         });
     }
 
@@ -347,29 +375,27 @@ impl Notifier {
             webhook: webhook.clone(),
             notification,
             on_success: Some(Box::new(on_success)),
+            _undelivered: Undelivered::new(&self.undelivered),
         });
     }
 }
 
-async fn deliver_with_retry(
-    webhook: &WebhookConfig,
-    notification: &Notification,
-    on_success: Option<SuccessCallback>,
-) {
+async fn deliver_with_retry(task: NotificationTask) {
+    let event = task.notification.event;
     for attempt in 1..=ATTEMPTS {
-        match deliver(webhook, notification).await {
+        match deliver(&task.webhook, &task.notification).await {
             Ok(()) => {
-                if let Some(callback) = on_success {
+                if let Some(callback) = task.on_success {
                     callback();
                 }
                 return;
             }
             Err(err) => {
                 if attempt == ATTEMPTS {
-                    error!(event = ?notification.event, "failed to send the notification: {err:#}");
+                    error!(?event, "failed to send the notification: {err:#}");
                     return;
                 }
-                warn!(event = ?notification.event, attempt, "failed to send the notification: {err:#}");
+                warn!(?event, attempt, "failed to send the notification: {err:#}");
                 tokio::time::sleep(RETRY_DELAY * attempt).await;
             }
         }
@@ -511,7 +537,10 @@ mod tests {
     #[tokio::test]
     async fn critical_notifications_dispatch_even_when_queue_full() {
         let (sender, _receiver) = mpsc::channel::<NotificationTask>(1);
-        let notifier = Notifier { sender };
+        let notifier = Notifier {
+            sender,
+            undelivered: Arc::default(),
+        };
         let webhook = WebhookConfig {
             url: "http://127.0.0.1:9/nowhere".to_string(),
             timeout: Duration::from_millis(50),

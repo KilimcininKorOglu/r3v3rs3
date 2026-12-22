@@ -79,6 +79,8 @@ pub struct ServerState {
     quic_pool: QuicListenerPool,
     /// The sockets of the ports while a worker serves them. The pools are empty then.
     held: Option<HeldListeners>,
+    /// True once the server stops. The listeners are closed and stay closed.
+    draining: bool,
     http_challenges: HttpChallenges,
     /// The TLS config of the active TLS-ALPN-01 challenges.
     tls_alpn_challenge: Option<Arc<ServerConfig>>,
@@ -409,6 +411,7 @@ impl ServerState {
             udp_pool,
             quic_pool,
             held: None,
+            draining: false,
             http_challenges: HttpChallenges::default(),
             tls_alpn_challenge: None,
             tls_alpn_challenges: Vec::new(),
@@ -901,8 +904,11 @@ impl ServerState {
     }
 
     /// Opens and drops the sockets that this process keeps for its worker. `false` means that this
-    /// process serves the ports itself.
+    /// process serves the ports itself. A server that stops opens no socket.
     fn update_held(&mut self) -> bool {
+        if self.draining {
+            return true;
+        }
         let challenge_addrs = self.challenge_addrs();
         let Some(held) = &mut self.held else {
             return false;
@@ -2110,7 +2116,8 @@ impl ServerState {
         // The ports carry their effective HTTP/2 and HTTP/3 limits from the build, so a limit
         // change rebuilds every port context.
         let limits_changed = self.config.http2 != config.http2 || self.config.http3 != config.http3;
-        let platform_changed = self.config.platform != config.platform;
+        // A server that stops waits for the jobs of its current platform and opens no new one.
+        let platform_changed = self.config.platform != config.platform && !self.draining;
         let previous_public_url = self.config.public_url.clone();
         let public_url_changed = previous_public_url != config.public_url;
         let upgrade_changed = self.config.upgrade != config.upgrade;
@@ -2295,17 +2302,23 @@ impl ServerState {
         self.update_interval.subscribe()
     }
 
-    /// Stops accepting new connections and waits for the open client connections until they end
-    /// or the graceful timeout of the config ends. The listeners drop, so the kernel refuses the
-    /// new connections while the old ones keep streaming.
-    pub async fn drain(&mut self) {
-        let timeout = self.config.shutdown_graceful_timeout;
+    /// Stops accepting new connections. The listeners drop, so the kernel refuses the new
+    /// connections while the old ones keep streaming. No later command opens a listener again.
+    pub fn stop_accepting(&mut self) {
+        self.draining = true;
         self.tcp_pool = TcpListenerPool::new();
         self.udp_pool = UdpListenerPool::new();
         self.quic_pool = QuicListenerPool::new();
         self.held = None;
-        let platform_drain = self.platform.shutdown(timeout);
-        let network_drain = async {
+    }
+
+    /// Ends when the platform jobs and the open client connections end, or after the graceful
+    /// timeout of the config. The server loop answers commands meanwhile, so the future borrows
+    /// nothing of the state.
+    pub fn drained(&self) -> impl Future<Output = ()> + Send + use<> {
+        let timeout = self.config.shutdown_graceful_timeout;
+        let platform = self.platform.clone();
+        let network_drain = async move {
             let started = std::time::Instant::now();
             while crate::stats::open_connections() > 0 {
                 if started.elapsed() >= timeout {
@@ -2320,15 +2333,34 @@ impl ServerState {
             }
             info!("drained every open connection");
         };
-        tokio::join!(platform_drain, network_drain);
+        async move {
+            tokio::join!(platform.shutdown(timeout), network_drain);
+        }
+    }
+
+    /// Ends when the webhook got the queued notifications, or when the graceful timeout of the
+    /// config, which started at `stopped_at`, ends.
+    pub fn notifications_delivered(
+        &self,
+        stopped_at: Instant,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        let timeout = self.config.shutdown_graceful_timeout;
+        let delivered = self.notifier.delivered();
+        async move {
+            let left = timeout.saturating_sub(stopped_at.elapsed());
+            if tokio::time::timeout(left, delivered).await.is_err() {
+                warn!(
+                    ?timeout,
+                    "the server stopped with undelivered notifications"
+                );
+            }
+        }
     }
 
     pub async fn shutdown(mut self) {
         for port in self.ports.as_mut_slice() {
             port.reset();
         }
-        let timeout = self.config.shutdown_graceful_timeout;
-        self.platform.shutdown(timeout).await;
         if let Some(pool) = self.storage.sqlite_pool() {
             pool.close().await;
         }

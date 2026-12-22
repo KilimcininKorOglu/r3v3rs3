@@ -2,11 +2,22 @@
 //! refuses the new connections while the old ones run.
 
 use crate::common;
+use anyhow::Context as _;
 use common::{TestPort, alloc_tcp_port, port_entry, wait_for_listener, wait_until, with_server};
+use r3v3rs3::command::ServerCommand;
+use r3v3rs3::config::new_appinfo;
+use r3v3rs3::notify::Notification;
+use r3v3rs3::server::rpc::auth::GetPlatform;
+use r3v3rs3::server::rpc::config::SetConfig;
+use r3v3rs3::server::rpc::ports::UpdatePort;
+use r3v3rs3::server::{Server, ServerChannels};
 use r3v3rs3_api::{
+    app::{AppConfig, WebhookConfig},
     port::UpstreamServer,
     proxy::{Proxy, ProxyEntry, ProxyKind, TcpProxy},
 };
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// Echoes every chunk back until the client closes the connection.
 async fn echo_upstream(mut socket: tokio::net::TcpStream) {
@@ -62,11 +73,7 @@ async fn check_drain(
 
     // The listener is gone, so the kernel refuses the new connections. Once this holds, the
     // shutdown has taken effect.
-    wait_until(
-        || async move { Ok(tokio::net::TcpStream::connect(proxy_addr).await.is_err()) },
-        "the listener still accepts connections after the shutdown",
-    )
-    .await?;
+    wait_for_refusal(proxy_addr).await?;
 
     // The old connection still streams after the shutdown took effect.
     open.write_all(b"after").await?;
@@ -84,15 +91,7 @@ async fn shutdown_drains_the_open_connections() -> anyhow::Result<()> {
     let proxy_port = alloc_tcp_port().await?;
     spawn_echo_upstream(listen_port.socket_addr());
 
-    let config = common::TestStorage::builder()
-        .ports(vec![port_entry("test", proxy_port.multiaddr_tcp())])
-        .proxies(vec![ProxyEntry {
-            id: "test2".parse().unwrap(),
-            source: None,
-            status: None,
-            proxy: tcp_proxy_to(&listen_port),
-        }])
-        .build();
+    let config = tcp_proxy_storage(AppConfig::default(), &proxy_port, &listen_port);
 
     with_server(config, |channels| async move {
         let proxy_addr = proxy_port.socket_addr();
@@ -102,6 +101,195 @@ async fn shutdown_drains_the_open_connections() -> anyhow::Result<()> {
         check_drain(open, proxy_addr).await
     })
     .await
+}
+
+/// The time that a command may take while the server drains. The graceful timeout of these tests
+/// is the default of 30 seconds, so a command that waits for its end fails.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn wait_for_refusal(addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    wait_until(
+        || async move { Ok(tokio::net::TcpStream::connect(addr).await.is_err()) },
+        "the listener still accepts connections after the shutdown",
+    )
+    .await
+}
+
+/// The requirement: a server that stops finishes the work that runs, so a command gets its
+/// answer. A graceful stop takes no new connection, so the command opens no listener.
+#[tokio::test]
+async fn a_port_saved_during_the_drain_is_answered_and_stays_closed() -> anyhow::Result<()> {
+    let upstream = alloc_tcp_port().await?;
+    let proxy_port = alloc_tcp_port().await?;
+    spawn_echo_upstream(upstream.socket_addr());
+    let mut entry = port_entry("test", proxy_port.multiaddr_tcp());
+    let config = tcp_proxy_storage(AppConfig::default(), &proxy_port, &upstream);
+
+    with_server(config, |mut channels| async move {
+        let proxy_addr = proxy_port.socket_addr();
+        let open = open_echo_connection(proxy_addr).await?;
+        channels.shutdown();
+        wait_for_refusal(proxy_addr).await?;
+
+        entry.port.name = "renamed".into();
+        let update = common::call(&mut channels, UpdatePort { entry });
+        tokio::time::timeout(COMMAND_TIMEOUT, update)
+            .await
+            .context("the draining server did not answer the port update")???;
+        assert!(
+            tokio::net::TcpStream::connect(proxy_addr).await.is_err(),
+            "the port update opened the listener again"
+        );
+        drop(open);
+        Ok(())
+    })
+    .await
+}
+
+/// Sends `count` notifications one after the other, as the cancelled deployments do.
+async fn send_notifications(channels: &ServerChannels, count: usize) -> anyhow::Result<()> {
+    for _ in 0..count {
+        let notification = Notification::app_alert(
+            "app".parse()?,
+            "shop".into(),
+            "cpu",
+            "85.0%".into(),
+            "80%".into(),
+        );
+        let sent = channels
+            .command
+            .send(ServerCommand::Notify { notification });
+        tokio::time::timeout(COMMAND_TIMEOUT, sent)
+            .await
+            .context("the draining server did not take the notification")??;
+    }
+    Ok(())
+}
+
+/// The requirement: a stop cancels the running deployments, and the webhook still gets the
+/// notification of each. The first request fails, so one delivery needs a second attempt after
+/// the last connection ended, and the server must wait for it.
+#[tokio::test]
+async fn the_webhook_gets_the_notifications_of_a_stop() -> anyhow::Result<()> {
+    let mut webhook = mockito::Server::new_async().await;
+    let failed = webhook.mock("POST", "/").with_status(500).expect(1);
+    let failed = failed.create_async().await;
+    let delivered = webhook.mock("POST", "/").expect(3).create_async().await;
+
+    let upstream = alloc_tcp_port().await?;
+    let proxy_port = alloc_tcp_port().await?;
+    spawn_echo_upstream(upstream.socket_addr());
+    let mut app = AppConfig::default();
+    app.notifications.webhook = Some(WebhookConfig {
+        url: webhook.url(),
+        timeout: Duration::from_secs(5),
+        ..Default::default()
+    });
+    let config = tcp_proxy_storage(app, &proxy_port, &upstream);
+
+    with_server(config, |channels| async move {
+        let open = open_echo_connection(proxy_port.socket_addr()).await?;
+        channels.shutdown();
+        wait_for_refusal(proxy_port.socket_addr()).await?;
+        send_notifications(&channels, 3).await?;
+        drop(open);
+        Ok(())
+    })
+    .await?;
+    failed.assert_async().await;
+    delivered.assert_async().await;
+    Ok(())
+}
+
+/// The requirement: `shutdown_graceful_timeout` is the longest time that a stop waits, also for a
+/// job of the platform that does not end.
+#[tokio::test]
+async fn a_job_that_does_not_end_delays_the_stop_for_one_timeout() -> anyhow::Result<()> {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    let dir = new_config_dir()?;
+    let mut config = AppConfig {
+        shutdown_graceful_timeout: TIMEOUT,
+        ..Default::default()
+    };
+    config.platform.enabled = true;
+    let storage = common::TestStorage::builder().config(config).build();
+    let (server, mut channels) = Server::new(new_appinfo(&dir, &dir), storage).await;
+    let server = tokio::spawn(server.start());
+    let platform = common::call(&mut channels, GetPlatform).await??;
+    let job = platform.get()?.track_job();
+
+    let started = std::time::Instant::now();
+    channels.shutdown();
+    server.await??;
+    let took = started.elapsed();
+    drop(job);
+    std::fs::remove_dir_all(&dir)?;
+    assert!(
+        took >= TIMEOUT,
+        "the stop did not wait for the job: {took:?}"
+    );
+    assert!(took < TIMEOUT * 2, "the stop waited too long: {took:?}");
+    Ok(())
+}
+
+/// Turns the platform on in the settings and returns whether the server opened it.
+async fn enable_platform(channels: &mut ServerChannels) -> anyhow::Result<bool> {
+    let mut config = AppConfig::default();
+    config.platform.enabled = true;
+    let enable = common::call(channels, SetConfig { config });
+    tokio::time::timeout(COMMAND_TIMEOUT, enable)
+        .await
+        .context("the draining server did not answer the settings update")???;
+    let platform = common::call(channels, GetPlatform).await??;
+    Ok(platform.get().is_ok())
+}
+
+/// The requirement: a server that stops starts nothing new. A platform that opens now would start
+/// its jobs and its agent port after the stop already waited for the old ones.
+#[tokio::test]
+async fn a_platform_enabled_during_the_drain_does_not_start() -> anyhow::Result<()> {
+    let dir = new_config_dir()?;
+    let upstream = alloc_tcp_port().await?;
+    let proxy_port = alloc_tcp_port().await?;
+    spawn_echo_upstream(upstream.socket_addr());
+    let storage = tcp_proxy_storage(AppConfig::default(), &proxy_port, &upstream);
+    let (server, mut channels) = Server::new(new_appinfo(&dir, &dir), storage).await;
+    let server = tokio::spawn(server.start());
+    let open = open_echo_connection(proxy_port.socket_addr()).await?;
+    channels.shutdown();
+    wait_for_refusal(proxy_port.socket_addr()).await?;
+
+    let opened = enable_platform(&mut channels).await?;
+    drop(open);
+    server.await??;
+    std::fs::remove_dir_all(&dir)?;
+    assert!(!opened, "the draining server opened a platform");
+    Ok(())
+}
+
+fn new_config_dir() -> anyhow::Result<PathBuf> {
+    let unique = hex::encode(rand::random::<[u8; 8]>());
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-shutdown-{unique}"));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// A server with one TCP proxy on `proxy_port`.
+fn tcp_proxy_storage(
+    config: AppConfig,
+    proxy_port: &TestPort,
+    upstream: &TestPort,
+) -> common::TestStorage {
+    common::TestStorage::builder()
+        .config(config)
+        .ports(vec![port_entry("test", proxy_port.multiaddr_tcp())])
+        .proxies(vec![ProxyEntry {
+            id: "test2".parse().unwrap(),
+            source: None,
+            status: None,
+            proxy: tcp_proxy_to(upstream),
+        }])
+        .build()
 }
 
 fn tcp_proxy_to(upstream: &TestPort) -> Proxy {
