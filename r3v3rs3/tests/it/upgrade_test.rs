@@ -139,6 +139,62 @@ async fn an_upgrade_applies_a_pending_restore() -> anyhow::Result<()> {
     std::fs::remove_dir_all(&dir).map_err(Into::into)
 }
 
+/// The requirement: a failed upgrade causes no outage. The new process refuses a database without
+/// its key, so it must stop before it takes the listeners of the old one.
+#[tokio::test]
+async fn a_failed_upgrade_keeps_the_old_process_serving() -> anyhow::Result<()> {
+    let upstream_port = alloc_tcp_port().await?;
+    let proxy_port = alloc_tcp_port().await?;
+    spawn_echo_upstream(upstream_port.socket_addr());
+
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-upgrade-failed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    write_config(&dir, &proxy_port, &upstream_port.socket_addr()).await?;
+    let mut first = start_and_fail_upgrade(&dir, &proxy_port.socket_addr()).await?;
+    let mut client = wait_for_proxy(&proxy_port.socket_addr()).await?;
+    expect_echo(&mut client, b"second").await?;
+
+    first.kill()?;
+    first.wait()?;
+    std::fs::remove_dir_all(&dir).map_err(Into::into)
+}
+
+/// Starts the server and asks for an upgrade while the key of the database is missing.
+async fn start_and_fail_upgrade(
+    dir: &std::path::Path,
+    proxy_addr: &SocketAddr,
+) -> anyhow::Result<std::process::Child> {
+    let output = dir.join("output.txt");
+    let mut server = server_command(env!("CARGO_BIN_EXE_r3-server"), dir)
+        .stdout(std::fs::File::create(&output)?)
+        .spawn()?;
+    drop(wait_for_proxy(proxy_addr).await?);
+    std::fs::rename(dir.join("r3v3rs3.key"), dir.join("moved.key"))?;
+    send_upgrade_signal(&server);
+    wait_for_failed_upgrade(&mut server, &output).await?;
+    Ok(server)
+}
+
+/// Waits until the server logs the failed upgrade. A server that exits handed its listeners to
+/// the process that failed.
+async fn wait_for_failed_upgrade(
+    process: &mut std::process::Child,
+    output: &std::path::Path,
+) -> anyhow::Result<()> {
+    for _ in 0..150 {
+        if let Some(status) = process.try_wait()? {
+            anyhow::bail!("the old process stopped after the failed upgrade: {status}");
+        }
+        if std::fs::read_to_string(output)?.contains("this process keeps serving") {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    process.kill()?;
+    process.wait()?;
+    anyhow::bail!("the server did not log a failed upgrade within 15 s")
+}
+
 /// Backs the state up and changes the ports after it. Returns the id of the backup.
 async fn back_up_then_save_ports(
     dir: &std::path::Path,
@@ -201,13 +257,18 @@ fn send_upgrade_signal(process: &std::process::Child) {
 
 /// Starts the server binary without the WebUI on the config directory.
 fn start_server(exe: &str, dir: &std::path::Path) -> anyhow::Result<std::process::Child> {
-    Ok(std::process::Command::new(exe)
+    Ok(server_command(exe, dir).spawn()?)
+}
+
+fn server_command(exe: &str, dir: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command
         .args(["start", "--no-webui", "--config-dir"])
         .arg(dir)
         .arg("--log-dir")
         .arg(dir)
-        .stdin(std::process::Stdio::null())
-        .spawn()?)
+        .stdin(std::process::Stdio::null());
+    command
 }
 
 /// Checks that after a SIGUSR2 a new process serves the port, the open connection keeps

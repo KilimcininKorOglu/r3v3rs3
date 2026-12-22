@@ -175,7 +175,26 @@ async fn new_server(
     Ok(Server::new_shared_inheriting(app_info, storage, listeners).await)
 }
 
+/// The two ways to ask this process for an upgrade.
+struct UpgradeRequests {
+    signal: tokio::signal::unix::Signal,
+    /// The endpoint that installs a release asks over this channel.
+    panel: tokio::sync::mpsc::Receiver<()>,
+}
+
+impl UpgradeRequests {
+    /// Also returns the sender for the panel. The default action of SIGUSR2 ends the process, so
+    /// call this before the start opens a port. A signal during the start waits for `serve_admin`.
+    fn listen() -> anyhow::Result<(Self, tokio::sync::mpsc::Sender<()>)> {
+        let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
+            .context("failed to install the SIGUSR2 handler")?;
+        let (sender, panel) = tokio::sync::mpsc::channel(1);
+        Ok((Self { signal, panel }, sender))
+    }
+}
+
 async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()> {
+    let (upgrade_requests, upgrade_sender) = UpgradeRequests::listen()?;
     let (app_info, local, server, channels, webui_listener) = prepare(&mut args).await?;
     r3v3rs3::cdn::fetch::spawn_refresh_task(channels.command.clone());
     r3v3rs3::appstore::fetch::spawn_refresh_task(channels.command.clone());
@@ -201,16 +220,14 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
     // The listeners are bound, so systemd may mark the service active (Type=notify).
     r3v3rs3::server::notify::ready();
 
-    // The upgrade endpoint installs a release and asks this loop for the handover.
-    let (upgrade_requests, upgrade_receiver) = tokio::sync::mpsc::channel(1);
     serve_admin(
         app_info,
         channels,
         exe_args,
         manifest,
         webui_listener,
+        upgrade_sender,
         upgrade_requests,
-        upgrade_receiver,
     )
     .await?;
 
@@ -402,9 +419,7 @@ fn spawn_supervisor(
 }
 
 /// Runs the admin API as `start` chose, until it fails or the process gets SIGINT, or hands the
-/// listeners to a new process. The endpoint that installs a release asks for the handover over
-/// `upgrade_receiver`; SIGUSR2 asks for the same handover. Without the admin API it waits for a
-/// signal only.
+/// listeners to a new process. Without the admin API it waits for a signal only.
 async fn serve_admin(
     app_info: AppInfo,
     channels: ServerChannels,
@@ -412,10 +427,8 @@ async fn serve_admin(
     manifest: Option<Vec<r3v3rs3::fdmanifest::ListenerFd>>,
     admin: AdminServe,
     upgrade_sender: tokio::sync::mpsc::Sender<()>,
-    mut upgrade_receiver: tokio::sync::mpsc::Receiver<()>,
+    mut upgrade_requests: UpgradeRequests,
 ) -> anyhow::Result<()> {
-    let mut upgrade = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
-        .context("failed to install the SIGUSR2 handler")?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("failed to install the SIGTERM handler")?;
     // The signal loop outlives failed upgrades: a failed handover returns to the loop and
@@ -423,7 +436,7 @@ async fn serve_admin(
     let signals = async {
         loop {
             tokio::select! {
-                _ = upgrade.recv() => {
+                _ = upgrade_requests.signal.recv() => {
                     info!("received the upgrade signal");
                     if try_hand_over(&exe_args, manifest.as_deref()).await {
                         return;
@@ -431,7 +444,7 @@ async fn serve_admin(
                 }
                 // A closed channel (no panel, `--no-webui`) turns this branch off instead of
                 // reading its `None` as an upgrade request.
-                Some(()) = upgrade_receiver.recv() => {
+                Some(()) = upgrade_requests.panel.recv() => {
                     info!("received the upgrade request of the panel");
                     if try_hand_over(&exe_args, manifest.as_deref()).await {
                         return;
