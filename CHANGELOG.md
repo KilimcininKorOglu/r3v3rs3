@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.1] - 2026-12-22
+
+### Added
+- The proxy of a platform app takes the settings that the app does not set itself: the IP filter, the authentication, the access list, the rate limit, the concurrency limit, the header rules, the cache, the redirect rules, the maximum body size, the retries, the circuit breaker, the maintenance mode, the error pages and others. Change them on the page of the proxy, with `PUT /api/proxies/{id}`, with the MCP tool `update_proxy` or with `r3 proxy update`. They apply at once, and a deployment, a rollback and a restart keep them. r3v3rs3 3.10.0 and earlier do not read these settings: after a downgrade, an app is served without the password or the IP filter that you set on its proxy.
+- A change of a field that comes from the app settings, such as the domains or the ports, is refused with `400 app_proxy_field_locked`, and the message names the field. The proxy page shows these fields as read-only and links to the app settings.
+- The proxy of a pull request preview uses the proxy settings of its app, so the preview of a password-protected app asks for the password too.
+- An access list or an error page theme that the proxy settings of an app use cannot be deleted.
+
+### Fixed
+- Saving a proxy with OIDC authentication without a new client secret keeps the stored secret. Before, the secret was lost.
+- The proxy form of an app and the image update card fit a narrow screen.
+
 ## [3.10.0] - 2026-12-22
 
 ### Added
