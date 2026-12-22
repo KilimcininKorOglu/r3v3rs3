@@ -139,11 +139,18 @@ async fn check_prometheus_text(client: &Client, url: &str, cookie: &str) -> anyh
             "the metrics miss {name}"
         );
     }
-    assert!(body.contains("r3v3rs3_http_requests_total{proxy=\"\",route=\"\"}"));
-    assert!(body.contains("r3v3rs3_upstream_errors_total{proxy=\"\",route=\"\"}"));
-    assert!(
-        body.contains("r3v3rs3_http_request_duration_seconds_bucket{proxy=\"\",route=\"\",le=\"")
-    );
+    // The tests of the same process add their own proxy and route rows, so the rows are checked
+    // by their labels, not by their label values.
+    for family in [
+        "r3v3rs3_http_requests_total",
+        "r3v3rs3_upstream_errors_total",
+        "r3v3rs3_http_request_duration_seconds_bucket",
+    ] {
+        assert!(
+            has_route_labels(&body, family),
+            "{family} has no row with the proxy and route labels"
+        );
+    }
     assert!(body.contains("status=\"2xx\""));
     assert!(body.contains("quantile=\"0.5\""));
     assert!(body.contains("quantile=\"0.95\""));
@@ -151,6 +158,13 @@ async fn check_prometheus_text(client: &Client, url: &str, cookie: &str) -> anyh
     assert!(body.contains("kind=\"timeout\""));
     assert!(body.contains("r3v3rs3_event_loop_lag_seconds"));
     Ok(())
+}
+
+/// True when a row of the metric family carries the proxy label, then the route label.
+fn has_route_labels(body: &str, family: &str) -> bool {
+    let prefix = format!("{family}{{proxy=\"");
+    body.lines()
+        .any(|line| line.starts_with(&prefix) && line.contains("\",route=\""))
 }
 
 /// Checks that the `Accept: application/json` header returns the metrics as JSON.
