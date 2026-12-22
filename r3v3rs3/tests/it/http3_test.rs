@@ -1,3 +1,5 @@
+use anyhow::Context as _;
+use axum::{Router, routing::get};
 use h3_quinn::quinn;
 use r3v3rs3::certs::Cert;
 use r3v3rs3_api::{
@@ -8,18 +10,24 @@ use r3v3rs3_api::{
 };
 use reqwest::StatusCode;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::Notify;
 use tokio_rustls::rustls::{
     client::{ClientSessionMemoryCache, ClientSessionStore, Resumption},
     pki_types::ServerName,
 };
+use url::Url;
 
 use crate::common;
 use common::{
     TestPort, TestStorage, alloc_udp_port, http_proxy_entry, http_route,
     pki::{Pki, foreign_client_cert, start_echo_upstream, tls_port},
-    quic::{client_tls, h3_get, quic_endpoint, quic_endpoint_with, wait_for_quic},
-    with_server,
+    quic::{H3Client, client_tls, h3_get, quic_endpoint, quic_endpoint_with, wait_for_quic},
+    serve_http_upstream, with_server,
 };
+
+/// The longest wait for an event that comes at once, less than the QUIC idle timeout of 30 s,
+/// which also closes a connection.
+const LIMIT: Duration = Duration::from_secs(5);
 
 /// A QUIC port with an HTTP proxy that copies the client certificate into request headers.
 fn h3_storage(
@@ -33,14 +41,14 @@ fn h3_storage(
         _ => vec![pki.root.id],
     };
     let entry = tls_port("h3", proxy_port.multiaddr_quic_https(), mode, roots);
-    h3_storage_with(pki, entry, upstream)
+    h3_storage_with(pki, entry, upstream.http_url("/").as_str())
 }
 
 /// The proxy of [`h3_storage`] on the port `h3` that `entry` describes.
-fn h3_storage_with(pki: &Pki, entry: PortEntry, upstream: &TestPort) -> TestStorage {
+fn h3_storage_with(pki: &Pki, entry: PortEntry, upstream: &str) -> TestStorage {
     let proxy = HttpProxy {
         vhosts: vec!["localhost".parse().unwrap()],
-        routes: vec![http_route("/", upstream.http_url("/").as_str(), None)],
+        routes: vec![http_route("/", upstream, None)],
         headers: HeaderRules {
             request: vec![
                 HeaderRule::parse_line("set X-Client-Cert: {client_cert_subject}").unwrap(),
@@ -189,7 +197,7 @@ async fn server_takes_early_data(early_data: bool) -> anyhow::Result<bool> {
     if let Some(tls) = &mut entry.port.opts.tls_termination {
         tls.early_data = early_data;
     }
-    let storage = h3_storage_with(&pki, entry, &upstream);
+    let storage = h3_storage_with(&pki, entry, upstream.http_url("/").as_str());
     let (send, recv) = tokio::sync::oneshot::channel();
 
     with_server(storage, |_| async move {
@@ -208,6 +216,80 @@ async fn an_http3_port_takes_no_early_data() -> anyhow::Result<()> {
     assert!(!server_takes_early_data(false).await?);
     assert!(!server_takes_early_data(true).await?);
     Ok(())
+}
+
+/// Signals when it is dropped, so a test sees the end of a request handler.
+struct SignalOnDrop(Arc<Notify>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// An upstream server that never answers a request of `/slow`.
+struct SlowUpstream {
+    url: Url,
+    started: Arc<Notify>,
+    /// The upstream server saw the end of the request.
+    ended: Arc<Notify>,
+}
+
+impl SlowUpstream {
+    async fn start() -> anyhow::Result<Self> {
+        let (started, ended) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (on_start, on_end) = (started.clone(), ended.clone());
+        let slow = move || {
+            let guard = SignalOnDrop(on_end.clone());
+            on_start.notify_one();
+            async move {
+                let _guard = guard;
+                std::future::pending::<&'static str>().await
+            }
+        };
+        let app = Router::new().route("/slow", get(slow));
+        Ok(Self {
+            url: serve_http_upstream(app).await?,
+            started,
+            ended,
+        })
+    }
+}
+
+/// The storage of an HTTP/3 port without client authentication.
+fn open_h3_storage(pki: &Pki, port: &TestPort, upstream: &Url) -> TestStorage {
+    let listen = port.multiaddr_quic_https();
+    let entry = tls_port("h3", listen, ClientAuthMode::Off, vec![]);
+    h3_storage_with(pki, entry, upstream.as_str())
+}
+
+/// A client must not hold an upstream server with requests that it left: it could open and close
+/// connections until the upstream server has no capacity for the other clients. So the end of the
+/// connection ends its requests.
+#[tokio::test]
+async fn a_closed_http3_connection_ends_its_upstream_requests() -> anyhow::Result<()> {
+    let upstream = SlowUpstream::start().await?;
+    let pki = Pki::new();
+    let port = alloc_udp_port().await?;
+    let storage = open_h3_storage(&pki, &port, &upstream.url);
+
+    with_server(storage, |_| async move {
+        let endpoint = quic_endpoint(&pki.root, None)?;
+        let addr = port.socket_addr();
+        wait_for_quic(&endpoint, addr, "localhost").await?;
+        let mut client = H3Client::connect(&endpoint, addr, "localhost").await?;
+        let _running = client.get(port.https_url("/slow").as_str(), &[]).await?;
+        tokio::time::timeout(LIMIT, upstream.started.notified())
+            .await
+            .context("the request did not reach the upstream server")?;
+
+        client.quic.close(0u32.into(), b"");
+        tokio::time::timeout(LIMIT, upstream.ended.notified())
+            .await
+            .context("the upstream request goes on without its client")?;
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

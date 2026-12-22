@@ -417,13 +417,19 @@ async fn serve_quic(
         accepted = h3.accept() => accepted?,
         () = draining.cancelled() => None,
     } {
-        let (running, ctx) = (Arc::clone(&running), ctx.clone());
+        let (running, ctx, conn) = (Arc::clone(&running), ctx.clone(), conn.clone());
         let (shared_cache, stop_notifier) = (shared_cache.clone(), stop_notifier.clone());
         tokio::spawn(
             async move {
                 let _running = running;
-                if let Err(err) = answer_quic(resolver, shared_cache, ctx, stop_notifier).await {
-                    error!("{err}");
+                tokio::select! {
+                    answered = answer_quic(resolver, shared_cache, ctx, stop_notifier) => {
+                        if let Err(err) = answered {
+                            error!("{err}");
+                        }
+                    },
+                    // No client takes the answer, so the request to the upstream server ends too.
+                    reason = conn.closed() => debug!(%reason, "the connection of the request closed"),
                 }
             }
             .in_current_span(),
