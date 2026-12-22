@@ -417,9 +417,9 @@ impl Platform {
         })
     }
 
-    /// Closes the platform database connection pool.
+    /// Closes the database when the platform opened it. The server closes a shared one.
     pub async fn close(&self) {
-        self.store.pool().close().await;
+        self.store.close().await;
     }
 
     pub(crate) fn keys(&self) -> std::sync::RwLockReadGuard<'_, ClusterKeys> {

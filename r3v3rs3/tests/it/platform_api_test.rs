@@ -1,5 +1,7 @@
 //! The apps and the targets of the deployment platform through the admin API.
 
+use r3v3rs3::config::sqlite::SqliteStorage;
+use r3v3rs3::config::storage::Storage;
 use r3v3rs3::server::Server;
 use r3v3rs3::{admin::start_admin, config::new_appinfo, log::DatabaseLayer};
 use r3v3rs3_api::app::AppConfig;
@@ -42,8 +44,9 @@ impl Drop for TempDir {
 }
 
 /// Runs a server and its admin API with the config directory `dir`.
-async fn with_admin<F, O>(dir: &Path, storage: TestStorage, func: F) -> anyhow::Result<()>
+async fn with_admin<S, F, O>(dir: &Path, storage: S, func: F) -> anyhow::Result<()>
 where
+    S: Storage,
     F: FnOnce(SocketAddr) -> O,
     O: Future<Output = anyhow::Result<()>>,
 {
@@ -1032,6 +1035,63 @@ async fn the_platform_answers_503_until_it_is_enabled() -> anyhow::Result<()> {
     })
     .await?;
     assert!(!dir.0.join("r3v3rs3.db").exists());
+    Ok(())
+}
+
+/// Saves the config with the platform on or off and with a public URL.
+async fn save_platform_config(
+    addr: SocketAddr,
+    admin: &str,
+    enabled: bool,
+    public_url: &str,
+) -> anyhow::Result<()> {
+    let mut config = get(addr, "/api/config", admin).await?;
+    config["platform"]["enabled"] = json!(enabled);
+    config["public_url"] = json!(public_url);
+    let (status, text) = send(addr, Method::PUT, "/api/config", admin, Some(config)).await?;
+    assert_eq!(status, 200, "{text}");
+    Ok(())
+}
+
+/// A storage on disk with the platform on and the admin account, as a real server has it.
+async fn platform_storage(dir: &Path) -> anyhow::Result<SqliteStorage> {
+    let storage = SqliteStorage::open(dir).await?;
+    let mut config = AppConfig::default();
+    config.platform.enabled = true;
+    storage.save_app_config(&config).await?;
+    storage
+        .add_account("admin", "admin-secret", false, Role::Admin)
+        .await?;
+    Ok(storage)
+}
+
+async fn turn_the_platform_off_and_on(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, "admin", "admin-secret").await?;
+    let request = app("shop", "local");
+    let (status, text) = send(addr, Method::POST, APPS, &admin, Some(request)).await?;
+    assert_eq!(status, 200, "{text}");
+
+    save_platform_config(addr, &admin, false, "https://one.example.com").await?;
+    let (status, _) = send(addr, Method::GET, APPS, &admin, None).await?;
+    assert_eq!(status, 503);
+    save_platform_config(addr, &admin, true, "https://two.example.com").await?;
+
+    let apps = get(addr, APPS, &admin).await?;
+    assert_eq!(apps[0]["name"], "shop", "{apps}");
+    Ok(())
+}
+
+/// The requirement: the settings page turns the platform off and on while the server runs. The
+/// server and the platform share one database, so a stopped platform must leave it usable: the
+/// server still saves its settings, and the platform finds its apps when it starts again.
+#[tokio::test]
+async fn the_database_stays_open_when_the_platform_is_turned_off() -> anyhow::Result<()> {
+    let dir = TempDir::new("platform-shared-database")?;
+    let storage = platform_storage(&dir.0).await?;
+    with_admin(&dir.0, storage, turn_the_platform_off_and_on).await?;
+    let saved = SqliteStorage::open(&dir.0).await?.load_app_config().await;
+    let public_url = saved.public_url.map(|url| url.to_string());
+    assert_eq!(public_url.as_deref(), Some("https://two.example.com"));
     Ok(())
 }
 

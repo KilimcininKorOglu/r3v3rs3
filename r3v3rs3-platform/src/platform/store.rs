@@ -418,6 +418,8 @@ pub enum Write {
 
 pub struct PlatformStore {
     pool: SqlitePool,
+    /// `open` made the pool, so `close` closes it.
+    owns_pool: bool,
 }
 
 /// A column that a release added to a table of an older database.
@@ -540,7 +542,10 @@ impl PlatformStore {
         for column in ADDED_COLUMNS {
             add_column_if_missing(&pool, column).await?;
         }
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            owns_pool: false,
+        })
     }
 
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
@@ -554,11 +559,22 @@ impl PlatformStore {
         let pool = SqlitePool::connect_with(options)
             .await
             .with_context(|| format!("failed to open {}", path.display()))?;
-        Self::from_pool(pool).await
+        Ok(Self {
+            owns_pool: true,
+            ..Self::from_pool(pool).await?
+        })
     }
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Closes the pool that `open` made. A pool from `from_pool` belongs to its caller, who may
+    /// still use it.
+    pub async fn close(&self) {
+        if self.owns_pool {
+            self.pool.close().await;
+        }
     }
 
     /// Adds the local target unless it exists.

@@ -2329,6 +2329,9 @@ impl ServerState {
         }
         let timeout = self.config.shutdown_graceful_timeout;
         self.platform.shutdown(timeout).await;
+        if let Some(pool) = self.storage.sqlite_pool() {
+            pool.close().await;
+        }
         std::mem::drop(self.quic_pool);
     }
 }
