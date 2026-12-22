@@ -15,14 +15,36 @@ use std::ptr;
 /// The Linux flag for `recvmsg` to set `FD_CLOEXEC` on received file descriptors atomically.
 const MSG_CMSG_CLOEXEC: libc::c_int = 0x4000_0000;
 
+/// The most descriptors that Linux takes in one message (`SCM_MAX_FD`).
+const MAX_FDS_PER_MESSAGE: usize = 253;
+
+/// The data byte of the last message. A list that fits one message looks the same as in the
+/// releases that always sent one message, so an upgrade between them works in both directions.
+const LAST_MESSAGE: u8 = 1;
+
+/// The data byte of a message that another message with more descriptors follows.
+const MORE_MESSAGES: u8 = 2;
+
 /// The byte length of the data that one control message with `fds` carries.
 fn cmsg_data_len(fds: &[RawFd]) -> usize {
     std::mem::size_of_val(fds)
 }
 
-/// Sends the duplicates of the descriptors to the other end of `stream`.
+/// Sends the duplicates of the descriptors to the other end of `stream`, in as many messages
+/// as they need.
 pub fn send_fds(stream: &UnixStream, fds: &[RawFd]) -> Result<()> {
-    let data = [1u8];
+    let mut rest = fds;
+    while rest.len() > MAX_FDS_PER_MESSAGE {
+        let (message, next) = rest.split_at(MAX_FDS_PER_MESSAGE);
+        send_message(stream, MORE_MESSAGES, message)?;
+        rest = next;
+    }
+    send_message(stream, LAST_MESSAGE, rest)
+}
+
+/// Sends one message with its marker byte and the duplicates of the descriptors.
+fn send_message(stream: &UnixStream, marker: u8, fds: &[RawFd]) -> Result<()> {
+    let data = [marker];
     let mut io = iovec {
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: data.len(),
@@ -51,6 +73,18 @@ pub fn send_fds(stream: &UnixStream, fds: &[RawFd]) -> Result<()> {
 /// returns however many arrived. The read must start at the beginning of one message, because
 /// a read that starts inside an earlier message drops its ancillary data.
 pub fn recv_fds(stream: &UnixStream, max_fds: usize) -> Result<Vec<OwnedFd>> {
+    let mut fds = Vec::new();
+    loop {
+        let (marker, received) = recv_message(stream, max_fds.saturating_sub(fds.len()))?;
+        fds.extend(received);
+        if marker != MORE_MESSAGES {
+            return Ok(fds);
+        }
+    }
+}
+
+/// Receives one message: its marker byte and at most `max_fds` descriptors.
+fn recv_message(stream: &UnixStream, max_fds: usize) -> Result<(u8, Vec<OwnedFd>)> {
     // The message carries one marker byte. A larger buffer reads into the frame that follows on
     // a system that joins stream messages, such as macOS, and that frame loses its first bytes.
     let mut data = [0u8; 1];
@@ -79,7 +113,7 @@ pub fn recv_fds(stream: &UnixStream, max_fds: usize) -> Result<Vec<OwnedFd>> {
                 let data_len = (current.cmsg_len as u64).saturating_sub(CMSG_LEN(0 as _) as u64);
                 let received = data_len as usize / std::mem::size_of::<RawFd>();
                 let source = CMSG_DATA(current) as *const RawFd;
-                return (0..received)
+                let fds = (0..received)
                     .map(|index| {
                         let fd = ptr::read(source.add(index));
                         if fd < 0 {
@@ -88,7 +122,8 @@ pub fn recv_fds(stream: &UnixStream, max_fds: usize) -> Result<Vec<OwnedFd>> {
                         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                         Ok(OwnedFd::from_raw_fd(fd))
                     })
-                    .collect();
+                    .collect::<Result<_>>()?;
+                return Ok((data[0], fds));
             }
             header = CMSG_NXTHDR(&message, current);
         }
@@ -133,6 +168,35 @@ mod tests {
         let (sender, receiver) = UnixStream::pair().unwrap();
         send_fds(&sender, &[listener.as_raw_fd()]).unwrap();
         assert_eq!(recv_fds(&receiver, 16).unwrap().len(), 1);
+    }
+
+    /// A handover passes up to 1024 listeners (`MAX_LISTENERS` in `upgrade.rs`), but Linux takes
+    /// at most 253 descriptors in one message (`SCM_MAX_FD`). All of them must arrive in the
+    /// order in which they were sent, because the receiver pairs them with their addresses.
+    #[test]
+    fn more_descriptors_than_one_message_takes_arrive_in_order() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut fds = vec![first.as_raw_fd(); 253];
+        fds.extend([second.as_raw_fd(); 253]);
+        fds.push(first.as_raw_fd());
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+
+        send_fds(&sender, &fds).unwrap();
+        sender.write_all(b"the next frame").unwrap();
+        let addrs = recv_fds(&receiver, 1024)
+            .unwrap()
+            .into_iter()
+            .map(|fd| TcpListener::from(fd).local_addr().unwrap())
+            .collect::<Vec<_>>();
+
+        let mut expected = vec![first.local_addr().unwrap(); 253];
+        expected.extend([second.local_addr().unwrap(); 253]);
+        expected.push(first.local_addr().unwrap());
+        assert_eq!(addrs, expected);
+        let mut rest = [0u8; 14];
+        receiver.read_exact(&mut rest).unwrap();
+        assert_eq!(&rest, b"the next frame");
     }
 
     #[test]
