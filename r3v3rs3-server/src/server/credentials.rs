@@ -42,7 +42,7 @@ pub fn seal_policy(policy: &mut AuthPolicy) -> Result<(), Error> {
         AuthPolicy::Basic(basic) => seal_basic_auth(basic),
         AuthPolicy::Bearer(bearer) => seal_bearer_auth(bearer),
         AuthPolicy::Forward(forward) => validate_forward_auth(forward),
-        AuthPolicy::Oidc(oidc) => validate_oidc_auth(oidc),
+        AuthPolicy::Oidc(oidc) => seal_oidc_auth(oidc),
     }
 }
 
@@ -139,11 +139,8 @@ pub fn restore_policy(policy: &mut AuthPolicy, previous: &mut AuthPolicy) {
         (AuthPolicy::Bearer(bearer), AuthPolicy::Bearer(old)) => {
             restore(&mut bearer.tokens, &mut old.tokens, token_secret)
         }
-        (AuthPolicy::Oidc(oidc), AuthPolicy::Oidc(old))
-            if oidc.client_secret.is_empty() && old.client_secret_set =>
-        {
+        (AuthPolicy::Oidc(oidc), AuthPolicy::Oidc(old)) if oidc.client_secret.is_empty() => {
             oidc.client_secret.clone_from(&old.client_secret);
-            oidc.client_secret_set = true;
         }
         _ => {}
     }
@@ -175,6 +172,12 @@ fn restore<T>(items: &mut [T], previous: &mut [T], parts: SecretParts<T>) {
             hash.clone_from(old_hash);
         }
     }
+}
+
+/// The mark is only for the API answers, so the stored policy never holds it.
+fn seal_oidc_auth(oidc: &mut OidcAuth) -> Result<(), Error> {
+    oidc.client_secret_set = false;
+    validate_oidc_auth(oidc)
 }
 
 fn seal_user(user: &mut BasicAuthUser) -> Result<(), Error> {
@@ -371,6 +374,41 @@ mod tests {
         let mut renamed = proxy(vec![user("bob", "", "")]);
         restore_secrets(&mut renamed, &current);
         assert!(users(&renamed)[0].password_hash.is_empty());
+    }
+
+    #[test]
+    fn an_oidc_update_without_a_secret_keeps_the_stored_secret() {
+        let oidc = |client_secret: &str| {
+            http_proxy(HttpProxy {
+                auth: AuthPolicy::Oidc(Box::new(OidcAuth {
+                    issuer_url: "https://login.example.com".into(),
+                    client_id: "panel".into(),
+                    client_secret: client_secret.into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        };
+        let secret_of = |proxy: &Proxy| match auth(proxy) {
+            AuthPolicy::Oidc(oidc) => oidc.client_secret.clone(),
+            _ => panic!("expected OIDC"),
+        };
+        let mut stored = oidc("stored-secret");
+        seal_proxy(&mut stored).unwrap();
+
+        // The API answer holds no secret. The panel sends the same answer back when the account
+        // does not type a new secret.
+        let mut update = stored.clone();
+        mask_proxy(&mut update);
+        assert_eq!(secret_of(&update), "");
+        restore_secrets(&mut update, &stored);
+        seal_proxy(&mut update).unwrap();
+        assert_eq!(secret_of(&update), "stored-secret");
+        assert_eq!(update, stored, "a save without a change changes nothing");
+
+        let mut replaced = oidc("new-secret");
+        restore_secrets(&mut replaced, &stored);
+        assert_eq!(secret_of(&replaced), "new-secret");
     }
 
     #[test]
