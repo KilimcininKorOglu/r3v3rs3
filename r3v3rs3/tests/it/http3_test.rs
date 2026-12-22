@@ -1,16 +1,23 @@
+use h3_quinn::quinn;
 use r3v3rs3::certs::Cert;
 use r3v3rs3_api::{
     header_rules::{HeaderRule, HeaderRules},
+    port::PortEntry,
     proxy::HttpProxy,
     tls::ClientAuthMode,
 };
 use reqwest::StatusCode;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio_rustls::rustls::{
+    client::{ClientSessionMemoryCache, ClientSessionStore, Resumption},
+    pki_types::ServerName,
+};
 
 use crate::common;
 use common::{
     TestPort, TestStorage, alloc_udp_port, http_proxy_entry, http_route,
     pki::{Pki, foreign_client_cert, start_echo_upstream, tls_port},
-    quic::{h3_get, quic_endpoint, wait_for_quic},
+    quic::{client_tls, h3_get, quic_endpoint, quic_endpoint_with, wait_for_quic},
     with_server,
 };
 
@@ -21,6 +28,16 @@ fn h3_storage(
     proxy_port: &TestPort,
     upstream: &TestPort,
 ) -> TestStorage {
+    let roots = match mode {
+        ClientAuthMode::Off => vec![],
+        _ => vec![pki.root.id],
+    };
+    let entry = tls_port("h3", proxy_port.multiaddr_quic_https(), mode, roots);
+    h3_storage_with(pki, entry, upstream)
+}
+
+/// The proxy of [`h3_storage`] on the port `h3` that `entry` describes.
+fn h3_storage_with(pki: &Pki, entry: PortEntry, upstream: &TestPort) -> TestStorage {
     let proxy = HttpProxy {
         vhosts: vec!["localhost".parse().unwrap()],
         routes: vec![http_route("/", upstream.http_url("/").as_str(), None)],
@@ -35,15 +52,7 @@ fn h3_storage(
         ..Default::default()
     };
     TestStorage::builder()
-        .ports(vec![tls_port(
-            "h3",
-            proxy_port.multiaddr_quic_https(),
-            mode,
-            match mode {
-                ClientAuthMode::Off => vec![],
-                _ => vec![pki.root.id],
-            },
-        )])
+        .ports(vec![entry])
         .proxies(vec![http_proxy_entry("proxy", "h3", proxy)])
         .certs(pki.certs())
         .build()
@@ -116,6 +125,89 @@ async fn http3_serves_a_request() -> anyhow::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// Waits until the client holds a session ticket of the server, which 0-RTT needs. The ticket
+/// arrives after the handshake.
+async fn wait_for_ticket(tickets: &ClientSessionMemoryCache) -> anyhow::Result<()> {
+    let name = ServerName::try_from("localhost")?;
+    for _ in 0..50 {
+        if let Some(ticket) = tickets.take_tls13_ticket(&name) {
+            tickets.insert_tls13_ticket(name, ticket);
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("the server sent no session ticket")
+}
+
+/// Connects with the session ticket of the client and returns whether the server took the early
+/// data.
+async fn resume_with_early_data(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+) -> anyhow::Result<bool> {
+    match endpoint.connect(addr, "localhost")?.into_0rtt() {
+        Ok((_conn, accepted)) => Ok(accepted.await),
+        // The ticket of the server allows no early data.
+        Err(connecting) => {
+            connecting.await?;
+            Ok(false)
+        }
+    }
+}
+
+/// Gets a session ticket from the port, resumes the session with 0-RTT on and returns whether the
+/// server took the early data. A request must succeed after that in both cases.
+async fn port_takes_early_data(root: &Cert, addr: SocketAddr, url: &str) -> anyhow::Result<bool> {
+    let tickets = Arc::new(ClientSessionMemoryCache::new(8));
+    let mut tls = client_tls(root, None)?;
+    tls.enable_early_data = true;
+    tls.resumption = Resumption::store(tickets.clone());
+    let endpoint = quic_endpoint_with(tls)?;
+    wait_for_quic(&endpoint, addr, "localhost").await?;
+    // The ticket arrives after the handshake, so the first connection stays open until then.
+    let first = endpoint.connect(addr, "localhost")?.await?;
+    wait_for_ticket(&tickets).await?;
+    drop(first);
+
+    let taken = resume_with_early_data(&endpoint, addr).await?;
+    let (status, _) = h3_get(&endpoint, addr, "localhost", url, &[]).await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(taken)
+}
+
+/// Starts an HTTP/3 port with the `early_data` setting and returns whether it took early data.
+async fn server_takes_early_data(early_data: bool) -> anyhow::Result<bool> {
+    let pki = Pki::new();
+    let upstream = start_echo_upstream().await?;
+    let port = alloc_udp_port().await?;
+    let addr = port.socket_addr();
+    let url = port.https_url("/").to_string();
+    let listen = port.multiaddr_quic_https();
+    let mut entry = tls_port("h3", listen, ClientAuthMode::Off, vec![]);
+    if let Some(tls) = &mut entry.port.opts.tls_termination {
+        tls.early_data = early_data;
+    }
+    let storage = h3_storage_with(&pki, entry, &upstream);
+    let (send, recv) = tokio::sync::oneshot::channel();
+
+    with_server(storage, |_| async move {
+        send.send(port_takes_early_data(&pki.root, addr, &url).await?)
+            .map_err(|_| anyhow::anyhow!("the test ended before the server"))
+    })
+    .await?;
+    Ok(recv.await?)
+}
+
+/// An attacker can replay early data (RFC 8446 section 8). A server that cannot tell the early
+/// requests apart cannot refuse the unsafe ones (RFC 8470 section 5.2), so it must take no early
+/// data. The HTTP/3 stack does not report which requests were early.
+#[tokio::test]
+async fn an_http3_port_takes_no_early_data() -> anyhow::Result<()> {
+    assert!(!server_takes_early_data(false).await?);
+    assert!(!server_takes_early_data(true).await?);
+    Ok(())
 }
 
 #[tokio::test]

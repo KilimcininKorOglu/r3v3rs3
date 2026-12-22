@@ -68,7 +68,7 @@ pub struct TlsTermination {
     #[schema(value_type = Vec<String>)]
     pub client_ca_certs: Vec<ShortId>,
 
-    /// Whether TLS 1.3 0-RTT early data is enabled on this port.
+    /// Whether TLS 1.3 0-RTT early data is enabled on this port. An HTTP/3 port never accepts it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub early_data: bool,
 }

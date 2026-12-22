@@ -442,6 +442,10 @@ fn h3_transport(limits: &Http3Limits) -> quinn::TransportConfig {
 /// port. Every connection is accepted with this config, so the config of the endpoint does not
 /// apply. `None` means that the client authentication config is invalid, so the port refuses QUIC
 /// connections.
+///
+/// The config takes no 0-RTT data, whatever the `early_data` setting of the port says. The HTTP/3
+/// stack does not report which requests arrived early, so an unsafe or replayed one could not be
+/// refused (RFC 8470 section 5.2).
 fn h3_server_config(
     certs: &CertList,
     tls: Option<&TlsTermination>,
@@ -454,7 +458,6 @@ fn h3_server_config(
     let mut tls_config = ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(server_cert_resolver(certs, vec![]));
-    tls_config.max_early_data_size = u32::MAX;
     tls_config.alpn_protocols = vec!["h3".into()];
 
     let crypto = QuicServerConfig::try_from(tls_config).ok()?;

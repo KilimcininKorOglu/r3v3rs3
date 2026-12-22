@@ -12,7 +12,11 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 /// Builds a client endpoint that trusts `root`. `identity` sends a client certificate.
 pub fn quic_endpoint(root: &Cert, identity: Option<&Cert>) -> anyhow::Result<quinn::Endpoint> {
-    let tls = client_tls(root, identity)?;
+    quic_endpoint_with(client_tls(root, identity)?)
+}
+
+/// Builds a client endpoint with the TLS config.
+pub fn quic_endpoint_with(tls: ClientConfig) -> anyhow::Result<quinn::Endpoint> {
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(tls)?,
@@ -21,7 +25,7 @@ pub fn quic_endpoint(root: &Cert, identity: Option<&Cert>) -> anyhow::Result<qui
 }
 
 /// The HTTP/3 TLS client config that trusts `root` and sends `identity` when it is set.
-fn client_tls(root: &Cert, identity: Option<&Cert>) -> anyhow::Result<ClientConfig> {
+pub fn client_tls(root: &Cert, identity: Option<&Cert>) -> anyhow::Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     for der in root.certificates()? {
         roots.add(der)?;

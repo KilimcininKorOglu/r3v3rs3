@@ -2100,7 +2100,7 @@ impl McpServer {
 
     /// Enable or disable TLS 1.3 0-RTT early data on a port.
     #[tool(
-        description = "Turn TLS 1.3 0-RTT early data on or off for one port (`id`, `enabled`). Early data lets a returning client send its first request in the handshake; r3v3rs3 guards it against replay. Enabling fails on a port without TLS termination. Other port settings stay unchanged. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Turn TLS 1.3 0-RTT early data on or off for one port (`id`, `enabled`). Early data lets a returning client send its first request in the handshake; r3v3rs3 guards it against replay. Enabling fails on a port without TLS termination and has no effect on an HTTP/3 port, which never accepts early data. Other port settings stay unchanged. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn update_port_early_data(
         &self,
