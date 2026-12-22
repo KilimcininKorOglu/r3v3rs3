@@ -221,7 +221,7 @@ allowed_ips = ["198.51.100.0/24"]
 #### Admin API
 
 - `GET /api/security/quarantine`: Aktif durumdaki karantinalı IP kayıtlarını listeler.
-- `POST /api/security/quarantine`: Bir IP adresini manuel olarak karantinaya alır (`{"ip": "...", "reason": "...", "duration_seconds": 3600}`).
+- `POST /api/security/quarantine`: Bir IP adresini manuel olarak karantinaya alır (`{"ip": "...", "reason": "...", "duration_seconds": 3600}`). Bir karantina en fazla 100 yıl sürer. Daha uzun bir `duration_seconds` veya `ban_duration_seconds` değeri 100 yıl uygulanır. Yanıttaki `remaining_seconds` uygulanan süreyi gösterir.
 - `DELETE /api/security/quarantine/{ip}`: Bir IP adresini karantinadan erken çıkarır.
 - `GET /api/security/quarantine/config`: Mevcut otomatik karantina yapılandırmasını döndürür.
 - `PUT /api/security/quarantine/config`: Otomatik karantina yapılandırmasını günceller ve kalıcı olarak kaydeder.

@@ -221,7 +221,7 @@ allowed_ips = ["198.51.100.0/24"]
 #### Admin API
 
 - `GET /api/security/quarantine`: Lists all active quarantined IP entries.
-- `POST /api/security/quarantine`: Manually places an IP address into quarantine (`{"ip": "...", "reason": "...", "duration_seconds": 3600}`).
+- `POST /api/security/quarantine`: Manually places an IP address into quarantine (`{"ip": "...", "reason": "...", "duration_seconds": 3600}`). A quarantine lasts at most 100 years: a longer `duration_seconds` or `ban_duration_seconds` lasts 100 years, and `remaining_seconds` in the answer shows the applied duration.
 - `DELETE /api/security/quarantine/{ip}`: Releases an IP address from quarantine early.
 - `GET /api/security/quarantine/config`: Retrieves current auto-quarantine configuration.
 - `PUT /api/security/quarantine/config`: Updates and persists auto-quarantine configuration.

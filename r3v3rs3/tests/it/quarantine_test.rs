@@ -1,5 +1,5 @@
 use r3v3rs3::server::ServerChannels;
-use r3v3rs3::server::rpc::quarantine::QuarantineIp;
+use r3v3rs3::server::rpc::quarantine::{GetQuarantinedList, QuarantineIp};
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::{client_ip::ClientIpConfig, policy::IpFilter, proxy::HttpProxy};
@@ -141,6 +141,55 @@ async fn an_allowed_address_cannot_be_quarantined_by_hand() -> anyhow::Result<()
         };
         let result = call(&mut channels, request).await?;
         assert!(matches!(result, Err(Error::QuarantineAllowedIp { ip }) if ip == CLIENT));
+        Ok(())
+    })
+    .await
+}
+
+/// Whether the quarantine list of the server names [`CLIENT`].
+async fn lists_the_client(channels: &mut ServerChannels) -> anyhow::Result<bool> {
+    let list = call(channels, GetQuarantinedList).await??;
+    Ok(list.iter().any(|entry| entry.ip.to_string() == CLIENT))
+}
+
+/// The requirement: the duration of a manual quarantine is a value of an account with Edit
+/// permission, and the call runs inside the server loop, so no duration may stop the server.
+/// A duration beyond the range of the clock is a ban without an end: the address stays
+/// quarantined, and the server keeps answering the proxy and the RPC methods.
+#[tokio::test]
+async fn a_manual_quarantine_beyond_the_clock_keeps_the_server_running() -> anyhow::Result<()> {
+    with_proxy(|port, mut channels| async move {
+        let request = QuarantineIp {
+            ip: CLIENT.parse()?,
+            reason: "manual".into(),
+            duration_seconds: u64::MAX,
+        };
+        let entry = call(&mut channels, request).await??;
+        assert!(entry.banned_until > entry.banned_at, "{entry:?}");
+        assert!(
+            send_many(&port, "/", 1).await.is_err(),
+            "the quarantine drops the connection"
+        );
+        assert!(lists_the_client(&mut channels).await?);
+        Ok(())
+    })
+    .await
+}
+
+/// The requirement: the ban duration of the automatic quarantine is a setting of the server,
+/// and the ban starts inside the request of a client. A duration beyond the range of the clock
+/// still answers the request that crossed the threshold and quarantines the address.
+#[tokio::test]
+async fn an_automatic_quarantine_beyond_the_clock_bans_the_address() -> anyhow::Result<()> {
+    let mut app = AppConfig::default();
+    app.auto_quarantine.ban_duration_seconds = u64::MAX;
+    with_config(app, |port, mut channels| async move {
+        assert_eq!(send_many(&port, "/private", VIOLATIONS).await?, 403);
+        assert!(
+            send_many(&port, "/", 1).await.is_err(),
+            "the quarantine drops the connection"
+        );
+        assert!(lists_the_client(&mut channels).await?);
         Ok(())
     })
     .await

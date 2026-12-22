@@ -1,6 +1,6 @@
 //! In-memory and persisted IP threat detection and auto-quarantine tracker.
 
-use crate::clock::unix_ms;
+use crate::clock::{MAX_DURATION, unix_ms};
 use arc_swap::ArcSwap;
 use r3v3rs3_api::quarantine::{AutoQuarantineConfig, QuarantinedIpEntry};
 use std::collections::HashMap;
@@ -257,10 +257,10 @@ impl AutoQuarantineTracker {
         violations: u32,
         now: Instant,
     ) -> QuarantinedIpEntry {
-        let duration = Duration::from_secs(duration_seconds.max(1));
+        let seconds = duration_seconds.clamp(1, MAX_DURATION.as_secs());
         let banned_at = unix_ms();
-        let banned_until_ms = banned_at.saturating_add(duration_seconds.max(1) * 1000);
-        let banned_until = now + duration;
+        let banned_until_ms = banned_at.saturating_add(seconds * 1000);
+        let banned_until = now + Duration::from_secs(seconds);
 
         let entry = ActiveBan {
             reason: reason.clone(),
@@ -282,7 +282,7 @@ impl AutoQuarantineTracker {
             violations,
             banned_at,
             banned_until: banned_until_ms,
-            remaining_seconds: duration_seconds.max(1),
+            remaining_seconds: seconds,
         }
     }
 
