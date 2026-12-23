@@ -1161,25 +1161,33 @@ mod tests {
     }
 
     /// The requirement: a restore that stops halfway, for example at a power loss, is completed
-    /// by the next start. The files that were moved before the stop are part of it.
+    /// by the next start. The files that were moved before the stop are part of it. The old server
+    /// can leave rows in its WAL, and they must not come back.
     #[tokio::test]
     async fn an_interrupted_restore_is_completed_by_the_next_start() {
         let source = stopped_state("halfway_source", "bundled").await;
-        let files = collect_bundle_files(source.path()).await.unwrap();
+        let mut files = collect_bundle_files(source.path()).await.unwrap();
+        files.push(("certs/site.pem".to_string(), b"CERT".to_vec()));
         let bundle = encrypt_dr_bundle(&pack_tar_gz(&files).unwrap(), PASS).unwrap();
-        let target = stopped_state("halfway_target", "live").await;
+        let target = Scratch::new("halfway_target");
+        for (name, bytes) in crashed_files("halfway_crash", "live").await {
+            fs::write(target.path().join(name), bytes).unwrap();
+        }
         let staged = stage_restore(target.path(), &bundle, Some(PASS))
             .await
             .unwrap();
         staged.commit().unwrap();
         let pending = target.path().join(".disaster-recovery-pending");
-        fs::rename(
-            pending.join(DATABASE_FILE),
-            target.path().join(DATABASE_FILE),
-        )
-        .unwrap();
+        // No file replaces a directory, so the restore stops here, after it moved the database.
+        let obstacle = target.path().join("certs/site.pem");
+        fs::create_dir_all(&obstacle).unwrap();
+        apply_pending_restore(target.path()).await.unwrap_err();
+        assert!(!pending.join(DATABASE_FILE).exists());
+        assert!(pending.join("certs/site.pem").exists());
+        fs::remove_dir(&obstacle).unwrap();
 
         apply_pending_restore(target.path()).await.unwrap();
+        assert_eq!(fs::read(&obstacle).unwrap(), b"CERT");
         assert_eq!(
             fs::read(target.path().join("r3v3rs3.key")).unwrap(),
             fs::read(source.path().join("r3v3rs3.key")).unwrap()
