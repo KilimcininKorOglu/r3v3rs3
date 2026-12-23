@@ -507,7 +507,7 @@ fn callback_uri(ctx: &AuthContext<'_>) -> String {
     let (host, port) = resolve_callback_host(ctx);
     format!(
         "{}{}/{}/{}/oidc/callback",
-        origin(ctx.proto, &host, port),
+        origin(ctx.scheme(), &host, port),
         ctx.base_path,
         ENDPOINT_PREFIX[0],
         ENDPOINT_PREFIX[1]

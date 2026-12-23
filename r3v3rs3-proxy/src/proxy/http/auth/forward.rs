@@ -178,10 +178,7 @@ impl ForwardAuthenticator {
         let client = ctx.client.to_string();
         let forwarded = [
             ("x-forwarded-method", req.method().as_str()),
-            (
-                "x-forwarded-proto",
-                if ctx.proto == "http" { "http" } else { "https" },
-            ),
+            ("x-forwarded-proto", ctx.scheme()),
             ("x-forwarded-host", ctx.host.unwrap_or_default()),
             (
                 "x-forwarded-uri",

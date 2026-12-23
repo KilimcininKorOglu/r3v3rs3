@@ -1,6 +1,7 @@
 use r3v3rs3_api::{
     policy::{AuthPolicy, OidcAuth},
     proxy::HttpProxy,
+    tls::ClientAuthMode,
 };
 use reqwest::{
     StatusCode,
@@ -10,7 +11,10 @@ use reqwest::{
 
 use crate::common;
 use common::{
-    TestStorage, alloc_tcp_port, http_port_entry, http_proxy_entry, http_route, with_server,
+    TestStorage, alloc_tcp_port, alloc_udp_port, http_port_entry, http_proxy_entry, http_route,
+    pki::{Pki, tls_port},
+    quic::{H3Client, quic_endpoint, wait_for_quic},
+    with_server,
 };
 
 fn make_test_jwt(claims_json: &str, secret: &str) -> String {
@@ -518,6 +522,45 @@ async fn oidc_callback_address_holds_the_port_of_the_site() -> anyhow::Result<()
             .await?;
         assert_eq!(resp.status(), StatusCode::FOUND);
         let callback = port.http_url("/.r3v3rs3/auth/oidc/callback").to_string();
+        assert_eq!(redirect_uri(resp.headers())?, Some(callback));
+        Ok(())
+    })
+    .await
+}
+
+/// RFC 9114 3.1: HTTP/3 serves `https` addresses, so the provider gets an `https` callback address.
+#[tokio::test]
+async fn oidc_callback_address_over_http3_is_an_https_address() -> anyhow::Result<()> {
+    let pki = Pki::new();
+    let port = alloc_udp_port().await?;
+    let provider = "http://127.0.0.1:1";
+    let proxy = oidc_proxy(
+        provider,
+        format!("{provider}/authorize"),
+        format!("{provider}/token"),
+        vec![],
+    );
+    let entry = tls_port(
+        "h3",
+        port.multiaddr_quic_https(),
+        ClientAuthMode::Off,
+        vec![],
+    );
+    let storage = TestStorage::builder()
+        .ports(vec![entry])
+        .proxies(vec![http_proxy_entry("oidc", "h3", proxy)])
+        .certs(pki.certs())
+        .build();
+    with_server(storage, |_| async move {
+        let endpoint = quic_endpoint(&pki.root, None)?;
+        let addr = port.socket_addr();
+        wait_for_quic(&endpoint, addr, "localhost").await?;
+        let mut client = H3Client::connect(&endpoint, addr, "localhost").await?;
+        let login = port.https_url("/.r3v3rs3/auth/oidc/login");
+        let mut stream = client.get(login.as_str(), &[]).await?;
+        let resp = stream.recv_response().await?;
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let callback = port.https_url("/.r3v3rs3/auth/oidc/callback").to_string();
         assert_eq!(redirect_uri(resp.headers())?, Some(callback));
         Ok(())
     })

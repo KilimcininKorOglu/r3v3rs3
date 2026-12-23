@@ -67,6 +67,17 @@ pub struct AuthContext<'a> {
     pub vhosts: &'a [VirtualHost],
 }
 
+impl AuthContext<'_> {
+    /// Scheme of the site address. HTTP/3 serves `https` addresses (RFC 9114 3.1).
+    fn scheme(&self) -> &'static str {
+        if self.proto == "http" {
+            "http"
+        } else {
+            "https"
+        }
+    }
+}
+
 /// Why a request did not pass authentication.
 pub enum AuthRejection {
     /// r3v3rs3 renders the error response.
