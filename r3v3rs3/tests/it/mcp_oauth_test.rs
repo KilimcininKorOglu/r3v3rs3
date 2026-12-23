@@ -1840,18 +1840,44 @@ async fn assert_cli_dns_credentials(
     Ok(())
 }
 
+/// A hard link to the client binary that belongs to one test. Another test can build the client at
+/// the same time, and a build removes `target/debug/r3` before it writes the file again.
+pub(crate) struct ClientBinary(PathBuf);
+
+impl std::ops::Deref for ClientBinary {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ClientBinary {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0) {
+            eprintln!("failed to remove {}: {error}", self.0.display());
+        }
+    }
+}
+
 /// The client binary of the workspace, built up to date before a test runs it.
-pub(crate) fn client_binary() -> anyhow::Result<std::path::PathBuf> {
-    let binary = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(dir) => std::path::PathBuf::from(dir).join("debug/r3"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/r3"),
+pub(crate) fn client_binary() -> anyhow::Result<ClientBinary> {
+    let dir = match std::env::var("CARGO_TARGET_DIR") {
+        Ok(dir) => PathBuf::from(dir).join("debug"),
+        Err(_) => Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug"),
     };
+    // Held until the link exists, so that no other test builds the client in between.
+    let builds = std::fs::File::create(dir.join("r3-test.lock"))?;
+    builds.lock()?;
     let status = std::process::Command::new("cargo")
         .args(["build", "-p", "r3v3rs3-cli"])
         .status()
         .context("failed to run cargo")?;
     anyhow::ensure!(status.success(), "the client binary did not build");
-    Ok(binary)
+    let unique = hex::encode(rand::random::<[u8; 8]>());
+    let link = dir.join(format!("r3-test-{unique}"));
+    std::fs::hard_link(dir.join("r3"), &link).context("failed to link the client binary")?;
+    Ok(ClientBinary(link))
 }
 
 /// `r3 target get` and `r3 target create-token` reach the target API (OpenAPI: `get_target` and
