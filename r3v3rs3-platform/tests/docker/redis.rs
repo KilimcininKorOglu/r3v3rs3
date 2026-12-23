@@ -73,6 +73,11 @@ async fn deploy(platform: &Arc<Platform>, id: ShortId) -> anyhow::Result<()> {
     platform
         .deploy(id, "alice", DeploymentTrigger::Manual)
         .await?;
+    serves(platform, id).await
+}
+
+/// Waits until the latest deployment serves and its job released the database.
+async fn serves(platform: &Arc<Platform>, id: ShortId) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
     loop {
         let latest = platform.deployments(id).await?.into_iter().next();
@@ -564,50 +569,19 @@ async fn clone_on_the_aof(platform: &Arc<Platform>, name: &str) -> anyhow::Resul
     cli(platform, source.id, "SET a 1").await?;
     cli(platform, source.id, "SET b 2").await?;
     let dest = add_db(platform, &format!("{name}-c")).await?;
-    deploy(platform, dest.id).await?;
     platform
-        .restore_clone_data(source.id, dest.id, PASSWORD)
+        .deploy_clone(source.id, dest.id, PASSWORD, "alice")
         .await?;
-    wait_for_keys(platform, dest.id, &["a", "b"]).await?;
-    wait_for_aof(platform, dest.id).await
-}
-
-/// Waits up to 90 s until the database writes its AOF. A clone restores in the background and
-/// turns the AOF on after the data is back, so the keys can show up before the AOF does.
-async fn wait_for_aof(platform: &Arc<Platform>, id: ShortId) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    loop {
-        let aof = cli(platform, id, "CONFIG GET appendonly").await?;
-        if aof.ends_with("yes") {
-            return Ok(());
-        }
-        ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the clone runs without the AOF: {aof}"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-/// Waits up to 90 s until the database holds exactly `expected`.
-async fn wait_for_keys(
-    platform: &Arc<Platform>,
-    id: ShortId,
-    expected: &[&str],
-) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    loop {
-        if let Ok(keys) = sorted_keys(platform, id).await
-            && keys == expected
-        {
-            return Ok(());
-        }
-        ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the keys of {id} never became {expected:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    // A clone serves only its complete data, so the first read finds everything.
+    serves(platform, dest.id).await?;
+    let keys = sorted_keys(platform, dest.id).await?;
+    ensure!(keys == ["a", "b"], "the clone holds {keys:?}");
+    let aof = cli(platform, dest.id, "CONFIG GET appendonly").await?;
+    ensure!(
+        aof.ends_with("yes"),
+        "the clone runs without the AOF: {aof}"
+    );
+    Ok(())
 }
 
 /// A snapshot from S3 restores into a Redis that writes its AOF, and the server writes its AOF

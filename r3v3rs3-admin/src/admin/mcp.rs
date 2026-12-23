@@ -4219,7 +4219,7 @@ impl McpServer {
 
     /// Restore a database from an S3 snapshot.
     #[tool(
-        description = "Restore a database from an S3 snapshot. `request` is the body of POST /api/databases/s3/restore: `key` (from `list_s3_database_backups`) and either `target_db_id` (restore into that database) or `new_database_name` with an optional `engine` (create a new database). Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Restore a database from an S3 snapshot. `request` is the body of POST /api/databases/s3/restore: `key` (from `list_s3_database_backups`) and either `target_db_id` (restore into that database) or `new_database_name` with an optional `engine` (create a new database). A new database takes the snapshot in its deployment before it serves: `list_app_deployments` with the returned `app_id` shows `running` after the restore, or `failed` with the reason. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn restore_s3_database_backup(
         &self,
@@ -4286,7 +4286,7 @@ impl McpServer {
 
     /// Clone a database into a new one.
     #[tool(
-        description = "Clone the database `id` with its data into a new database. `request` is the body of POST /api/databases/{id}/clone: `name`, optional `host_port` and `limits`. The answer holds the new password once. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Clone the database `id` with its data into a new database. `request` is the body of POST /api/databases/{id}/clone: `name`, optional `host_port` and `limits`. The answer holds the new password once and comes before the data is restored: the deployment of the clone restores the data before the clone serves, and `list_app_deployments` with the id of the clone shows `running` after the restore, or `failed` with the reason. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn clone_database(
         &self,

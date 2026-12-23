@@ -1980,7 +1980,9 @@ impl ApiClient {
                 Some(&serde_json::to_value(&req)?),
             )
             .await?;
-        println!("database/{id} clone triggered");
+        println!(
+            "database/{id} clone started: its deployment restores the data and fails when the restore fails"
+        );
         print_json(&res)
     }
 

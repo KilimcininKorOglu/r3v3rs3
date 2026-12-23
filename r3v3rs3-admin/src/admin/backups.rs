@@ -396,7 +396,9 @@ pub async fn download_s3(
     Ok(file_response(file, DUMP_DOWNLOAD, &query.key))
 }
 
-/// Restores a database from an S3 remote backup snapshot.
+/// Restores a database from an S3 remote backup snapshot. The answer for an existing database
+/// comes after the restore. A new database takes the snapshot in its deployment before it
+/// serves, and a failed restore fails the deployment.
 #[utoipa::path(
     post,
     path = "/s3/restore",
@@ -417,7 +419,7 @@ pub async fn restore_s3(
         .await
         .map_err(platform_error)?;
     let record = AuditRecord::new(AuditAction::RestoreS3DatabaseBackup)
-        .summary(format!("restored from S3 key {key}"));
+        .summary(format!("S3 key {key}: {}", resp.message));
     state
         .record_audit(&caller.username, caller.client, record)
         .await;

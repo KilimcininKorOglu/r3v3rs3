@@ -567,9 +567,11 @@ pub struct RestoreFromS3Request {
     pub host_port: Option<u16>,
 }
 
-/// Response after initiating or completing an S3 restore.
+/// Response of an S3 restore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RestoreFromS3Response {
+    /// The restore into an existing database is done, or the deployment that restores a new
+    /// database started. A failed restore of a new database fails its deployment.
     pub success: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

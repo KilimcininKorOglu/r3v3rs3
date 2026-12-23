@@ -184,8 +184,9 @@ pub async fn create(
     }))
 }
 
-/// Clones an existing database: creates a new database branch, deploys it, and restores
-/// the data from the source database.
+/// Clones an existing database: creates a new database branch and starts its deployment, which
+/// restores the data of the source database before the clone serves. A failed restore fails the
+/// deployment.
 #[utoipa::path(
     post,
     path = "/{id}/clone",
@@ -211,17 +212,11 @@ pub async fn clone(
         .await
         .map_err(platform_error)?;
     let password = set_password(&platform, &app, &info).await?;
+    let root = password.as_deref().unwrap_or_default();
     platform
-        .deploy(app.id, &caller.username, DeploymentTrigger::Manual)
+        .deploy_clone(id, app.id, root, &caller.username)
         .await
         .map_err(platform_error)?;
-    if let Err(err) = platform
-        .restore_clone_data(id, app.id, password.as_deref().unwrap_or_default())
-        .await
-    {
-        let _ = platform.delete_app(app.id).await;
-        return Err(platform_error(err));
-    }
     record_clone_audit(&state, &caller, &app, &source).await;
     Ok(Json(DatabaseCreated {
         app,

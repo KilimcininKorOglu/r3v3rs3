@@ -341,8 +341,21 @@ impl Platform {
         db_id: ShortId,
         tenant: &str,
     ) -> anyhow::Result<Credentials> {
+        let (_, container, runtime) = self.database_container(db_id).await?;
+        self.ensure_tenant_on(db_id, tenant, (&runtime, &container))
+            .await
+    }
+
+    /// [`Self::ensure_tenant`] on a given container of the database, which can be one that does
+    /// not serve yet.
+    async fn ensure_tenant_on(
+        &self,
+        db_id: ShortId,
+        tenant: &str,
+        (runtime, container): (&Arc<dyn ContainerRuntime>, &ContainerName),
+    ) -> anyhow::Result<Credentials> {
         let _guard = TENANT_LOCK.lock().await;
-        let (db, container, runtime) = self.database_container(db_id).await?;
+        let db = self.app(db_id).await?;
         let info = r3v3rs3_api::platform::app_engine_info(&db.spec)
             .context("the engine is not in the database catalog")?;
         let root = self.database_password(db_id, &info).await?;
@@ -351,8 +364,8 @@ impl Platform {
             None => new_password(),
         };
         run_script(
-            &runtime,
-            &container,
+            runtime,
+            container,
             create_script(&info, &root, tenant, &password)?,
         )
         .await?;
@@ -414,8 +427,19 @@ impl Platform {
     /// Sets the stored password of every tenant again, after a restore that brought back the
     /// roles without their passwords. The first failure ends the call.
     pub(super) async fn reapply_tenants(&self, db_id: ShortId) -> anyhow::Result<()> {
+        let (_, container, runtime) = self.database_container(db_id).await?;
+        self.reapply_tenants_on(db_id, (&runtime, &container)).await
+    }
+
+    /// [`Self::reapply_tenants`] on a given container of the database, which can be one that
+    /// does not serve yet.
+    pub(super) async fn reapply_tenants_on(
+        &self,
+        db_id: ShortId,
+        on: (&Arc<dyn ContainerRuntime>, &ContainerName),
+    ) -> anyhow::Result<()> {
         for tenant in self.tenants(db_id).await? {
-            self.ensure_tenant(db_id, &tenant)
+            self.ensure_tenant_on(db_id, &tenant, on)
                 .await
                 .with_context(|| format!("failed to set the password of the tenant {tenant}"))?;
         }

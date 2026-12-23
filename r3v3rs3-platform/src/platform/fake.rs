@@ -56,6 +56,10 @@ pub struct FakeState {
     pub limits: BTreeMap<String, ResourceLimits>,
     /// The container, the command and the environment of every captured command.
     pub execs: Vec<(String, Vec<String>, Vec<String>)>,
+    /// A captured command that contains the first text fails with the second one.
+    pub exec_error: Option<(String, String)>,
+    /// A captured command that contains this text waits until the field changes.
+    pub exec_hang: Option<String>,
     /// The files inside the containers, keyed by the container and the path.
     pub files: BTreeMap<(String, String), Vec<u8>>,
     /// A log read waits this long before it answers.
@@ -671,15 +675,24 @@ impl ContainerRuntime for FakeRuntime {
         command: Vec<String>,
         env: Vec<String>,
     ) -> anyhow::Result<Vec<u8>> {
-        let mut state = self.check()?;
-        if !state.containers.contains_key(name.as_str()) {
-            bail!("no container is named {name}");
+        let text = command.join(" ");
+        {
+            let mut state = self.check()?;
+            if !state.containers.contains_key(name.as_str()) {
+                bail!("no container is named {name}");
+            }
+            if state.hook_fail {
+                bail!("post-deploy hook failed with non-zero exit code");
+            }
+            state.execs.push((name.to_string(), command, env));
         }
-        if state.hook_fail {
-            bail!("post-deploy hook failed with non-zero exit code");
+        while matches!(&self.check()?.exec_hang, Some(part) if text.contains(part)) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        state.execs.push((name.to_string(), command, env));
-        Ok(b"hook output".to_vec())
+        match &self.check()?.exec_error {
+            Some((part, error)) if text.contains(part) => bail!("{error}"),
+            _ => Ok(b"hook output".to_vec()),
+        }
     }
 
     async fn upload_file(

@@ -11,9 +11,9 @@ use r3v3rs3_api::container::{AppName, ContainerName};
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{
-    AppEntry, BackupConfig, BackupDrillDetails, BackupEntry, EngineInfo, PitrRange,
-    PitrRestoreRequest, PitrRestoreResponse, RestoreFromS3Request, RestoreFromS3Response,
-    S3BackupSnapshot, WalSegment,
+    AppEntry, BackupConfig, BackupDrillDetails, BackupEntry, DeploymentEntry, EngineInfo,
+    PitrRange, PitrRestoreRequest, PitrRestoreResponse, RestoreFromS3Request,
+    RestoreFromS3Response, S3BackupSnapshot, WalSegment,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -64,6 +64,29 @@ struct RestorePlan {
     upload: Option<String>,
     command: Vec<String>,
     env: Vec<String>,
+}
+
+/// The data that the first deployment of a new database restores before the database serves.
+pub(super) struct FirstRestore {
+    plan: RestorePlan,
+    dump: DumpFile,
+    data_path: String,
+}
+
+/// The characters that `bounded_reason` keeps from the start and from the end of a text.
+const REASON_HEAD: usize = 500;
+const REASON_TAIL: usize = 3500;
+
+/// The start and the end of a long error text. The error of a restore carries the whole output
+/// of the engine, and the message of a deployment goes into the database and the notifications.
+fn bounded_reason(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= REASON_HEAD + REASON_TAIL {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(REASON_HEAD).collect();
+    let tail: String = text.chars().skip(count - REASON_TAIL).collect();
+    format!("{head}\n[...]\n{tail}")
 }
 
 fn is_safe_ssh_token_str(val: &str) -> bool {
@@ -811,40 +834,70 @@ impl Platform {
         bail!("source database is not running and has no backups to clone from");
     }
 
-    /// Waits for a cloned database container to be ready and restores the dump into it.
-    async fn wait_and_restore(
+    /// Loads the dump of a new database into its first container, before that container serves,
+    /// and gives the tenants copied from a source their stored passwords. A server that still
+    /// initializes its data directory refuses the first attempts.
+    pub(super) async fn restore_new_database(
         &self,
         db_id: ShortId,
-        plan: &RestorePlan,
-        dump: DumpFile,
-        data_path: &str,
+        restore: &FirstRestore,
+        (runtime, container): (&Arc<dyn ContainerRuntime>, &ContainerName),
     ) -> anyhow::Result<()> {
-        retry_until(
-            Duration::from_secs(60),
-            Duration::from_millis(1500),
-            || async {
-                let (_app, container, runtime) = self.database_container(db_id).await?;
-                run_restore(&runtime, &container, plan, &dump, data_path).await
-            },
-        )
+        let (plan, dump) = (&restore.plan, &restore.dump);
+        let timing = &self.timing;
+        retry_until(timing.health_timeout, timing.health_interval, || {
+            run_restore(runtime, container, plan, dump, &restore.data_path)
+        })
         .await
-        .context("the new database container did not take the restore")?;
-        tracing::info!(%db_id, "database clone restored successfully");
-        // The tenants copied from the source get their stored passwords, and a Redis writes
-        // its AOF again.
-        let (app, container, runtime) = self.database_container(db_id).await?;
-        let engine = app.spec.database.clone().unwrap_or_default();
-        self.after_restore(db_id, &engine, &app, (&runtime, &container))
-            .await
+        .map_err(|err| {
+            let reason = bounded_reason(&format!("{err:#}"));
+            anyhow::anyhow!("the new database did not take the restore: {reason}")
+        })?;
+        self.reapply_tenants_on(db_id, (runtime, container)).await?;
+        tracing::info!(%db_id, "the new database took its restore");
+        Ok(())
     }
 
-    /// Copies data from a source database into a newly deployed cloned database.
-    pub async fn restore_clone_data(
+    /// Starts the first deployment of the database `dest_id`, which restores the data of
+    /// `source_id` before it serves. A clone that cannot start is deleted.
+    pub async fn deploy_clone(
         self: &Arc<Self>,
         source_id: ShortId,
         dest_id: ShortId,
         dest_password: &str,
-    ) -> anyhow::Result<()> {
+        username: &str,
+    ) -> anyhow::Result<DeploymentEntry> {
+        let started = async {
+            let restore = self
+                .clone_restore(source_id, dest_id, dest_password)
+                .await?;
+            self.deploy_restored(dest_id, username, restore).await
+        };
+        self.delete_unstarted(dest_id, started.await).await
+    }
+
+    /// Deletes a new database whose first deployment did not start, so a refused request leaves
+    /// no empty database behind.
+    async fn delete_unstarted(
+        self: &Arc<Self>,
+        id: ShortId,
+        started: anyhow::Result<DeploymentEntry>,
+    ) -> anyhow::Result<DeploymentEntry> {
+        if started.is_err()
+            && let Err(err) = self.delete_app(id).await
+        {
+            tracing::error!(app = %id, "failed to delete the new database: {err:#}");
+        }
+        started
+    }
+
+    /// The dump of the source and the way into its clone. The clone gets the tenant records.
+    async fn clone_restore(
+        &self,
+        source_id: ShortId,
+        dest_id: ShortId,
+        dest_password: &str,
+    ) -> anyhow::Result<FirstRestore> {
         let source = self.app(source_id).await?;
         let engine = source
             .spec
@@ -856,19 +909,11 @@ impl Platform {
 
         let dump = self.get_clone_dump(source_id, &engine, &info).await?;
         self.copy_tenants(source_id, dest_id).await?;
-        let restore = restore_plan(&engine, &info, dest_password)?;
-        let platform = self.clone();
-        let data_path = info.data_path.clone();
-
-        tokio::spawn(async move {
-            if let Err(err) = platform
-                .wait_and_restore(dest_id, &restore, dump, &data_path)
-                .await
-            {
-                tracing::error!(%err, app = %dest_id, "failed to restore cloned data into new database");
-            }
-        });
-        Ok(())
+        Ok(FirstRestore {
+            plan: restore_plan(&engine, &info, dest_password)?,
+            dump,
+            data_path: info.data_path,
+        })
     }
 
     /// Lists database backup snapshots stored in the configured S3 storage. A name of a present
@@ -1020,30 +1065,22 @@ impl Platform {
             }
         })?;
         let app = self.add_app(app_req, unix_ms()).await?;
-        let password = self.init_db_password(app.id, &info).await?;
-        let restore = restore_plan(&engine_key, &info, &password)?;
-        let platform = self.clone();
-        let data_path = info.data_path.clone();
-
-        self.deploy(
-            app.id,
-            caller,
-            r3v3rs3_api::platform::DeploymentTrigger::Manual,
-        )
-        .await?;
-
-        tokio::spawn(async move {
-            if let Err(err) = platform
-                .wait_and_restore(app.id, &restore, dump, &data_path)
-                .await
-            {
-                tracing::error!(%err, app = %app.id, "failed to restore S3 disaster recovery dump");
-            }
-        });
-
+        let started = async {
+            let password = self.init_db_password(app.id, &info).await?;
+            let restore = FirstRestore {
+                plan: restore_plan(&engine_key, &info, &password)?,
+                dump,
+                data_path: info.data_path.clone(),
+            };
+            self.deploy_restored(app.id, caller, restore).await
+        };
+        let deployment = self.delete_unstarted(app.id, started.await).await?;
         Ok(RestoreFromS3Response {
             success: true,
-            message: format!("created database {} and scheduled restore", app.name),
+            message: format!(
+                "created database {}; its deployment {} restores the snapshot and fails when the restore fails",
+                app.name, deployment.id
+            ),
             app_id: Some(app.id),
             app_name: Some(app.name.to_string()),
         })
@@ -2078,8 +2115,12 @@ fn restore_plan(engine: &str, info: &EngineInfo, password: &str) -> anyhow::Resu
     let plan = match engine {
         "postgres" => RestorePlan {
             upload: Some(format!("{RESTORE_DIR}/dump.sql")),
+            // Without the command tags and the query results, the output ends with the error.
             command: vec![
                 "psql".into(),
+                "-q".into(),
+                "-o".into(),
+                "/dev/null".into(),
                 "-U".into(),
                 info.user.clone(),
                 "-d".into(),
