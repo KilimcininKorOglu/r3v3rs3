@@ -101,17 +101,22 @@ impl ServerProcess {
         panel: SocketAddr,
         listen: bool,
     ) -> anyhow::Result<Self> {
-        let child = Command::new(exe)
-            .args(["start", "--webui", &panel.to_string()])
-            .arg(format!("--webui-listen={listen}"))
-            .arg("--config-dir")
-            .arg(dir)
-            .arg("--log-dir")
-            .arg(dir)
-            .stdin(Stdio::null())
-            .spawn()?;
-        Ok(Self(child))
+        Ok(Self(start_command(exe, dir, panel, listen).spawn()?))
     }
+}
+
+/// The command of `ServerProcess::start_exe`, for a test that adds arguments.
+pub fn start_command(exe: &Path, dir: &Path, panel: SocketAddr, listen: bool) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .args(["start", "--webui", &panel.to_string()])
+        .arg(format!("--webui-listen={listen}"))
+        .arg("--config-dir")
+        .arg(dir)
+        .arg("--log-dir")
+        .arg(dir)
+        .stdin(Stdio::null());
+    command
 }
 
 impl Drop for ServerProcess {

@@ -159,12 +159,12 @@ async fn read_local_config(config_dir: &Path) -> anyhow::Result<AppConfig> {
     SqliteStorage::read_local_config(config_dir).await
 }
 
-/// Starts the log file, the access log file and the log database. The returned guards flush the
-/// files, so the caller keeps them until it exits.
-async fn init_logging(
-    args: &mut StartArgs,
-    log_dir: &Path,
-) -> anyhow::Result<(Option<WorkerGuard>, Option<WorkerGuard>)> {
+/// The writers of the log file and the access log file. A dropped guard writes the waiting lines and
+/// ends its writer, and every later line is lost, so the process keeps them until its end.
+type LogGuards = (Option<WorkerGuard>, Option<WorkerGuard>);
+
+/// Starts the log file, the access log file and the log database.
+async fn init_logging(args: &mut StartArgs, log_dir: &Path) -> anyhow::Result<LogGuards> {
     let (log, log_guard) = r3v3rs3::log::create_layer(
         log_dir,
         args.log.take(),
@@ -260,7 +260,7 @@ impl StopSignals {
 
 async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()> {
     let (requests, request_sender) = ProcessRequests::listen()?;
-    let (app_info, local, server, channels, webui_listener) =
+    let (log_guards, app_info, local, server, channels, webui_listener) =
         prepare(&mut args, requests.previous).await?;
     let mut stop_signals = StopSignals::listen()?;
     r3v3rs3::cdn::fetch::spawn_refresh_task(channels.command.clone());
@@ -304,7 +304,7 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
     let _ = event_send.send(r3v3rs3_api::event::ServerEvent::Shutdown);
     let drain = wait_for_drain(server_task, supervisor);
     match stop {
-        Stop::Restart => restart(drain, stop_signals, &exe_args).await,
+        Stop::Restart => restart(drain, stop_signals, &exe_args, log_guards).await,
         Stop::Requested | Stop::HandedOver => drain.await,
     }
 }
@@ -315,6 +315,7 @@ async fn restart(
     drain: impl Future<Output = anyhow::Result<()>>,
     mut stop_signals: StopSignals,
     exe_args: &[String],
+    log_guards: LogGuards,
 ) -> anyhow::Result<()> {
     tokio::pin!(drain);
     tokio::select! {
@@ -323,6 +324,8 @@ async fn restart(
         result = &mut drain => result?,
     }
     info!("the server starts again");
+    // The new program replaces this one without running its destructors.
+    drop(log_guards);
     match r3v3rs3::server::upgrade::restart(exe_args)? {}
 }
 
@@ -374,6 +377,7 @@ async fn prepare(
     args: &mut StartArgs,
     previous: Option<u32>,
 ) -> anyhow::Result<(
+    LogGuards,
     AppInfo,
     r3v3rs3_api::app::AppConfig,
     r3v3rs3::server::Server,
@@ -382,7 +386,7 @@ async fn prepare(
 )> {
     let log_dir = get_log_dir(args.log_dir.take())?;
     fs::create_dir_all(&log_dir)?;
-    let _guards = init_logging(args, &log_dir).await?;
+    let log_guards = init_logging(args, &log_dir).await?;
 
     let config_dir = get_config_dir(args.config_dir.take())?;
     fs::create_dir_all(&config_dir)?;
@@ -394,7 +398,14 @@ async fn prepare(
 
     let (server, channels) =
         new_server(app_info.clone(), local.clone(), &config_dir, listeners).await?;
-    Ok((app_info, local, server, channels, webui_listener))
+    Ok((
+        log_guards,
+        app_info,
+        local,
+        server,
+        channels,
+        webui_listener,
+    ))
 }
 
 /// The server config and the listeners of the previous process. The config comes first, so a new

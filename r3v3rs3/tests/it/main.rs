@@ -60,6 +60,7 @@ mod http_drain_test;
 mod http_test;
 mod https_test;
 mod ip_filter_test;
+mod log_file_test;
 mod maintenance_test;
 mod mcp_oauth_test;
 mod metrics_test;
