@@ -51,21 +51,7 @@ Linux'ta 1024 altındaki bir port root veya `CAP_NET_BIND_SERVICE` capability'si
 
 r3v3rs3 sertifikayı hemen, sonra her yenileme kontrolünde ister. `example.com` ve `*.example.com` aynı TXT kayıt adını, `_acme-challenge.example.com` adını paylaşır, bu yüzden doğrulama sırasında kayıt iki değer taşır.
 
-r3v3rs3 kaydı `acme.toml` dosyasında saklar:
-
-```toml
-[abc-def]
-provider = "Let's Encrypt"
-renewal_days = 60
-identifiers = ["example.com", "*.example.com"]
-challenge_type = "dns-01"
-
-[abc-def.dns_provider]
-provider = "cloudflare"
-api_token = "<token>"
-```
-
-Kaydı bu dosyada değil, panelde oluşturun. r3v3rs3 ACME hesabını kaydı eklediğinizde oluşturur. Dosya hesap key'ini ve kimlik bilgisini düz metin olarak, `0600` izinleriyle tutar. Yönetim API'si onları döndürmez.
+r3v3rs3 ACME hesabını kaydı eklediğinizde oluşturur. Kaydı `r3v3rs3.db` veritabanında saklar, hesap key'ini ve kimlik bilgisini `r3v3rs3.key` ile şifreler. Yönetim API'si onları döndürmez. CLI ve API için bir kaydın JSON'unu [Saklanan veriler](@/reference/storage.tr.md#saklanan-veriler) bölümü gösterir.
 
 ## Adım 4: Sertifikayı kontrol edin
 

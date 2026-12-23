@@ -5,6 +5,7 @@
 use anyhow::{Context as _, anyhow};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
@@ -124,6 +125,19 @@ impl ClusterKeys {
             .len();
         body.truncate(len);
         Ok(body)
+    }
+
+    /// Like `seal`, as base64 for a text column.
+    pub fn seal_text(&self, kv_key: &str, plaintext: &[u8]) -> anyhow::Result<String> {
+        Ok(STANDARD.encode(self.seal(kv_key, plaintext)?))
+    }
+
+    /// Opens a value of `seal_text`.
+    pub fn open_text(&self, kv_key: &str, sealed: &str) -> anyhow::Result<Vec<u8>> {
+        let sealed = STANDARD
+            .decode(sealed)
+            .map_err(|_| anyhow!("the value of {kv_key} is not base64"))?;
+        self.open(kv_key, &sealed)
     }
 
     fn find(&self, id: KeyId) -> Option<&ClusterKey> {

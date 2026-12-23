@@ -7,10 +7,10 @@ weight = 1
 r3v3rs3 stores all server configuration, reverse proxy rules, ports, access lists, ACME settings, user accounts, and deployment platform data in a unified SQLite database, `r3v3rs3.db`, located in the configuration directory (default `/etc/r3v3rs3`).
 
 - **Unified SQLite Database (`r3v3rs3.db`)**: Atomic transactions and WAL mode ensure high concurrency, immediate durability, and rock-solid reliability across restarts. Configuration mutations for ports, reverse proxies, and access lists perform granular upserts and targeted deletions, eliminating full-table deletion churn and preserving modification timestamps on unchanged items.
-- **Master Encryption Key (`r3v3rs3.key`)**: Sensitive credentials (DNS API keys, Git tokens, environment secrets) are sealed with AES-256-GCM using `r3v3rs3.key` stored with strict `0600` file permissions.
+- **Master Encryption Key (`r3v3rs3.key`)**: Sensitive credentials (DNS API keys, ACME account keys, Git tokens, environment secrets) are sealed with AES-256-GCM using `r3v3rs3.key` stored with strict `0600` file permissions.
 - **Disk File Persistence**: Certificate PEM files remain on disk under `certs/<kind>/<id>/*.pem` (with relative paths tracked in `r3v3rs3.db`). External JSON datasets (`cdn-ranges.json`, `app-store.json`, `engines.json`) remain plain files on disk for easy catalog sync.
 - **Log Isolation (`log.db`)**: High-throughput tracing and request logs live in a dedicated `log.db` database to prevent write contention and bloat in `r3v3rs3.db`.
-- **Automatic Legacy Migration**: If legacy configuration files (`config.toml`, `ports.toml`, `proxies.toml`, `access_lists.toml`, `acme.toml`, `dns-credentials.toml`, `accounts.toml`, `notifications.json`, or `platform.db` / `platform.key`) exist in the configuration directory, r3v3rs3 automatically migrates their contents into `r3v3rs3.db` on startup and safely renames the original files to `*.migrated`, guaranteeing zero data loss.
+- **Automatic Legacy Migration**: If legacy configuration files (`config.toml`, `ports.toml`, `proxies.toml`, `access_lists.toml`, `acme.toml`, `dns-credentials.toml`, `accounts.toml`, `notifications.json`, or `platform.db` / `platform.key`) exist in the configuration directory, r3v3rs3 automatically migrates their contents into `r3v3rs3.db` on startup and safely renames the original files to `*.migrated`, guaranteeing zero data loss. `acme.toml` is the exception: it holds secrets in plain text, so r3v3rs3 deletes it (and an `acme.toml.migrated` of an earlier release) when its entries are sealed in the database.
 
 The settings page of the panel manages configuration options while the server runs, applying updates immediately without requiring a process restart. The exception is `worker_mode`, which changes process clustering architecture: it can be configured in settings or CLI and takes effect on restart.
 
@@ -136,27 +136,27 @@ $ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/
 
 ## Stored data
 
-r3v3rs3 stores ACME entries in `acme.toml` in the configuration directory. The file contains the private key of each ACME account and the DNS provider credentials in plain text. On Unix, r3v3rs3 creates and writes the file with mode `0600`, so only the owner of the process can read it. The admin API and the WebUI never return the credentials. The ACME list shows only the provider name, for example `Let's Encrypt (DNS-01, Cloudflare)`.
+r3v3rs3 stores ACME entries in `r3v3rs3.db`. An entry holds the private key of its ACME account and the DNS provider credentials, so r3v3rs3 seals the whole entry with `r3v3rs3.key`. A copy of the database alone does not reveal them. The admin API and the WebUI never return the credentials. The ACME list shows only the provider name, for example `Let's Encrypt (DNS-01, Cloudflare)`.
 
-Create ACME entries in the WebUI, because r3v3rs3 creates the ACME account when you add an entry. An entry in `acme.toml` looks like this:
+Releases up to 3.10.2 stored the entries in plain text. The first start of a newer release seals them and removes the plain text from the database file. After that start, an older release cannot read the entries and does not start. To go back to an older release, restore a [disaster recovery snapshot](#disaster-recovery-encrypted-platform-snapshots-s3) that you created before the upgrade.
 
-```toml
-version = "1.0.1"
+When the server cannot open an entry, for example because `r3v3rs3.key` belongs to another server, it starts without this entry, keeps it in the database, and writes the id of the entry and the reason to the server log.
 
-[acme1]
-provider = "Let's Encrypt"
-renewal_days = 60
-identifiers = ["example.com", "*.example.com"]
-challenge_type = "dns-01"
+Create ACME entries in the WebUI, with `r3 acme create` or with `POST /api/acme`, because r3v3rs3 creates the ACME account when you add an entry. The JSON of a new entry looks like this:
 
-[acme1.dns_provider]
-provider = "cloudflare"
-api_token = "<Cloudflare API token>"
-
-[acme1.account]
-id = "https://acme-v02.api.letsencrypt.org/acme/acct/123456789"
-key_pkcs8 = "<account private key>"
-directory = "https://acme-v02.api.letsencrypt.org/directory"
+```json
+{
+  "server_url": "https://acme-v02.api.letsencrypt.org/directory",
+  "contacts": ["mailto:admin@example.com"],
+  "provider": "Let's Encrypt",
+  "renewal_days": 60,
+  "identifiers": ["example.com", "*.example.com"],
+  "challenge_type": "dns-01",
+  "dns_provider": {
+    "provider": "cloudflare",
+    "api_token": "<Cloudflare API token>"
+  }
+}
 ```
 
 The `provider` value of `dns_provider` is `cloudflare`, `route53`, `digitalocean`, `hetzner`, `linode`, `vultr`, `gandi`, `desec`, `porkbun`, `ovh`, `azure`, `google_cloud`, `webhook`, `exec` or `rfc2136`. Route 53 uses `access_key_id` and `secret_access_key` instead of `api_token`. Porkbun uses `api_key` and `secret_api_key`. OVHcloud uses `endpoint`, `application_key`, `application_secret` and `consumer_key`. Azure DNS uses `tenant_id`, `client_id`, `client_secret` and `subscription_id`. Google Cloud DNS uses `service_account_key` and an optional `project_id`. The webhook uses `url` and an optional `token`. Exec uses `program`. RFC 2136 uses `server`, an optional `zone`, `key_name`, `key_algorithm` and `key_secret`. The Vultr API key goes in `api_token`.

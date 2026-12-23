@@ -289,15 +289,18 @@ The "DNS Credentials" page below "Certificates" in the WebUI stores the credenti
 
 The admin API and the WebUI never return the stored credentials, and the list shows only the name and the provider of a credential. r3v3rs3 seals the credentials with the master key in `r3v3rs3.key` in the configuration directory and creates that key on the first credential when it does not exist yet. The credentials are encrypted and stored in `r3v3rs3.db`.
 
-An ACME entry in `acme.toml` references a credential by its id and carries no provider of its own:
+An ACME entry references a credential by its id and carries no provider of its own. The JSON of `r3 acme create` and `POST /api/acme` then holds `dns_credential`:
 
-```toml
-[acme1]
-provider = "Let's Encrypt"
-renewal_days = 60
-identifiers = ["example.com", "*.example.com"]
-challenge_type = "dns-01"
-dns_credential = "<credential id>"
+```json
+{
+  "server_url": "https://acme-v02.api.letsencrypt.org/directory",
+  "contacts": ["mailto:admin@example.com"],
+  "provider": "Let's Encrypt",
+  "renewal_days": 60,
+  "identifiers": ["example.com", "*.example.com"],
+  "challenge_type": "dns-01",
+  "dns_credential": "<credential id>"
+}
 ```
 
 An entry names a `dns_provider` or a `dns_credential`, never both. Entries with an inline `dns_provider` keep working. The panel edits an entry that references a credential without showing the secrets; an edit that leaves the fields of the credential empty keeps the stored values.

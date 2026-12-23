@@ -41,7 +41,7 @@ Ayar kartı `enabled`, `docker` ve `proxy_ports` değerlerini değiştirir; değ
 Platform ilk başlangıçta yapılandırma dizininde iki temel dosya oluşturur:
 
 - `r3v3rs3.db`: tüm sunucu yapılandırmasıyla birlikte uygulamaları, ortam değişkenlerini, deployment'ları, hedefleri ve Git sağlayıcı bağlantılarını saklayan birleşik SQLite veritabanı.
-- `r3v3rs3.key`: ortam değişkenlerinin değerlerini, uygulamaların Git token'larını ve webhook secret'larını, Git sağlayıcı bağlantılarının client secret'larını, private key'lerini ve token'larını şifreleyen anahtar. Dosya modu `0600` olur. Bu dosyanın yedeğini `r3v3rs3.db` yedeğinin yanında saklayın, çünkü şifreli değerler bu anahtar olmadan açılamaz.
+- `r3v3rs3.key`: ortam değişkenlerinin değerlerini, uygulamaların Git token'larını ve webhook secret'larını, Git sağlayıcı bağlantılarının client secret'larını, private key'lerini ve token'larını, DNS kimlik bilgilerini ve ACME kayıtlarını şifreleyen anahtar. Dosya modu `0600` olur. Bu dosyanın yedeğini `r3v3rs3.db` yedeğinin yanında saklayın, çünkü şifreli değerler bu anahtar olmadan açılamaz.
 
 #### Anahtar Rotasyonu (Key Rotation)
 

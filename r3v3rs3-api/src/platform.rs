@@ -323,6 +323,8 @@ pub struct KeyRotationReport {
     pub resealed_webhooks: u32,
     #[serde(default)]
     pub resealed_dns_credentials: u32,
+    #[serde(default)]
+    pub resealed_acme_configs: u32,
 }
 
 /// A container registry credential entry for private image pulls.

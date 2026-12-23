@@ -8,13 +8,14 @@ use r3v3rs3::{
         ServerChannels,
         rpc::{
             ErasedRpcMethod, RpcWrapper,
+            acme::GetAcmeList,
             config::{ExportConfigBackup, ImportConfigBackup},
         },
     },
 };
 use r3v3rs3_api::{
     access_list::{AccessList, AccessListEntry},
-    acme::{Acme, AcmeConfig, HTTP_01},
+    acme::{Acme, AcmeConfig, AcmeInfo, HTTP_01},
     app::AppConfig,
     config_backup::ConfigBackup,
     policy::{AuthPolicy, BasicAuth, BasicAuthUser},
@@ -107,7 +108,7 @@ fn basic_access_list_entry() -> anyhow::Result<AccessListEntry> {
 }
 
 /// Builds an HTTP-01 ACME entry with a freshly generated account key.
-fn acme_entry() -> anyhow::Result<AcmeEntry> {
+pub(crate) fn acme_entry() -> anyhow::Result<AcmeEntry> {
     let key = rcgen::KeyPair::generate()?;
     let account = serde_json::from_value(serde_json::json!({
         "id": "https://acme.example/acct/1",
@@ -193,6 +194,31 @@ async fn import_backup(mut channels: ServerChannels, backup: ConfigBackup) -> an
         .ok_or_else(|| anyhow::anyhow!("callback channel closed"))?;
     assert_eq!(callback.id, 2);
     assert!(callback.result.is_ok());
+    check_running_acme_entries(&mut channels).await
+}
+
+/// Checks that the running server works with the restored ACME entry, not only the next one.
+async fn check_running_acme_entries(channels: &mut ServerChannels) -> anyhow::Result<()> {
+    let arg = Box::new(RpcWrapper::new(GetAcmeList)) as Box<dyn ErasedRpcMethod>;
+    channels
+        .command
+        .send(ServerCommand::CallMethod {
+            id: 3,
+            arg,
+            caller: Caller::system(),
+        })
+        .await?;
+    let callback = channels
+        .callback
+        .recv()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("callback channel closed"))?;
+    let entries = callback
+        .result?
+        .downcast::<Vec<AcmeInfo>>()
+        .map_err(|_| anyhow::anyhow!("downcast failed"))?;
+    let ids: Vec<String> = entries.iter().map(|entry| entry.id.to_string()).collect();
+    assert_eq!(ids, ["acme-1"]);
     Ok(())
 }
 

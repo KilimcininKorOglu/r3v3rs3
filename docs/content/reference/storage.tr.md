@@ -7,10 +7,10 @@ weight = 1
 r3v3rs3; sunucu yapılandırmasını, ters proxy kurallarını, portları, erişim listelerini, ACME ayarlarını, kullanıcı hesaplarını ve deployment platformu verilerini yapılandırma dizininde (varsayılan `/etc/r3v3rs3`) yer alan birleşik bir SQLite veritabanında (`r3v3rs3.db`) saklar.
 
 - **Birleşik SQLite Veritabanı (`r3v3rs3.db`)**: Atomik transaction'lar ve WAL modu sayesinde yüksek eşzamanlılık, kesintisiz veri bütünlüğü ve restart sonrasında sıfır kayıp güvencesi sunar. Portlar, ters proxyler ve erişim listelerindeki yapılandırma değişiklikleri parçalı upsert ve hedefli silme işlemleriyle yürütülür; tüm tabloyu silip yeniden oluşturma yükünü önler ve değişmeyen kayıtların güncellenme zaman damgalarını korur.
-- **Ana Şifreleme Anahtarı (`r3v3rs3.key`)**: Hassas kimlik bilgileri (DNS API anahtarları, Git token'ları, ortam değişkeni gizli değerleri), `0600` dosya izinlerine sahip `r3v3rs3.key` anahtarı ile AES-256-GCM kullanılarak mühürlenir.
+- **Ana Şifreleme Anahtarı (`r3v3rs3.key`)**: Hassas kimlik bilgileri (DNS API anahtarları, ACME hesap anahtarları, Git token'ları, ortam değişkeni gizli değerleri), `0600` dosya izinlerine sahip `r3v3rs3.key` anahtarı ile AES-256-GCM kullanılarak mühürlenir.
 - **Diskte Saklanan Dosyalar**: TLS PEM sertifika ve private key dosyaları `certs/<tür>/<id>/*.pem` altında diskte dosya olarak tutulur (göreli yolları `r3v3rs3.db` içinde saklanır). Harici JSON veri setleri (`cdn-ranges.json`, `app-store.json`, `engines.json`) katalog senkronizasyonu için diskte dosya olarak kalır.
 - **Log Ayrıştırma (`log.db`)**: Yüksek frekanslı tracing ve istek kayıtları, `r3v3rs3.db` üzerinde kilitlenmeyi ve şişmeyi önlemek için ayrı bir `log.db` veritabanında tutulur.
-- **Otomatik Legacy Migrasyon**: Yapılandırma dizininde eski düz dosyalar (`config.toml`, `ports.toml`, `proxies.toml`, `access_lists.toml`, `acme.toml`, `dns-credentials.toml`, `accounts.toml`, `notifications.json` veya `platform.db` / `platform.key`) tespit edildiğinde r3v3rs3 açılışta bu verileri otomatik olarak `r3v3rs3.db` veritabanına aktarır ve orijinal dosyaları güvenle `*.migrated` olarak yeniden adlandırır; böylece hiçbir veri kaybı yaşanmaz.
+- **Otomatik Legacy Migrasyon**: Yapılandırma dizininde eski düz dosyalar (`config.toml`, `ports.toml`, `proxies.toml`, `access_lists.toml`, `acme.toml`, `dns-credentials.toml`, `accounts.toml`, `notifications.json` veya `platform.db` / `platform.key`) tespit edildiğinde r3v3rs3 açılışta bu verileri otomatik olarak `r3v3rs3.db` veritabanına aktarır ve orijinal dosyaları güvenle `*.migrated` olarak yeniden adlandırır; böylece hiçbir veri kaybı yaşanmaz. İstisna `acme.toml` dosyasıdır: Dosya secret'ları düz metin olarak içerir. Bu yüzden r3v3rs3, kayıtlar veritabanında şifrelendikten sonra bu dosyayı ve önceki sürümden kalan `acme.toml.migrated` dosyasını siler.
 
 Panelin ayarlar sayfası sunucu çalışırken bütün ayarları yönetir ve değişiklikler restart gerekmeden derhal uygulanır. İstisna `worker_mode`'dur: process mimarisini değiştirir; ayarlardan veya CLI'dan tanımlanabilir ve restart ile geçerlilik kazanır.
 
@@ -136,27 +136,27 @@ $ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/
 
 ## Saklanan veriler
 
-r3v3rs3, ACME kayıtlarını yapılandırma dizinindeki `acme.toml` dosyasında saklar. Dosya, her ACME hesabının private key'ini ve DNS sağlayıcısının kimlik bilgilerini düz metin olarak içerir. Unix'te r3v3rs3 dosyayı `0600` izniyle oluşturur ve yazar. Böylece dosyayı yalnız sürecin sahibi okuyabilir. Yönetim API'si ve WebUI kimlik bilgilerini hiçbir zaman döndürmez. ACME listesi yalnız sağlayıcının adını gösterir, örneğin `Let's Encrypt (DNS-01, Cloudflare)`.
+r3v3rs3, ACME kayıtlarını `r3v3rs3.db` veritabanında saklar. Bir kayıt, ACME hesabının private key'ini ve DNS sağlayıcısının kimlik bilgilerini içerir. Bu yüzden r3v3rs3 kaydın tamamını `r3v3rs3.key` ile şifreler. Veritabanının kopyası tek başına bu bilgileri vermez. Yönetim API'si ve WebUI kimlik bilgilerini hiçbir zaman döndürmez. ACME listesi yalnız sağlayıcının adını gösterir, örneğin `Let's Encrypt (DNS-01, Cloudflare)`.
 
-ACME kayıtlarını WebUI'dan oluşturun. r3v3rs3, ACME hesabını kayıt eklendiğinde oluşturur. `acme.toml` içindeki bir kayıt şöyle görünür:
+3.10.2 ve önceki sürümler kayıtları düz metin olarak saklar. Daha yeni bir sürüm ilk açılışında kayıtları şifreler ve düz metni veritabanı dosyasından siler. Bu açılıştan sonra eski bir sürüm kayıtları okuyamaz ve başlamaz. Eski bir sürüme dönmek için güncellemeden önce oluşturduğunuz bir [felaket kurtarma yedeğini](#felaket-kurtarma-sifreli-platform-yedekleri-s3) geri yükleyin.
 
-```toml
-version = "1.0.1"
+Sunucu bir kaydı açamazsa, örneğin `r3v3rs3.key` başka bir sunucuya aitse, o kayıt olmadan başlar. Kayıt veritabanında kalır. Sunucu, kaydın id'sini ve nedeni sunucu log'una yazar.
 
-[acme1]
-provider = "Let's Encrypt"
-renewal_days = 60
-identifiers = ["example.com", "*.example.com"]
-challenge_type = "dns-01"
+ACME kayıtlarını WebUI'dan, `r3 acme create` ile veya `POST /api/acme` ile oluşturun. r3v3rs3, ACME hesabını kayıt eklendiğinde oluşturur. Yeni bir kaydın JSON'u şöyle görünür:
 
-[acme1.dns_provider]
-provider = "cloudflare"
-api_token = "<Cloudflare API token>"
-
-[acme1.account]
-id = "https://acme-v02.api.letsencrypt.org/acme/acct/123456789"
-key_pkcs8 = "<hesabın private key'i>"
-directory = "https://acme-v02.api.letsencrypt.org/directory"
+```json
+{
+  "server_url": "https://acme-v02.api.letsencrypt.org/directory",
+  "contacts": ["mailto:admin@example.com"],
+  "provider": "Let's Encrypt",
+  "renewal_days": 60,
+  "identifiers": ["example.com", "*.example.com"],
+  "challenge_type": "dns-01",
+  "dns_provider": {
+    "provider": "cloudflare",
+    "api_token": "<Cloudflare API token>"
+  }
+}
 ```
 
 `dns_provider` altındaki `provider` değeri `cloudflare`, `route53`, `digitalocean`, `hetzner`, `linode`, `vultr`, `gandi`, `desec`, `porkbun`, `ovh`, `azure`, `google_cloud`, `webhook`, `exec` veya `rfc2136` olabilir. Route 53, `api_token` yerine `access_key_id` ve `secret_access_key` kullanır. Porkbun, `api_key` ve `secret_api_key` kullanır. OVHcloud, `endpoint`, `application_key`, `application_secret` ve `consumer_key` kullanır. Azure DNS, `tenant_id`, `client_id`, `client_secret` ve `subscription_id` kullanır. Google Cloud DNS, `service_account_key` ve isteğe bağlı `project_id` kullanır. Webhook, `url` ve isteğe bağlı `token` kullanır. Exec, `program` kullanır. RFC 2136; `server`, isteğe bağlı `zone`, `key_name`, `key_algorithm` ve `key_secret` kullanır. Vultr API key'i `api_token` alanına yazılır.

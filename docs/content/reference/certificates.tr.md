@@ -289,15 +289,18 @@ WebUI'daki "Sertifikalar" altındaki "DNS Kimlik Bilgileri" sayfası, DNS sağla
 
 Yönetim API'si ve WebUI saklanan kimlik bilgilerini hiçbir zaman döndürmez. Liste, bir kimlik bilgisinin yalnız adını ve sağlayıcısını gösterir. r3v3rs3, kimlik bilgilerini yapılandırma dizinindeki `r3v3rs3.key` dosyasındaki anahtar ile mühürler ve bu anahtar henüz yoksa ilk kimlik bilgisinde onu oluşturur. Kimlik bilgileri şifreli olarak `r3v3rs3.db` veritabanında saklanır.
 
-`acme.toml` içindeki bir ACME kaydı, bir kimlik bilgisine id'siyle referans verir ve kendi provider'ını taşımaz:
+Bir ACME kaydı, bir kimlik bilgisine id'siyle referans verir ve kendi sağlayıcısını taşımaz. `r3 acme create` ve `POST /api/acme` JSON'u bu durumda `dns_credential` alanını içerir:
 
-```toml
-[acme1]
-provider = "Let's Encrypt"
-renewal_days = 60
-identifiers = ["example.com", "*.example.com"]
-challenge_type = "dns-01"
-dns_credential = "<kimlik bilgisi id'si>"
+```json
+{
+  "server_url": "https://acme-v02.api.letsencrypt.org/directory",
+  "contacts": ["mailto:admin@example.com"],
+  "provider": "Let's Encrypt",
+  "renewal_days": 60,
+  "identifiers": ["example.com", "*.example.com"],
+  "challenge_type": "dns-01",
+  "dns_credential": "<kimlik bilgisi id'si>"
+}
 ```
 
 Bir kayıt ya `dns_provider` ya `dns_credential` taşır, ikisini birden taşıyamaz. İçinde `dns_provider` olan kayıtlar çalışmayı sürdürür. Panel, bir kimlik bilgisine referans veren kaydı secret'ları göstermeden düzenler. Kimlik bilgisinin alanlarını boş bırakan bir düzenleme saklanan değerleri korur.

@@ -51,21 +51,7 @@ On Linux a port below 1024 needs root or the `CAP_NET_BIND_SERVICE` capability.
 
 r3v3rs3 orders the certificate at once, and then at each renewal check. `example.com` and `*.example.com` share one TXT record name, `_acme-challenge.example.com`, so the record set holds two values during the validation.
 
-r3v3rs3 stores the entry in `acme.toml`:
-
-```toml
-[abc-def]
-provider = "Let's Encrypt"
-renewal_days = 60
-identifiers = ["example.com", "*.example.com"]
-challenge_type = "dns-01"
-
-[abc-def.dns_provider]
-provider = "cloudflare"
-api_token = "<token>"
-```
-
-Create the entry in the WebUI and not in this file, because r3v3rs3 creates the ACME account when you add the entry. The file holds the account key and the credential in plain text with the mode `0600`. The admin API never returns them.
+r3v3rs3 creates the ACME account when you add the entry. It stores the entry in `r3v3rs3.db`, with the account key and the credential sealed by `r3v3rs3.key`. The admin API never returns them. [Stored data](@/reference/storage.md#stored-data) shows the JSON of an entry for the CLI and the API.
 
 ## Step 4: Check the Certificate
 

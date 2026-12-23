@@ -3,7 +3,6 @@
 //! directory, so the store holds no secret in plain text.
 
 use crate::keys::crypto::ClusterKeys;
-use base64::{Engine as _, engine::general_purpose};
 use r3v3rs3_api::acme::{DnsCredentialInfo, DnsProvider};
 use r3v3rs3_api::id::ShortId;
 use serde_derive::{Deserialize, Serialize};
@@ -32,20 +31,16 @@ impl StoredDnsCredential {
         keys: &ClusterKeys,
     ) -> anyhow::Result<Self> {
         let json = serde_json::to_vec(provider)?;
-        let sealed = keys.seal(&kv_key(id), &json)?;
         Ok(Self {
             name: name.to_string(),
             provider: provider.name().to_string(),
-            sealed: general_purpose::STANDARD.encode(sealed),
+            sealed: keys.seal_text(&kv_key(id), &json)?,
         })
     }
 
     /// Opens the provider of the stored credential.
     pub fn open(&self, id: ShortId, keys: &ClusterKeys) -> anyhow::Result<DnsProvider> {
-        let sealed = general_purpose::STANDARD
-            .decode(&self.sealed)
-            .context("the sealed dns credential is not base64")?;
-        let json = keys.open(&kv_key(id), &sealed)?;
+        let json = keys.open_text(&kv_key(id), &self.sealed)?;
         Ok(serde_json::from_slice(&json)?)
     }
 
@@ -58,8 +53,6 @@ impl StoredDnsCredential {
         }
     }
 }
-
-use anyhow::Context as _;
 
 #[cfg(test)]
 mod tests {

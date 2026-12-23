@@ -4666,7 +4666,7 @@ impl McpServer {
 
     /// Seal every platform secret with a new master key.
     #[tool(
-        description = "Create a new platform master key and seal every stored secret (app environments, Git connections, GitHub Apps, settings) with it. Returns the new key id and the count of resealed records. Needs a token with the edit scope and an admin account."
+        description = "Create a new platform master key and seal every stored secret (app environments, Git connections, GitHub Apps, settings, DNS credentials, ACME entries) with it. Returns the new key id and the count of resealed records. Needs a token with the edit scope and an admin account."
     )]
     async fn rotate_platform_key(
         &self,

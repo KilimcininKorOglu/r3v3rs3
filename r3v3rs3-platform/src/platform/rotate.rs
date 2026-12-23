@@ -26,6 +26,7 @@ struct ResealedCounts {
     env_groups: u32,
     webhooks: u32,
     dns_credentials: u32,
+    acme_configs: u32,
 }
 
 struct AppAndGitCounts {
@@ -64,6 +65,7 @@ async fn reseal_all_tables(
         env_groups: env_count,
         webhooks: reseal_webhooks(pool, keys).await?,
         dns_credentials: reseal_dns_credentials(pool, keys).await?,
+        acme_configs: reseal_acme_configs(pool, keys).await?,
     })
 }
 
@@ -101,6 +103,7 @@ pub(super) async fn run_key_rotation(
         resealed_env_groups: counts.env_groups,
         resealed_webhooks: counts.webhooks,
         resealed_dns_credentials: counts.dns_credentials,
+        resealed_acme_configs: counts.acme_configs,
     })
 }
 
@@ -422,6 +425,52 @@ async fn reseal_dns_credentials(
     Ok(count)
 }
 
+fn reseal_acme_entry(
+    keys: &std::sync::RwLock<ClusterKeys>,
+    id: &str,
+    data: &str,
+) -> anyhow::Result<String> {
+    let guard = match keys.read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    crate::config::acme_rows::reseal(&guard, id, data)
+}
+
+/// Seals the ACME entries again. An entry that no key opens keeps its value, because the server
+/// also runs without it.
+async fn reseal_acme_configs(
+    pool: &SqlitePool,
+    keys: &std::sync::RwLock<ClusterKeys>,
+) -> anyhow::Result<u32> {
+    if !table_exists(pool, "acme_configs").await? {
+        return Ok(0);
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, data FROM acme_configs")
+        .fetch_all(pool)
+        .await?;
+    let mut count = 0;
+    for (id, data) in rows {
+        let resealed = match reseal_acme_entry(keys, &id, &data) {
+            Ok(resealed) => resealed,
+            Err(err) => {
+                tracing::error!(%id, "cannot seal the ACME entry with the new key: {err:#}");
+                continue;
+            }
+        };
+        // The server can save the entry in the meantime, so only the value that was read is
+        // replaced.
+        let result = sqlx::query("UPDATE acme_configs SET data = ? WHERE id = ? AND data = ?")
+            .bind(resealed)
+            .bind(id)
+            .bind(data)
+            .execute(pool)
+            .await?;
+        count += u32::try_from(result.rows_affected())?;
+    }
+    Ok(count)
+}
+
 async fn write_key_files(config_dir: &Path, key_text: &str) -> anyhow::Result<()> {
     let key_path = config_dir.join(KEY_FILE);
     let old_key_path = config_dir.join("r3v3rs3.key.old");
@@ -666,6 +715,70 @@ mod tests {
             .context("missing credential")?;
         assert_eq!(loaded, provider);
 
+        Ok(())
+    }
+
+    fn acme_entry() -> anyhow::Result<crate::certs::acme::AcmeEntry> {
+        let key = rcgen::KeyPair::generate()?;
+        let key = general_purpose::URL_SAFE_NO_PAD.encode(key.serialize_der());
+        Ok(serde_json::from_value(serde_json::json!({
+            "id": "acme1",
+            "provider": "Let's Encrypt",
+            "renewal_days": 60,
+            "identifiers": ["example.com"],
+            "challenge_type": "http-01",
+            "account": {
+                "id": "https://acme.example/acct/1",
+                "key_pkcs8": key,
+                "directory": "https://acme.example/directory",
+            },
+        }))?)
+    }
+
+    /// Stores an entry that is sealed with a key the server does not have.
+    async fn insert_unknown_entry(pool: &SqlitePool) -> anyhow::Result<String> {
+        let key = parse_key_file(&new_key_file()?)?;
+        let sealed = ClusterKeys::new(vec![key])?.seal_text("acme-config/acme2", b"{}")?;
+        sqlx::query("INSERT INTO acme_configs (id, domain, data, updated_at) VALUES (?, ?, ?, 1)")
+            .bind("acme2")
+            .bind("example.com")
+            .bind(&sealed)
+            .execute(pool)
+            .await?;
+        Ok(sealed)
+    }
+
+    /// The ACME entries that a restarted server loads, and the stored value of `acme2`.
+    async fn restarted_acme_entries(
+        dir: &Path,
+    ) -> anyhow::Result<(Vec<crate::certs::acme::AcmeEntry>, String)> {
+        use crate::config::storage::Storage;
+        let storage = crate::config::sqlite::SqliteStorage::open(dir).await?;
+        let stored = sqlx::query_scalar("SELECT data FROM acme_configs WHERE id = 'acme2'")
+            .fetch_one(storage.pool())
+            .await?;
+        Ok((storage.load_acmes().await, stored))
+    }
+
+    /// The key directory keeps the current key and the one before it, so an entry that a rotation
+    /// leaves out is lost after the second one. An entry that does not open must stop neither the
+    /// rotation nor the other entries, and its value must stay for the key that opens it.
+    #[tokio::test]
+    async fn acme_entries_open_after_two_key_rotations() -> anyhow::Result<()> {
+        use crate::config::storage::Storage;
+        let (platform, dir) = platform().await?;
+        let storage = crate::config::sqlite::SqliteStorage::open(&dir.0).await?;
+        let entry = acme_entry()?;
+        storage.save_acme(&entry).await?;
+        let unknown = insert_unknown_entry(storage.pool()).await?;
+
+        platform.rotate_platform_key().await?;
+        let report = platform.rotate_platform_key().await?;
+
+        let (loaded, stored) = restarted_acme_entries(&dir.0).await?;
+        assert_eq!(serde_json::to_value(loaded)?, serde_json::json!([entry]));
+        assert_eq!(report.resealed_acme_configs, 1);
+        assert_eq!(stored, unknown);
         Ok(())
     }
 }

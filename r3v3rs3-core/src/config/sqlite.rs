@@ -4,7 +4,7 @@
 //! ACME configs, sealed DNS credentials, accounts, certificate metadata, and sent notifications
 //! in a single unified SQLite database (`r3v3rs3.db`).
 
-use super::{DATABASE_FILE, KEY_FILE, account, storage::Storage};
+use super::{DATABASE_FILE, KEY_FILE, account, acme_rows, storage::Storage};
 use crate::audit::AuditStore;
 use crate::cdn::CdnRanges;
 use crate::certs::{Cert, acme::AcmeEntry};
@@ -149,11 +149,40 @@ impl SqliteStorage {
             secrets: tokio::sync::RwLock::new(None),
         };
 
-        if let Ok(keys) = storage.secret_keys().await {
-            migrate_legacy_files(dir, &storage.pool, &keys).await?;
-        }
-
+        storage.migrate().await?;
         Ok(storage)
+    }
+
+    /// Moves the data of an older release to the current format. Without a readable key file the
+    /// server still serves its ports, and the data stays as it is.
+    async fn migrate(&self) -> anyhow::Result<()> {
+        let keys = match self.secret_keys().await {
+            Ok(keys) => keys,
+            Err(err) => {
+                error!(
+                    "cannot read the encryption key, so the stored secrets stay closed: {err:#}"
+                );
+                return Ok(());
+            }
+        };
+        migrate_legacy_files(&self.dir, &self.pool, &keys).await?;
+        acme_rows::seal_plain_rows(&self.pool, &keys).await?;
+        if let Err(err) = acme_rows::remove_plain_text(&self.dir, &self.pool).await {
+            error!(
+                "failed to remove the plain text of the sealed ACME entries, the next start tries again: {err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    async fn try_save_acme(&self, entry: &AcmeEntry) -> anyhow::Result<()> {
+        let keys = self.secret_keys().await?;
+        acme_rows::save(&self.pool, &keys, entry).await
+    }
+
+    async fn try_load_acmes(&self) -> anyhow::Result<Vec<AcmeEntry>> {
+        let keys = self.secret_keys().await?;
+        acme_rows::load(&self.pool, &keys).await
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -289,7 +318,7 @@ async fn migrate_legacy_files(
     migrate_ports_file(dir, pool).await?;
     migrate_proxies_file(dir, pool).await?;
     migrate_access_lists_file(dir, pool).await?;
-    migrate_acme_file(dir, pool).await?;
+    migrate_acme_file(dir, pool, keys).await?;
     migrate_dns_file(dir, pool, keys).await?;
     migrate_accounts_file(dir, pool).await?;
     migrate_notifications_file(dir, pool).await?;
@@ -399,7 +428,11 @@ async fn migrate_access_lists_file(dir: &Path, pool: &SqlitePool) -> anyhow::Res
     Ok(())
 }
 
-async fn migrate_acme_file(dir: &Path, pool: &SqlitePool) -> anyhow::Result<()> {
+async fn migrate_acme_file(
+    dir: &Path,
+    pool: &SqlitePool,
+    keys: &ClusterKeys,
+) -> anyhow::Result<()> {
     let file = dir.join("acme.toml");
     if !fs::try_exists(&file).await? {
         return Ok(());
@@ -408,27 +441,11 @@ async fn migrate_acme_file(dir: &Path, pool: &SqlitePool) -> anyhow::Result<()> 
     if let Ok(table) =
         toml::from_str::<Versioned<IndexMap<ShortId, crate::certs::acme::AcmeAccount>>>(&content)
     {
-        let now = crate::clock::unix_ms() as i64;
-        for (id, account) in table.data {
-            let entry: AcmeEntry = (id, account).into();
-            let json = serde_json::to_string(&entry)?;
-            let domain = entry
-                .acme
-                .identifiers
-                .first()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            sqlx::query(
-                "INSERT OR REPLACE INTO acme_configs (id, domain, data, updated_at) VALUES (?, ?, ?, ?)",
-            )
-            .bind(id.to_string())
-            .bind(domain)
-            .bind(json)
-            .bind(now)
-            .execute(pool)
-            .await?;
+        for account in table.data {
+            acme_rows::save(pool, keys, &account.into()).await?;
         }
-        let _ = fs::rename(&file, dir.join("acme.toml.migrated")).await;
+        // `acme_rows::remove_plain_text` deletes the renamed file.
+        fs::rename(&file, dir.join(acme_rows::MIGRATED_FILE)).await?;
         info!("migrated acme.toml to database");
     }
     Ok(())
@@ -842,26 +859,10 @@ impl Storage for SqliteStorage {
     }
 
     async fn save_acme(&self, acme: &AcmeEntry) -> Result<(), Error> {
-        let json = serde_json::to_string(acme).map_err(|_| Error::FailedToSaveConfig)?;
-        let domain = acme
-            .acme
-            .identifiers
-            .first()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let now = crate::clock::unix_ms() as i64;
-        sqlx::query(
-            "INSERT INTO acme_configs (id, domain, data, updated_at) VALUES (?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET domain = excluded.domain, data = excluded.data, updated_at = excluded.updated_at",
-        )
-        .bind(acme.id.to_string())
-        .bind(domain)
-        .bind(json)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|_| Error::FailedToSaveConfig)?;
-        Ok(())
+        self.try_save_acme(acme).await.map_err(|err| {
+            error!(id = %acme.id, "failed to save the ACME entry: {err:#}");
+            Error::FailedToSaveConfig
+        })
     }
 
     async fn delete_acme(&self, id: ShortId) -> Result<(), Error> {
@@ -874,11 +875,10 @@ impl Storage for SqliteStorage {
     }
 
     async fn load_acmes(&self) -> Vec<AcmeEntry> {
-        load_json_list(
-            &self.pool,
-            "SELECT data FROM acme_configs ORDER BY rowid ASC",
-        )
-        .await
+        self.try_load_acmes().await.unwrap_or_else(|err| {
+            error!("failed to load the ACME entries: {err:#}");
+            Vec::new()
+        })
     }
 
     async fn save_dns_credential(
@@ -1140,7 +1140,7 @@ async fn load_json_list<T: DeserializeOwned>(pool: &SqlitePool, query: &'static 
         .map(|r| {
             let data: String = r.get(0);
             serde_json::from_str(&data).unwrap_or_else(|err| {
-                error!(query, %err, "corrupted or forward-incompatible JSON record in database: {data}");
+                error!(query, %err, "corrupted or forward-incompatible JSON record in database");
                 panic!("failed to parse database record for {query}: {err}");
             })
         })

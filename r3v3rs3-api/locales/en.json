@@ -1372,7 +1372,7 @@
   "settings.firewall_extra_ports_hint": "Other ports of the host to keep open, separated by commas, such as udp/51820 or tcp/8000-8010.",
   "settings.platform_title": "Deployment Platform",
   "settings.rotate_key": "Rotate Platform Key",
-  "settings.rotate_key_hint": "Generates a new AES-256-GCM encryption key, retains the old key for decryption, and re-seals all stored environment variables, Git secrets, and backup credentials.",
+  "settings.rotate_key_hint": "Generates a new AES-256-GCM encryption key, retains the old key for decryption, and re-seals all stored environment variables, Git secrets, backup credentials, DNS credentials, and ACME entries.",
   "settings.rotate_key_question": "Are you sure you want to rotate the platform encryption key? All stored secrets will be re-encrypted.",
   "settings.rotate_key_success": "Platform encryption key rotated successfully.",
   "settings.positive_integer": "Must be a positive integer",

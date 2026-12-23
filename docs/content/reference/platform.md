@@ -41,7 +41,7 @@ The settings card applies `enabled`, `docker` and `proxy_ports` while the server
 At its first start the platform creates two essential files in the config directory:
 
 - `r3v3rs3.db`: the unified SQLite database storing apps, environment variables, deployments, databases, targets, and Git provider connections alongside all server configuration.
-- `r3v3rs3.key`: the master key that encrypts environment values, Git tokens and webhook secrets of the apps, and client secrets, private keys and tokens of Git provider connections. Its mode is `0600`. Keep a backup of it next to the backup of `r3v3rs3.db`, because encrypted values cannot be opened without it.
+- `r3v3rs3.key`: the master key that encrypts environment values, Git tokens and webhook secrets of the apps, client secrets, private keys and tokens of Git provider connections, DNS credentials, and ACME entries. Its mode is `0600`. Keep a backup of it next to the backup of `r3v3rs3.db`, because encrypted values cannot be opened without it.
 
 #### Key Rotation
 

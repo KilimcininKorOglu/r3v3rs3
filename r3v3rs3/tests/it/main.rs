@@ -12,6 +12,7 @@ mod accounts_api_test;
 mod acme_dns_test;
 mod acme_pebble_test;
 mod acme_rfc2136_test;
+mod acme_storage_test;
 mod acme_test;
 mod admin_certs_test;
 mod admin_login_test;

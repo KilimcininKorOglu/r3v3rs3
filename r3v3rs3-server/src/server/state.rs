@@ -2228,19 +2228,16 @@ impl ServerState {
                 self.storage.delete_acme(existing.id).await?;
             }
         }
+        let mut entries = Vec::with_capacity(backup_acme.len());
         for entry in backup_acme {
             let id = entry.id;
             let restored = restore_acme_entry(entry, self.acmes.get(id))?;
             self.storage.save_acme(&restored).await?;
+            entries.push(restored);
         }
-        self.reload_acmes().await;
-        Ok(())
-    }
-
-    async fn reload_acmes(&mut self) {
-        let entries = self.storage.load_acmes().await;
         self.acmes = entries.into_iter().collect();
         self.update_acmes().await;
+        Ok(())
     }
 
     /// Opens or closes the platform for the config that `apply_config` keeps, so the
