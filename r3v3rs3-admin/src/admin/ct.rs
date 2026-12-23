@@ -18,6 +18,9 @@ use tracing::warn;
 
 static CT_STATES: Mutex<Option<HashMap<PathBuf, Arc<CtMonitorState>>>> = Mutex::new(None);
 const MAX_ENTRIES_CAPACITY: usize = 500;
+/// A shorter interval of the settings counts as this one, so the public CT log is not queried
+/// all the time.
+const MIN_CHECK_INTERVAL_SECS: u64 = 300;
 /// The time limits of a CT log query.
 #[derive(Debug, Clone, Copy)]
 struct CtHttpLimits {
@@ -222,7 +225,8 @@ impl CtMonitorState {
     fn finalize_status(&self, now: i64, errors: &[String], config: &CtMonitorConfig) {
         let mut st = self.status.lock().unwrap();
         st.last_check_at = Some(now);
-        st.next_check_at = Some(now + config.check_interval_secs as i64);
+        let interval = config.check_interval_secs.max(MIN_CHECK_INTERVAL_SECS);
+        st.next_check_at = Some(now.saturating_add_unsigned(interval));
         if errors.is_empty() {
             st.last_check_status = "ok".to_string();
             st.last_error = None;
@@ -625,6 +629,23 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// The API documents a shortest interval of 300 seconds. A shorter one queries the public CT
+    /// log every minute, and so does a value that overflows the time of the next check.
+    #[test]
+    fn the_next_check_keeps_the_shortest_interval() {
+        let now = 1_700_000_000;
+        for (interval, earliest) in [(0, 300), (299, 300), (7200, 7200), (u64::MAX, 7200)] {
+            let monitor = CtMonitorState::new(std::env::temp_dir().join("r3-ct-interval"));
+            let config = CtMonitorConfig {
+                check_interval_secs: interval,
+                ..Default::default()
+            };
+            monitor.finalize_status(now, &[], &config);
+            let next = monitor.get_status().next_check_at.unwrap();
+            assert!(next >= now + earliest, "{interval}: {next}");
+        }
     }
 
     #[test]
