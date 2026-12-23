@@ -815,7 +815,7 @@ pub enum BackupCommand {
     },
     /// Saves an S3 backup snapshot to a local file.
     DownloadS3 {
-        /// The S3 object key from `backup s3-list`.
+        /// The S3 object key from `backup list-s3`.
         #[arg(long)]
         key: String,
         /// The file to write; default: the last part of the key.
@@ -824,7 +824,7 @@ pub enum BackupCommand {
     },
     /// Restores a database from an S3 snapshot, into a database or into a new one.
     RestoreS3 {
-        /// The S3 object key from `backup s3-list`.
+        /// The S3 object key from `backup list-s3`.
         key: String,
         /// The database to restore into.
         #[arg(long)]
