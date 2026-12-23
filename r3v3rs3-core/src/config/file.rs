@@ -79,9 +79,9 @@ pub async fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::R
     write_atomic_impl(path, contents.as_ref(), Some(0o600)).await
 }
 
-/// Writes a configuration file atomically through a temporary file, fsync and rename.
-#[allow(dead_code)]
-pub(crate) async fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
+/// Writes a file atomically through a temporary file with a random name, fsync and rename. The
+/// rename replaces a symbolic link at `path` and does not write to its target.
+pub async fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
     write_atomic_impl(path, contents.as_ref(), None).await
 }
 

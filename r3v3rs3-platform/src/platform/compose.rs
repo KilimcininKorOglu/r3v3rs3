@@ -8,6 +8,7 @@ use super::{Backend, Platform};
 use crate::agent::executor::RESOURCE_PREFIX;
 use crate::build::Revision;
 use crate::build::compose::{ComposeModel, ComposePort, ComposeProject, ComposeRunner};
+use crate::config::file::write_atomic;
 use crate::runtime::ContainerRuntime;
 use anyhow::bail;
 use r3v3rs3_api::container::{APP_LABEL, ContainerName, EnvVar, ProjectName, ServiceName};
@@ -166,13 +167,15 @@ impl Platform {
         }
     }
 
+    /// The Compose file of a deployment. The inline file replaces the `compose.yaml` of the
+    /// repository, also when that is a symbolic link.
     async fn resolve_compose_file(
         checkout: &Path,
         job: &ComposeJob<'_>,
     ) -> anyhow::Result<PathBuf> {
         if let Some(yaml) = &job.source.compose_yaml {
             let path = checkout.join("compose.yaml");
-            tokio::fs::write(&path, yaml).await?;
+            write_atomic(&path, yaml).await?;
             Ok(path)
         } else {
             compose_file(checkout, job.source.file.as_ref())
@@ -374,31 +377,77 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn the_override_names_the_variables_without_their_values() -> anyhow::Result<()> {
-        let source = ComposeBuild {
+    /// The service `web` of a repository, with `compose_yaml` as its inline Compose file.
+    fn source(compose_yaml: Option<String>) -> anyhow::Result<ComposeBuild> {
+        Ok(ComposeBuild {
             connection: None,
             repository: Some("https://git.example.com/team/shop.git".parse()?),
             revision: SourceRevision::Branch(GitRef::main()),
             file: None,
             service: "web".parse()?,
-            compose_yaml: None,
-        };
+            compose_yaml,
+        })
+    }
+
+    /// The deployment `jkl-mnp` of the app `bcd-fgh`.
+    fn job<'a>(
+        runner: &'a dyn ComposeRunner,
+        source: &'a ComposeBuild,
+        env: &'a [EnvVar],
+        container: &'a ContainerName,
+    ) -> anyhow::Result<ComposeJob<'a>> {
+        Ok(ComposeJob {
+            runner,
+            app: "bcd-fgh".parse()?,
+            deployment: "jkl-mnp".parse()?,
+            port: 8080,
+            source,
+            env,
+            container,
+        })
+    }
+
+    /// Writes the file `host` and a checkout whose `compose.yaml` is a link to it.
+    fn link_compose_file(checkout: &Path, host: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(checkout)?;
+        std::fs::write(host, "host data")?;
+        std::os::unix::fs::symlink(host, checkout.join("compose.yaml"))
+    }
+
+    /// The attack: git keeps the symbolic links of a repository, so a link named `compose.yaml`
+    /// could lead the inline Compose file onto a file of the host, such as the database.
+    #[tokio::test]
+    async fn an_inline_compose_file_replaces_a_link_of_the_repository() -> anyhow::Result<()> {
+        let root = super::super::tests::TempDir(std::env::temp_dir().join(format!(
+            "r3v3rs3-compose-link-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        )));
+        let checkout = root.0.join("src");
+        let host = root.0.join("host.db");
+        link_compose_file(&checkout, &host)?;
+
+        let yaml = "services: {}\n";
+        let source = source(Some(yaml.into()))?;
+        let container = "r3v3rs3-bcd-fgh-jkl-mnp".parse()?;
+        let runner = crate::build::compose::DockerCompose::new("unix:///var/run/docker.sock");
+        let job = job(&runner, &source, &[], &container)?;
+        let file = Platform::resolve_compose_file(&checkout, &job).await?;
+        assert_eq!(std::fs::read_to_string(&host)?, "host data");
+        assert_eq!(std::fs::read_to_string(&file)?, yaml);
+        assert!(file.symlink_metadata()?.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn the_override_names_the_variables_without_their_values() -> anyhow::Result<()> {
+        let source = source(None)?;
         let env = [EnvVar {
             key: "DATABASE_URL".parse()?,
             value: "postgres://secret".into(),
         }];
         let container = "r3v3rs3-bcd-fgh-jkl-mnp".parse()?;
         let runner = crate::build::compose::DockerCompose::new("unix:///var/run/docker.sock");
-        let job = ComposeJob {
-            runner: &runner,
-            app: "bcd-fgh".parse()?,
-            deployment: "jkl-mnp".parse()?,
-            port: 8080,
-            source: &source,
-            env: &env,
-            container: &container,
-        };
+        let job = job(&runner, &source, &env, &container)?;
         let document = override_document(&job);
         let web = &document["services"]["web"];
         assert_eq!(web["container_name"], "r3v3rs3-bcd-fgh-jkl-mnp");
