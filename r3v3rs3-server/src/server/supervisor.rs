@@ -181,7 +181,8 @@ impl Worker {
         // Nobody reads the events of the worker any more. A write of the worker then fails instead
         // of waiting for space.
         drop(events_rx);
-        let limit = sent.config.app.shutdown_graceful_timeout + STOP_MARGIN;
+        let timeout = sent.config.app.shutdown_graceful_timeout;
+        let limit = timeout.saturating_add(STOP_MARGIN);
         match tokio::time::timeout(limit, drain(&mut child, ipc_tx)).await {
             Ok(Ok(())) => info!("the worker ended"),
             Ok(Err(err)) => error!(%err, "failed to wait for the worker"),
@@ -748,6 +749,25 @@ mod tests {
             .expect("the stop waits for the next start of a worker")
             .unwrap()
             .unwrap();
+    }
+
+    /// The drain time is a setting. The longest one means no limit, and the stop must not end with a
+    /// panic, because the worker then loses its running requests.
+    #[tokio::test]
+    async fn the_longest_drain_time_waits_for_the_worker() {
+        let mut config = config("last");
+        config.app.shutdown_graceful_timeout = Duration::MAX;
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel();
+        let worker = Worker {
+            child: Some(KillOnDrop(child)),
+            ipc_tx,
+            sync: synced(config),
+            ..Worker::default()
+        };
+        worker.stop().await;
+        let order = ipc_rx.recv().await.unwrap();
+        assert!(matches!(order, IpcMessage::Command(WorkerCommand::Drain)));
     }
 
     /// The supervisor of a worker that hangs: its process runs, but it reads no message. It gives no
