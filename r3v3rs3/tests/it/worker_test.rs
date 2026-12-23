@@ -504,8 +504,7 @@ async fn a_restarted_worker_serves_the_last_configuration() -> anyhow::Result<()
     let pid = worker_pid(&mut master.channels).await?;
     signal_worker(pid, libc::SIGKILL)?;
 
-    // The connection waits in the backlog of the listener until the next worker accepts it. The
-    // supervisor finds the dead worker at its next heartbeat, which comes every 15 seconds.
+    // The connection waits in the backlog of the listener until the next worker accepts it.
     let mut client = tokio::net::TcpStream::connect(master.proxy_port.socket_addr()).await?;
     client.write_all(b"xxxxxx").await?;
     let mut buf = [0u8; 6];

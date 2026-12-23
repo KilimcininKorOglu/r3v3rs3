@@ -6,13 +6,13 @@ weight = 9
 
 ## Worker Processes
 
-By default the same process that runs the admin API also serves every port. With `worker_mode = "workers"` in `config.toml`, r3v3rs3 starts one worker process that serves the ports while the master process keeps the storage, the admin API, the WebUI and the deployment platform. A crash of the worker does not take the admin API down, and the master restarts the worker with a backoff.
+By default the same process that runs the admin API also serves every port. With `worker_mode = "workers"` in `config.toml`, r3v3rs3 starts one worker process that serves the ports while the master process keeps the storage, the admin API, the WebUI and the deployment platform. A crash of the worker does not take the admin API down, and the master restarts the worker with a backoff. The master also replaces a worker that hangs: a worker that gives no answer for 45 seconds is killed, which closes its open connections, and a new one starts. A worker that just started has two minutes for its first answer.
 
 ```toml
 worker_mode = "workers"
 ```
 
-The master sends the current configuration and the descriptors of the listening sockets to the worker over a private Unix socket, so the worker needs no access to the configuration directory. The master opens the sockets, but it never accepts a connection on them. A port that you add, change or delete while the server runs reaches the worker at once, without a restart. The status that the worker reports, its process id, its uptime and the number of its open connections, appears in the WebUI settings page and on `GET /api/workers`. A worker that stopped answering stays listed without a status.
+The master sends the current configuration and the descriptors of the listening sockets to the worker over a private Unix socket, so the worker needs no access to the configuration directory. The master opens the sockets, but it never accepts a connection on them. A port that you add, change or delete while the server runs reaches the worker at once, without a restart. The status that the worker reports, its process id, its uptime and the number of its open connections, appears in the WebUI settings page and on `GET /api/workers`. A worker that stopped answering stays listed without a status until the new worker reports its own.
 
 ## Stopping the Server
 

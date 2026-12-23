@@ -6,13 +6,13 @@ weight = 9
 
 ## Worker Süreçleri
 
-Varsayılan olarak admin API'yi çalıştıran aynı süreç her portu da servis eder. `config.toml` içinde `worker_mode = "workers"` ayarıyla r3v3rs3 portları sunan bir worker süreci başlatır. Master süreç durumu, admin API'yi, WebUI'yi ve deployment platformunu tutar. Worker'ın çökmesi admin API'yi düşürmez ve master worker'ı bir backoff ile yeniden başlatır.
+Varsayılan olarak admin API'yi çalıştıran aynı süreç her portu da servis eder. `config.toml` içinde `worker_mode = "workers"` ayarıyla r3v3rs3 portları sunan bir worker süreci başlatır. Master süreç durumu, admin API'yi, WebUI'yi ve deployment platformunu tutar. Worker'ın çökmesi admin API'yi düşürmez ve master worker'ı bir backoff ile yeniden başlatır. Master, takılan bir worker'ı da yeniler: 45 saniye boyunca yanıt vermeyen worker zorla sonlandırılır, açık bağlantıları kapanır ve yeni bir worker başlar. Yeni başlayan bir worker'ın ilk yanıtı için iki dakikası vardır.
 
 ```toml
 worker_mode = "workers"
 ```
 
-Master, güncel yapılandırmayı ve dinleme socket'lerinin descriptor'larını worker'a özel bir Unix socket üzerinden gönderir, bu yüzden worker'ın yapılandırma dizinine erişimi gerekmez. Socket'leri master açar, ancak bu socket'lerden hiç bağlantı kabul etmez. Sunucu çalışırken eklediğiniz, değiştirdiğiniz veya sildiğiniz port, yeniden başlatma olmadan hemen worker'a ulaşır. Worker'ın raporladığı durum, process id'si, uptime'ı ve açık bağlantı sayısı WebUI ayarlar sayfasında ve `GET /api/workers` üzerinde görünür. Yanıt vermeyi bırakan bir worker, durumu olmadan listede kalır.
+Master, güncel yapılandırmayı ve dinleme socket'lerinin descriptor'larını worker'a özel bir Unix socket üzerinden gönderir, bu yüzden worker'ın yapılandırma dizinine erişimi gerekmez. Socket'leri master açar, ancak bu socket'lerden hiç bağlantı kabul etmez. Sunucu çalışırken eklediğiniz, değiştirdiğiniz veya sildiğiniz port, yeniden başlatma olmadan hemen worker'a ulaşır. Worker'ın raporladığı durum, process id'si, uptime'ı ve açık bağlantı sayısı WebUI ayarlar sayfasında ve `GET /api/workers` üzerinde görünür. Yanıt vermeyi bırakan bir worker, yeni worker kendi durumunu bildirene kadar durumu olmadan listede kalır.
 
 ## Sunucuyu durdurma
 

@@ -215,8 +215,8 @@ async fn a_restarted_worker_serves_an_added_port() -> anyhow::Result<()> {
     master.stop().await
 }
 
-/// Waits until the master reports a worker other than `old` and returns its pid. The supervisor
-/// finds a dead worker at its next heartbeat, which comes every 15 seconds.
+/// Waits until the master reports a worker other than `old` and returns its pid. The master asks a
+/// worker for its status every 15 seconds.
 async fn other_worker_pid(channels: &mut ServerChannels, old: u32) -> anyhow::Result<u32> {
     for _ in 0..400 {
         let pid = worker_pid(channels).await?;

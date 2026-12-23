@@ -1,8 +1,9 @@
 //! Supervises the worker process that serves the ports of this master.
 //!
 //! The supervisor owns the IPC half of the worker. It restarts the worker with a backoff when it
-//! dies, sends the current configuration and the new listening sockets whenever the state changes,
-//! and pings it as a heartbeat. The server of the master opens and closes the sockets.
+//! dies or hangs, sends the current configuration and the new listening sockets whenever the state
+//! changes, and asks for its status as a heartbeat. The server of the master opens and closes the
+//! sockets.
 
 use crate::command::ServerCommand;
 use crate::fdmanifest::ListenerFd;
@@ -21,8 +22,15 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{error, info, warn};
 
-/// The master pings the worker in this interval.
+/// The master asks the worker for its status in this interval.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// A worker hangs when it leaves this many status requests in a row without an answer. That takes
+/// 45 seconds, as long as a worker waits for a silent master.
+const MAX_UNANSWERED: u32 = 3;
+
+/// The same before the first answer. A worker that starts on a busy host needs more time.
+const MAX_UNANSWERED_AT_START: u32 = 8;
 
 /// The first restart delay. It doubles up to [`MAX_BACKOFF`].
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
@@ -71,40 +79,108 @@ fn is_stop(event: &Result<ServerEvent, broadcast::error::RecvError>) -> bool {
     )
 }
 
-/// The running worker, and what the supervisor needs to stop it.
+/// The running worker with its channels. Every worker gets new ones, so no message of the worker
+/// before it counts for this one.
 struct Worker {
     child: Option<KillOnDrop>,
-    ipc_tx: mpsc::Sender<IpcMessage>,
+    /// The messages for the worker. The channel has no limit, so a worker that reads nothing never
+    /// holds up the supervisor. The heartbeat replaces such a worker, which ends the channel.
+    ipc_tx: mpsc::UnboundedSender<IpcMessage>,
+    /// The events of the worker. The channel ends with the worker.
+    events_rx: mpsc::Receiver<WorkerEvent>,
     sync: WorkerSync,
+    heartbeat: Heartbeat,
 }
 
 impl Default for Worker {
+    /// No worker: both channels are closed.
     fn default() -> Self {
-        // Nobody reads this first channel, so its receiver is closed at once. A send then fails
-        // instead of filling the channel and stopping the supervisor.
-        let (ipc_tx, _) = mpsc::channel(16);
+        let (ipc_tx, _) = mpsc::unbounded_channel();
+        let (_, events_rx) = mpsc::channel(1);
         Self {
             child: None,
             ipc_tx,
+            events_rx,
             sync: WorkerSync::default(),
+            heartbeat: Heartbeat::default(),
         }
     }
 }
 
+/// The status requests that the worker did not answer yet.
+#[derive(Default)]
+struct Heartbeat {
+    /// The requests since the last answer.
+    unanswered: u32,
+    /// Whether this worker ever answered.
+    answered: bool,
+}
+
+impl Heartbeat {
+    fn is_hung(&self) -> bool {
+        let limit = if self.answered {
+            MAX_UNANSWERED
+        } else {
+            MAX_UNANSWERED_AT_START
+        };
+        self.unanswered >= limit
+    }
+}
+
 impl Worker {
+    /// Runs one heartbeat. `false` means that the worker ended or hangs, so the caller restarts it.
+    async fn heartbeat_tick(
+        &mut self,
+        command: &mpsc::Sender<ServerCommand>,
+    ) -> anyhow::Result<bool> {
+        let Some(child) = &mut self.child else {
+            return Ok(false);
+        };
+        if child.0.try_wait()?.is_some() {
+            warn!("the worker exited, restarting it");
+            return Ok(false);
+        }
+        if self.heartbeat.is_hung() {
+            error!("the worker gives no answer, restarting it");
+            return Ok(false);
+        }
+        if self.heartbeat.unanswered > 0 {
+            warn!("the worker missed its heartbeat answer");
+            let pid = child.0.id();
+            let _ = command
+                .send(ServerCommand::SetWorkerStatus { pid, status: None })
+                .await;
+        }
+        // A request that nobody reads any more stays unanswered.
+        let _ = self.ipc_tx.send(IpcMessage::Command(WorkerCommand::Status));
+        self.heartbeat.unanswered += 1;
+        Ok(true)
+    }
+
+    /// Kills a worker that hangs, removes one that ended, and waits out the backoff.
+    async fn end(&mut self, backoff: &mut Duration) {
+        *self = Self::default();
+        wait_out(backoff).await;
+    }
+
     /// Orders the worker down and waits until it answered its running requests. A worker that does
     /// not end in time is killed.
     async fn stop(self) {
         let Self {
             child: Some(mut child),
             ipc_tx,
+            events_rx,
             sync: WorkerSync {
                 sent: Some(sent), ..
             },
+            ..
         } = self
         else {
             return;
         };
+        // Nobody reads the events of the worker any more. A write of the worker then fails instead
+        // of waiting for space.
+        drop(events_rx);
         let limit = sent.config.app.shutdown_graceful_timeout + STOP_MARGIN;
         match tokio::time::timeout(limit, drain(&mut child, ipc_tx)).await {
             Ok(Ok(())) => info!("the worker ended"),
@@ -115,11 +191,12 @@ impl Worker {
 }
 
 /// Orders the worker down and waits for its end.
-async fn drain(child: &mut KillOnDrop, ipc_tx: mpsc::Sender<IpcMessage>) -> std::io::Result<()> {
+async fn drain(
+    child: &mut KillOnDrop,
+    ipc_tx: mpsc::UnboundedSender<IpcMessage>,
+) -> std::io::Result<()> {
     // A failed send means that the worker is gone.
-    let _ = ipc_tx.send(IpcMessage::Command(WorkerCommand::Drain)).await;
-    // Nobody reads the events of the worker any more. This closes the channel, so a write of the
-    // worker fails instead of waiting for space.
+    let _ = ipc_tx.send(IpcMessage::Command(WorkerCommand::Drain));
     drop(ipc_tx);
     while child.0.try_wait()?.is_none() {
         tokio::time::sleep(STOP_POLL_INTERVAL).await;
@@ -138,15 +215,7 @@ async fn supervise(
 ) -> anyhow::Result<()> {
     // The workers serve the ports, so this process stops accepting.
     command.send(ServerCommand::SuspendListeners).await?;
-    let Worker {
-        child,
-        ipc_tx,
-        sync,
-    } = worker;
     let mut backoff = FIRST_BACKOFF;
-    // A heartbeat with no answer since the last tick marks the worker as unreachable.
-    let mut awaiting_status = false;
-    let (events_tx, mut events_rx) = mpsc::channel::<WorkerEvent>(16);
     let (link_tx, mut link_rx) = mpsc::channel::<WorkerCommand>(64);
     command
         .send(ServerCommand::SetWorkerLink { sender: link_tx })
@@ -154,51 +223,37 @@ async fn supervise(
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        if child.is_none()
-            && let Some(session) = spawn_worker(
-                &exe,
-                &app_info,
-                &command,
-                events_tx.clone(),
-                sync,
-                &mut backoff,
-            )
-            .await
-        {
-            *ipc_tx = session.ipc_tx;
-            *child = Some(session.child);
-            sync.ping(ipc_tx).await;
+        if worker.child.is_none() {
+            spawn_worker(worker, &exe, &app_info, &command, &mut backoff).await;
+            continue;
         }
-        tokio::select! {
+        let runs = tokio::select! {
             event = events.recv() => {
-                if stop_or_refresh(event, &command, ipc_tx, sync).await {
+                if stop_or_refresh(event, &command, &worker.ipc_tx, &mut worker.sync).await {
                     break;
                 }
+                true
             }
-            _ = heartbeat.tick() => {
-                if heartbeat_tick(child, &command, ipc_tx, &mut awaiting_status)
-                    .await?
-                {
-                    restart_dead_worker(child, &mut backoff).await;
-                }
-            }
-            event = events_rx.recv() => {
-                handle_worker_event(
-                    event,
-                    &bus_tx,
-                    &command,
-                    &mut awaiting_status,
-                    child,
-                    sync,
-                )
-                .await;
+            _ = heartbeat.tick() => worker.heartbeat_tick(&command).await?,
+            event = worker.events_rx.recv() => {
+                handle_worker_event(event, &bus_tx, &command, worker, &mut backoff).await
             }
             Some(order) = link_rx.recv() => {
-                forward_order(order, &command, ipc_tx, sync).await;
+                forward_order(order, &command, &worker.ipc_tx, &mut worker.sync).await;
+                true
             }
+        };
+        if !runs {
+            worker.end(&mut backoff).await;
         }
     }
     Ok(())
+}
+
+/// Waits for the backoff and doubles it for the next time.
+async fn wait_out(backoff: &mut Duration) {
+    tokio::time::sleep(*backoff).await;
+    *backoff = (*backoff * 2).min(MAX_BACKOFF);
 }
 
 /// Asks the server for what a worker must serve now. `None` means that the server stopped.
@@ -221,7 +276,7 @@ fn metas(listeners: &[Arc<ListenerFd>]) -> Vec<ListenerMeta> {
 /// What the supervisor knows about the state of its worker.
 #[derive(Default)]
 struct WorkerSync {
-    /// What the running worker got last. `None` before the first worker and after a failed start.
+    /// What the running worker got last. `None` without a worker.
     sent: Option<Sent>,
     /// The pings of the running worker that have no answer yet.
     unanswered: usize,
@@ -235,20 +290,12 @@ struct Sent {
 }
 
 impl WorkerSync {
-    /// Forgets the worker before this one, which answers no more pings.
-    fn restart(&mut self, sent: Option<Sent>) {
-        *self = Self {
-            sent,
-            unanswered: 0,
-        };
-    }
-
     /// Sends the configuration and the new sockets of the master to the worker when they changed.
     /// The ping after them tells when the worker uses them.
     async fn refresh(
         &mut self,
         command: &mpsc::Sender<ServerCommand>,
-        ipc_tx: &mpsc::Sender<IpcMessage>,
+        ipc_tx: &mpsc::UnboundedSender<IpcMessage>,
     ) {
         // The next worker starts with the state of that time.
         let Some(sent) = &self.sent else {
@@ -272,17 +319,17 @@ impl WorkerSync {
             .collect::<Vec<_>>();
         // A worker that is gone gets the state when it starts again.
         if !new.is_empty() {
-            let _ = ipc_tx.send(IpcMessage::Listeners(new)).await;
+            let _ = ipc_tx.send(IpcMessage::Listeners(new));
         }
         let config = Box::new(current.config.clone());
-        let _ = ipc_tx.send(IpcMessage::Config(config)).await;
+        let _ = ipc_tx.send(IpcMessage::Config(config));
         self.sent = Some(current);
-        self.ping(ipc_tx).await;
+        self.ping(ipc_tx);
     }
 
-    async fn ping(&mut self, ipc_tx: &mpsc::Sender<IpcMessage>) {
+    fn ping(&mut self, ipc_tx: &mpsc::UnboundedSender<IpcMessage>) {
         let ping = IpcMessage::Command(WorkerCommand::Ping);
-        if ipc_tx.send(ping).await.is_ok() {
+        if ipc_tx.send(ping).is_ok() {
             self.unanswered += 1;
         }
     }
@@ -309,91 +356,51 @@ impl WorkerSync {
 async fn forward_order(
     order: WorkerCommand,
     command: &mpsc::Sender<ServerCommand>,
-    ipc_tx: &mpsc::Sender<IpcMessage>,
+    ipc_tx: &mpsc::UnboundedSender<IpcMessage>,
     sync: &mut WorkerSync,
 ) {
     if order == WorkerCommand::Ping {
         return sync.refresh(command, ipc_tx).await;
     }
-    let _ = ipc_tx.send(IpcMessage::Command(order)).await;
+    let _ = ipc_tx.send(IpcMessage::Command(order));
 }
 
-/// Starts a worker with the current state of the master and returns it. A failed start waits out
-/// the backoff and returns `None`, so the loop tries again.
+/// Starts a worker with the current state of the master. A failed start waits out the backoff, so
+/// the loop tries again. Only an answer of the worker resets the backoff.
 async fn spawn_worker(
+    worker: &mut Worker,
     exe: &std::path::Path,
     app_info: &AppInfo,
     command: &mpsc::Sender<ServerCommand>,
-    events_tx: mpsc::Sender<WorkerEvent>,
-    sync: &mut WorkerSync,
     backoff: &mut Duration,
-) -> Option<WorkerSession> {
+) {
     info!("starting a worker");
-    match start_worker(exe, app_info, command, events_tx).await {
-        Ok((session, sent)) => {
-            *backoff = FIRST_BACKOFF;
-            sync.restart(Some(sent));
-            Some(session)
-        }
+    match start_worker(exe, app_info, command).await {
+        Ok(started) => *worker = started,
         Err(err) => {
-            sync.restart(None);
             error!(%err, "failed to start a worker, retrying");
-            tokio::time::sleep(*backoff).await;
-            *backoff = (*backoff * 2).min(MAX_BACKOFF);
-            None
+            wait_out(backoff).await;
         }
     }
 }
 
-/// Drops a worker that the heartbeat found dead and waits out the backoff.
-async fn restart_dead_worker(worker: &mut Option<KillOnDrop>, backoff: &mut Duration) {
-    *worker = None;
-    tokio::time::sleep(*backoff).await;
-    *backoff = (*backoff * 2).min(MAX_BACKOFF);
-}
-
-/// Runs one heartbeat. `true` means the worker exited, so the caller restarts it.
-async fn heartbeat_tick(
-    worker: &mut Option<KillOnDrop>,
-    command: &mpsc::Sender<ServerCommand>,
-    ipc_tx: &mpsc::Sender<IpcMessage>,
-    awaiting_status: &mut bool,
-) -> anyhow::Result<bool> {
-    let Some(child) = worker.as_mut() else {
-        return Ok(false);
-    };
-    if child.0.try_wait()?.is_some() {
-        warn!("the worker exited, restarting it");
-        *awaiting_status = false;
-        return Ok(true);
-    }
-    let pid = child.0.id();
-    if *awaiting_status {
-        warn!("the worker missed its heartbeat answer");
-        let _ = command
-            .send(ServerCommand::SetWorkerStatus { pid, status: None })
-            .await;
-    }
-    *awaiting_status = ipc_tx
-        .send(IpcMessage::Command(WorkerCommand::Status))
-        .await
-        .is_ok();
-    Ok(false)
-}
-
-/// Carries one event of the worker into the state of the master.
+/// Carries one event of the worker into the state of the master. `false` means that the worker
+/// ended, so the caller restarts it.
 async fn handle_worker_event(
     event: Option<WorkerEvent>,
     bus_tx: &broadcast::Sender<ServerEvent>,
     command: &mpsc::Sender<ServerCommand>,
-    awaiting_status: &mut bool,
-    worker: &mut Option<KillOnDrop>,
-    sync: &mut WorkerSync,
-) {
+    worker: &mut Worker,
+    backoff: &mut Duration,
+) -> bool {
     match event {
+        None => {
+            warn!("the worker closed its channel, restarting it");
+            return false;
+        }
         Some(WorkerEvent::Fatal(reason)) => {
             error!(%reason, "the worker gave up");
-            *worker = None;
+            return false;
         }
         // The runtime state that the worker serves flows into the event stream of the master,
         // so the admin API and the WebUI see it.
@@ -401,7 +408,11 @@ async fn handle_worker_event(
             let _ = bus_tx.send(event);
         }
         Some(WorkerEvent::Status(status)) => {
-            *awaiting_status = false;
+            worker.heartbeat = Heartbeat {
+                unanswered: 0,
+                answered: true,
+            };
+            *backoff = FIRST_BACKOFF;
             let pid = status.pid;
             let _ = command
                 .send(ServerCommand::SetWorkerStatus {
@@ -420,9 +431,9 @@ async fn handle_worker_event(
                 })
                 .await;
         }
-        Some(WorkerEvent::Pong) => sync.pong(command).await,
-        None => {}
+        Some(WorkerEvent::Pong) => worker.sync.pong(command).await,
     }
+    true
 }
 
 /// Sends a changed configuration of the master to the worker. `true` ends the supervisor, because
@@ -430,7 +441,7 @@ async fn handle_worker_event(
 async fn stop_or_refresh(
     event: Result<ServerEvent, broadcast::error::RecvError>,
     command: &mpsc::Sender<ServerCommand>,
-    ipc_tx: &mpsc::Sender<IpcMessage>,
+    ipc_tx: &mpsc::UnboundedSender<IpcMessage>,
     sync: &mut WorkerSync,
 ) -> bool {
     let stops = is_stop(&event);
@@ -441,6 +452,8 @@ async fn stop_or_refresh(
 }
 
 enum IpcMessage {
+    /// The first message, which a worker reads before every other one.
+    Handover(Box<WorkerSnapshot>),
     Command(WorkerCommand),
     Config(Box<WorkerConfig>),
     Listeners(Vec<Arc<ListenerFd>>),
@@ -456,47 +469,45 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// One running worker: its process and the tasks that drive its channel.
-struct WorkerSession {
-    child: KillOnDrop,
-    ipc_tx: mpsc::Sender<IpcMessage>,
-}
-
-/// Starts the worker process, sends the handshake and keeps the IPC half. Also returns what the
-/// worker got.
+/// Starts the worker process and the tasks that drive its channel. The state of the master is the
+/// first message, and the ping after it tells when the worker uses it.
 async fn start_worker(
     exe: &std::path::Path,
     app_info: &AppInfo,
     command: &mpsc::Sender<ServerCommand>,
-    events_tx: mpsc::Sender<WorkerEvent>,
-) -> anyhow::Result<(WorkerSession, Sent)> {
-    let WorkerSnapshot { config, listeners } = snapshot(command)
+) -> anyhow::Result<Worker> {
+    let snapshot = snapshot(command)
         .await
         .context("the server did not answer the configuration request")?;
-    let sent = Sent {
-        config,
-        listeners: metas(&listeners),
-    };
-    let (mut ipc, worker_half) = UnixStream::pair()?;
-    // A stop can drop this future, and the worker must not stay behind then. Its end also ends a
-    // handshake that waits for it.
+    let (ipc, worker_half) = UnixStream::pair()?;
+    let writer = ipc.try_clone()?;
     let child = worker_command(exe, app_info, worker_half.as_raw_fd())
         .spawn()
         .map(KillOnDrop)
         .context("failed to spawn the worker")?;
     std::mem::drop(worker_half);
 
-    // The handshake of a worker that starts slowly blocks, so it runs off the runtime.
-    let (ipc_tx, sent) = tokio::task::spawn_blocking(move || {
-        handshake(&mut ipc, &sent, &listeners)?;
-        let (ipc_tx, ipc_rx) = mpsc::channel(16);
-        spawn_writer(ipc.try_clone()?, ipc_rx);
-        spawn_reader(ipc.try_clone()?, events_tx);
-        anyhow::Ok((ipc_tx, sent))
+    let (ipc_tx, ipc_rx) = mpsc::unbounded_channel();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    spawn_writer(writer, ipc_rx);
+    spawn_reader(ipc, events_tx);
+    let mut sync = WorkerSync {
+        sent: Some(Sent {
+            config: snapshot.config.clone(),
+            listeners: metas(&snapshot.listeners),
+        }),
+        unanswered: 0,
+    };
+    // A worker that is gone closes the other channel, which restarts it.
+    let _ = ipc_tx.send(IpcMessage::Handover(Box::new(snapshot)));
+    sync.ping(&ipc_tx);
+    Ok(Worker {
+        child: Some(child),
+        ipc_tx,
+        events_rx,
+        sync,
+        heartbeat: Heartbeat::default(),
     })
-    .await
-    .context("the worker task failed")??;
-    Ok((WorkerSession { child, ipc_tx }, sent))
 }
 
 /// Builds the worker process command that reads its IPC socket on descriptor 3.
@@ -533,20 +544,16 @@ fn worker_command(
 }
 
 /// Sends the handshake, the configuration and the descriptors to the worker.
-fn handshake(
-    ipc: &mut UnixStream,
-    sent: &Sent,
-    listeners: &[Arc<ListenerFd>],
-) -> std::io::Result<()> {
+fn hand_over(ipc: &mut UnixStream, snapshot: &WorkerSnapshot) -> std::io::Result<()> {
     write_frame(
         ipc,
         &Handshake {
             protocol: PROTOCOL_VERSION,
-            listeners: sent.listeners.clone(),
+            listeners: metas(&snapshot.listeners),
         },
     )?;
-    write_frame(ipc, &sent.config)?;
-    send_sockets(ipc, listeners)
+    write_frame(ipc, &snapshot.config)?;
+    send_sockets(ipc, &snapshot.listeners)
 }
 
 /// Sends the new listening sockets of the master with the command that announces them.
@@ -564,10 +571,11 @@ fn send_sockets(ipc: &UnixStream, listeners: &[Arc<ListenerFd>]) -> std::io::Res
 }
 
 /// Writes the messages of the master to the worker on a blocking thread.
-fn spawn_writer(mut ipc: UnixStream, mut rx: mpsc::Receiver<IpcMessage>) {
+fn spawn_writer(mut ipc: UnixStream, mut rx: mpsc::UnboundedReceiver<IpcMessage>) {
     tokio::task::spawn_blocking(move || {
         while let Some(message) = rx.blocking_recv() {
             let result = match message {
+                IpcMessage::Handover(snapshot) => hand_over(&mut ipc, &snapshot),
                 IpcMessage::Command(command) => write_frame(&mut ipc, &command),
                 IpcMessage::Config(config) => write_frame(&mut ipc, &WorkerCommand::Config(config)),
                 IpcMessage::Listeners(listeners) => write_listeners(&mut ipc, &listeners),
@@ -658,7 +666,7 @@ mod tests {
         let listener = Arc::new(ListenerFd::new(ListenerProto::Tcp, addr, socket.into()));
         let meta = ListenerMeta::from(&*listener);
         let (command, mut commands) = mpsc::channel(4);
-        let (ipc_tx, mut ipc_rx) = mpsc::channel(4);
+        let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel();
         let mut sync = synced(config("same"));
 
         tokio::join!(
@@ -691,7 +699,7 @@ mod tests {
     async fn a_change_right_before_the_stop_ends_without_an_error() {
         let (command, commands) = mpsc::channel(1);
         drop(commands);
-        let (ipc_tx, mut ipc_rx) = mpsc::channel(4);
+        let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel();
         let mut sync = synced(config("last"));
         let change = ServerEvent::AppConfigUpdated {
             config: Box::new(AppConfig::default()),
@@ -730,15 +738,155 @@ mod tests {
             .unwrap();
     }
 
+    /// The supervisor of a worker that hangs: its process runs, but it reads no message. It gives no
+    /// answer, or only one right after its start. Every start adds a line to a file.
+    struct Hanging {
+        dir: std::path::PathBuf,
+        events: broadcast::Sender<ServerEvent>,
+        commands: mpsc::Receiver<ServerCommand>,
+        supervisor: tokio::task::JoinHandle<anyhow::Result<()>>,
+    }
+
+    impl Hanging {
+        fn start(answer: Option<WorkerEvent>) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = std::env::temp_dir().join(format!("r3v3rs3-hang-{}", rand::random::<u64>()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut frame = Vec::new();
+            if let Some(answer) = answer {
+                write_frame(&mut frame, &answer).unwrap();
+            }
+            std::fs::write(dir.join("answer"), frame).unwrap();
+            let exe = dir.join("worker.sh");
+            let script = "#!/bin/sh\ndir=\"${0%/*}\"\necho started >> \"$dir/starts\"\n\
+                          cat \"$dir/answer\" >&3\nexec sleep 600\n";
+            std::fs::write(&exe, script).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let (events, _) = broadcast::channel(4);
+            let (command, commands) = mpsc::channel(4);
+            let app_info = crate::config::app_info("0.0.0-test", &dir, &dir);
+            let supervisor = tokio::spawn(run(events.clone(), command, exe, app_info));
+            Self {
+                dir,
+                events,
+                commands,
+                supervisor,
+            }
+        }
+
+        /// Answers the next request for the state of the master.
+        async fn answer_next_snapshot(&mut self, config: WorkerConfig) {
+            while let Some(command) = self.commands.recv().await {
+                if let ServerCommand::WorkerConfigSnapshot { reply } = command {
+                    let listeners = Vec::new();
+                    let snapshot = WorkerSnapshot { config, listeners };
+                    // A start that took too long asks again.
+                    let _ = reply.send(snapshot).await;
+                    return;
+                }
+            }
+        }
+
+        /// Lets `seconds` pass for the supervisor and answers its requests with `config`. Every
+        /// second takes 20 ms, in which the worker process runs.
+        async fn pass(&mut self, seconds: u32, config: &WorkerConfig) {
+            for _ in 0..seconds {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                while futures::FutureExt::now_or_never(self.answer_next_snapshot(config.clone()))
+                    .is_some()
+                {}
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn starts(&self) -> usize {
+            match std::fs::read_to_string(self.dir.join("starts")) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+                starts => starts.unwrap().lines().count(),
+            }
+        }
+
+        /// Ends the supervisor, which kills its worker.
+        async fn stop(self) {
+            self.supervisor.abort();
+            assert!(self.supervisor.await.unwrap_err().is_cancelled());
+            std::fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+
+    /// Checks that a worker that hangs is replaced within a minute after `patience` seconds, and not
+    /// before, because a worker that is only slow still serves its connections.
+    async fn check_replacement(answer: Option<WorkerEvent>, config: WorkerConfig, patience: u32) {
+        tokio::time::pause();
+        let mut hanging = Hanging::start(answer);
+        hanging.pass(patience, &config).await;
+        let early = hanging.starts();
+        hanging.pass(60, &config).await;
+        let late = hanging.starts();
+        hanging.stop().await;
+        assert_eq!(early, 1, "a slow worker was replaced");
+        assert!(late >= 2, "the worker that hangs was not replaced");
+    }
+
+    /// Requirement: the ports are served again when the worker hangs. Its process does not end by
+    /// itself, so the master must replace it. A worker waits 45 seconds for a silent master, and
+    /// the master waits as long for a silent worker.
+    #[tokio::test]
+    async fn a_worker_that_hangs_is_replaced() {
+        let status = crate::ipc::WorkerStatus {
+            pid: 1,
+            uptime_secs: 0,
+            open_connections: 0,
+        };
+        let answer = WorkerEvent::Status(Box::new(status));
+        check_replacement(Some(answer), config("small"), 40).await;
+    }
+
+    /// The same for a worker that hangs before it read its first configuration. That configuration
+    /// is larger than the buffer of the socket, so the master cannot write all of it. A start on a
+    /// busy host took more than 30 seconds, so a worker gets more time for its first answer.
+    #[tokio::test]
+    async fn a_worker_that_hangs_at_its_start_is_replaced() {
+        let config = config(&"x".repeat(4 * 1024 * 1024));
+        check_replacement(None, config, 100).await;
+    }
+
+    /// Requirement: a worker that reads nothing holds up nothing in the master. The supervisor asks
+    /// for the state after each change, also when the messages for the worker pile up.
+    #[tokio::test]
+    async fn a_worker_that_reads_nothing_does_not_block_the_supervisor() {
+        let mut hanging = Hanging::start(None);
+        hanging.answer_next_snapshot(config("first")).await;
+        let mut followed = 0;
+        for change in 0..40 {
+            let event = ServerEvent::AppConfigUpdated {
+                config: Box::new(AppConfig::default()),
+            };
+            hanging.events.send(event).unwrap();
+            let config = config(&format!("{change}{}", "x".repeat(256 * 1024)));
+            let answer = hanging.answer_next_snapshot(config);
+            if tokio::time::timeout(Duration::from_secs(5), answer)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            followed += 1;
+        }
+        hanging.stop().await;
+        assert_eq!(followed, 40, "the supervisor waits for the worker");
+    }
+
     /// The ACME server checks a challenge right after the master reports it as ready (RFC 8555
     /// section 7.5.1). The answer to the ping before the new configuration proves nothing about it,
     /// so only the last answer counts.
     #[tokio::test]
     async fn the_challenges_count_as_served_after_the_last_ping() {
         let (command, mut commands) = mpsc::channel(4);
-        let (ipc_tx, mut ipc_rx) = mpsc::channel(4);
+        let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel();
         let mut sync = synced(config("old"));
-        sync.ping(&ipc_tx).await;
+        sync.ping(&ipc_tx);
         tokio::join!(
             sync.refresh(&command, &ipc_tx),
             answer_snapshot(&mut commands, config("new"), Vec::new())
