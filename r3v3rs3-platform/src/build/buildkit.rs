@@ -2,8 +2,11 @@
 //! supporting cache mounts, remote builders, and external cache import/export.
 
 use super::process::run;
+use super::{read_text, real_file};
+use crate::config::file::write_atomic;
 use anyhow::Context as _;
 use r3v3rs3_api::container::ImageRef;
+use r3v3rs3_api::git::RelPath;
 use r3v3rs3_api::platform::BuildKitConfig;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -125,18 +128,23 @@ impl BuildKitRunner {
     }
 }
 
-/// Writes the cache mounts of `config` into the `RUN` instructions of the Dockerfile.
-pub async fn prepare_dockerfile(dockerfile: &Path, config: &BuildKitConfig) -> anyhow::Result<()> {
+/// Writes the cache mounts of `config` into the `RUN` instructions of the Dockerfile, which must
+/// be a file of the unpacked build context `dir`.
+pub async fn prepare_dockerfile(
+    dir: &Path,
+    dockerfile: &RelPath,
+    config: &BuildKitConfig,
+) -> anyhow::Result<()> {
+    let path = real_file(dir, dockerfile)?;
     if config.cache_mounts.is_empty() && config.custom_cache_paths.is_empty() {
         return Ok(());
     }
-    let content = tokio::fs::read_to_string(dockerfile)
+    let content = read_text(&path)
         .await
-        .with_context(|| format!("failed to read {}", dockerfile.display()))?;
-    let optimized = inject_cache_mounts(&content, config);
-    tokio::fs::write(dockerfile, optimized)
+        .with_context(|| format!("failed to read {dockerfile}"))?;
+    write_atomic(&path, inject_cache_mounts(&content, config))
         .await
-        .with_context(|| format!("failed to write {}", dockerfile.display()))
+        .with_context(|| format!("failed to write {dockerfile}"))
 }
 
 /// Injects BuildKit cache mount syntax into `RUN` instructions of a Dockerfile.
@@ -200,6 +208,7 @@ fn sanitize_path_id(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::checkout;
     use super::*;
     use r3v3rs3_api::platform::CacheMountPreset;
 
@@ -259,6 +268,72 @@ mod tests {
         assert!(!injected.contains("host_root"));
         assert!(!injected.contains("id"));
         assert_eq!(injected, "RUN build\n");
+    }
+
+    /// The paths of `paths` that `prepare_dockerfile` accepts as the Dockerfile.
+    async fn accepted<'a>(
+        dir: &Path,
+        paths: &[&'a str],
+        config: &BuildKitConfig,
+    ) -> anyhow::Result<Vec<&'a str>> {
+        let mut accepted = Vec::new();
+        for path in paths {
+            if prepare_dockerfile(dir, &path.parse()?, config)
+                .await
+                .is_ok()
+            {
+                accepted.push(*path);
+            }
+        }
+        Ok(accepted)
+    }
+
+    fn npm_cache() -> BuildKitConfig {
+        BuildKitConfig {
+            enabled: true,
+            custom_cache_paths: vec!["/root/.npm".into()],
+            ..Default::default()
+        }
+    }
+
+    /// The attack: the build context keeps the symbolic links of a repository, so a linked
+    /// Dockerfile could read and rewrite a file of the host, or fill the memory.
+    #[tokio::test]
+    async fn the_dockerfile_must_stay_inside_the_build_directory() -> anyhow::Result<()> {
+        let root = checkout()?;
+        let dir = root.0.join("app");
+        let host = root.0.join("host.conf");
+        std::fs::write(&host, "RUN host\n")?;
+        std::os::unix::fs::symlink(&host, dir.join("link"))?;
+        std::os::unix::fs::symlink(&root.0, dir.join("up"))?;
+        let oversized = format!("RUN {}\n", "x".repeat(1 << 20));
+        std::fs::write(dir.join("large"), oversized)?;
+
+        let outside = ["link", "up/host.conf", "src"];
+        let without_cache = BuildKitConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let plain = accepted(&dir, &outside, &without_cache).await?;
+        let cached = accepted(&dir, &outside, &npm_cache()).await?;
+        let large = accepted(&dir, &["large"], &npm_cache()).await?;
+        assert_eq!((plain, cached, large), (vec![], vec![], vec![]));
+        assert_eq!(std::fs::read_to_string(&host)?, "RUN host\n");
+        Ok(())
+    }
+
+    /// A link that stays inside the build directory is valid, and it stays a link.
+    #[tokio::test]
+    async fn a_linked_dockerfile_of_the_context_gets_the_cache_mounts() -> anyhow::Result<()> {
+        let root = checkout()?;
+        let dir = root.0.join("app");
+        std::fs::write(dir.join("Dockerfile"), "RUN npm ci\n")?;
+        std::os::unix::fs::symlink("../Dockerfile", dir.join("src/linked"))?;
+        prepare_dockerfile(&dir, &"src/linked".parse()?, &npm_cache()).await?;
+        let content = std::fs::read_to_string(dir.join("Dockerfile"))?;
+        assert!(content.contains("target=/root/.npm npm ci"), "{content}");
+        assert!(dir.join("src/linked").symlink_metadata()?.is_symlink());
+        Ok(())
     }
 
     fn env_of(cmd: &Command, key: &str) -> Option<String> {

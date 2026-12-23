@@ -192,8 +192,8 @@ impl DockerRuntime {
         let target = dir.to_path_buf();
         tokio::task::spawn_blocking(move || tar::Archive::new(&context[..]).unpack(&target))
             .await??;
+        crate::build::buildkit::prepare_dockerfile(dir, dockerfile, config).await?;
         let dockerfile_path = dir.join(dockerfile.as_str());
-        crate::build::buildkit::prepare_dockerfile(&dockerfile_path, config).await?;
         let runner = crate::build::buildkit::BuildKitRunner::new(
             Some(cli.docker_host.clone()),
             cli.docker_config.clone(),
