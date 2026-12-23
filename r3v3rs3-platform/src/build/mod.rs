@@ -9,10 +9,14 @@ mod process;
 use anyhow::{Context as _, bail};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use r3v3rs3_api::git::{CommitSha, GitRef, RelPath, RepoUrl};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt as _;
 
 /// The largest build context. The context is held in memory while it is sent to Docker.
 pub const MAX_CONTEXT_BYTES: u64 = 512 << 20;
+
+/// The largest text file of a repository that the server reads into its memory.
+const MAX_TEXT_BYTES: u64 = 1 << 20;
 
 /// The version of a repository that a checkout holds.
 #[derive(Debug, Clone, Copy)]
@@ -194,6 +198,33 @@ fn context_dir(root: &Path, context: &RelPath) -> anyhow::Result<std::path::Path
     Ok(dir)
 }
 
+/// The real path of `file`, which must be a regular file inside `root` after every link is
+/// resolved. A repository is untrusted, and git keeps its symbolic links.
+pub fn real_file(root: &Path, file: &RelPath) -> anyhow::Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let path = root
+        .join(file.as_str())
+        .canonicalize()
+        .with_context(|| format!("the file {file} does not exist in the repository"))?;
+    if !path.starts_with(&root) || !path.is_file() {
+        bail!("{file} is not a file of the repository");
+    }
+    Ok(path)
+}
+
+/// Reads a text file of at most [`MAX_TEXT_BYTES`].
+pub async fn read_text(path: &Path) -> anyhow::Result<String> {
+    let file = tokio::fs::File::open(path).await?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        bail!("the file is larger than {} MiB", MAX_TEXT_BYTES >> 20);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
 /// Removes a directory. A missing directory is not an error.
 pub async fn remove_dir(dir: &Path) -> std::io::Result<()> {
     match tokio::fs::remove_dir_all(dir).await {
@@ -278,7 +309,7 @@ fn tree_size(dir: &Path, limit: u64, filter: &Filter) -> anyhow::Result<u64> {
 mod tests {
     use super::*;
 
-    struct TempDir(std::path::PathBuf);
+    pub(super) struct TempDir(pub(super) std::path::PathBuf);
 
     impl Drop for TempDir {
         fn drop(&mut self) {
@@ -286,7 +317,7 @@ mod tests {
         }
     }
 
-    fn checkout() -> anyhow::Result<TempDir> {
+    pub(super) fn checkout() -> anyhow::Result<TempDir> {
         let dir = std::env::temp_dir().join(format!(
             "r3v3rs3-context-{}",
             hex::encode(rand::random::<[u8; 8]>())

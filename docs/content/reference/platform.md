@@ -301,6 +301,7 @@ An app can also load environment variables directly from a `.env` file in a Git 
 - For Git and Compose apps, the file is read from the app's repository checkout by default. You can optionally specify a dedicated **Config Repository** and **Config Branch**.
 - For Image apps, specify both the repository URL and the file path.
 - The file supports standard `.env` format, including comments (`#`), quotes, and `export` prefixes.
+- The file must be a regular file of at most 1 MiB. The path can be a symbolic link only when its target stays inside the repository. Otherwise the deployment fails.
 - Explicit panel environment variables override variables loaded from the Git repository, allowing panel-managed secrets to take precedence over repository defaults.
 
 #### Environment Variable Groups

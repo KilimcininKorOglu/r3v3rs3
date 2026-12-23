@@ -13,7 +13,7 @@ use r3v3rs3_api::git::{RelPath, RepoUrl};
 use r3v3rs3_api::platform::BuildKitConfig;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -96,6 +96,8 @@ pub struct FetchState {
     pub compose_file: Option<String>,
     /// Additional files to write into the checkout (e.g. `.env`).
     pub env_files: Vec<(String, String)>,
+    /// Symbolic links of the checkout, as the path in the checkout and the target.
+    pub links: Vec<(String, PathBuf)>,
 }
 
 /// A source fetcher that writes a checkout with `.git` and `app/Dockerfile`.
@@ -120,7 +122,7 @@ impl SourceFetcher for FakeFetcher {
         credential: Option<&GitCredential>,
         dest: &Path,
     ) -> anyhow::Result<String> {
-        let (compose, env_files) = {
+        let (compose, env_files, links) = {
             let mut state = self.state();
             if let Some(error) = &state.error {
                 bail!("git failed: {error}");
@@ -131,9 +133,16 @@ impl SourceFetcher for FakeFetcher {
                 credential.map(|c| format!("{}:{}", c.user, c.password)),
             );
             state.fetched.push(fetch);
-            (state.compose_file.clone(), state.env_files.clone())
+            (
+                state.compose_file.clone(),
+                state.env_files.clone(),
+                state.links.clone(),
+            )
         };
         write_checkout_files(dest, compose.as_deref(), &env_files)?;
+        for (rel, target) in links {
+            std::os::unix::fs::symlink(target, dest.join(rel))?;
+        }
         Ok(match revision {
             Revision::Branch(_) => COMMIT.into(),
             Revision::Commit(commit) => commit.to_string(),

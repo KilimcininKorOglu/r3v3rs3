@@ -301,6 +301,7 @@ Bir uygulama ayrıca deployment sırasında ortam değişkenlerini doğrudan bir
 - Git ve Compose uygulamalarında dosya varsayılan olarak uygulamanın kendi depo checkout'undan okunur. İsteğe bağlı olarak özel bir **Yapılandırma Deposu** ve **Yapılandırma Dalı** da belirtilebilir.
 - Image uygulamalarında hem depo URL'si hem de dosya yolu belirtilir.
 - Dosya; yorum satırları (`#`), tırnak işaretleri ve `export` önekleri dahil standart `.env` biçimini destekler.
+- Dosya normal bir dosya olmalı ve en fazla 1 MiB yer kaplamalıdır. Yol, yalnızca hedefi depo içinde kalan bir sembolik bağlantı olabilir. Aksi durumda deployment başarısız olur.
 - Panelden tanımlanan açık ortam değişkenleri, Git deposundan yüklenen değişkenleri geçersiz kılar; böylece panelde yönetilen gizli anahtarlar depo varsayılanlarına göre öncelik kazanır.
 
 #### Çevre Değişkeni Grupları

@@ -9,6 +9,7 @@ use super::notices::DeploymentRef;
 use super::store::{NewDeployment, StoredEnv};
 use super::{Backend, Platform, is_local, not_found, proxy};
 use crate::agent::executor::RESOURCE_PREFIX;
+use crate::build::{GitCredential, Revision, read_text, real_file, remove_dir};
 use crate::clock::unix_ms;
 use crate::notify::NotificationEvent;
 use crate::runtime::ContainerRuntime;
@@ -18,12 +19,13 @@ use r3v3rs3_api::container::{
     RestartPolicy, VolumeMount,
 };
 use r3v3rs3_api::error::Error;
-use r3v3rs3_api::git::GitRef;
+use r3v3rs3_api::git::{GitRef, RelPath, RepoUrl};
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{
     AppEntry, AppSource, AppSpec, DeploymentEntry, DeploymentStatus, DeploymentTrigger,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -1190,32 +1192,43 @@ impl Platform {
         };
         let branch = config.branch.as_ref().unwrap_or(&default_branch);
         let checkout_dir = self.build_dir.join(format!("git-env-{deployment}"));
-        tokio::fs::create_dir_all(&checkout_dir).await?;
         let credential = self.git_credential(app, connection).await?;
-        let fetch_res = self
-            .fetcher
-            .fetch(
+        let content = self
+            .fetch_file(
                 &repo,
-                crate::build::Revision::Branch(branch),
+                branch,
                 credential.as_ref(),
+                &config.path,
                 &checkout_dir,
             )
             .await;
-        let file_path = checkout_dir.join(config.path.as_str());
-        let read_res = match fetch_res {
-            Ok(_) => tokio::fs::read_to_string(&file_path)
-                .await
-                .with_context(|| format!("failed to read git config file: {}", config.path)),
-            Err(err) => Err(err),
-        };
-        let _ = tokio::fs::remove_dir_all(&checkout_dir).await;
-        let content = read_res?;
-        let parsed = r3v3rs3_api::platform::parse_env_file(&content);
+        if let Err(err) = remove_dir(&checkout_dir).await {
+            error!(dir = %checkout_dir.display(), "failed to remove a configuration checkout: {err}");
+        }
+        let parsed = r3v3rs3_api::platform::parse_env_file(&content?);
         let vars = parsed
             .into_iter()
             .map(|(key, value)| EnvVar { key, value })
             .collect();
         Ok(vars)
+    }
+
+    /// Checks out `branch` into `dir` and reads the text file `path` of it.
+    async fn fetch_file(
+        &self,
+        repo: &RepoUrl,
+        branch: &GitRef,
+        credential: Option<&GitCredential>,
+        path: &RelPath,
+        dir: &Path,
+    ) -> anyhow::Result<String> {
+        tokio::fs::create_dir_all(dir).await?;
+        self.fetcher
+            .fetch(repo, Revision::Branch(branch), credential, dir)
+            .await?;
+        read_text(&real_file(dir, path)?)
+            .await
+            .with_context(|| format!("failed to read git config file: {path}"))
     }
 
     fn open_env(&self, app: ShortId, env: &[StoredEnv]) -> anyhow::Result<Vec<EnvVar>> {
@@ -4069,6 +4082,87 @@ mod tests {
         assert_eq!(get_env("DB_HOST"), Some("git-host"));
         assert_eq!(get_env("APP_PORT"), Some("8080"));
         assert_eq!(get_env("OVERRIDE_ME"), Some("panel-val"));
+        Ok(())
+    }
+
+    /// Lets the app read `path` of its configuration repository at each deployment.
+    async fn set_git_config(setup: &Setup, path: &str) -> anyhow::Result<()> {
+        let mut spec = setup.app.spec.clone();
+        spec.git_config = Some(r3v3rs3_api::platform::GitConfigFile {
+            repository: Some("https://git.example.com/team/config.git".parse()?),
+            branch: None,
+            path: path.parse()?,
+        });
+        let request = AppRequest {
+            name: setup.app.name.clone(),
+            target: setup.app.target,
+            spec,
+        };
+        setup.platform.update_app(setup.app.id, request, 1).await?;
+        Ok(())
+    }
+
+    /// The checkouts of configuration repositories that are still on the disk.
+    fn git_config_checkouts(setup: &Setup) -> anyhow::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&setup.platform.build_dir)? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        names.retain(|name| name.starts_with("git-env-"));
+        Ok(names)
+    }
+
+    /// The attack: git keeps the symbolic links of a repository, so everyone who can push to it
+    /// could read a file of the host into a container, or fill the memory with an endless file.
+    #[tokio::test]
+    async fn a_git_config_file_cannot_leave_its_repository() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let host = setup.dir.0.join("host");
+        std::fs::create_dir_all(&host)?;
+        std::fs::write(host.join("secret.env"), "HOST_SECRET=leaked\n")?;
+        {
+            let mut state = setup.fetcher.state();
+            state.links = vec![
+                ("link.env".into(), host.join("secret.env")),
+                ("linked".into(), host.clone()),
+            ];
+            let oversized = format!("LARGE={}\n", "x".repeat(1 << 20));
+            state.env_files.push(("large.env".into(), oversized));
+        }
+        let mut deployed = Vec::new();
+        for path in ["link.env", "linked/secret.env", "large.env", "app"] {
+            set_git_config(&setup, path).await?;
+            let deployment = deploy(&setup).await?;
+            if deployment.status != DeploymentStatus::Failed {
+                deployed.push(path);
+            }
+            let message = deployment.message.unwrap_or_default();
+            assert!(!message.contains("leaked"), "{path}: {message}");
+        }
+        assert_eq!(deployed, Vec::<&str>::new());
+        assert!(setup.runtime.state().specs.is_empty());
+        assert_eq!(git_config_checkouts(&setup)?, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// A link that stays inside the repository is a normal way to share one file.
+    #[tokio::test]
+    async fn a_git_config_file_may_be_a_link_inside_its_repository() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        {
+            let mut state = setup.fetcher.state();
+            state
+                .env_files
+                .push(("config/shared.env".into(), "SHARED=yes\n".into()));
+            state.links = vec![(".env".into(), "config/shared.env".into())];
+        }
+        set_git_config(&setup, ".env").await?;
+        let deployment = deploy(&setup).await?;
+        assert_eq!(deployment.status, DeploymentStatus::Running);
+        let state = setup.runtime.state();
+        let spec = state.specs.last().context("container spec")?;
+        let shared = spec.env.iter().find(|var| var.key.as_str() == "SHARED");
+        assert_eq!(shared.map(|var| var.value.as_str()), Some("yes"));
         Ok(())
     }
 
