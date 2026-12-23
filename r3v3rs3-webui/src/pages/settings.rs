@@ -1101,14 +1101,16 @@ fn parse_config(locale: Locale, fields: &Fields) -> Result<AppConfig, HashMap<St
             ("audit_log_retention", &fields.audit_log_retention),
         ],
     );
-    let interval = parse_part::<AppConfig>(
+    let server = parse_durations::<AppConfig>(
         &mut errors,
-        "background_task_interval",
         invalid_duration,
-        json!({
-            "background_task_interval": fields.background_task_interval.trim(),
-            "shutdown_graceful_timeout": fields.shutdown_graceful_timeout.trim(),
-        }),
+        [
+            ("background_task_interval", &fields.background_task_interval),
+            (
+                "shutdown_graceful_timeout",
+                &fields.shutdown_graceful_timeout,
+            ),
+        ],
     );
     let upgrade = parse_part::<AppConfig>(
         &mut errors,
@@ -1151,10 +1153,12 @@ fn parse_config(locale: Locale, fields: &Fields) -> Result<AppConfig, HashMap<St
     let http3 = parse_http3_limits(locale, fields, &mut errors);
     let public_url = parse_public_url(locale, &mut errors, &fields.public_url);
     let firewall = parse_firewall(locale, fields, &mut errors);
+    let acme_exec = parse_acme_exec(locale, fields, &mut errors);
+    let mcp = parse_mcp(locale, fields, &mut errors);
     match (
         admin,
         (log, notifications),
-        interval,
+        server,
         upgrade,
         (addr, tls_alpn_addr),
         (resolver, upstream_resolver),
@@ -1164,7 +1168,7 @@ fn parse_config(locale: Locale, fields: &Fields) -> Result<AppConfig, HashMap<St
         (
             Some(admin),
             (Some(log), Some(notifications)),
-            Some(interval),
+            Some(server),
             Some(upgrade),
             (Some(addr), Some(tls_alpn_addr)),
             (Ok(resolver), Ok(upstream_resolver)),
@@ -1172,8 +1176,8 @@ fn parse_config(locale: Locale, fields: &Fields) -> Result<AppConfig, HashMap<St
             public_url,
         ) if errors.is_empty() => Ok(AppConfig {
             public_url: public_url.flatten(),
-            background_task_interval: interval.background_task_interval,
-            shutdown_graceful_timeout: interval.shutdown_graceful_timeout,
+            background_task_interval: server[0].background_task_interval,
+            shutdown_graceful_timeout: server[1].shutdown_graceful_timeout,
             admin: AdminConfig {
                 session_expiry: admin[0].session_expiry,
                 max_login_attempts,
@@ -1192,7 +1196,7 @@ fn parse_config(locale: Locale, fields: &Fields) -> Result<AppConfig, HashMap<St
             upstream_dns_resolver: upstream_resolver,
             discovery: DiscoveryConfig { docker, etcd },
             // The server keeps the worker mode of config.toml; a restart applies it.
-            acme_exec: parse_acme_exec(locale, fields, &mut errors),
+            acme_exec,
             platform: PlatformConfig {
                 enabled: fields.platform_enabled,
                 docker: fields.platform_docker.trim().to_string(),
@@ -1202,7 +1206,7 @@ fn parse_config(locale: Locale, fields: &Fields) -> Result<AppConfig, HashMap<St
                 agent_host: fields.platform_agent_host.clone(),
             },
             worker_mode: Default::default(),
-            mcp: parse_mcp(locale, fields, &mut errors),
+            mcp,
             http2,
             http3,
             geoip: fields.geoip.clone(),
@@ -1963,6 +1967,27 @@ mod tests {
                 parse_fields(Locale::En, &fields),
                 Err(HashMap::from([(key.to_string(), message)]))
             );
+        }
+    }
+
+    /// An invalid value must stop the save and mark its own field. Otherwise the page saves a
+    /// value that the user did not type.
+    #[test]
+    fn an_invalid_value_is_marked_at_its_own_field() {
+        type Field = fn(&mut Fields) -> &mut String;
+        let cases: [(&str, Field); 3] = [
+            ("acme_exec_timeout", |fields| &mut fields.acme_exec_timeout),
+            ("mcp_clients", |fields| &mut fields.mcp_clients),
+            ("shutdown_graceful_timeout", |fields| {
+                &mut fields.shutdown_graceful_timeout
+            }),
+        ];
+        for (key, field) in cases {
+            let mut fields = Fields::from_config(&AppConfig::default());
+            *field(&mut fields) = "soon".into();
+            let marked = parse_fields(Locale::En, &fields)
+                .map_err(|errors| errors.into_keys().collect::<Vec<_>>());
+            assert_eq!(marked, Err(vec![key.to_string()]));
         }
     }
 
