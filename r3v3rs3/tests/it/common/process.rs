@@ -116,6 +116,11 @@ pub fn start_command(exe: &Path, dir: &Path, panel: SocketAddr, listen: bool) ->
         .arg("--log-dir")
         .arg(dir)
         .stdin(Stdio::null());
+    // On macOS the server reads the system roots from the keychain. After that, the `exec` of a
+    // restart can take more than 30 s on a busy machine. With a file of roots it does not.
+    if cfg!(target_os = "macos") {
+        command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+    }
     command
 }
 
