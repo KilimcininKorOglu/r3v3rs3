@@ -17,6 +17,7 @@ use r3v3rs3::config::storage::Storage;
 use r3v3rs3::log::DatabaseLayer;
 use r3v3rs3::platform::dr_restore::{apply_pending_restore, has_pending_restore};
 use r3v3rs3::runtime::docker::DockerCli;
+use r3v3rs3::server::upgrade::{ProcessRequest, UPGRADE_IPC_FD};
 use r3v3rs3::server::{Server, ServerChannels};
 use r3v3rs3_api::app::{AppConfig, AppInfo};
 use r3v3rs3_api::auth::MIN_PASSWORD_LENGTH;
@@ -202,27 +203,66 @@ async fn new_server(
     Ok(Server::new_shared_inheriting(app_info, storage, listeners).await)
 }
 
-/// The two ways to ask this process for an upgrade.
-struct UpgradeRequests {
+/// The ways to ask this process for an upgrade or a restart.
+struct ProcessRequests {
+    /// SIGUSR2 asks for an upgrade.
     signal: tokio::signal::unix::Signal,
-    /// The endpoint that installs a release asks over this channel.
-    panel: tokio::sync::mpsc::Receiver<()>,
+    /// The endpoints that install a release or restore a backup ask over this channel.
+    panel: tokio::sync::mpsc::Receiver<ProcessRequest>,
+    /// The process that handed the listeners to this one, until it ends.
+    previous: Option<u32>,
 }
 
-impl UpgradeRequests {
+impl ProcessRequests {
     /// Also returns the sender for the panel. The default action of SIGUSR2 ends the process, so
-    /// call this before the start opens a port. A signal during the start waits for `serve_admin`.
-    fn listen() -> anyhow::Result<(Self, tokio::sync::mpsc::Sender<()>)> {
+    /// call this before the start opens a port. A signal during the start waits for
+    /// `wait_for_stop`. The previous process can end as soon as this one took the listeners over,
+    /// so its id is read here too.
+    fn listen() -> anyhow::Result<(Self, tokio::sync::mpsc::Sender<ProcessRequest>)> {
         let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
             .context("failed to install the SIGUSR2 handler")?;
         let (sender, panel) = tokio::sync::mpsc::channel(1);
-        Ok((Self { signal, panel }, sender))
+        let previous =
+            std::env::var_os(UPGRADE_IPC_FD).map(|_| std::os::unix::process::parent_id());
+        let requests = Self {
+            signal,
+            panel,
+            previous,
+        };
+        Ok((requests, sender))
+    }
+}
+
+/// The signals that end this process. They also count while it finishes its requests for a restart.
+struct StopSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn listen() -> anyhow::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())
+                .context("failed to install the SIGINT handler")?,
+            terminate: signal(SignalKind::terminate())
+                .context("failed to install the SIGTERM handler")?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => info!("received ctrl-c signal"),
+            _ = self.terminate.recv() => info!("received sigterm signal"),
+        }
     }
 }
 
 async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()> {
-    let (upgrade_requests, upgrade_sender) = UpgradeRequests::listen()?;
-    let (app_info, local, server, channels, webui_listener) = prepare(&mut args).await?;
+    let (requests, request_sender) = ProcessRequests::listen()?;
+    let (app_info, local, server, channels, webui_listener) =
+        prepare(&mut args, requests.previous).await?;
+    let mut stop_signals = StopSignals::listen()?;
     r3v3rs3::cdn::fetch::spawn_refresh_task(channels.command.clone());
     r3v3rs3::appstore::fetch::spawn_refresh_task(channels.command.clone());
     r3v3rs3::engines::install_embedded();
@@ -247,23 +287,43 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
     // The listeners are bound, so systemd may mark the service active (Type=notify).
     r3v3rs3::server::notify::ready();
 
-    let stop = serve_admin(
-        app_info,
-        channels,
-        exe_args,
+    let config_dir = app_info.config_path.clone();
+    let stop = wait_for_stop(
+        requests,
+        &mut stop_signals,
+        &exe_args,
         manifest,
-        webui_listener,
-        upgrade_sender,
-        upgrade_requests,
-    )
-    .await?;
+        &config_dir,
+    );
+    let stop = serve_admin(app_info, channels, webui_listener, request_sender, stop).await?;
 
     // A failed send means that the server ended, and its task gives the reason.
     if let Stop::HandedOver = stop {
         let _ = command_send.send(ServerCommand::ListenersHandedOver).await;
     }
     let _ = event_send.send(r3v3rs3_api::event::ServerEvent::Shutdown);
-    wait_for_drain(server_task, supervisor).await
+    let drain = wait_for_drain(server_task, supervisor);
+    match stop {
+        Stop::Restart => restart(drain, stop_signals, &exe_args).await,
+        Stop::Requested | Stop::HandedOver => drain.await,
+    }
+}
+
+/// Starts this process again after its requests finished. A stop signal in the meantime ends the
+/// process instead, also when it arrives together with the end of the last request.
+async fn restart(
+    drain: impl Future<Output = anyhow::Result<()>>,
+    mut stop_signals: StopSignals,
+    exe_args: &[String],
+) -> anyhow::Result<()> {
+    tokio::pin!(drain);
+    tokio::select! {
+        biased;
+        () = stop_signals.recv() => return drain.await,
+        result = &mut drain => result?,
+    }
+    info!("the server starts again");
+    match r3v3rs3::server::upgrade::restart(exe_args)? {}
 }
 
 /// Waits until this process and its worker finished their requests.
@@ -285,6 +345,8 @@ enum Stop {
     Requested,
     /// A new process serves the ports.
     HandedOver,
+    /// The next start of this process loads the restored state.
+    Restart,
 }
 
 /// The listeners of an upgrade: the ports of the server plus the listener of the WebUI.
@@ -310,6 +372,7 @@ fn manifest_with_webui(
 /// the admin API serves the panel.
 async fn prepare(
     args: &mut StartArgs,
+    previous: Option<u32>,
 ) -> anyhow::Result<(
     AppInfo,
     r3v3rs3_api::app::AppConfig,
@@ -325,7 +388,8 @@ async fn prepare(
     fs::create_dir_all(&config_dir)?;
 
     let app_info = new_appinfo(&config_dir, &log_dir);
-    let (local, (listeners, inherited_webui)) = load_state(&config_dir, args.webui).await?;
+    let (local, (listeners, inherited_webui)) =
+        load_state(&config_dir, args.webui, previous).await?;
     let webui_listener = admin_serve(args, &local, inherited_webui).await?;
 
     let (server, channels) =
@@ -340,15 +404,15 @@ async fn prepare(
 async fn load_state(
     config_dir: &Path,
     webui: SocketAddr,
+    previous: Option<u32>,
 ) -> anyhow::Result<(AppConfig, InheritedListeners)> {
     if !has_pending_restore(config_dir)? {
         let local = read_local_config(config_dir).await?;
         return Ok((local, inherit_listeners(webui).await?));
     }
-    let parent = std::os::unix::process::parent_id();
     let listeners = inherit_listeners(webui).await?;
-    if std::env::var_os(UPGRADE_IPC_FD).is_some() {
-        wait_for_end_of(parent).await;
+    if let Some(previous) = previous {
+        wait_for_end_of(previous).await;
     }
     apply_pending_restore(config_dir).await?;
     Ok((read_local_config(config_dir).await?, listeners))
@@ -410,9 +474,6 @@ async fn admin_serve(
     }
 }
 
-/// The environment variable that names the socket to the previous process of an upgrade.
-const UPGRADE_IPC_FD: &str = "R3V3RS3_UPGRADE_IPC_FD";
-
 /// The listeners of the ports and the listener of the WebUI.
 type InheritedListeners = (
     Vec<r3v3rs3::fdmanifest::ListenerFd>,
@@ -468,59 +529,89 @@ fn spawn_supervisor(
     })))
 }
 
-/// Runs the admin API as `start` chose, until it fails or the process gets SIGINT, or hands the
-/// listeners to a new process. Without the admin API it waits for a signal only. The admin API
-/// keeps running after a signal: it answers its running requests when the server stops, and the
-/// server waits for them.
+/// Waits for a reason to stop. A failed upgrade is none: this process keeps serving. The listeners
+/// of `manifest` close when this returns, because an open copy would keep the ports open.
+///
+/// SQLite forbids to replace a database that another process has open
+/// (https://www.sqlite.org/howtocorrupt.html, 4.2), so after an upgrade a restart waits until the
+/// previous process ended. That process can also have answered a restore itself.
+async fn wait_for_stop(
+    requests: ProcessRequests,
+    stop_signals: &mut StopSignals,
+    exe_args: &[String],
+    manifest: Option<Vec<r3v3rs3::fdmanifest::ListenerFd>>,
+    config_dir: &Path,
+) -> Stop {
+    let ProcessRequests {
+        mut signal,
+        mut panel,
+        mut previous,
+    } = requests;
+    loop {
+        let request = tokio::select! {
+            () = stop_signals.recv() => return Stop::Requested,
+            _ = signal.recv() => ProcessRequest::HandOver,
+            // A closed channel (no panel, `--no-webui`) turns this branch off instead of
+            // reading its `None` as a request.
+            Some(request) = panel.recv() => request,
+            () = end_of_previous(previous) => {
+                previous = None;
+                if !restore_waits(config_dir) {
+                    continue;
+                }
+                ProcessRequest::Restart
+            }
+        };
+        info!(?request, "received a request for this process");
+        match request {
+            ProcessRequest::HandOver => {
+                if try_hand_over(exe_args, manifest.as_deref()).await {
+                    return Stop::HandedOver;
+                }
+            }
+            ProcessRequest::Restart if previous.is_none() => return Stop::Restart,
+            ProcessRequest::Restart => {
+                info!("the restart waits for the end of the previous process");
+            }
+        }
+    }
+}
+
+/// Waits until the previous process of an upgrade ended. Without one it waits forever.
+async fn end_of_previous(previous: Option<u32>) {
+    match previous {
+        Some(previous) => wait_for_end_of(previous).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Tells whether a restore waits for the next start. After a failed check the server keeps
+/// serving, and the next start checks again.
+fn restore_waits(config_dir: &Path) -> bool {
+    has_pending_restore(config_dir).unwrap_or_else(|err| {
+        error!(%err, "failed to look for a pending restore");
+        false
+    })
+}
+
+/// Runs the admin API as `start` chose, until it fails or `stop` ends. Without the admin API it
+/// waits for `stop` only. The admin API keeps running after a stop: it answers its running
+/// requests when the server stops, and the server waits for them.
 async fn serve_admin(
     app_info: AppInfo,
     channels: ServerChannels,
-    exe_args: Vec<String>,
-    manifest: Option<Vec<r3v3rs3::fdmanifest::ListenerFd>>,
     admin: AdminServe,
-    upgrade_sender: tokio::sync::mpsc::Sender<()>,
-    mut upgrade_requests: UpgradeRequests,
+    request_sender: tokio::sync::mpsc::Sender<ProcessRequest>,
+    stop: impl Future<Output = Stop>,
 ) -> anyhow::Result<Stop> {
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("failed to install the SIGTERM handler")?;
-    // The signal loop outlives failed upgrades: a failed handover returns to the loop and
-    // this process keeps serving.
-    let signals = async {
-        loop {
-            tokio::select! {
-                _ = upgrade_requests.signal.recv() => {
-                    info!("received the upgrade signal");
-                    if try_hand_over(&exe_args, manifest.as_deref()).await {
-                        return Stop::HandedOver;
-                    }
-                }
-                // A closed channel (no panel, `--no-webui`) turns this branch off instead of
-                // reading its `None` as an upgrade request.
-                Some(()) = upgrade_requests.panel.recv() => {
-                    info!("received the upgrade request of the panel");
-                    if try_hand_over(&exe_args, manifest.as_deref()).await {
-                        return Stop::HandedOver;
-                    }
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    info!("received ctrl-c signal");
-                    return Stop::Requested;
-                }
-                _ = sigterm.recv() => {
-                    info!("received sigterm signal");
-                    return Stop::Requested;
-                }
-            }
-        }
-    };
-    tokio::pin!(signals);
+    tokio::pin!(stop);
     let addr = match &admin {
         AdminServe::Listener(listener) => listener.local_addr().ok(),
         AdminServe::InProcess(addr) => Some(*addr),
         AdminServe::Off => None,
     };
-    let Some(api) = admin_api(app_info, channels, admin, upgrade_sender) else {
-        return Ok(signals.await);
+    let Some(api) = admin_api(app_info, channels, admin, request_sender) else {
+        return Ok(stop.await);
     };
     tokio::select! {
         ended = tokio::spawn(api) => {
@@ -534,7 +625,7 @@ async fn serve_admin(
             }
             Ok(Stop::Requested)
         }
-        stop = &mut signals => Ok(stop),
+        stop = &mut stop => Ok(stop),
     }
 }
 
@@ -545,7 +636,7 @@ fn admin_api(
     app_info: AppInfo,
     channels: ServerChannels,
     admin: AdminServe,
-    upgrade_sender: tokio::sync::mpsc::Sender<()>,
+    request_sender: tokio::sync::mpsc::Sender<ProcessRequest>,
 ) -> Option<AdminApi> {
     let ServerChannels {
         command,
@@ -562,7 +653,7 @@ fn admin_api(
             callback,
             event,
             accounts,
-            upgrade_sender,
+            request_sender,
         ))),
         AdminServe::InProcess(addr) => Some(Box::pin(r3v3rs3::admin::start_admin_in_process(
             app_info,
@@ -571,7 +662,7 @@ fn admin_api(
             callback,
             event,
             accounts,
-            upgrade_sender,
+            request_sender,
         ))),
         AdminServe::Off => None,
     }

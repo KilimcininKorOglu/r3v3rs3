@@ -16,6 +16,7 @@ use std::time::Duration;
 
 pub const USERNAME: &str = "admin";
 pub const PASSWORD: &str = "admin-secret";
+pub const SERVER_EXE: &str = env!("CARGO_BIN_EXE_r3-server");
 
 /// A config directory that is deleted at the end of the test.
 pub struct ServerDir(pub PathBuf);
@@ -55,6 +56,15 @@ impl Drop for ServerDir {
     }
 }
 
+/// The ids of the server processes that run on the config directory, also of one that an upgrade
+/// started. The pattern names the directory, so the servers of other tests stay out.
+pub fn server_pids(dir: &Path) -> anyhow::Result<Vec<u32>> {
+    let pattern = format!("^{SERVER_EXE} start .*{}", dir.display());
+    let found = Command::new("pgrep").args(["-f", &pattern]).output()?;
+    let pids = String::from_utf8(found.stdout)?;
+    pids.lines().map(|pid| Ok(pid.trim().parse()?)).collect()
+}
+
 pub fn send_signal(process: &Child, signal: i32) {
     // SAFETY: kill sends a signal to the server process and touches no memory.
     let sent = unsafe { libc::kill(process.id() as i32, signal) };
@@ -81,7 +91,17 @@ pub struct ServerProcess(pub Child);
 impl ServerProcess {
     /// Starts the server on the directory. Only a proxy serves the panel when `listen` is off.
     pub fn start(dir: &Path, panel: SocketAddr, listen: bool) -> anyhow::Result<Self> {
-        let child = Command::new(env!("CARGO_BIN_EXE_r3-server"))
+        Self::start_exe(Path::new(SERVER_EXE), dir, panel, listen)
+    }
+
+    /// Like `start`, with the server binary at `exe`.
+    pub fn start_exe(
+        exe: &Path,
+        dir: &Path,
+        panel: SocketAddr,
+        listen: bool,
+    ) -> anyhow::Result<Self> {
+        let child = Command::new(exe)
             .args(["start", "--webui", &panel.to_string()])
             .arg(format!("--webui-listen={listen}"))
             .arg("--config-dir")
@@ -157,7 +177,7 @@ impl PanelServer {
 }
 
 /// The proxy that serves the panel at `panel` for the host `localhost`.
-fn panel_proxy(port_id: &str, panel: SocketAddr) -> ProxyEntry {
+pub fn panel_proxy(port_id: &str, panel: SocketAddr) -> ProxyEntry {
     let http = HttpProxy {
         vhosts: vec!["localhost".parse().unwrap()],
         routes: vec![http_route("/", &format!("http://{panel}/"), None)],

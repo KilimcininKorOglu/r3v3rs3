@@ -12,6 +12,7 @@ use crate::server::rpc::auth::{
 };
 use crate::server::rpc::config::GetConfig;
 use crate::server::rpc::{ErasedRpcMethod, RpcCallback, RpcMethod, RpcWrapper};
+use crate::server::upgrade::ProcessRequest;
 use crate::sessions::{LocalSessions, SessionBackend};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
@@ -117,11 +118,11 @@ pub async fn start_admin(
     accounts: watch::Receiver<Arc<AccountDirectory>>,
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    // The tests that start the admin API never call the upgrade endpoint, so the receiver of
-    // this channel stays unread and an upgrade request answers with an error.
-    let (upgrade, _) = mpsc::channel(1);
+    // Only tests start the admin API this way. No server process reads the requests of this
+    // channel, so an upgrade request answers with an error.
+    let (process, _) = mpsc::channel(1);
     start_admin_on(
-        app_info, listener, command, callback, event, accounts, upgrade,
+        app_info, listener, command, callback, event, accounts, process,
     )
     .await
 }
@@ -137,11 +138,11 @@ pub async fn start_admin_on(
     callback: mpsc::Receiver<RpcCallback>,
     event: broadcast::Sender<ServerEvent>,
     accounts: watch::Receiver<Arc<AccountDirectory>>,
-    upgrade: mpsc::Sender<()>,
+    process: mpsc::Sender<ProcessRequest>,
 ) -> anyhow::Result<()> {
     let event_recv = event.subscribe();
     let (app, listeners) =
-        build_admin(app_info, command, callback, event, accounts, upgrade).await?;
+        build_admin(app_info, command, callback, event, accounts, process).await?;
     let addr = listener.local_addr()?;
     panel::install(addr, app.clone());
     let _registered = PanelGuard(addr);
@@ -166,10 +167,10 @@ pub async fn start_admin_in_process(
     callback: mpsc::Receiver<RpcCallback>,
     event: broadcast::Sender<ServerEvent>,
     accounts: watch::Receiver<Arc<AccountDirectory>>,
-    upgrade: mpsc::Sender<()>,
+    process: mpsc::Sender<ProcessRequest>,
 ) -> anyhow::Result<()> {
     let event_recv = event.subscribe();
-    let (app, _) = build_admin(app_info, command, callback, event, accounts, upgrade).await?;
+    let (app, _) = build_admin(app_info, command, callback, event, accounts, process).await?;
     panel::install(addr, app);
     let _registered = PanelGuard(addr);
     shutdown(event_recv).await;
@@ -206,7 +207,7 @@ async fn build_admin(
     callback: mpsc::Receiver<RpcCallback>,
     event: broadcast::Sender<ServerEvent>,
     accounts: watch::Receiver<Arc<AccountDirectory>>,
-    upgrade: mpsc::Sender<()>,
+    process: mpsc::Sender<ProcessRequest>,
 ) -> anyhow::Result<(Router, RunningWork)> {
     let data = Data::new(app_info).await?;
     let data = Arc::new(Mutex::new(data));
@@ -215,7 +216,7 @@ async fn build_admin(
         event: event.clone(),
         event_listener_counter: Arc::new(AtomicUsize::new(0)),
         accounts,
-        upgrade,
+        process,
         upgrade_stage: Arc::new(std::sync::Mutex::new(None)),
         data: data.clone(),
     };
@@ -1546,8 +1547,9 @@ pub struct AppState {
     pub event_listener_counter: Arc<AtomicUsize>,
     /// The accounts that the sessions belong to.
     pub accounts: watch::Receiver<Arc<AccountDirectory>>,
-    /// Wakes the signal loop of the server for an upgrade that the endpoint installed.
-    pub upgrade: mpsc::Sender<()>,
+    /// Asks the server process for an upgrade or a restart. The channel closes when the process
+    /// stops.
+    pub process: mpsc::Sender<ProcessRequest>,
     /// The step of the upgrade that runs at the moment, for the status endpoint.
     pub upgrade_stage: Arc<std::sync::Mutex<Option<UpgradeStage>>>,
     pub data: Arc<Mutex<Data>>,
@@ -1684,13 +1686,13 @@ mod tests {
         let (sender, _) = mpsc::channel(1);
         let (event, _) = broadcast::channel(1);
         let (_, accounts) = watch::channel(Arc::new(Default::default()));
-        let (upgrade, _) = mpsc::channel(1);
+        let (process, _) = mpsc::channel(1);
         let state = AppState {
             sender,
             event,
             event_listener_counter: Arc::new(AtomicUsize::new(0)),
             accounts,
-            upgrade,
+            process,
             upgrade_stage: Arc::new(std::sync::Mutex::new(None)),
             data,
         };
@@ -1777,7 +1779,7 @@ mod tests {
             event: broadcast::channel(1).0,
             event_listener_counter: Arc::new(AtomicUsize::new(0)),
             accounts: watch::channel(Arc::new(Default::default())).1,
-            upgrade: mpsc::channel(1).0,
+            process: mpsc::channel(1).0,
             upgrade_stage: Arc::new(std::sync::Mutex::new(None)),
             data: Arc::new(Mutex::new(Data::new(app_info).await?)),
         };

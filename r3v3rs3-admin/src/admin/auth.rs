@@ -1264,13 +1264,13 @@ mod tests {
         accounts_map.insert("admin".to_string(), r3v3rs3_api::auth::Account::default());
         let directory = Arc::new(crate::accounts::AccountDirectory::new(&accounts_map));
         let (_, accounts) = tokio::sync::watch::channel(directory);
-        let (upgrade, _) = tokio::sync::mpsc::channel(1);
+        let (process, _) = tokio::sync::mpsc::channel(1);
         let state = AppState {
             sender,
             event,
             event_listener_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             accounts,
-            upgrade,
+            process,
             upgrade_stage: Arc::new(std::sync::Mutex::new(None)),
             data,
         };
@@ -1313,13 +1313,13 @@ mod tests {
         let (sender, _) = tokio::sync::mpsc::channel(1);
         let (event, _) = tokio::sync::broadcast::channel(1);
         let (_, accounts) = tokio::sync::watch::channel(Arc::new(Default::default()));
-        let (upgrade, _) = tokio::sync::mpsc::channel(1);
+        let (process, _) = tokio::sync::mpsc::channel(1);
         let state = AppState {
             sender,
             event,
             event_listener_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             accounts,
-            upgrade,
+            process,
             upgrade_stage: Arc::new(std::sync::Mutex::new(None)),
             data,
         };

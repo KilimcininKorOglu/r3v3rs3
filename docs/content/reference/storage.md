@@ -65,7 +65,8 @@ Unlike standard JSON configuration backups, **Disaster Recovery Snapshots** (`.r
 
 - **Complete State Included**: Contains `r3v3rs3.db` (unified SQLite database with all settings, ports, proxies, access lists, ACME certificates, user accounts, apps, deployments, databases, and environment variables), `r3v3rs3.key`, cluster sealing keys (`keys/`), TLS certificates and private keys (`certs/`), and legacy backup files if present.
 - **AES-256-GCM Encryption**: Encrypted with a required user-defined passphrase, from which Argon2id derives the key with a random salt. Bundles made by older releases with SHA-256 key derivation still restore. A backup or restore request without a passphrase is refused with `400 disaster_recovery_passphrase_required`.
-- **Checked Before It Applies**: A restore first unpacks the bundle into a directory inside the config directory that only the server account can read, and opens the database in it. A wrong passphrase, a damaged bundle or a bundle without the server state is refused, and no file of the server changes. The restored state replaces the old one at the next start of r3v3rs3, before the database is opened. A restore needs free disk space for the unpacked bundle (at most 512 MiB).
+- **Checked Before It Applies**: A restore first unpacks the bundle into a directory inside the config directory that only the server account can read, and opens the database in it. A wrong passphrase, a damaged bundle or a bundle without the server state is refused, and no file of the server changes. A restore needs free disk space for the unpacked bundle (at most 512 MiB).
+- **Restarts Itself**: After a restore from the WebUI, the `r3` CLI, the API or MCP, the server answers the request and restarts itself. It first finishes the running requests, for at most `shutdown_graceful_timeout`. The restored state then replaces the old one before the database is opened. The ports are closed from the end of the restore until the server is up again. The containers of the apps keep running.
 - **Automatic S3 Replication**: When remote S3 storage is configured in database backup settings, disaster recovery backups are automatically uploaded to `{prefix}/disaster-recovery/` in the remote bucket.
 - **Single-Command Disaster Recovery**: Allows restoring the entire system onto a completely fresh server with a single CLI command.
 
@@ -129,8 +130,8 @@ $ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/
 - `POST /api/disaster-recovery/backups`: Creates a new encrypted snapshot with the required passphrase and optional S3 replication.
 - `GET /api/disaster-recovery/backups/{id}/download`: Downloads the `.r3bundle` file.
 - `DELETE /api/disaster-recovery/backups/{id}`: Deletes a disaster recovery backup.
-- `POST /api/disaster-recovery/backups/{id}/restore`: Restores from a stored snapshot ID.
-- `POST /api/disaster-recovery/restore-upload`: Restores from an uploaded `.r3bundle` payload with `X-Passphrase` header.
+- `POST /api/disaster-recovery/backups/{id}/restore`: Restores from a stored snapshot ID, then the server restarts itself.
+- `POST /api/disaster-recovery/restore-upload`: Restores from an uploaded `.r3bundle` payload with `X-Passphrase` header, then the server restarts itself.
 
 
 ## Stored data

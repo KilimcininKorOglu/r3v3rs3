@@ -339,7 +339,7 @@ async fn stored_ports(dir: &std::path::Path) -> Vec<PortEntry> {
 
 /// Stops the new process, which the old one left running on its own, and waits for its end. The
 /// pattern names the config directory of this test, so the servers of other tests keep running.
-async fn stop_new_process(exe: &str, dir: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) async fn stop_new_process(exe: &str, dir: &std::path::Path) -> anyhow::Result<()> {
     let pattern = format!("^{exe} start .*{}", dir.display());
     let stopped = std::process::Command::new("pkill")
         .args(["-f", &pattern])

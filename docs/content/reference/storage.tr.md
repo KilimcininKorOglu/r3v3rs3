@@ -65,7 +65,8 @@ Standart JSON yapılandırma yedeklerinden farklı olarak, **Felaket Kurtarma Pa
 
 - **Tüm Durum Dahil**: `r3v3rs3.db` (tüm ayarları, portları, proxy'leri, erişim listelerini, ACME sertifikalarını, kullanıcı hesaplarını, uygulamaları, dağıtımları, veritabanlarını ve ortam değişkenlerini barındıran birleşik SQLite veritabanı), `r3v3rs3.key`, kümeleme mühür anahtarları (`keys/`), TLS sertifikaları ve özel anahtarları (`certs/`) ve varsa eski yedek dosyaları eksiksiz olarak arşivlenir.
 - **AES-256-GCM Şifreleme**: Paket, zorunlu bir parolayla AES-256-GCM standardında şifrelenir. Anahtarı Argon2id, rastgele bir tuzla bu paroladan türetir. Eski sürümlerin SHA-256 anahtar türetimiyle oluşturduğu paketler de geri yüklenir. Parolasız bir yedekleme veya geri yükleme isteği `400 disaster_recovery_passphrase_required` ile reddedilir.
-- **Uygulamadan Önce Denetim**: Geri yükleme, paketi önce yapılandırma dizininde yalnızca sunucu hesabının okuyabildiği bir dizine açar ve içindeki veritabanını denetler. Yanlış parola, bozuk paket veya sunucu durumunu içermeyen paket reddedilir ve sunucunun hiçbir dosyası değişmez. Geri yüklenen durum, r3v3rs3'ün bir sonraki açılışında, veritabanı açılmadan önce eskisinin yerine geçer. Geri yükleme, paketin açık boyutu kadar boş disk alanı gerektirir (en fazla 512 MiB).
+- **Uygulamadan Önce Denetim**: Geri yükleme, paketi önce yapılandırma dizininde yalnızca sunucu hesabının okuyabildiği bir dizine açar ve içindeki veritabanını denetler. Yanlış parola, bozuk paket veya sunucu durumunu içermeyen paket reddedilir ve sunucunun hiçbir dosyası değişmez. Geri yükleme, paketin açık boyutu kadar boş disk alanı gerektirir (en fazla 512 MiB).
+- **Kendini Yeniden Başlatma**: WebUI, `r3` CLI, API veya MCP üzerinden yapılan bir geri yüklemeden sonra sunucu isteği yanıtlar ve kendini yeniden başlatır. Önce süren istekleri bitirir ve bunun için en fazla `shutdown_graceful_timeout` kadar bekler. Ardından geri yüklenen durum, veritabanı açılmadan önce eskisinin yerine geçer. Portlar, geri yüklemenin bitmesinden sunucu yeniden açılana kadar kapalı kalır. Uygulamaların container'ları çalışmaya devam eder.
 - **Otomatik S3 Senkronizasyonu**: Veritabanı yedekleme ayarlarında S3 uzak depolama yapılandırıldığında, oluşturulan felaket kurtarma yedekleri otomatik olarak uzak bucket içindeki `{prefix}/disaster-recovery/` altına yüklenir.
 - **Tek Komutla Felaket Kurtarma**: Sıfırdan kurulan yeni bir sunucuya tek bir komutla tüm platformu ve verileri eksiksiz aktarabilme imkanı sunar.
 
@@ -129,8 +130,8 @@ $ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/
 - `POST /api/disaster-recovery/backups`: Zorunlu parola ve isteğe bağlı S3 yüklemesiyle yeni bir şifreli yedek oluşturur.
 - `GET /api/disaster-recovery/backups/{id}/download`: `.r3bundle` dosyasını indirir.
 - `DELETE /api/disaster-recovery/backups/{id}`: Bir felaket kurtarma yedeğini siler.
-- `POST /api/disaster-recovery/backups/{id}/restore`: Saklanan bir yedek kimliğinden geri yükleme yapar.
-- `POST /api/disaster-recovery/restore-upload`: `X-Passphrase` başlığıyla yüklenen bir `.r3bundle` paketinden geri yükleme yapar.
+- `POST /api/disaster-recovery/backups/{id}/restore`: Saklanan bir yedek kimliğinden geri yükleme yapar, ardından sunucu kendini yeniden başlatır.
+- `POST /api/disaster-recovery/restore-upload`: `X-Passphrase` başlığıyla yüklenen bir `.r3bundle` paketinden geri yükleme yapar, ardından sunucu kendini yeniden başlatır.
 
 
 ## Saklanan veriler

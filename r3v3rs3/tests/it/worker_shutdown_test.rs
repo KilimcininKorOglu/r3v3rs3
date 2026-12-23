@@ -23,9 +23,9 @@ use tokio::{net::TcpStream, sync::Notify, task::JoinHandle};
 
 /// Holds the answer of the upstream server back until the test releases it.
 #[derive(Default)]
-struct Gate {
-    started: Notify,
-    release: Notify,
+pub(crate) struct Gate {
+    pub(crate) started: Notify,
+    pub(crate) release: Notify,
 }
 
 async fn slow(gate: Arc<Gate>) -> &'static str {
@@ -35,7 +35,7 @@ async fn slow(gate: Arc<Gate>) -> &'static str {
 }
 
 /// The proxy of an upstream server that answers when the gate opens.
-async fn slow_proxy(gate: Arc<Gate>) -> anyhow::Result<ProxyEntry> {
+pub(crate) async fn slow_proxy(port_id: &str, gate: Arc<Gate>) -> anyhow::Result<ProxyEntry> {
     let app = Router::new().route("/", get(move || slow(gate.clone())));
     let upstream = serve_http_upstream(app).await?;
     let proxy = HttpProxy {
@@ -43,7 +43,7 @@ async fn slow_proxy(gate: Arc<Gate>) -> anyhow::Result<ProxyEntry> {
         routes: vec![http_route("/", upstream.as_str(), None)],
         ..Default::default()
     };
-    Ok(http_proxy_entry("proxy", "http", proxy))
+    Ok(http_proxy_entry("proxy", port_id, proxy))
 }
 
 /// A server process whose worker process serves `port`.
@@ -66,7 +66,7 @@ impl WorkersServer {
         let port = alloc_tcp_port().await?;
         let gate = Arc::new(Gate::default());
         let dir = ServerDir::new(name, &config).await?;
-        dir.save_http_proxy(&port, slow_proxy(gate.clone()).await?)
+        dir.save_http_proxy(&port, slow_proxy("http", gate.clone()).await?)
             .await?;
         let process = ServerProcess::start(&dir.0, panel.socket_addr(), true)?;
         wait_for_panel(&panel).await?;

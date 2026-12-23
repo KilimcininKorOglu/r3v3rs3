@@ -2,8 +2,9 @@
 
 use r3v3rs3::config::sqlite::SqliteStorage;
 use r3v3rs3::config::storage::Storage;
-use r3v3rs3::server::Server;
-use r3v3rs3::{admin::start_admin, config::new_appinfo, log::DatabaseLayer};
+use r3v3rs3::server::upgrade::ProcessRequest;
+use r3v3rs3::server::{Server, ServerChannels};
+use r3v3rs3::{admin::start_admin_on, config::new_appinfo, log::DatabaseLayer};
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::auth::Role;
 use reqwest::Method;
@@ -12,6 +13,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use tokio::sync::mpsc;
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
@@ -50,24 +52,52 @@ where
     F: FnOnce(SocketAddr) -> O,
     O: Future<Output = anyhow::Result<()>>,
 {
+    with_admin_requests(dir, storage, func).await.map(drop)
+}
+
+/// Like `with_admin`. Also returns what the admin API asked the server process to do.
+async fn with_admin_requests<S, F, O>(
+    dir: &Path,
+    storage: S,
+    func: F,
+) -> anyhow::Result<Vec<ProcessRequest>>
+where
+    S: Storage,
+    F: FnOnce(SocketAddr) -> O,
+    O: Future<Output = anyhow::Result<()>>,
+{
     DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
-    let addr = alloc_tcp_port().await?.socket_addr();
     let (server, channels) = Server::new(new_appinfo(dir, dir), storage).await;
     let event = channels.event.clone();
     let task = tokio::spawn(server.start());
-    tokio::spawn(start_admin(
-        new_appinfo(dir, dir),
-        addr,
-        channels.command,
-        channels.callback,
-        channels.event.clone(),
-        channels.accounts.clone(),
-    ));
-    wait_for_listener(addr).await?;
+    let (addr, mut requests) = start_panel(dir, channels).await?;
     let result = func(addr).await;
     event.send(r3v3rs3_api::event::ServerEvent::Shutdown)?;
     task.await??;
-    result
+    result?;
+    Ok(std::iter::from_fn(|| requests.try_recv().ok()).collect())
+}
+
+/// Starts the admin API of a server. Returns its address and its requests to the server process.
+async fn start_panel(
+    dir: &Path,
+    channels: ServerChannels,
+) -> anyhow::Result<(SocketAddr, mpsc::Receiver<ProcessRequest>)> {
+    let addr = alloc_tcp_port().await?.socket_addr();
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    // Room for two requests, so a request that is sent twice is seen.
+    let (process, requests) = mpsc::channel(2);
+    tokio::spawn(start_admin_on(
+        new_appinfo(dir, dir),
+        listener,
+        channels.command,
+        channels.callback,
+        channels.event,
+        channels.accounts,
+        process,
+    ));
+    wait_for_listener(addr).await?;
+    Ok((addr, requests))
 }
 
 fn app(name: &str, target: &str) -> Value {
@@ -1148,7 +1178,8 @@ async fn a_refused_restore_leaves_the_running_server_alone() -> anyhow::Result<(
     storage
         .add_account("editor", "editor-secret", false, Role::Editor)
         .await?;
-    with_admin(&dir.0, storage, refuse_restores).await?;
+    let requests = with_admin_requests(&dir.0, storage, refuse_restores).await?;
+    assert_eq!(requests, []);
     assert!(!dir.0.join(".disaster-recovery-pending").exists());
     Ok(())
 }
@@ -1170,15 +1201,17 @@ async fn refuse_restores(addr: SocketAddr) -> anyhow::Result<()> {
 }
 
 /// SQLite: a database file must not be replaced while a connection is open
-/// (https://www.sqlite.org/howtocorrupt.html, 4.2). The running server keeps its state, and the
-/// next start serves the state of the backup, whose audit log names who restored it.
+/// (https://www.sqlite.org/howtocorrupt.html, 4.2). The running server keeps its state and is asked
+/// once to restart. The next start serves the state of the backup, whose audit log names who
+/// restored it.
 #[tokio::test]
 async fn a_restore_waits_for_the_next_start() -> anyhow::Result<()> {
     let dir = TempDir::new("platform-dr-restore")?;
     let storage = platform_storage(&dir.0).await?;
     // A server that lost its database never answers, so the wait has a limit.
-    let first = with_admin(&dir.0, storage, restore_while_running);
-    tokio::time::timeout(std::time::Duration::from_secs(60), first).await??;
+    let first = with_admin_requests(&dir.0, storage, restore_while_running);
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(60), first).await??;
+    assert_eq!(requests, [ProcessRequest::Restart]);
 
     // The monitor tasks of the admin API end only with the process. They keep the audit log of the
     // first server open, so the next start gets a copy of the directory.

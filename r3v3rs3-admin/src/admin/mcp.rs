@@ -6489,7 +6489,7 @@ impl McpServer {
 
     /// Restore a full system disaster recovery backup snapshot by ID.
     #[tool(
-        description = "Overwrite the current server state with a disaster recovery bundle (`backup_id` from `list_disaster_recovery_backups`), decrypted with its `passphrase`. Every setting, proxy, account and platform record made after the bundle is lost. The server must be restarted afterwards to load the restored state. Returns the number of restored files. Needs a token with the edit scope and an admin account."
+        description = "Overwrite the current server state with a disaster recovery bundle (`backup_id` from `list_disaster_recovery_backups`), decrypted with its `passphrase`. Every setting, proxy, account and platform record made after the bundle is lost. The server then restarts itself to load the restored state, so its ports and this endpoint are closed for a short time. Returns the number of restored files. Needs a token with the edit scope and an admin account."
     )]
     async fn restore_disaster_recovery_backup(
         &self,
@@ -6512,7 +6512,7 @@ impl McpServer {
         json_result(serde_json::json!({
             "status": "restored",
             "files_restored": restored.0,
-            "message": "Disaster recovery snapshot restored successfully. Please restart r3v3rs3 to apply changes."
+            "message": "Disaster recovery snapshot restored successfully. The server restarts itself to load it."
         }))
     }
 

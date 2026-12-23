@@ -1254,7 +1254,6 @@ fn disaster_recovery_tab(props: &SubTabProps) -> Html {
     let on_upload_file = {
         let is_restoring = is_restoring.clone();
         let passphrase = passphrase.clone();
-        let load_backups = load_backups.clone();
         Callback::from(move |event: Event| {
             let input: HtmlInputElement = event.target_unchecked_into();
             let Some(file) = input.files().and_then(|files| files.get(0)) else {
@@ -1264,11 +1263,10 @@ fn disaster_recovery_tab(props: &SubTabProps) -> Html {
             input.set_value("");
             let is_restoring = is_restoring.clone();
             let pass = (*passphrase).clone();
-            let load_backups = load_backups.clone();
             let question = locale.t("settings.dr_restore_confirm").to_string();
             dialog::confirm_then(locale, question, async move {
                 is_restoring.set(true);
-                handle_dr_file_upload(file, pass, locale, load_backups).await;
+                handle_dr_file_upload(file, pass, locale).await;
                 is_restoring.set(false);
             });
         })
@@ -1317,17 +1315,12 @@ async fn execute_dr_create(
     }
 }
 
-async fn handle_dr_file_upload(
-    file: web_sys::File,
-    pass: String,
-    locale: Locale,
-    load_backups: Callback<()>,
-) {
+async fn handle_dr_file_upload(file: web_sys::File, pass: String, locale: Locale) {
     match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
         Ok(js_buf) => {
             let uint8_array = js_sys::Uint8Array::new(&js_buf);
             let bytes = uint8_array.to_vec();
-            handle_dr_restore_upload(locale, bytes, pass, load_backups).await;
+            handle_dr_restore_upload(locale, bytes, pass).await;
         }
         Err(_) => {
             dialog::message(locale, locale.t("backups.file_read_failed"), Icon::Error).await;
@@ -1335,12 +1328,8 @@ async fn handle_dr_file_upload(
     }
 }
 
-async fn handle_dr_restore_upload(
-    locale: Locale,
-    bytes: Vec<u8>,
-    passphrase: String,
-    load_backups: Callback<()>,
-) {
+/// Does not load the list again after a restore, because the server restarts.
+async fn handle_dr_restore_upload(locale: Locale, bytes: Vec<u8>, passphrase: String) {
     let mut builder = Request::post(&format!("{API_ENDPOINT}/disaster-recovery/restore-upload"))
         .header("content-type", "application/octet-stream");
     if !passphrase.is_empty() {
@@ -1359,7 +1348,6 @@ async fn handle_dr_restore_upload(
                 Icon::Success,
             )
             .await;
-            load_backups.emit(());
         }
         Err(err) => dialog::message(locale, &err, Icon::Error).await,
     }
@@ -1481,11 +1469,9 @@ fn render_dr_row(
     let on_restore = {
         let id = entry.id.clone();
         let pass = (**passphrase).clone();
-        let load_backups = load_backups.clone();
         Callback::from(move |_: MouseEvent| {
             let id = id.clone();
             let pass = pass.clone();
-            let load_backups = load_backups.clone();
             let question = locale.t("settings.dr_restore_confirm").to_string();
             dialog::confirm_then(locale, question, async move {
                 let body = RestoreDisasterRecoveryRequest {
@@ -1495,6 +1481,7 @@ fn render_dr_row(
                     "{API_ENDPOINT}/disaster-recovery/backups/{id}/restore"
                 ));
                 match send_json(locale, builder, &body).await {
+                    // The server restarts, so the list is not loaded again.
                     Ok(()) => {
                         dialog::message(
                             locale,
@@ -1502,7 +1489,6 @@ fn render_dr_row(
                             Icon::Success,
                         )
                         .await;
-                        load_backups.emit(());
                     }
                     Err(err) => dialog::message(locale, &err, Icon::Error).await,
                 }

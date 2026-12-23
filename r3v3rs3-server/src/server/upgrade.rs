@@ -13,6 +13,18 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 use tracing::info;
 
+/// The environment variable that names the socket to the previous process of an upgrade.
+pub const UPGRADE_IPC_FD: &str = "R3V3RS3_UPGRADE_IPC_FD";
+
+/// What the admin API asks the server process to do with itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessRequest {
+    /// Start the installed binary and hand the listeners to it.
+    HandOver,
+    /// Finish the running requests, then start again and load the restored state.
+    Restart,
+}
+
 /// The child answers this byte when its state is loaded and it can inherit the listeners.
 const READY: u8 = b'R';
 
@@ -95,6 +107,18 @@ pub async fn hand_over(exe_args: &[String], manifest: &[ListenerFd]) -> anyhow::
     Ok(())
 }
 
+/// Replaces this process with a fresh start of the server. The process id stays, so systemd and a
+/// container runtime keep tracking the service. Returns only when the start fails. The caller ends
+/// the worker first, because nothing of this process runs on.
+pub fn restart(exe_args: &[String]) -> anyhow::Result<std::convert::Infallible> {
+    use std::os::unix::process::CommandExt as _;
+    let err = std::process::Command::new(upgrade_exe()?)
+        .args(exe_args)
+        .env_remove(UPGRADE_IPC_FD)
+        .exec();
+    Err(err).context("failed to start the server again")
+}
+
 /// The path of the binary that the next process runs. When the file on disk was replaced,
 /// the kernel reports the old inode as `<path> (deleted)`; the upgrade wants the binary that
 /// carries the path now, so the suffix goes.
@@ -121,7 +145,7 @@ fn new_upgrade_command(
     let mut command = std::process::Command::new(exe);
     command
         .args(exe_args)
-        .env("R3V3RS3_UPGRADE_IPC_FD", "3")
+        .env(UPGRADE_IPC_FD, "3")
         .stdin(std::process::Stdio::null());
     // SAFETY: between fork and exec the closure calls only dup2 and fcntl, which are
     // async-signal-safe, and it allocates nothing.

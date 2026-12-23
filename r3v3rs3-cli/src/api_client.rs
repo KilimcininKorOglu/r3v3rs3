@@ -1822,7 +1822,7 @@ impl ApiClient {
         )
         .await?;
         println!(
-            "Disaster recovery snapshot {backup_id} restored successfully. Restart r3v3rs3 to apply changes."
+            "Disaster recovery snapshot {backup_id} restored successfully. The server restarts itself to load it."
         );
         Ok(())
     }
@@ -1877,7 +1877,7 @@ impl ApiClient {
             bail!("restore-upload failed ({status}): {text}");
         }
         println!(
-            "Disaster recovery bundle restored successfully from {file}. Restart r3v3rs3 to apply changes."
+            "Disaster recovery bundle restored successfully from {file}. The server restarts itself to load it."
         );
         Ok(())
     }

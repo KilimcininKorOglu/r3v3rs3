@@ -3,6 +3,7 @@ use super::{AppError, AppState};
 use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
 use crate::server::self_upgrade;
+use crate::server::upgrade::ProcessRequest;
 use axum::{Extension, Json, extract::State};
 use r3v3rs3_api::app::{UpgradeStage, UpgradeStageResponse, UpgradeStarted};
 use r3v3rs3_api::audit::AuditAction;
@@ -54,8 +55,8 @@ pub async fn upgrade(
     }
 
     set_stage(&state, Some(UpgradeStage::HandingOver));
-    // The signal loop of the server picks this up and hands the listeners to the new process.
-    if state.upgrade.try_send(()).is_err() {
+    // The server process picks this up and hands the listeners to the new process.
+    if state.process.try_send(ProcessRequest::HandOver).is_err() {
         set_stage(&state, None);
         return Err(Error::UpgradeFailed.into());
     }

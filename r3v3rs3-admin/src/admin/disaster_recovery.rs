@@ -7,6 +7,7 @@ use crate::platform::disaster_recovery::{
     create_dr_backup, delete_dr_backup, download_dr_backup, list_dr_backups,
 };
 use crate::platform::dr_restore::{StagedRestore, stage_backup_restore, stage_restore};
+use crate::server::upgrade::ProcessRequest;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -16,6 +17,8 @@ use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::platform::{
     CreateDisasterRecoveryRequest, DisasterRecoveryBackupEntry, RestoreDisasterRecoveryRequest,
 };
+use tokio::sync::mpsc::Permit;
+use tokio::sync::mpsc::error::TrySendError;
 
 /// Lists all disaster recovery backups.
 #[utoipa::path(
@@ -129,22 +132,40 @@ pub async fn delete(
 }
 
 /// Leaves the checked bundle for the next start, because the running server has its database
-/// open. Both audit logs get the record: the running one and the one that replaces it.
+/// open, and asks the server process to start again. Both audit logs get the record: the running
+/// one and the one that replaces it.
 async fn commit_restore(
     state: &AppState,
     caller: &Caller,
     staged: StagedRestore,
     record: AuditRecord,
 ) -> Result<Json<usize>, AppError> {
+    let restart = reserve_restart(state).map_err(platform_error)?;
     staged
         .record_audit(&caller.username, caller.client, record.clone())
         .await
         .map_err(platform_error)?;
     let restored = staged.commit().map_err(platform_error)?;
+    if let Some(restart) = restart {
+        restart.send(ProcessRequest::Restart);
+    }
     state
         .record_audit(&caller.username, caller.client, record)
         .await;
     Ok(Json(restored))
+}
+
+/// Holds the place of the restart request, so no bundle is left for a restart that nobody does.
+/// Returns `None` when the process already stops: its next start, or the process that took its
+/// ports over, loads the bundle.
+fn reserve_restart(state: &AppState) -> anyhow::Result<Option<Permit<'_, ProcessRequest>>> {
+    match state.process.try_reserve() {
+        Ok(permit) => Ok(Some(permit)),
+        Err(TrySendError::Closed(())) => Ok(None),
+        Err(TrySendError::Full(())) => {
+            anyhow::bail!("another upgrade or restart of the server already waits")
+        }
+    }
 }
 
 /// Restores platform state from a local disaster recovery backup ID.
@@ -155,7 +176,7 @@ async fn commit_restore(
     operation_id = "restore_disaster_recovery_backup",
     params(("id" = String, Path, description = "Disaster recovery backup id.")),
     request_body = RestoreDisasterRecoveryRequest,
-    responses((status = 200, description = "The disaster recovery backup was restored."), ErrorResponses)
+    responses((status = 200, description = "The disaster recovery backup was restored. The server restarts itself to load it."), ErrorResponses)
 )]
 pub async fn restore(
     State(state): State<AppState>,
@@ -180,7 +201,7 @@ pub async fn restore(
     path = "/restore-upload",
     tag = "platform",
     operation_id = "restore_disaster_recovery_upload",
-    responses((status = 200, description = "The uploaded disaster recovery backup was restored."), ErrorResponses)
+    responses((status = 200, description = "The uploaded disaster recovery backup was restored. The server restarts itself to load it."), ErrorResponses)
 )]
 pub async fn restore_upload(
     State(state): State<AppState>,
