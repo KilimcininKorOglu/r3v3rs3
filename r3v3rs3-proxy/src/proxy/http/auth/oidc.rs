@@ -3,6 +3,7 @@ use super::session::{ENDPOINT_PREFIX, safe_redirect};
 use super::{AuthContext, AuthRejection};
 use crate::cdn::fetch::HttpClient;
 use crate::hyper_tls::client::HttpsConnector;
+use crate::origin::matches_origin_host;
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use base64::Engine;
 use bytes::Bytes;
@@ -805,26 +806,6 @@ fn method_not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
     res
 }
 
-fn matches_origin_host(origin: &url::Url, req_host: &str) -> bool {
-    let Some(origin_host) = origin.host_str() else {
-        return false;
-    };
-    let (req_hostname, req_port) = match req_host.split_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()),
-        None => (req_host, None),
-    };
-    if !origin_host.eq_ignore_ascii_case(req_hostname) {
-        return false;
-    }
-    let origin_port = origin.port_or_known_default();
-    let expected_port = req_port.or_else(|| match origin.scheme() {
-        "https" => Some(443),
-        "http" => Some(80),
-        _ => None,
-    });
-    origin_port == expected_port
-}
-
 fn verify_origin(headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if site.eq_ignore_ascii_case("cross-site") || site.eq_ignore_ascii_case("same-site") {
@@ -1118,6 +1099,31 @@ mod tests {
             "https://example.com".parse().unwrap(),
         );
         assert!(verify_origin(&headers, &ctx));
+    }
+
+    /// Source: RFC 3986 3.2.2 (an IPv6 host is in brackets, its colons are not the port) and
+    /// RFC 6454 4 (the origin is the scheme, the host and the port).
+    #[test]
+    fn an_origin_with_an_ipv6_host_matches_its_own_port() -> anyhow::Result<()> {
+        let ctx = AuthContext {
+            client: "127.0.0.1".parse()?,
+            peer: "127.0.0.1".parse()?,
+            host: Some("[2001:db8::1]:8443"),
+            proto: "https",
+            base_path: "",
+            path_segments: &[],
+            preferences: Default::default(),
+            vhosts: &[],
+        };
+        for (origin, allowed) in [
+            ("https://[2001:db8::1]:8443", true),
+            ("https://[2001:db8::1]:9443", false),
+            ("https://[2001:db8::2]:8443", false),
+        ] {
+            let headers = HeaderMap::from_iter([(hyper::header::ORIGIN, origin.parse()?)]);
+            assert_eq!(verify_origin(&headers, &ctx), allowed, "{origin}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -3,6 +3,7 @@ use super::{AppError, AppState};
 use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
 use crate::config::account::url_origin;
+use crate::origin::matches_origin_host;
 use crate::proxy::http::client_ip::ProxiedClient;
 use crate::security::login_attempts::LoginAttemptKey;
 use crate::server::rpc::accounts::{
@@ -778,23 +779,19 @@ pub async fn delete_token(
     Ok(Json(()))
 }
 
-fn sanitize_rp_domain(raw: &str) -> String {
-    let domain = raw.split(':').next().unwrap_or("localhost");
-    if domain == "127.0.0.1" || domain == "::1" {
-        "localhost".to_string()
-    } else {
-        domain.to_string()
-    }
+/// The host of a `Host` header or a URL without the port. A loopback address gives `localhost`,
+/// because a browser adds no passkey on an IP address.
+fn rp_domain(host: &str) -> Option<String> {
+    let authority: http::uri::Authority = host.parse().ok()?;
+    Some(match authority.host() {
+        "127.0.0.1" | "[::1]" => "localhost".to_string(),
+        host => host.to_string(),
+    })
 }
 
 fn header_domain(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
     let val = headers.get(name)?.to_str().ok()?;
-    let domain = val.split(',').next()?.trim();
-    if domain.is_empty() {
-        None
-    } else {
-        Some(sanitize_rp_domain(domain))
-    }
+    rp_domain(val.split(',').next()?.trim())
 }
 
 fn domain_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -814,9 +811,9 @@ async fn extract_rp_id(state: &AppState, headers: &axum::http::HeaderMap) -> Str
     let data = state.data.lock().await;
     if let Some(url) = &data.config.public_url
         && let Ok(parsed) = url::Url::parse(url.as_str())
-        && let Some(host) = parsed.host_str()
+        && let Some(domain) = parsed.host_str().and_then(rp_domain)
     {
-        return sanitize_rp_domain(host);
+        return domain;
     }
     drop(data);
     if let Some(domain) = domain_from_headers(headers) {
@@ -837,7 +834,8 @@ fn may_add_passkey(origin: &str, public_url: Option<&PublicUrl>, request_domain:
         Some(address) => url_origin(address.as_str()).as_deref() == Some(origin),
         None => url::Url::parse(origin).is_ok_and(|url| {
             url.host_str()
-                .is_some_and(|host| sanitize_rp_domain(host).eq_ignore_ascii_case(request_domain))
+                .and_then(rp_domain)
+                .is_some_and(|domain| domain.eq_ignore_ascii_case(request_domain))
         }),
     }
 }
@@ -852,26 +850,6 @@ async fn passkey_origin(
     let public_url = state.data.lock().await.config.public_url.clone();
     let request_domain = domain_from_headers(headers).unwrap_or_default();
     may_add_passkey(origin, public_url.as_ref(), &request_domain).then(|| origin.to_string())
-}
-
-pub(crate) fn matches_origin_host(origin: &url::Url, req_host: &str) -> bool {
-    let Some(origin_host) = origin.host_str() else {
-        return false;
-    };
-    let (req_hostname, req_port) = match req_host.split_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()),
-        None => (req_host, None),
-    };
-    if !origin_host.eq_ignore_ascii_case(req_hostname) {
-        return false;
-    }
-    let origin_port = origin.port_or_known_default();
-    let expected_port = req_port.or_else(|| match origin.scheme() {
-        "https" => Some(443),
-        "http" => Some(80),
-        _ => None,
-    });
-    origin_port == expected_port
 }
 
 pub(crate) fn matches_origin_public_url(origin: &url::Url, public_url: &str) -> bool {
@@ -1300,6 +1278,43 @@ mod tests {
         // Sec-fetch-site same-origin -> allowed
         headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
         assert!(verify_origin(&headers, None).is_ok());
+    }
+
+    /// Source: RFC 3986 3.2.2 (an IPv6 host is in brackets, its colons are not the port) and
+    /// RFC 6454 4 (the origin is the scheme, the host and the port).
+    #[test]
+    fn an_origin_with_an_ipv6_host_matches_its_own_port() -> anyhow::Result<()> {
+        for (host, origin, allowed) in [
+            ("[2001:db8::1]:46492", "http://[2001:db8::1]:46492", true),
+            ("[2001:db8::1]", "https://[2001:db8::1]", true),
+            ("[2001:db8::1]:46492", "http://[2001:db8::1]:3000", false),
+            ("[2001:db8::1]:46492", "http://[2001:db8::2]:46492", false),
+            ("[2001:db8::1]:46492", "http://[2001:db8::1]", false),
+        ] {
+            let headers = axum::http::HeaderMap::from_iter([
+                (axum::http::header::HOST, host.parse()?),
+                (axum::http::header::ORIGIN, origin.parse()?),
+            ]);
+            let result = verify_origin(&headers, None);
+            assert_eq!(result.is_ok(), allowed, "{origin} at {host}");
+        }
+        Ok(())
+    }
+
+    /// Source: RFC 3986 3.2.2 and WebAuthn Level 2 7.1 step 9. The page of another IPv6 address
+    /// adds no passkey.
+    #[test]
+    fn a_passkey_is_added_only_at_the_same_ipv6_address() -> anyhow::Result<()> {
+        let host = "[2001:db8::1]:46492".parse()?;
+        let headers = axum::http::HeaderMap::from_iter([(axum::http::header::HOST, host)]);
+        let domain = domain_from_headers(&headers).unwrap_or_default();
+        assert!(may_add_passkey("http://[2001:db8::1]:46492", None, &domain));
+        assert!(!may_add_passkey(
+            "http://[2001:db8::2]:46492",
+            None,
+            &domain
+        ));
+        Ok(())
     }
 
     #[test]

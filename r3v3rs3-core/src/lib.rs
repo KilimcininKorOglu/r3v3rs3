@@ -25,6 +25,7 @@ pub mod keys;
 pub mod kv;
 pub mod log;
 pub mod notify;
+pub mod origin;
 pub mod release;
 pub mod running;
 pub mod sessions;
