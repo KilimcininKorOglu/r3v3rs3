@@ -173,7 +173,7 @@ async fn send(
     Ok(response)
 }
 
-/// The body of a small answer, such as the XML of a multipart step.
+/// The body of a small answer, such as the XML of a multipart step or of one page of a list.
 async fn small_body(response: http::Response<hyper::body::Incoming>) -> anyhow::Result<String> {
     let body = tokio::time::timeout(UPLOAD_TIMEOUT, BodyExt::collect(response.into_body()))
         .await?
@@ -361,9 +361,14 @@ async fn write_body(
     Ok(size)
 }
 
+/// The pages that one list may take, 1,000 objects each, so a bucket that always names a next
+/// page cannot hold the request forever.
+const MAX_LIST_PAGES: usize = 1_000;
+
 fn build_list_request(
     config: &S3Config,
     filter_prefix: &str,
+    token: Option<&str>,
 ) -> anyhow::Result<Request<Full<Bytes>>> {
     let url = url::Url::parse(&config.endpoint).context("the S3 endpoint is not a URL")?;
     let scheme = url.scheme();
@@ -372,7 +377,7 @@ fn build_list_request(
     }
     let host = host(&url);
     let path = bucket_path(&url);
-    let query = list_query_string(config, filter_prefix);
+    let query = list_query_string(config, filter_prefix, token);
 
     let amz_date = sigv4::amz_date(OffsetDateTime::now_utc());
     let empty_payload: &[u8] = b"";
@@ -403,33 +408,61 @@ fn build_list_request(
     Ok(request)
 }
 
-/// Lists objects under `{prefix}/{filter_prefix}` using S3 `ListObjectsV2`.
+/// Lists every object under `{prefix}/{filter_prefix}` using S3 `ListObjectsV2`. One answer
+/// holds at most 1,000 objects, and a truncated answer carries the token of the next one.
 pub(crate) async fn list_objects(
     client: &HttpClient,
     config: &S3Config,
     filter_prefix: &str,
 ) -> anyhow::Result<Vec<S3ObjectItem>> {
-    let request = build_list_request(config, filter_prefix)?;
-    let response = tokio::time::timeout(UPLOAD_TIMEOUT, client.request(request)).await??;
-    if !response.status().is_success() {
-        bail!("the S3 bucket answered {}", response.status());
+    let mut items = Vec::new();
+    let mut token = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let xml = list_page(client, config, filter_prefix, token.as_deref()).await?;
+        items.extend(parse_s3_contents(&xml));
+        token = next_page_token(&xml)?;
+        if token.is_none() {
+            return Ok(items);
+        }
     }
-    let body_bytes = BodyExt::collect(response.into_body())
-        .await
-        .map_err(|err| anyhow::anyhow!("{err}"))?
-        .to_bytes();
-    let text = std::str::from_utf8(&body_bytes).context("S3 response is not valid UTF-8")?;
-    Ok(parse_s3_contents(text))
+    bail!("the S3 bucket did not end its list after {MAX_LIST_PAGES} pages")
 }
 
-fn list_query_string(config: &S3Config, filter_prefix: &str) -> String {
-    let p = list_query_prefix(config, filter_prefix);
-    if p.is_empty() {
-        "list-type=2".to_string()
-    } else {
-        let encoded = utf8_percent_encode(&p, AWS_QUERY_SET).to_string();
-        format!("list-type=2&prefix={encoded}")
+/// The XML of one page of the list; `token` names the page, and the first page has none.
+async fn list_page(
+    client: &HttpClient,
+    config: &S3Config,
+    filter_prefix: &str,
+    token: Option<&str>,
+) -> anyhow::Result<String> {
+    let request = build_list_request(config, filter_prefix, token)?;
+    small_body(send(client, request).await?).await
+}
+
+/// The token of the next page, or nothing on the last page.
+fn next_page_token(xml: &str) -> anyhow::Result<Option<String>> {
+    if parse_xml_tag(xml, "IsTruncated") != Some("true") {
+        return Ok(None);
     }
+    let token = parse_xml_tag(xml, "NextContinuationToken")
+        .context("the S3 bucket answered a truncated list without a continuation token")?;
+    Ok(Some(xml_unescape(token)))
+}
+
+/// The canonical query of one page: SigV4 needs the parameters sorted by name.
+fn list_query_string(config: &S3Config, filter_prefix: &str, token: Option<&str>) -> String {
+    let mut query = String::new();
+    if let Some(token) = token {
+        let token = utf8_percent_encode(token, AWS_QUERY_SET);
+        query.push_str(&format!("continuation-token={token}&"));
+    }
+    query.push_str("list-type=2");
+    let prefix = list_query_prefix(config, filter_prefix);
+    if !prefix.is_empty() {
+        let prefix = utf8_percent_encode(&prefix, AWS_QUERY_SET);
+        query.push_str(&format!("&prefix={prefix}"));
+    }
+    query
 }
 
 fn list_query_prefix(config: &S3Config, filter: &str) -> String {
@@ -706,12 +739,67 @@ mod tests {
     #[test]
     fn query_string_is_canonicalized() {
         let conf = config("https://s3.example.com/bucket", "databases");
-        let q = list_query_string(&conf, "shop");
+        let q = list_query_string(&conf, "shop", None);
         assert_eq!(q, "list-type=2&prefix=databases%2Fshop");
 
         let conf_empty = config("https://s3.example.com/bucket", "");
-        let q_empty = list_query_string(&conf_empty, "");
+        let q_empty = list_query_string(&conf_empty, "", None);
         assert_eq!(q_empty, "list-type=2");
+    }
+
+    /// One answer of `ListObjectsV2` with the object `key`; `rest` tells about the next page.
+    fn list_answer(key: &str, rest: &str) -> String {
+        format!(
+            "<ListBucketResult>{rest}<Contents><Key>{key}</Key><Size>1</Size></Contents></ListBucketResult>"
+        )
+    }
+
+    /// The S3 API, `ListObjectsV2`: a truncated answer names the next page with
+    /// `NextContinuationToken`, and SigV4 signs the query parameters sorted by name. The token is
+    /// opaque, so it can hold characters that XML and the query encode.
+    #[tokio::test]
+    async fn a_list_reads_every_page_of_the_bucket() {
+        let mut server = mockito::Server::new_async().await;
+        let next = "<IsTruncated>true</IsTruncated><NextContinuationToken>1u/x+a&amp;b=</NextContinuationToken>";
+        let pages = [
+            ("list-type=2", list_answer("db/1.dump.gz", next)),
+            (
+                "continuation-token=1u%2Fx%2Ba%26b%3D&list-type=2",
+                list_answer("db/2.dump.gz", "<IsTruncated>false</IsTruncated>"),
+            ),
+        ];
+        for (query, body) in pages {
+            server
+                .mock("GET", "/bucket")
+                .match_query(mockito::Matcher::Exact(query.into()))
+                .with_body(body)
+                .create_async()
+                .await;
+        }
+        let client = crate::cdn::fetch::build_client().await.unwrap();
+        let config = config(&format!("{}/bucket", server.url()), "");
+        let items = list_objects(&client, &config, "").await.unwrap();
+        let keys: Vec<_> = items.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(keys, ["db/1.dump.gz", "db/2.dump.gz"]);
+    }
+
+    /// The answer of the bucket is outside input: a truncated answer without a token must fail,
+    /// because a partial list would hide backups.
+    #[tokio::test]
+    async fn a_truncated_list_without_a_token_fails() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/bucket?list-type=2")
+            .with_body(list_answer("db/1", "<IsTruncated>true</IsTruncated>"))
+            .create_async()
+            .await;
+        let client = crate::cdn::fetch::build_client().await.unwrap();
+        let config = config(&format!("{}/bucket", server.url()), "");
+        let err = list_objects(&client, &config, "").await.unwrap_err();
+        assert!(
+            err.to_string().contains("without a continuation token"),
+            "{err}"
+        );
     }
 
     type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Vec<u8>)>>>;
