@@ -14,21 +14,23 @@ use std::time::Duration;
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
-use common::{
-    TestStorage, alloc_tcp_port, send, session_cookie, wait_for_listener, wait_until, with_server,
-};
+use common::{TestStorage, alloc_tcp_port, send, session_cookie, wait_for_listener, with_server};
 
 const TOKEN: &str = "hook-token";
 
 /// Waits until the webhook got the expected requests. The notifier delivers in a background
 /// task with a new HTTP client, which takes longer than a fixed sleep while the other test
-/// files run in the same process, and the server stops sending once the test ends.
+/// files run in the same process, and the server stops sending once the test ends. Three attempts
+/// alone wait 3 seconds between them, so the limit is far above that.
 async fn wait_for_delivery(mock: Arc<mockito::Mock>) -> anyhow::Result<()> {
-    let delivered = || {
-        let mock = mock.clone();
-        async move { Ok(mock.matched_async().await) }
+    let delivered = async {
+        while !mock.matched_async().await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     };
-    wait_until(delivered, "the webhook did not get the notification").await
+    tokio::time::timeout(Duration::from_secs(30), delivered)
+        .await
+        .map_err(|_| anyhow::anyhow!("the webhook did not get the notification"))
 }
 
 /// A storage with one CA certificate and a webhook that marks every certificate as expiring. The
