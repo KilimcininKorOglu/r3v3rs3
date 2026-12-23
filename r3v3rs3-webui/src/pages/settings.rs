@@ -1934,34 +1934,37 @@ mod tests {
     #[test]
     fn a_zero_duration_is_marked_at_its_field() {
         type Field = fn(&mut Fields) -> &mut String;
-        let cases: [(&str, &str, Field); 5] = [
+        // The path is in parts, because the locale test reads a literal like `log.name` as a key.
+        let cases: [(&str, &[&str], Field); 5] = [
             (
                 "background_task_interval",
-                "background_task_interval",
+                &["background_task_interval"],
                 |fields| &mut fields.background_task_interval,
             ),
             (
                 "login_attempts_reset",
-                "admin.login_attempts_reset",
+                &["admin", "login_attempts_reset"],
                 |fields| &mut fields.login_attempts_reset,
             ),
             (
                 "database_log_retention",
-                "log.database_log_retention",
+                &["log", "database_log_retention"],
                 |fields| &mut fields.database_log_retention,
             ),
-            ("audit_log_retention", "log.audit_log_retention", |fields| {
-                &mut fields.audit_log_retention
-            }),
-            ("acme_exec_timeout", "acme_exec.timeout", |fields| {
+            (
+                "audit_log_retention",
+                &["log", "audit_log_retention"],
+                |fields| &mut fields.audit_log_retention,
+            ),
+            ("acme_exec_timeout", &["acme_exec", "timeout"], |fields| {
                 &mut fields.acme_exec_timeout
             }),
         ];
-        for (key, setting, field) in cases {
+        for (key, path, field) in cases {
             let mut fields = Fields::from_config(&AppConfig::default());
             *field(&mut fields) = "0s".into();
             let message = Locale::En.error_message(&Error::ZeroDuration {
-                name: setting.into(),
+                name: path.join("."),
             });
             assert_eq!(
                 parse_fields(Locale::En, &fields),
