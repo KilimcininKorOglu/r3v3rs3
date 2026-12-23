@@ -571,7 +571,7 @@ mod tests {
     use crate::config::sqlite::SqliteStorage;
     use crate::config::storage::Storage as _;
     use crate::platform::Platform;
-    use crate::platform::tests::platform;
+    use crate::platform::tests::{TempDir, platform};
     use base64::{Engine as _, engine::general_purpose};
     use r3v3rs3_api::platform::{
         AppRequest, AppSource, AppSpec, BackupConfig, EnvEntry, LOCAL_TARGET,
@@ -946,6 +946,59 @@ mod tests {
         restore(&dir.0, &bundle).await?;
         let platform = restarted(&dir.0).await?;
         verify_rotated_secrets(&platform, app_id, &webhook).await
+    }
+
+    /// Restores the backup on a new server and checks that it opens every secret.
+    async fn check_on_a_new_server(
+        bundle: &[u8],
+        (app_id, webhook): (ShortId, &str),
+    ) -> anyhow::Result<()> {
+        let name = format!("r3v3rs3-new-server-{:x}", rand::random::<u64>());
+        let dir = TempDir(std::env::temp_dir().join(name));
+        restore(&dir.0, bundle).await?;
+        let platform = restarted(&dir.0).await?;
+        verify_rotated_secrets(&platform, app_id, webhook).await?;
+        platform.close().await;
+        Ok(())
+    }
+
+    /// Requirement: a disaster recovery backup opens its own secrets on a new server. The files of
+    /// this server are those of a crash between the transaction and the rename of the new key.
+    #[tokio::test]
+    async fn a_backup_of_an_unfinished_rotation_restores_the_secrets() -> anyhow::Result<()> {
+        let (platform, dir) = platform().await?;
+        let (app_id, webhook) = populate_test_app_and_settings(&platform).await?;
+        platform.rotate_platform_key().await?;
+        platform.close().await;
+        let key = dir.0.join(KEY_FILE);
+        std::fs::rename(&key, dir.0.join("r3v3rs3.key.new"))?;
+        std::fs::rename(dir.0.join("r3v3rs3.key.old"), &key)?;
+
+        let bundle = backup(&dir.0).await?;
+        check_on_a_new_server(&bundle, (app_id, &webhook)).await
+    }
+
+    /// Requirement: a backup opens its own secrets, also when a whole rotation runs between two of
+    /// its steps.
+    #[tokio::test]
+    async fn a_backup_during_a_rotation_restores_the_secrets() -> anyhow::Result<()> {
+        let (platform, dir) = platform().await?;
+        let (app_id, webhook) = populate_test_app_and_settings(&platform).await?;
+        for polls in 1..200 {
+            let mut running = std::pin::pin!(backup(&dir.0));
+            let finished = stop_after(polls, running.as_mut()).await;
+            rotation(&platform).await?;
+            let Some(bundle) = finished else {
+                check_on_a_new_server(&running.await?, (app_id, &webhook))
+                    .await
+                    .context(format!("the rotation ran after {polls} polls"))?;
+                continue;
+            };
+            bundle?;
+            assert!(polls > 1, "the test needs a backup that it can stop");
+            return Ok(());
+        }
+        anyhow::bail!("the backup did not finish")
     }
 
     #[tokio::test]

@@ -1108,7 +1108,7 @@ Yönetim altındaki **Webhook'lar** sayfası, giden olay bildirim hedeflerini y�
 - **Ayarlar Modalı**: Otomatik UTC günlük yedekleme saatini, saklanacak yedek limitini, uzak depolama hedeflerini (S3, SFTP, rsync), periyodik geri yükleme testini ve Dead Man's Snitch / Heartbeat ping URL'sini yapılandırma.
 
 #### 2. Platform Felaket Kurtarma (.r3bundle)
-- **Şifreli Platform Yedekleri**: `r3v3rs3.db` veritabanı, ana şifreleme anahtarları (`r3v3rs3.key`), küme mühür anahtarları, TLS sertifikaları, hesaplar ve uygulama tanımlarını içeren tek paketli, AES-256-GCM ile şifrelenmiş `.r3bundle` snapshot'ları oluşturma.
+- **Şifreli Platform Yedekleri**: `r3v3rs3.db` veritabanı, ana şifreleme anahtarları (`r3v3rs3.key` ve varsa önceki anahtar ile bitmemiş bir yenilemenin anahtarı), küme mühür anahtarları, TLS sertifikaları, hesaplar ve uygulama tanımlarını içeren tek paketli, AES-256-GCM ile şifrelenmiş `.r3bundle` snapshot'ları oluşturma.
 - **Uzak S3 Replikasyonu**: Yedek ayarlarında yapılandırılan uzak S3 bulut depolamasına felaket kurtarma paketlerini otomatik olarak yükleme.
 - **Snapshot Yönetim Tablosu**: Snapshot ID'si, zaman damgası, boyutu, arşivlenen dosya sayısı ve S3 yükleme rozetini inceleme; standart eylem simgeleriyle indirme, geri yükleme veya silme işlemlerini yürütme.
 - **Yükle ve Geri Yükle**: Bir `.r3bundle` paket dosyasını yükleyip zorunlu parolasıyla tüm platform durumunu tek adımda geri yükleme. Her geri yüklemeden sonra sunucu, geri yüklenen durumu kullanmak için kendini yeniden başlatır.

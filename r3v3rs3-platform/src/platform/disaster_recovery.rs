@@ -5,7 +5,7 @@
 //! platform secrets key, and cluster sealing keys into an AES-256-GCM encrypted `.r3bundle`.
 
 use super::dr_restore::{apply_pending_restore, ensure_database_closed, stage_restore};
-use crate::config::DATABASE_FILE;
+use crate::config::{DATABASE_FILE, KEY_FILE, KEY_FILE_NEW, KEY_FILE_OLD};
 use anyhow::{Context as _, anyhow};
 use argon2::Argon2;
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
@@ -27,9 +27,14 @@ pub const SALT_LEN: usize = 16;
 const AAD_BYTES: &[u8] = b"r3v3rs3-disaster-recovery";
 pub const DISASTER_RECOVERY_DIR: &str = "disaster-recovery";
 
+/// The files of a backup in the order of their reads. A key rotation can run at the same time, so
+/// the key files come after the database, and in the order of `load_keys`: one of them then opens
+/// the secrets of the database.
 const ROOT_CONFIG_FILES: &[&str] = &[
-    "r3v3rs3.key",
-    "r3v3rs3.db",
+    DATABASE_FILE,
+    KEY_FILE_NEW,
+    KEY_FILE,
+    KEY_FILE_OLD,
     "cdn-ranges.json",
     "app-store.json",
     "engines.json",
@@ -201,18 +206,28 @@ async fn collect_root_files(
     files: &mut Vec<(String, Vec<u8>)>,
 ) -> anyhow::Result<()> {
     for filename in ROOT_CONFIG_FILES {
-        let path = config_dir.join(filename);
-        if !path.is_file() {
-            continue;
+        if let Some(bytes) = read_root_file(&config_dir.join(filename)).await? {
+            files.push(((*filename).to_string(), bytes));
         }
-        let bytes = if filename.ends_with(".db") {
-            snapshot_db(&path).await?
-        } else {
-            read_file(&path)?
-        };
-        files.push(((*filename).to_string(), bytes));
     }
     Ok(())
+}
+
+/// `None` when the file does not exist. The last step of a key rotation renames a key file, so it
+/// can also go between the check and the read.
+async fn read_root_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    if path.extension().is_some_and(|extension| extension == "db") {
+        return snapshot_db(path).await.map(Some);
+    }
+    match fs::read(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        bytes => bytes
+            .map(Some)
+            .with_context(|| format!("cannot read {}", path.display())),
+    }
 }
 
 fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
@@ -330,9 +345,7 @@ fn resolve_target_path(canonical_dest: &Path, rel_path: &Path) -> anyhow::Result
 
 fn is_secret_key_file(target: &Path) -> bool {
     let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    file_name == "r3v3rs3.key"
-        || file_name == "platform.key"
-        || file_name == "key.pem"
+    [KEY_FILE_NEW, KEY_FILE_OLD, "key.pem"].contains(&file_name)
         || file_name.ends_with(".key")
         || target.components().any(|c| c.as_os_str() == "keys")
 }
@@ -765,19 +778,21 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
+        let key_files = ["r3v3rs3.key", "r3v3rs3.key.new", "r3v3rs3.key.old"];
         let mut tar_bytes = Vec::new();
         {
             let enc = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::default());
             let mut tar = tar::Builder::new(enc);
 
-            // Append r3v3rs3.key with mode 0o644 (loose permissions)
-            let mut h1 = tar::Header::new_old();
+            // Append the encryption keys with mode 0o644 (loose permissions)
             let key_data = b"supersecretkey123456";
-            h1.set_size(key_data.len() as u64);
-            h1.set_mode(0o644);
-            h1.set_cksum();
-            tar.append_data(&mut h1, "r3v3rs3.key", &key_data[..])
-                .unwrap();
+            for name in key_files {
+                let mut h1 = tar::Header::new_old();
+                h1.set_size(key_data.len() as u64);
+                h1.set_mode(0o644);
+                h1.set_cksum();
+                tar.append_data(&mut h1, name, &key_data[..]).unwrap();
+            }
 
             // Append certs/mycert/key.pem with mode 0o777 (loose permissions)
             let mut h2 = tar::Header::new_old();
@@ -791,10 +806,12 @@ mod tests {
         }
 
         let count = unpack_tar_gz(&tar_bytes, &temp_dir).unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 4);
 
-        let m1 = fs::metadata(temp_dir.join("r3v3rs3.key")).unwrap();
-        assert_eq!(m1.permissions().mode() & 0o777, 0o600);
+        for name in key_files {
+            let m1 = fs::metadata(temp_dir.join(name)).unwrap();
+            assert_eq!(m1.permissions().mode() & 0o777, 0o600, "{name}");
+        }
 
         let m2 = fs::metadata(temp_dir.join("certs/key.pem")).unwrap();
         assert_eq!(m2.permissions().mode() & 0o777, 0o600);
