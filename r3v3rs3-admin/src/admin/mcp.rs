@@ -702,7 +702,8 @@ pub struct UpdateAccountParams {
     pub username: String,
     /// Role of the account: "admin", "editor", or "viewer".
     pub role: String,
-    /// Optional new password. Omitted or empty keeps current password.
+    /// Optional new password. It also deletes the passkeys of the account. Omitted or empty keeps
+    /// current password.
     pub password: Option<String>,
     /// Optional list of proxy IDs the account is restricted to.
     pub proxies: Option<Vec<String>>,
@@ -7455,7 +7456,7 @@ impl McpServer {
 
     /// Update an existing user account. Needs the edit scope.
     #[tool(
-        description = "Change an account (`username`): `role` (`admin`, `editor` or `viewer`) is required, `password` sets a new password (omitted or empty keeps it), `proxies` replaces the proxy list (omitted removes the limit; not allowed for an admin). A change of the role, the proxy list or the password ends the sessions of the account and disables its existing API and MCP tokens. A new password for your own account needs `current_password`, and `totp_code` when TOTP is on; ask the user for both and never guess them. You cannot take the admin role from your own account, and at least one admin must remain. Needs a token with the edit scope and an admin account."
+        description = "Change an account (`username`): `role` (`admin`, `editor` or `viewer`) is required, `password` sets a new password (omitted or empty keeps it), `proxies` replaces the proxy list (omitted removes the limit; not allowed for an admin). A change of the role, the proxy list or the password ends the sessions of the account and disables its existing API and MCP tokens. A new password also deletes the passkeys of the account. A new password for your own account needs `current_password`, and `totp_code` when TOTP is on; ask the user for both and never guess them. You cannot take the admin role from your own account, and at least one admin must remain. Needs a token with the edit scope and an admin account."
     )]
     async fn update_account(
         &self,

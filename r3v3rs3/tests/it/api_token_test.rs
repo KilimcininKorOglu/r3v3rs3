@@ -10,8 +10,8 @@ use r3v3rs3::{
 };
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::auth::{
-    Account, ApiTokenCreated, ApiTokenInfo, CreateApiTokenRequest, LoginMethod, LoginRequest,
-    PasskeyCredential, Role, TokenScope,
+    Account, AccountInfo, ApiTokenCreated, ApiTokenInfo, CreateApiTokenRequest, LoginMethod,
+    LoginRequest, PasskeyCredential, Role, TokenScope,
 };
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderName, SET_COOKIE};
 use reqwest::{Client, Method, StatusCode};
@@ -134,6 +134,39 @@ impl Panel {
             .send(session(admin), Method::GET, "/api/accounts", None)
             .await?;
         Ok(response.error_for_status()?.json().await?)
+    }
+
+    /// The sorted passkey ids of all accounts.
+    async fn passkeys(&self, admin: &str) -> anyhow::Result<Vec<String>> {
+        let accounts: Vec<AccountInfo> = serde_json::from_value(self.stored(admin).await?)?;
+        let passkeys = accounts.into_iter().flat_map(|account| account.passkeys);
+        let mut ids: Vec<String> = passkeys.map(|passkey| passkey.id).collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    async fn update_account(
+        &self,
+        admin: &str,
+        username: &str,
+        update: &Value,
+    ) -> anyhow::Result<()> {
+        let path = format!("/api/accounts/{username}");
+        self.send(session(admin), Method::PUT, &path, Some(update))
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// The passkey ids of all accounts after a change of the account.
+    async fn passkeys_after(
+        &self,
+        admin: &str,
+        username: &str,
+        update: &Value,
+    ) -> anyhow::Result<Vec<String>> {
+        self.update_account(admin, username, update).await?;
+        self.passkeys(admin).await
     }
 
     /// A registration request that the server accepts: a new P-256 key and the client data of a
@@ -340,13 +373,7 @@ async fn wrong_passwords_of_a_passkey_change_are_limited() -> anyhow::Result<()>
 async fn a_passkey_change_of_a_totp_account_needs_the_code_too() -> anyhow::Result<()> {
     let owner = Account {
         role: Role::Admin,
-        passkeys: vec![PasskeyCredential {
-            id: "owner-key".into(),
-            name: "owner-key".into(),
-            public_key: String::new(),
-            counter: 0,
-            created_at: 0,
-        }],
+        passkeys: vec![stored_passkey("owner-key")],
         ..new_account("owner-secret", true)?
     };
     let mut config = AppConfig::default();
@@ -368,6 +395,58 @@ async fn a_passkey_change_of_a_totp_account_needs_the_code_too() -> anyhow::Resu
             .delete_passkey(session(&cookie), "owner-key", &confirmation)
             .await?;
         assert_eq!(status, StatusCode::OK);
+        Ok(())
+    })
+    .await
+}
+
+fn stored_passkey(id: &str) -> PasskeyCredential {
+    PasskeyCredential {
+        id: id.into(),
+        name: id.into(),
+        public_key: String::new(),
+        counter: 0,
+        created_at: 0,
+    }
+}
+
+fn account_with_passkey(password: &str, role: Role, passkey: &str) -> anyhow::Result<Account> {
+    Ok(Account {
+        role,
+        passkeys: vec![stored_passkey(passkey)],
+        ..new_account(password, false)?
+    })
+}
+
+/// Source: the attack that a new password must stop. A person who added an own passkey to the
+/// account keeps the access after the owner or an admin sets a new password, because a passkey
+/// opens a session without the password. A change of the role alone is no such reset.
+#[tokio::test]
+async fn a_new_password_removes_the_passkeys_of_the_account() -> anyhow::Result<()> {
+    let admin = account_with_passkey("secret", Role::Admin, "admin-key")?;
+    let staff = account_with_passkey("staff-secret", Role::Editor, "staff-key")?;
+    let storage = TestStorage::builder()
+        .stored_account("admin", admin)
+        .stored_account("staff", staff)
+        .build();
+    with_storage("password-passkeys", storage, |addr| async move {
+        let client = Client::new();
+        let panel = Panel { client, addr };
+        let cookie = admin_session_cookie(addr).await?;
+
+        let role = json!({ "role": "viewer" });
+        let left = panel.passkeys_after(&cookie, "staff", &role).await?;
+        assert_eq!(left, ["admin-key", "staff-key"]);
+
+        let reset = json!({ "role": "viewer", "password": "staff-new-secret" });
+        let left = panel.passkeys_after(&cookie, "staff", &reset).await?;
+        assert_eq!(left, ["admin-key"]);
+
+        let own = json!({ "role": "admin", "password": "admin-new-secret" });
+        let own = confirmed(&own, "secret");
+        panel.update_account(&cookie, "admin", &own).await?;
+        let cookie = login_when_allowed(addr, "admin", "admin-new-secret").await?;
+        assert!(panel.passkeys(&cookie).await?.is_empty());
         Ok(())
     })
     .await

@@ -45,6 +45,7 @@ Each panel account has a role. An editor or a viewer can also have a proxy list.
 - At least one admin account remains. A change that removes the last admin gets `400 last_admin`.
 - An account cannot delete itself or change its own role. The admin API answers `400 cannot_change_own_account`.
 - A change of the role, the proxy list or the password ends the sessions that started before the change. This applies to the admin panel sessions and to the Admin Session sign-ins of the proxies.
+- A new password deletes the passkeys of the account, also when another admin sets it. A person who added an own passkey to the account then loses the access. Add your passkeys again with the new password.
 - An account that changes its own password sends the current password, and the TOTP code when TOTP is on. The same applies when an account adds or deletes a passkey. A wrong value gets `400 invalid_login_credentials` and counts as a failed sign-in, so repeated wrong values get `429 too_many_login_attempts`.
 - A TOTP code works only once. If you signed in just now, wait for the next code, at most 30 seconds.
 - A deleted account loses its sessions.

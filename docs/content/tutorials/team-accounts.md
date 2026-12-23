@@ -178,7 +178,7 @@ $ curl -s -b cookies.txt -X PUT http://localhost:46492/api/accounts/admin \
 null
 ```
 
-After this change you sign in again, and your API tokens and MCP connections stop working.
+After this change you sign in again, and your API tokens and MCP connections stop working. A new password also deletes the passkeys of the account, for your own account and for every other one.
 
 ## Step 7: Read Who Changed What
 

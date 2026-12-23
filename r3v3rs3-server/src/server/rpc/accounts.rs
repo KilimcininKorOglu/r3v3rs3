@@ -562,7 +562,8 @@ async fn hash_account(password: String, totp: bool) -> Result<Account, Error> {
 }
 
 /// Applies the change, and records the time of the change when the role, the proxy list or the
-/// password changes.
+/// password changes. A new password also removes the passkeys, because a passkey that another
+/// person added would still open the account.
 fn apply_update(
     account: &mut Account,
     role: Role,
@@ -574,6 +575,7 @@ fn apply_update(
     account.proxies = proxies;
     if let Some(password) = password {
         account.password = password;
+        account.passkeys.clear();
     }
     if changed {
         account.credentials_changed_at = unix_ms();

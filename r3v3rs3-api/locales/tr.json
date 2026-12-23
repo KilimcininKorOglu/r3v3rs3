@@ -20,7 +20,7 @@
   "accounts.edit_title": "{username} hesabını düzenle",
   "accounts.empty": "Henüz hesap eklenmedi.",
   "accounts.new_password": "Yeni parola",
-  "accounts.new_password_hint": "Parolayı değiştirmek istemiyorsanız boş bırakın.",
+  "accounts.new_password_hint": "Parolayı değiştirmek istemiyorsanız boş bırakın. Yeni parola, hesabın passkey'lerini siler.",
   "accounts.no_proxies": "Hiçbir proxy",
   "accounts.password": "Parola",
   "accounts.proxies": "Proxy'ler",

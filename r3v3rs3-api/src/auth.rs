@@ -216,7 +216,7 @@ pub struct AccountUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Vec<String>>)]
     pub proxies: Option<BTreeSet<ShortId>>,
-    /// A new password. Absent keeps the password.
+    /// A new password. It also deletes the passkeys of the account. Absent keeps the password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     /// Needed when an account changes its own password.

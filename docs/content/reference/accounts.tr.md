@@ -45,6 +45,7 @@ Her panel hesabının bir rolü vardır. Editör ve izleyici hesaplarının bir 
 - En az bir admin hesabı kalır. Son admin'i kaldıran değişiklik `400 last_admin` alır.
 - Bir hesap kendini silemez ve kendi rolünü değiştiremez. Yönetim API'si `400 cannot_change_own_account` döndürür.
 - Rol, proxy listesi veya parola değişince değişiklikten önce açılan oturumlar sona erer. Bu kural yönetim paneli oturumlarına ve proxy'lerin Panel Oturumu girişlerine uygulanır.
+- Yeni parola, hesabın passkey'lerini siler. Parolayı başka bir admin değiştirdiğinde de aynı kural geçerlidir. Böylece hesaba kendi passkey'ini ekleyen biri erişimini kaybeder. Passkey'lerinizi yeni parolayla yeniden ekleyin.
 - Kendi parolasını değiştiren hesap mevcut parolayı, TOTP açıksa TOTP kodunu da gönderir. Passkey ekleyen veya silen hesap için de aynı kural geçerlidir. Yanlış değer `400 invalid_login_credentials` alır ve başarısız giriş sayılır. Bu yüzden tekrarlanan yanlış değerler `429 too_many_login_attempts` alır.
 - Bir TOTP kodu yalnız bir kez çalışır. Az önce giriş yaptıysanız sonraki kodu bekleyin. Bu süre en fazla 30 saniyedir.
 - Silinen hesabın oturumları sona erer.

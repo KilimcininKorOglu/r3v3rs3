@@ -178,7 +178,7 @@ $ curl -s -b cookies.txt -X PUT http://localhost:46492/api/accounts/admin \
 null
 ```
 
-Bu değişiklikten sonra yeniden giriş yaparsınız. API token'larınız ve MCP bağlantılarınız geçersiz olur.
+Bu değişiklikten sonra yeniden giriş yaparsınız. API token'larınız ve MCP bağlantılarınız geçersiz olur. Yeni parola hesabın passkey'lerini de siler. Bu kural hem kendi hesabınız hem de diğer hesaplar için geçerlidir.
 
 ## Adım 7: Kimin neyi değiştirdiğini okuyun
 

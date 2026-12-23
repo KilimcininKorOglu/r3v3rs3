@@ -20,7 +20,7 @@
   "accounts.edit_title": "Edit the account {username}",
   "accounts.empty": "No accounts",
   "accounts.new_password": "New password",
-  "accounts.new_password_hint": "Leave it empty to keep the password.",
+  "accounts.new_password_hint": "Leave it empty to keep the password. A new password deletes the passkeys of the account.",
   "accounts.no_proxies": "No proxies",
   "accounts.password": "Password",
   "accounts.proxies": "Proxies",

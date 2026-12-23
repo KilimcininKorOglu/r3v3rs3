@@ -1427,7 +1427,7 @@ pub enum AccountCommand {
     Update {
         /// Username of the account to update.
         username: String,
-        /// New password.
+        /// New password. It also deletes the passkeys of the account.
         #[arg(short, long)]
         password: Option<String>,
         /// New role: admin, editor, or viewer.
