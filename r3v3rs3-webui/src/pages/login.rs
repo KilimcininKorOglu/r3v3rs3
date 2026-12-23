@@ -41,7 +41,7 @@ extern "C" {
     #[wasm_bindgen(js_name = isWebAuthnSupported)]
     fn is_web_authn_supported() -> bool;
     #[wasm_bindgen(js_name = getPasskey)]
-    fn get_passkey(challenge_b64: &str, rp_id: &str) -> js_sys::Promise;
+    fn get_passkey(challenge_b64: &str) -> js_sys::Promise;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -354,7 +354,7 @@ async fn passkey_login(
     let challenge = fetch_passkey_challenge(locale).await?;
     #[cfg(target_arch = "wasm32")]
     let assertion = {
-        let promise = get_passkey(&challenge.challenge, &challenge.rp_id);
+        let promise = get_passkey(&challenge.challenge);
         let js_val = wasm_bindgen_futures::JsFuture::from(promise)
             .await
             .map_err(|err| format_passkey_error(locale, &js_error_message(locale, err)))?;

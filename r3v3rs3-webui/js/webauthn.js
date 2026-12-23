@@ -31,27 +31,9 @@ function isIpAddress(host) {
     return /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':');
 }
 
-function resolveRpId(serverRpId) {
-    if (typeof window === 'undefined' || !window.location) {
-        return serverRpId || undefined;
-    }
-    const host = window.location.hostname;
-    if (!host) {
-        return serverRpId || undefined;
-    }
-    if (host === 'localhost' || host.endsWith('.localhost')) {
-        return 'localhost';
-    }
-    if (serverRpId && (host === serverRpId || host.endsWith('.' + serverRpId))) {
-        return serverRpId;
-    }
-    if (!isIpAddress(host)) {
-        return host;
-    }
-    return undefined;
-}
-
-export async function createPasskey(challengeB64, rpId, rpName, userIdStr, userName, userDisplayName) {
+// No request names a relying party ID: the browser then takes the host of the page, which is the
+// only ID that the server accepts.
+export async function createPasskey(challengeB64, rpName, userIdStr, userName, userDisplayName) {
     if (!isWebAuthnSupported()) {
         throw new Error("WebAuthn is not supported in this browser");
     }
@@ -66,8 +48,6 @@ export async function createPasskey(challengeB64, rpId, rpName, userIdStr, userN
         }
     }
 
-    const effectiveRpId = resolveRpId(rpId);
-
     const challenge = base64ToBuffer(challengeB64);
     const enc = new TextEncoder();
     const userId = enc.encode(userIdStr || userName || "user");
@@ -75,8 +55,7 @@ export async function createPasskey(challengeB64, rpId, rpName, userIdStr, userN
     const publicKeyCredentialCreationOptions = {
         challenge,
         rp: {
-            name: rpName || "r3v3rs3",
-            id: effectiveRpId
+            name: rpName || "r3v3rs3"
         },
         user: {
             id: userId,
@@ -130,18 +109,15 @@ export async function createPasskey(challengeB64, rpId, rpName, userIdStr, userN
     });
 }
 
-export async function getPasskey(challengeB64, rpId) {
+export async function getPasskey(challengeB64) {
     if (!isWebAuthnSupported()) {
         throw new Error("WebAuthn is not supported in this browser");
     }
-
-    const effectiveRpId = resolveRpId(rpId);
 
     const challenge = base64ToBuffer(challengeB64);
 
     const publicKeyCredentialRequestOptions = {
         challenge,
-        rpId: effectiveRpId,
         userVerification: "preferred",
         timeout: 60000
     };

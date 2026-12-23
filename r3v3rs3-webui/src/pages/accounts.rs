@@ -41,7 +41,6 @@ extern "C" {
     #[wasm_bindgen(js_name = createPasskey)]
     fn create_passkey(
         challenge_b64: &str,
-        rp_id: &str,
         rp_name: &str,
         user_id_str: &str,
         user_name: &str,
@@ -854,7 +853,6 @@ async fn add_passkey_flow(locale: Locale, form: UseStateHandle<Form>, accounts: 
     let reg_result = {
         let promise = create_passkey(
             &challenge.challenge,
-            &challenge.rp_id,
             "r3v3rs3",
             &username,
             &username,
