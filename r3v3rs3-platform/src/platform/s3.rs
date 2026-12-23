@@ -37,14 +37,16 @@ pub(crate) struct S3ObjectItem {
     pub last_modified: String,
 }
 
-/// Uploads one backup as `{prefix}/{name}/{id}.dump.gz` under the endpoint's bucket path.
+/// Uploads one backup as `{prefix}/{app id}/{name}/{id}.dump.gz` under the endpoint's bucket
+/// path. The app id keeps the backups of a renamed database apart from those of a new database
+/// with its old name; the name tells a person, or a server without the app, what the dump is.
 pub(crate) async fn upload(
     client: &HttpClient,
     config: &S3Config,
     entry: &BackupEntry,
     src: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let key = format!("{}/{}.dump.gz", entry.name, entry.id);
+    let key = format!("{}/{}/{}.dump.gz", entry.app, entry.name, entry.id);
     upload_file(client, config, &key, src).await
 }
 
@@ -590,18 +592,14 @@ mod tests {
         }
     }
 
-    /// The path that the backup of the database `name` is uploaded to, with the bucket path
-    /// `bucket` in the endpoint and the key prefix `prefix`.
-    async fn upload_path(bucket: &str, prefix: &str, name: &str) -> String {
+    /// The path that a file is uploaded to as `key`, with the bucket path `bucket` in the
+    /// endpoint and the key prefix `prefix`.
+    async fn upload_path(bucket: &str, prefix: &str, key: &str) -> String {
         let (server, seen) = multipart_bucket(None).await;
         let (_dir, file, _) = random_file(4).await;
         let client = crate::cdn::fetch::build_client().await.unwrap();
         let config = config(&format!("{}{bucket}", server.url()), prefix);
-        let entry = BackupEntry {
-            name: name.to_string(),
-            ..entry()
-        };
-        upload(&client, &config, &entry, &file).await.unwrap();
+        upload_file(&client, &config, key, &file).await.unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         seen[0].1.clone()
@@ -609,24 +607,37 @@ mod tests {
 
     #[tokio::test]
     async fn the_object_sits_under_the_bucket_and_the_prefix() {
-        let path = upload_path("/bucket", "databases", "shop").await;
-        assert_eq!(path, "/bucket/databases/shop/1a2b.dump.gz");
+        let path = upload_path("/bucket", "databases", "db/1.dump.gz").await;
+        assert_eq!(path, "/bucket/databases/db/1.dump.gz");
     }
 
     #[tokio::test]
     async fn an_empty_prefix_and_bucket_still_give_a_key() {
-        let path = upload_path("", "/", "shop").await;
-        assert_eq!(path, "/shop/1a2b.dump.gz");
+        let path = upload_path("", "/", "db/1.dump.gz").await;
+        assert_eq!(path, "/db/1.dump.gz");
     }
 
-    /// Two databases must never share a place in the bucket, so the name of a database stays
+    /// Two directories must never share a place in the bucket, so the name of a directory stays
     /// whole when it starts with the text of the prefix or equals it.
     #[tokio::test]
-    async fn a_database_named_like_the_prefix_keeps_its_name() {
-        let path = upload_path("/bucket", "shop", "shop-db").await;
-        assert_eq!(path, "/bucket/shop/shop-db/1a2b.dump.gz");
-        let path = upload_path("/bucket", "shop", "shop").await;
-        assert_eq!(path, "/bucket/shop/shop/1a2b.dump.gz");
+    async fn a_directory_named_like_the_prefix_keeps_its_name() {
+        let path = upload_path("/bucket", "shop", "shop-db/1.dump.gz").await;
+        assert_eq!(path, "/bucket/shop/shop-db/1.dump.gz");
+        let path = upload_path("/bucket", "shop", "shop/1.dump.gz").await;
+        assert_eq!(path, "/bucket/shop/shop/1.dump.gz");
+    }
+
+    /// The name of a database can change and a new database can take it, so the id that never
+    /// changes must lead the key; else one database could restore the data of the other.
+    #[tokio::test]
+    async fn a_backup_is_uploaded_under_the_id_of_its_database() {
+        let (server, seen) = multipart_bucket(None).await;
+        let (_dir, file, _) = random_file(4).await;
+        let client = crate::cdn::fetch::build_client().await.unwrap();
+        let config = config(&format!("{}/bucket", server.url()), "databases");
+        upload(&client, &config, &entry(), &file).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].1, "/bucket/databases/abc/shop/1a2b.dump.gz");
     }
 
     /// SigV4 for S3: the path holds every byte of the key URI-encoded but the unreserved

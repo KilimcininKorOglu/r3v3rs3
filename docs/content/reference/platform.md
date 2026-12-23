@@ -432,6 +432,13 @@ Centralized backup settings (managed under the **Backups** console or via the di
 - **rsync**: Transfers dumps using `rsync` over SSH to a remote target directory.
 - **Dead Man's Snitch / Heartbeat Monitoring**: An optional heartbeat ping URL (e.g., Healthchecks.io, Dead Man's Snitch, or Better Stack). Upon successful execution of daily scheduled backups, r3v3rs3 sends an HTTP GET ping with the `r3v3rs3-heartbeat` User-Agent to this endpoint. If any scheduled backup fails, the ping is skipped and a `backup.failure` outbound webhook is dispatched instead, alerting external monitoring services to silent backup failures.
 
+A remote backup carries the id of the app too, so a renamed database keeps its remote backups and a new database with the old name does not get them:
+
+- **S3**: `<prefix>/<id>/<name>/<backup id>.dump.gz` for a database and `<prefix>/volumes/<id>/<name>/<volume>/<backup id>.tar.gz` for a volume snapshot.
+- **SFTP** and **rsync**: the folder `<id>` under the target path. The JSON manifest beside each dump holds the name of the database.
+
+An older release named the remote backups after the app. r3v3rs3 does not move them. The S3 list without a filter shows them with the name in their key, and they can still be downloaded and restored.
+
 The S3 endpoint and the heartbeat URL may point at any address, including private and loopback addresses, so that a MinIO server or a monitor on the local network works. r3v3rs3 sends these requests from the server, and an S3 download returns the body of the answer. An account that can change the backup settings (an admin account or an editor without a proxy list) can therefore make the server reach addresses of its own network; this adds no access beyond what such an account has already, because it can run any Compose file on the host.
 
 Every new backup uploads to the configured remote targets; a failed upload only goes into the server log, because the local copy exists. Remote credentials are encrypted with `r3v3rs3.key`.
@@ -482,7 +489,7 @@ The replay stops before the second of the target, and the account records of the
 
 When local storage is destroyed, disks fail, or a host is rebuilt from scratch, r3v3rs3 connects directly to external AWS S3, Cloudflare R2, or MinIO buckets to browse, download, and restore archived snapshots:
 
-- **S3 Snapshot Browser**: View all database dumps stored in the configured S3 bucket via the WebUI or `GET /api/databases/s3/backups`. The browser displays the originating database name, backup ID, uncompressed size, and timestamp, with live text filtering. Object keys with XML entities (such as `&amp;` or `&lt;`) are unescaped automatically.
+- **S3 Snapshot Browser**: View all database dumps stored in the configured S3 bucket via the WebUI or `GET /api/databases/s3/backups`. The browser displays the originating database name, backup ID, uncompressed size, and timestamp, with live text filtering. `?database=<name>` lists only the backups with the id of the database that has this name now; when no database has it, the list holds the backups that carry the name in their key. Object keys with XML entities (such as `&amp;` or `&lt;`) are unescaped automatically.
 - **Direct Snapshot Download**: Download any remote dump archive directly to your workstation via `GET /api/databases/s3/download?key={key}`. A download and a restore take the full key that the list shows. A key outside the configured prefix answers `404 backup_not_found`.
 - **In-Place S3 Restore**: Revert an existing managed database to any past S3 snapshot with one click (`POST /api/databases/s3/restore` with `target_db_id`).
 - **Disaster Recovery Provisioning**: When rebuilding after catastrophic hardware loss or server relocation, provision a brand new, fully configured database directly from an S3 snapshot (`POST /api/databases/s3/restore` with `new_database_name` and `engine`). r3v3rs3 launches the container runtime, creates isolated persistent volumes, pulls and uncompresses the remote snapshot, and automatically runs the database engine's restore pipeline in the background.

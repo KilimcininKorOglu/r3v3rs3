@@ -173,10 +173,7 @@ impl Platform {
         entry: &VolumeBackupEntry,
         archive: &Path,
     ) {
-        let Err(err) = self
-            .upload_volume_to_s3(app.name.as_str(), volume, entry, archive)
-            .await
-        else {
+        let Err(err) = self.upload_volume_to_s3(app, entry, archive).await else {
             return;
         };
         tracing::error!(
@@ -371,10 +368,11 @@ impl Platform {
         Scratch::new(&dir).await
     }
 
+    /// Uploads one snapshot as `{prefix}/volumes/{app id}/{app name}/{volume}/{id}.tar.gz`.
+    /// Does nothing without a target.
     async fn upload_volume_to_s3(
         &self,
-        app_name: &str,
-        volume: &str,
+        app: &AppEntry,
         entry: &VolumeBackupEntry,
         archive: &Path,
     ) -> anyhow::Result<()> {
@@ -390,7 +388,10 @@ impl Platform {
             ..s3
         };
         let http_client = self.http().await?;
-        let key = format!("volumes/{app_name}/{volume}/{}.tar.gz", entry.id);
+        let key = format!(
+            "volumes/{}/{}/{}/{}.tar.gz",
+            app.id, app.name, entry.volume, entry.id
+        );
         super::s3::upload_file(http_client, &s3, &key, archive).await
     }
 }
@@ -564,6 +565,37 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("would keep less than"), "{err}");
         assert!(!tokio::fs::try_exists(dir.path("out.tar.gz")).await?);
+        Ok(())
+    }
+
+    /// A new app can take the name of a renamed or deleted one, so the snapshots of both must
+    /// stay apart in the bucket: the id that never changes leads the key.
+    #[tokio::test]
+    async fn a_volume_snapshot_is_uploaded_under_the_id_of_its_app() -> anyhow::Result<()> {
+        use crate::platform::tests::{platform, request, set_s3};
+        let (platform, dir) = platform().await?;
+        let app = platform.add_app(request("shop"), 1).await?;
+        let mut server = mockito::Server::new_async().await;
+        let path = format!("/bucket/db/volumes/{}/shop/data/1a2b.tar.gz", app.id);
+        let put = server
+            .mock("PUT", path.as_str())
+            .expect(1)
+            .create_async()
+            .await;
+        set_s3(&platform, &server.url(), "db").await?;
+        let archive = dir.0.join("1a2b.tar.gz");
+        tokio::fs::write(&archive, b"data").await?;
+        let entry = VolumeBackupEntry {
+            id: "1a2b".into(),
+            app: app.id,
+            volume: "data".into(),
+            path: "/data".into(),
+            size: 4,
+            sha256: String::new(),
+            created_at: 1,
+        };
+        platform.upload_volume_to_s3(&app, &entry, &archive).await?;
+        put.assert_async().await;
         Ok(())
     }
 

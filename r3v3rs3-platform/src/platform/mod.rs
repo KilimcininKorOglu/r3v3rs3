@@ -1978,6 +1978,22 @@ mod tests {
         Ok((Arc::new(platform), dir))
     }
 
+    /// Stores an S3 target with the bucket `bucket` of the server at `url`.
+    pub(super) async fn set_s3(platform: &Platform, url: &str, prefix: &str) -> anyhow::Result<()> {
+        let s3 = r3v3rs3_api::platform::S3Config {
+            endpoint: format!("{url}/bucket"),
+            region: "us-east-1".into(),
+            prefix: prefix.into(),
+            access_key: "AKID".into(),
+            secret_key: "secret".into(),
+        };
+        let config = r3v3rs3_api::platform::BackupConfig {
+            s3: Some(s3),
+            ..Default::default()
+        };
+        platform.set_backup_config(config).await
+    }
+
     fn env(key: &str, value: Option<&str>, secret: bool) -> EnvEntry {
         EnvEntry {
             key: key.parse().unwrap(),

@@ -531,9 +531,10 @@ pub struct PitrRestoreResponse {
 /// One remote S3 backup snapshot of a database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct S3BackupSnapshot {
-    /// S3 object key, e.g. "databases/shop/1a2b.dump.gz" or "shop/1a2b.dump.gz".
+    /// S3 object key, e.g. "databases/bcd-fgh/shop/1a2b.dump.gz" with the id of the database, or
+    /// "databases/shop/1a2b.dump.gz" from an older release.
     pub key: String,
-    /// Database name extracted from key, e.g. "shop".
+    /// The present name of the database with the id in the key, else the name in the key.
     pub database_name: String,
     /// Backup file ID, e.g. "1a2b".
     pub backup_id: String,
@@ -581,7 +582,8 @@ pub struct RestoreFromS3Response {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct S3SnapshotsQuery {
-    /// Optional database name filter.
+    /// Optional database name filter. The name of a present database lists only the backups with
+    /// its id; another name lists the backups that carry it in their key.
     pub database: Option<String>,
 }
 

@@ -432,6 +432,13 @@ Merkezi yedekleme ayarları (**Yedekler** konsolunda veya doğrudan depolama ba�
 - **rsync**: SSH üzerinden uzak hedef dizine `rsync` ile yedek aktarımı.
 - **Dead Man's Snitch / Heartbeat İzleme**: İsteğe bağlı bir sinyal (ping) URL'si (örn. Healthchecks.io, Dead Man's Snitch veya Better Stack). Günlük planlı yedekler başarıyla tamamlandığında r3v3rs3 bu adrese `r3v3rs3-heartbeat` User-Agent başlığıyla bir HTTP GET çağrısı yapar. Herhangi bir planlı yedekleme başarısız olursa bu ping atlanarak yerine `backup.failure` giden webhook bildirimi gönderilir; böylece harici servisler sessiz yedekleme arızalarını anında fark eder.
 
+Uzak yedekler de uygulamanın id'sini taşır. Bu yüzden adı değişen bir veritabanının uzak yedekleri korunur ve eski adla oluşturulan yeni bir veritabanı bu yedekleri almaz:
+
+- **S3**: Veritabanı yedeği `<prefix>/<id>/<ad>/<yedek id>.dump.gz`, volume snapshot'ı `<prefix>/volumes/<id>/<ad>/<volume>/<yedek id>.tar.gz` key'iyle saklanır.
+- **SFTP** ve **rsync**: Yedekler hedef yolun altındaki `<id>` klasöründe saklanır. Her dump'ın yanındaki JSON manifest veritabanının adını içerir.
+
+Eski sürümler uzak yedeklere uygulamanın adını veriyordu. r3v3rs3 bu yedekleri taşımaz. Filtresiz S3 listesi bunları key'lerindeki adla gösterir. Bu yedekler indirilebilir ve geri yüklenebilir.
+
 S3 endpoint'i ve heartbeat URL'si private ve loopback adresler dahil herhangi bir adresi gösterebilir. Böylece yerel ağdaki bir MinIO sunucusu veya izleme servisi de çalışır. r3v3rs3 bu istekleri sunucudan gönderir ve S3 indirmesi yanıtın gövdesini döndürür. Bu yüzden yedek ayarlarını değiştirebilen bir hesap (admin hesabı veya proxy listesi olmayan editör) sunucunun kendi ağındaki adreslere istek göndermesini sağlayabilir. Bu, böyle bir hesabın zaten sahip olduğu erişimin ötesine geçmez, çünkü bu hesap sunucuda herhangi bir Compose dosyasını çalıştırabilir.
 
 Her yeni yedek yapılandırılan uzak hedeflere aktarılır; başarısız bir yükleme yalnız sunucu log'una geçer, çünkü yerel kopya vardır. Uzak kimlik bilgileri `r3v3rs3.key` ile şifrelenir.
@@ -482,7 +489,7 @@ Yeniden uygulama, hedefin saniyesinden önce durur. Platformun hesap kayıtları
 
 Yerel depolama alanı kaybolduğunda, diskler arızalandığında veya sunucu sıfırdan kurulduğunda r3v3rs3; AWS S3, Cloudflare R2 veya MinIO uzak deposundaki snapshot'ları doğrudan keşfetme, indirme ve geri yükleme imkanı sunar:
 
-- **S3 Snapshot Gezgini**: WebUI üzerindeki **S3 / Uzak Yedekler** paneli veya `GET /api/databases/s3/backups` uç noktasıyla uzak bucket'ta arşivlenen tüm veritabanı yedeklerini canlı olarak listeleyin. Gezgin; kaynak veritabanı adı, yedek kimliği, dosya boyutu ve zaman damgası bilgileriyle anlık arama/filtreleme sağlar. XML entity'leri içeren nesne anahtarları (örneğin `&amp;` veya `&lt;`) otomatik olarak çözülür.
+- **S3 Snapshot Gezgini**: WebUI üzerindeki **S3 / Uzak Yedekler** paneli veya `GET /api/databases/s3/backups` uç noktasıyla uzak bucket'ta arşivlenen tüm veritabanı yedeklerini canlı olarak listeleyin. Gezgin; kaynak veritabanı adı, yedek kimliği, dosya boyutu ve zaman damgası bilgileriyle anlık arama/filtreleme sağlar. `?database=<ad>`, yalnızca bu adı şu an taşıyan veritabanının id'siyle saklanan yedekleri listeler. Bu adda bir veritabanı yoksa liste, key'inde bu ad geçen yedekleri gösterir. XML entity'leri içeren nesne anahtarları (örneğin `&amp;` veya `&lt;`) otomatik olarak çözülür.
 - **Doğrudan Snapshot İndirme**: Uzak depodaki herhangi bir veritabanı dump arşivini `GET /api/databases/s3/download?key={key}` ile doğrudan yerel bilgisayarınıza indirin. İndirme ve geri yükleme, listede görünen key'in tamamını ister. Ayarlanan prefix'in dışındaki bir key `404 backup_not_found` yanıtını alır.
 - **Mevcut Veritabanına S3'ten Geri Yükleme**: Çalışan bir veritabanını tek tıkla S3'teki herhangi bir geçmiş snapshot'a döndürün (`POST /api/databases/s3/restore` ve `target_db_id`).
 - **Felaket Kurtarma Sihirbazı (Disaster Recovery)**: Sunucu tamamen çöktüğünde veya sıfırdan yeni bir sunucu kurulduğunda, S3 snapshot'ından tek tıkla yepyeni ve çalışan bir veritabanı ayağa kaldırın (`POST /api/databases/s3/restore`, `new_database_name` ve `engine`). r3v3rs3 konteyner ortamını hazırlar, kalıcı volume'ü bağlar, uzak yedeği indirip açarak arkaplanda ilgili veritabanı motoruna otomatik olarak geri yükler.

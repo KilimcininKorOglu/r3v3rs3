@@ -16,6 +16,7 @@ use r3v3rs3_api::platform::{
     S3BackupSnapshot, WalSegment,
 };
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -870,7 +871,10 @@ impl Platform {
         Ok(())
     }
 
-    /// Lists database backup snapshots stored in the configured S3 storage.
+    /// Lists database backup snapshots stored in the configured S3 storage. A name of a present
+    /// database lists only the backups with its id, so a new database never sees those of an
+    /// earlier one with its name. Another name lists the backups that carry it, because a new
+    /// server knows the lost databases only by the names in the bucket.
     pub async fn list_s3_backups(
         &self,
         db_filter: Option<&str>,
@@ -887,25 +891,20 @@ impl Platform {
             ..s3
         };
         let http_client = self.http().await?;
-        let filter = db_filter.unwrap_or_default();
-        let items = super::s3::list_objects(http_client, &s3, filter)
-            .await
-            .map_err(|err| Error::S3OperationFailed {
-                reason: err.to_string(),
-            })?;
-        let mut snapshots = Vec::new();
-        for item in items {
-            if let Some(snap) =
+        let filter = S3ListFilter::new(self.apps().await?, db_filter);
+        let items =
+            super::s3::list_objects(http_client, &s3, filter.id.as_deref().unwrap_or_default())
+                .await
+                .map_err(|err| Error::S3OperationFailed {
+                    reason: err.to_string(),
+                })?;
+        let mut snapshots: Vec<_> = items
+            .iter()
+            .filter_map(|item| {
                 parse_backup_snapshot(&s3.prefix, &item.key, item.size, &item.last_modified)
-            {
-                if let Some(f) = db_filter
-                    && !snap.database_name.eq_ignore_ascii_case(f)
-                {
-                    continue;
-                }
-                snapshots.push(snap);
-            }
-        }
+            })
+            .filter_map(|dump| filter.select(dump))
+            .collect();
         snapshots.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
         Ok(snapshots)
     }
@@ -1370,15 +1369,16 @@ impl Platform {
         cmd
     }
 
+    /// The SFTP commands that put one backup into the directory of its database, named by the
+    /// app id like the local one; the manifest carries the name of the database.
     fn build_sftp_batch(
         path: &str,
-        name: &str,
+        entry: &BackupEntry,
         dump_path: &std::path::Path,
         manifest_path: &std::path::Path,
     ) -> anyhow::Result<String> {
         let clean_path = sanitize_sftp_path_component(path)?;
-        let clean_name = sanitize_sftp_path_component(name)?;
-        let target_dir = format!("{}/{}", clean_path.trim_end_matches('/'), clean_name);
+        let target_dir = format!("{}/{}", clean_path.trim_end_matches('/'), entry.app);
         Ok(format!(
             "-mkdir \"{target_dir}\"\nput \"{}\" \"{target_dir}/\"\nput \"{}\" \"{target_dir}/\"\nquit\n",
             dump_path.display(),
@@ -1425,10 +1425,15 @@ impl Platform {
             return Ok(());
         };
         let secret = self.sftp_secret().await?.unwrap_or_default();
-        let batch = Self::build_sftp_batch(&sftp.path, &entry.name, dump_path, manifest_path)?;
+        let batch = Self::build_sftp_batch(&sftp.path, entry, dump_path, manifest_path)?;
         let temp_key = Self::prepare_sftp_key(&secret).await?;
         let cmd = Self::build_sftp_cmd(&sftp, temp_key.as_deref());
         Self::execute_sftp_batch(cmd, &batch, temp_key).await
+    }
+
+    /// The rsync directory of the database of `entry`, named by the app id like the local one.
+    fn rsync_dest(rsync: &r3v3rs3_api::platform::RsyncConfig, entry: &BackupEntry) -> String {
+        format!("{}/{}", rsync.destination.trim_end_matches('/'), entry.app)
     }
 
     /// Syncs one backup to the configured rsync destination. Does nothing without a target.
@@ -1443,7 +1448,7 @@ impl Platform {
             return Ok(());
         };
         let secret = self.rsync_secret().await?.unwrap_or_default();
-        let dest = format!("{}/{}", rsync.destination.trim_end_matches('/'), entry.name);
+        let dest = Self::rsync_dest(&rsync, entry);
 
         let mut cmd = tokio::process::Command::new("rsync");
         cmd.arg("-avz");
@@ -3009,15 +3014,64 @@ fn is_gzipped(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
 }
 
-/// Extracts the database name and backup ID from an S3 object key. A key that names no dump
+/// A dump in the S3 bucket and the database id of its key. An older release uploaded a dump
+/// under the name of the database alone, so such a key tells no id.
+struct S3Dump {
+    app: Option<String>,
+    snapshot: S3BackupSnapshot,
+}
+
+/// Decides which dumps of the bucket an S3 list shows, and under which name.
+struct S3ListFilter<'a> {
+    /// The names of the present databases by their id.
+    databases: BTreeMap<String, String>,
+    name: Option<&'a str>,
+    /// The id of the present database with the name `name`.
+    id: Option<String>,
+}
+
+impl<'a> S3ListFilter<'a> {
+    fn new(apps: Vec<AppEntry>, name: Option<&'a str>) -> Self {
+        let databases: BTreeMap<_, _> = apps
+            .into_iter()
+            .filter(|app| app.spec.database.is_some())
+            .map(|app| (app.id.to_string(), app.name.to_string()))
+            .collect();
+        let id = databases
+            .iter()
+            .find(|(_, known)| name.is_some_and(|name| name.eq_ignore_ascii_case(known)))
+            .map(|(id, _)| id.clone());
+        Self {
+            databases,
+            name,
+            id,
+        }
+    }
+
+    /// The snapshot of `dump` with the present name of its database, if the list shows it.
+    fn select(&self, dump: S3Dump) -> Option<S3BackupSnapshot> {
+        let S3Dump { app, mut snapshot } = dump;
+        if let Some(name) = app.as_ref().and_then(|id| self.databases.get(id)) {
+            snapshot.database_name.clone_from(name);
+        }
+        let shown = match (&self.id, self.name) {
+            (Some(_), _) => app == self.id,
+            (None, Some(name)) => snapshot.database_name.eq_ignore_ascii_case(name),
+            (None, None) => true,
+        };
+        shown.then_some(snapshot)
+    }
+}
+
+/// Extracts the database and the backup ID from an S3 object key. A key that names no dump
 /// under the configured prefix gives nothing, also one with a `.` or `..` segment, because a
 /// server that resolves it would leave the prefix.
-pub(crate) fn parse_backup_snapshot(
+fn parse_backup_snapshot(
     prefix: &str,
     key: &str,
     size: u64,
     last_modified: &str,
-) -> Option<S3BackupSnapshot> {
+) -> Option<S3Dump> {
     let path = match prefix.trim_matches('/') {
         "" => key,
         prefix => key.strip_prefix(prefix)?.strip_prefix('/')?,
@@ -3028,8 +3082,13 @@ pub(crate) fn parse_backup_snapshot(
 
     let (stem, _ext) = strip_dump_extension(path)?;
     let parts: Vec<&str> = stem.split('/').filter(|s| !s.is_empty()).collect();
+    let mut app = None;
     let (db_name, backup_id) = match parts.as_slice() {
         [db, id] => (db.to_string(), id.to_string()),
+        [owner, db, id] => {
+            app = Some(owner.to_string());
+            (db.to_string(), id.to_string())
+        }
         [single] => {
             if let Some((db, id)) = single.split_once('-') {
                 (db.to_string(), id.to_string())
@@ -3041,13 +3100,14 @@ pub(crate) fn parse_backup_snapshot(
         _ => return None,
     };
 
-    Some(S3BackupSnapshot {
+    let snapshot = S3BackupSnapshot {
         key: key.to_string(),
         database_name: db_name,
         backup_id,
         size,
         last_modified: last_modified.to_string(),
-    })
+    };
+    Some(S3Dump { app, snapshot })
 }
 
 fn strip_dump_extension(path: &str) -> Option<(&str, &str)> {
@@ -3441,13 +3501,16 @@ mod tests {
             1024,
             "2026-10-21T18:00:00Z",
         )
-        .unwrap();
+        .unwrap()
+        .snapshot;
         assert_eq!(snap.database_name, "shop");
         assert_eq!(snap.backup_id, "1a2b");
         assert_eq!(snap.size, 1024);
 
         let snap_noprefix =
-            parse_backup_snapshot("", "users/snap99.sql.gz", 2048, "2026-10-21T19:00:00Z").unwrap();
+            parse_backup_snapshot("", "users/snap99.sql.gz", 2048, "2026-10-21T19:00:00Z")
+                .unwrap()
+                .snapshot;
         assert_eq!(snap_noprefix.database_name, "users");
         assert_eq!(snap_noprefix.backup_id, "snap99");
 
@@ -3463,7 +3526,8 @@ mod tests {
     /// whole when it starts with the text of the prefix.
     #[test]
     fn a_snapshot_key_is_read_only_under_the_prefix() {
-        let name = |key| parse_backup_snapshot("shop", key, 1, "").map(|snap| snap.database_name);
+        let name =
+            |key| parse_backup_snapshot("shop", key, 1, "").map(|dump| dump.snapshot.database_name);
         assert_eq!(name("shop/shop-db/1.dump.gz").as_deref(), Some("shop-db"));
         assert_eq!(name("shop/shop/1.dump.gz").as_deref(), Some("shop"));
         for key in [
@@ -3489,18 +3553,7 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        let s3 = r3v3rs3_api::platform::S3Config {
-            endpoint: format!("{}/bucket", server.url()),
-            region: "us-east-1".into(),
-            prefix: "shop".into(),
-            access_key: "AKID".into(),
-            secret_key: "secret".into(),
-        };
-        let config = BackupConfig {
-            s3: Some(s3),
-            ..Default::default()
-        };
-        platform.set_backup_config(config).await?;
+        crate::platform::tests::set_s3(&platform, &server.url(), "shop").await?;
         for key in [
             "users/1.dump.gz",
             "shop-db/users/1.dump.gz",
@@ -3517,6 +3570,109 @@ mod tests {
         let (_file, size) = platform.open_s3_backup("shop/users/1.dump.gz").await?;
         assert_eq!(size, 4);
         bucket.assert_async().await;
+        Ok(())
+    }
+
+    /// Adds a database with the name `name` and returns its id.
+    async fn add_database(platform: &Platform, name: &str) -> anyhow::Result<ShortId> {
+        let mut app = platform
+            .add_app(crate::platform::tests::request(name), 1)
+            .await?;
+        app.spec.database = Some("postgres".into());
+        platform.store.update_app(&app).await?;
+        Ok(app.id)
+    }
+
+    /// A new database must never list, and so never restore, the backups of a renamed or a
+    /// deleted one with its name, and a rename must keep the backups. The names in the bucket
+    /// still find the backups of a database that is gone, for a recovery on a new server. An id
+    /// is also a valid name, and S3 compares a prefix as plain text, so the bucket here answers
+    /// every request with all its objects.
+    #[tokio::test]
+    async fn an_s3_list_follows_the_id_of_a_database() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let a = add_database(&platform, "shop").await?;
+        let mut renamed = platform.app(a).await?;
+        renamed.name = "store".parse()?;
+        platform.store.update_app(&renamed).await?;
+        let b = add_database(&platform, "shop").await?;
+        let keys = [
+            format!("{a}/shop/1.dump.gz"),
+            format!("{a}/store/2.dump.gz"),
+            format!("{b}/shop/3.dump.gz"),
+            "shop/4.dump.gz".into(),
+            format!("{b}/5.dump.gz"),
+            format!("{b}z/shop/6.dump.gz"),
+            "zzz-zzz/gone/7.dump.gz".into(),
+        ];
+        let objects: String = keys
+            .iter()
+            .map(|key| format!("<Contents><Key>db/{key}</Key><Size>1</Size></Contents>"))
+            .collect();
+        let mut server = mockito::Server::new_async().await;
+        crate::platform::tests::set_s3(&platform, &server.url(), "db").await?;
+        let fifth = format!("{b} 5");
+        let all = [
+            "store 1", "store 2", "shop 3", "shop 4", &fifth, "shop 6", "gone 7",
+        ];
+        for (name, prefix, expected) in [
+            (Some("store"), format!("db/{a}"), &all[..2]),
+            (Some("shop"), format!("db/{b}"), &all[2..3]),
+            (Some("gone"), "db/".into(), &all[6..]),
+            (None, "db/".into(), &all[..]),
+        ] {
+            let bucket = server
+                .mock("GET", mockito::Matcher::Any)
+                .match_query(mockito::Matcher::UrlEncoded("prefix".into(), prefix))
+                .with_body(format!("<ListBucketResult>{objects}</ListBucketResult>"))
+                .expect(1)
+                .create_async()
+                .await;
+            let list = platform.list_s3_backups(name).await?;
+            let shown: Vec<_> = list
+                .iter()
+                .map(|snap| format!("{} {}", snap.database_name, snap.backup_id))
+                .collect();
+            assert_eq!(shown, expected, "{name:?}");
+            bucket.assert_async().await;
+        }
+        Ok(())
+    }
+
+    /// A backup of the database `shop` with the id `bcd-fgh`.
+    fn shop_backup() -> anyhow::Result<BackupEntry> {
+        let entry = serde_json::json!({
+            "id": "1a2b", "app": "bcd-fgh", "name": "shop", "engine": "postgres",
+            "size": 4, "sha256": "", "created_at": 1,
+        });
+        Ok(serde_json::from_value(entry)?)
+    }
+
+    /// The directory on an SFTP target must not depend on the name, which a new database can
+    /// take over.
+    #[test]
+    fn an_sftp_directory_is_named_by_the_id_of_the_database() -> anyhow::Result<()> {
+        let entry = shop_backup()?;
+        let file = std::path::Path::new("/tmp/1a2b.dump.gz");
+        let batch = Platform::build_sftp_batch("/backups/", &entry, file, file)?;
+        assert!(batch.contains("-mkdir \"/backups/bcd-fgh\"\n"), "{batch}");
+        assert!(batch.contains("\"/backups/bcd-fgh/\"\n"), "{batch}");
+        assert!(!batch.contains("shop"), "{batch}");
+        Ok(())
+    }
+
+    /// The same rule as for an SFTP target.
+    #[test]
+    fn an_rsync_directory_is_named_by_the_id_of_the_database() -> anyhow::Result<()> {
+        let rsync = r3v3rs3_api::platform::RsyncConfig {
+            destination: "backup@example.com:/backups/".into(),
+            ssh_options: String::new(),
+            password: String::new(),
+        };
+        assert_eq!(
+            Platform::rsync_dest(&rsync, &shop_backup()?),
+            "backup@example.com:/backups/bcd-fgh"
+        );
         Ok(())
     }
 
@@ -3844,14 +4000,6 @@ mod tests {
                 "should be valid: {path}"
             );
         }
-        let batch = Platform::build_sftp_batch(
-            "/backups",
-            "mydb",
-            std::path::Path::new("/tmp/dump.sql"),
-            std::path::Path::new("/tmp/manifest.json"),
-        )
-        .unwrap();
-        assert!(batch.contains("-mkdir \"/backups/mydb\""));
     }
 
     #[test]
