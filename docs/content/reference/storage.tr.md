@@ -4,7 +4,7 @@ description = "r3v3rs3'ün durumunu, yedeklerini ve felaket kurtarmayı nerede t
 weight = 1
 +++
 
-r3v3rs3; sunucu yapılandırmasını, ters proxy kurallarını, portları, erişim listelerini, ACME ayarlarını, kullanıcı hesaplarını ve deployment platformu verilerini yapılandırma dizininde (varsayılan `/etc/r3v3rs3`) yer alan birleşik bir SQLite veritabanında (`r3v3rs3.db`) saklar.
+r3v3rs3; sunucu yapılandırmasını, ters proxy kurallarını, portları, erişim listelerini, ACME ayarlarını, kullanıcı hesaplarını ve deployment platformu verilerini [yapılandırma dizininde](#yapilandirma-dosyalari) yer alan birleşik bir SQLite veritabanında (`r3v3rs3.db`) saklar.
 
 - **Birleşik SQLite Veritabanı (`r3v3rs3.db`)**: Atomik transaction'lar ve WAL modu sayesinde yüksek eşzamanlılık, kesintisiz veri bütünlüğü ve restart sonrasında sıfır kayıp güvencesi sunar. Portlar, ters proxyler ve erişim listelerindeki yapılandırma değişiklikleri parçalı upsert ve hedefli silme işlemleriyle yürütülür; tüm tabloyu silip yeniden oluşturma yükünü önler ve değişmeyen kayıtların güncellenme zaman damgalarını korur.
 - **Ana Şifreleme Anahtarı (`r3v3rs3.key`)**: Hassas kimlik bilgileri (DNS API anahtarları, ACME hesap anahtarları, Git token'ları, ortam değişkeni gizli değerleri), `0600` dosya izinlerine sahip `r3v3rs3.key` anahtarı ile AES-256-GCM kullanılarak mühürlenir.
@@ -164,8 +164,19 @@ ACME kayıtlarını WebUI'dan, `r3 acme create` ile veya `POST /api/acme` ile ol
 
 ## Yapılandırma dosyaları
 
-r3v3rs3 yapılandırmasını `$XDG_CONFIG_HOME/r3v3rs3` veya `$HOME/.config/r3v3rs3` dizinindeki TOML dosyalarında saklar.
+Yapılandırma dizinini `R3V3RS3_CONFIG_DIR` ortam değişkeni veya `--config-dir` komut satırı seçeneği belirler. `install.sh`, yalnız servis hesabının açabildiği `/etc/r3v3rs3` dizinini kullanır. Dizin belirtilmezse r3v3rs3, `$XDG_CONFIG_HOME/r3v3rs3` veya `$HOME/.config/r3v3rs3` dizinini kullanır.
 
-Varsayılan konumu `R3V3RS3_CONFIG_DIR` ortam değişkeni veya `--config-dir` komut satırı seçeneğiyle değiştirebilirsiniz.
+Dizinde şu dosyalar bulunur:
 
-Bu dosyaları elle de düzenleyebilirsiniz. Ancak r3v3rs3 yapılandırma dosyalarındaki değişiklikleri kendiliğinden algılamaz. Değişikliklerin geçerli olması için dosyayı düzenledikten sonra sunucuyu yeniden başlatın.
+| Yol                                                 | İçerik                                                                                              |
+|-----------------------------------------------------|-----------------------------------------------------------------------------------------------------|
+| `r3v3rs3.db`                                        | Ayarlar ve sunucunun diğer bütün verileri. SQLite, yanında `-wal` ve `-shm` dosyalarını tutar       |
+| `r3v3rs3.key`                                       | Ana şifreleme anahtarı. Veritabanındaki şifreli değerler bu anahtar olmadan açılmaz                 |
+| `r3v3rs3.key.old`                                   | Son [anahtar yenilemeden](@/reference/platform.tr.md#anahtar-rotasyonu-key-rotation) önceki anahtar |
+| `certs/`                                            | Sertifikalar ve private key'leri                                                                    |
+| `cdn-ranges.json`, `app-store.json`, `engines.json` | İndirilen kataloglar                                                                                |
+| `backups/`                                          | Platformdaki veritabanlarının ve volume'lerin yedekleri                                             |
+| `disaster-recovery/`                                | Felaket kurtarma yedekleri                                                                          |
+| `compose/`                                          | Compose uygulamalarının dosyaları                                                                   |
+
+Bu dosyaları elle düzenlemeyin. Ayarları WebUI, `r3` CLI, MCP veya API ile değiştirin.

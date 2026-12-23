@@ -4,7 +4,7 @@ description = "Where r3v3rs3 keeps its state, backups and disaster recovery"
 weight = 1
 +++
 
-r3v3rs3 stores all server configuration, reverse proxy rules, ports, access lists, ACME settings, user accounts, and deployment platform data in a unified SQLite database, `r3v3rs3.db`, located in the configuration directory (default `/etc/r3v3rs3`).
+r3v3rs3 stores all server configuration, reverse proxy rules, ports, access lists, ACME settings, user accounts, and deployment platform data in a unified SQLite database, `r3v3rs3.db`, located in the [configuration directory](#configuration-files).
 
 - **Unified SQLite Database (`r3v3rs3.db`)**: Atomic transactions and WAL mode ensure high concurrency, immediate durability, and rock-solid reliability across restarts. Configuration mutations for ports, reverse proxies, and access lists perform granular upserts and targeted deletions, eliminating full-table deletion churn and preserving modification timestamps on unchanged items.
 - **Master Encryption Key (`r3v3rs3.key`)**: Sensitive credentials (DNS API keys, ACME account keys, Git tokens, environment secrets) are sealed with AES-256-GCM using `r3v3rs3.key` stored with strict `0600` file permissions.
@@ -164,8 +164,19 @@ The `provider` value of `dns_provider` is `cloudflare`, `route53`, `digitalocean
 
 ## Configuration Files
 
-r3v3rs3 stores its configuration in TOML files in `$XDG_CONFIG_HOME/r3v3rs3` or `$HOME/.config/r3v3rs3`.
+The `R3V3RS3_CONFIG_DIR` environment variable or the `--config-dir` command-line option sets the configuration directory. `install.sh` uses `/etc/r3v3rs3`, which only the account of the service can open. Without a setting, r3v3rs3 uses `$XDG_CONFIG_HOME/r3v3rs3` or `$HOME/.config/r3v3rs3`.
 
-You can override the default location by setting the `R3V3RS3_CONFIG_DIR` environment variable or the `--config-dir` command-line option.
+The directory holds these files:
 
-These files can be edited manually, but r3v3rs3 does not detect the change. Restart the server after editing a configuration file.
+| Path                                                | Content                                                                                       |
+|-----------------------------------------------------|-----------------------------------------------------------------------------------------------|
+| `r3v3rs3.db`                                        | The settings and all other data of the server. SQLite keeps `-wal` and `-shm` files beside it |
+| `r3v3rs3.key`                                       | The master encryption key. The sealed values in the database do not open without it           |
+| `r3v3rs3.key.old`                                   | The key before the last [key rotation](@/reference/platform.md#key-rotation)                  |
+| `certs/`                                            | The certificates and their private keys                                                       |
+| `cdn-ranges.json`, `app-store.json`, `engines.json` | The downloaded catalogs                                                                       |
+| `backups/`                                          | The backups of the databases and volumes of the platform                                      |
+| `disaster-recovery/`                                | The disaster recovery snapshots                                                               |
+| `compose/`                                          | The files of the Compose apps                                                                 |
+
+Do not edit these files by hand. Change the settings in the WebUI, with the `r3` CLI, with MCP or with the API.
