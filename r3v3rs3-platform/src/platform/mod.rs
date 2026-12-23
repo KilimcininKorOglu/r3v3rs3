@@ -79,7 +79,7 @@ use r3v3rs3_api::git::GitRef;
 use r3v3rs3_api::git_connection::PublicUrl;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{
-    AppDashboardSummary, AppEntry, AppLog, AppRequest, AppSpec, ComposeServiceStatus,
+    AppDashboardSummary, AppEntry, AppLog, AppRequest, AppSource, AppSpec, ComposeServiceStatus,
     ComposeTopology, DeploymentEntry, EnvEntry, EnvGroup, EnvGroupSpec, EnvGroupSummary, FileEntry,
     ImageUpdateStatus, LOCAL_TARGET, MAX_REPLICAS_PER_PRIMARY, PlatformConfig, PreviewParent,
     parse_compose_topology,
@@ -1311,29 +1311,13 @@ impl Platform {
     /// Returns the architecture dependency graph and topology of a Compose app.
     pub async fn app_topology(&self, id: ShortId) -> anyhow::Result<ComposeTopology> {
         let app = self.app(id).await?;
-        let (yaml, entrypoint) = match &app.spec.source {
-            r3v3rs3_api::platform::AppSource::Compose {
-                compose_yaml,
+        let (yaml, entrypoint) = match app.spec.source {
+            AppSource::Compose {
+                compose_yaml: Some(yaml),
                 service,
-                file,
                 ..
-            } => {
-                let y = if let Some(inline) = compose_yaml {
-                    inline.clone()
-                } else {
-                    let app_dir = self.compose_dir.join(id.to_string());
-                    let src_dir = app_dir.join("src");
-                    let file_path = if let Some(f) = file {
-                        src_dir.join(f.as_str())
-                    } else {
-                        src_dir.join("compose.yaml")
-                    };
-                    tokio::fs::read_to_string(&file_path)
-                        .await
-                        .unwrap_or_default()
-                };
-                (y, Some(service.to_string()))
-            }
+            } => (yaml, Some(service.to_string())),
+            AppSource::Compose { .. } => self.running_compose(id).await?,
             _ => (String::new(), None),
         };
 

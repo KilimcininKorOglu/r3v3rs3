@@ -6,15 +6,15 @@ use super::build::remove_dir;
 use super::deploy::{DEPLOYMENT_LABEL, until_cancelled};
 use super::{Backend, Platform};
 use crate::agent::executor::RESOURCE_PREFIX;
-use crate::build::Revision;
 use crate::build::compose::{ComposeModel, ComposePort, ComposeProject, ComposeRunner};
+use crate::build::{Revision, read_text};
 use crate::config::file::write_atomic;
 use crate::runtime::ContainerRuntime;
 use anyhow::bail;
 use r3v3rs3_api::container::{APP_LABEL, ContainerName, EnvVar, ProjectName, ServiceName};
 use r3v3rs3_api::git::{CommitSha, GitRef, RelPath, RepoUrl};
 use r3v3rs3_api::id::ShortId;
-use r3v3rs3_api::platform::DeploymentStatus;
+use r3v3rs3_api::platform::{AppSource, DeploymentStatus};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
@@ -116,6 +116,38 @@ impl Platform {
         if let Err(err) = remove_dir(&dir).await {
             error!(dir = %dir.display(), "failed to remove a checkout: {err:#}");
         }
+    }
+
+    /// The Compose file and the traffic service of the running deployment of an app. Both are
+    /// empty when no Compose deployment runs. The file is also empty when the server has no
+    /// checkout of the deployment, for example after a restore on a new host.
+    pub(super) async fn running_compose(
+        &self,
+        app: ShortId,
+    ) -> anyhow::Result<(String, Option<String>)> {
+        let Some(deployment) = self.store.running_deployment(app).await? else {
+            return Ok(Default::default());
+        };
+        let Some((spec, _)) = self.store.deployment_snapshot(deployment).await? else {
+            return Ok(Default::default());
+        };
+        let AppSource::Compose {
+            compose_yaml,
+            file,
+            service,
+            ..
+        } = spec.source
+        else {
+            return Ok(Default::default());
+        };
+        let yaml = match compose_yaml {
+            Some(yaml) => yaml,
+            None => {
+                let checkout = self.compose_checkout(app, deployment).join("src");
+                read_compose_file(&checkout, file.as_ref()).await?
+            }
+        };
+        Ok((yaml, Some(service.to_string())))
     }
 
     /// Re-starts the previous Compose checkout without re-fetching or rebuilding.
@@ -249,6 +281,14 @@ fn project<'a>(
         files,
         env,
     }
+}
+
+/// The text of the Compose file of a checkout. A missing checkout gives an empty text.
+async fn read_compose_file(checkout: &Path, file: Option<&RelPath>) -> anyhow::Result<String> {
+    if !tokio::fs::try_exists(checkout).await? {
+        return Ok(String::new());
+    }
+    read_text(&compose_file(checkout, file)?).await
 }
 
 /// The Compose file of the checkout, which must stay inside the checkout after every link is

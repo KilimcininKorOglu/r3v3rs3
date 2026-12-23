@@ -1892,7 +1892,7 @@ mod tests {
     use super::*;
     use crate::build::compose::{ComposePort, DockerCompose};
     use crate::command::ServerCommand;
-    use r3v3rs3_api::platform::{AppRequest, EnvEntry, PlatformConfig};
+    use r3v3rs3_api::platform::{AppRequest, ComposeNodeKind, EnvEntry, PlatformConfig};
 
     /// Installs the embedded engine catalog for the tests that connect apps to a database.
     fn catalog() {
@@ -2116,6 +2116,77 @@ mod tests {
             err.downcast::<Error>()?,
             Error::RollbackUnavailable { .. }
         ));
+        Ok(())
+    }
+
+    /// The services that the architecture graph of the app shows, in the order of their names.
+    async fn graph_services(setup: &Setup) -> anyhow::Result<Vec<String>> {
+        let graph = setup.platform.app_topology(setup.app.id).await?;
+        let nodes = graph.nodes.into_iter();
+        let services = nodes.filter(|node| node.kind == ComposeNodeKind::Service);
+        let mut names = services.map(|node| node.name).collect::<Vec<_>>();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Gives the repository a Compose file with the services `web` and `db`, and a link at `path`
+    /// to a Compose file of the host.
+    fn link_host_file(setup: &Setup, path: &str) -> std::io::Result<()> {
+        let host = setup.dir.0.join("host.yaml");
+        std::fs::write(&host, "services:\n  leaked: {}\n")?;
+        let mut fetch = setup.fetcher.state();
+        fetch.compose_file = Some("services:\n  web: {}\n  db: {}\n".into());
+        fetch.links = vec![(path.into(), host)];
+        Ok(())
+    }
+
+    /// Saves another Compose file of the repository without a deployment.
+    async fn save_compose_file(setup: &Setup, path: &str) -> anyhow::Result<()> {
+        let mut app = compose_request()?;
+        if let AppSource::Compose { file, .. } = &mut app.spec.source {
+            *file = Some(path.parse()?);
+        }
+        setup.platform.update_app(setup.app.id, app, 2).await?;
+        Ok(())
+    }
+
+    /// Requirement: the graph shows the running services, so a Compose file of a repository comes
+    /// from the checkout that runs. A saved `file` that did not deploy yet is not read, also when
+    /// it is a link to a file of the host, because every account can read the graph.
+    #[tokio::test]
+    async fn the_graph_shows_the_compose_file_of_the_running_checkout() -> anyhow::Result<()> {
+        let setup = setup_with(compose_request()?).await?;
+        assert!(graph_services(&setup).await?.is_empty());
+
+        link_host_file(&setup, "link.yaml").expect("a link to a file of the host");
+        let running = deploy(&setup).await?;
+        assert_eq!(graph_services(&setup).await?, ["db", "web"]);
+
+        save_compose_file(&setup, "link.yaml").await?;
+        assert_eq!(graph_services(&setup).await?, ["db", "web"]);
+
+        // A restored server has the app and its deployment, but no checkout.
+        std::fs::remove_dir_all(checkout_dir(&setup, &running))?;
+        assert!(graph_services(&setup).await?.is_empty());
+        Ok(())
+    }
+
+    /// The attack: a service can mount its checkout and replace the Compose file after the
+    /// deployment with a link to a file of the host, which every account could then read in the
+    /// graph.
+    #[tokio::test]
+    async fn the_graph_does_not_follow_a_link_out_of_the_checkout() -> anyhow::Result<()> {
+        let setup = setup_with(compose_request()?).await?;
+        let running = deploy(&setup).await?;
+        let host = setup.dir.0.join("host.yaml");
+        std::fs::write(&host, "services:\n  leaked: {}\n")?;
+        let file = checkout_dir(&setup, &running).join("src/compose.yaml");
+        std::fs::remove_file(&file)?;
+        std::os::unix::fs::symlink(&host, &file)?;
+
+        let graph = graph_services(&setup).await;
+        let message = format!("{:#}", graph.expect_err("a refused Compose file"));
+        assert!(!message.contains("leaked"), "{message}");
         Ok(())
     }
 

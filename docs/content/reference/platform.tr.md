@@ -272,6 +272,7 @@ Docker Compose uygulamaları için r3v3rs3, etkileşimli bir SVG mimari görsell
 - **Düğüm İnceleyici Paneli**: Herhangi bir düğüme tıklandığında imaj etiketleri, port eşlemeleri, çevre değişkeni sayısı, yeniden başlatma politikası, konteyner adı ve bağlı tüm alt/üst servis ilişkilerini özetleyen detaylı bir inceleme çekmecesi açılır.
 - **Filtreleme ve Yakınlaştırma**: Düğüm türüne göre anında filtreleme (Tümü, Servisler, Ağlar, Birimler) ve ölçeklenebilir yakınlaştırma/uzaklaştırma kontrolleri sunar.
 - **Compose Editöründe Canlı Önizleme**: Görsel Compose YAML editöründe yer alan **Mimari Grafiği** sekmesi sayesinde şablon seçerken veya YAML yazarken mimari grafiği canlı olarak otomatik çizilir.
+- **Grafiğin Kaynağı**: Git reposundan gelen bir uygulamada grafik, çalışan deployment'ın Compose dosyasını gösterir. İlk deployment'tan önce grafik boştur.
 - **API**: Mimari topoloji ve bağımlılık grafiği doğrudan `GET /api/apps/{id}/topology` üzerinden sorgulanabilir.
 
 #### Görsel Compose Editörü ve Çevre Değişkeni Tamamlama

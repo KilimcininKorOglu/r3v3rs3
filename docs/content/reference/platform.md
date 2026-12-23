@@ -272,6 +272,7 @@ For Docker Compose applications, r3v3rs3 provides an interactive SVG architectur
 - **Node Inspector Flyout**: Clicking any node opens an inspection panel detailing image tags, port mappings, environment variable counts, restart policies, container names, and complete upstream/downstream dependency lists.
 - **Filter & Zoom Controls**: Filter by node type (All, Services, Networks, Volumes) and zoom in/out with responsive viewBox scaling.
 - **Live Preview in Compose Editor**: The WebUI Compose YAML editor includes a dedicated **Architecture Graph** tab that renders the dependency topology in real time as you edit or select templates.
+- **Source of the Graph**: For an app from a Git repository, the graph shows the Compose file of the running deployment. It is empty before the first deployment.
 - **API**: Query the complete parsed topology and dependency graph via `GET /api/apps/{id}/topology`.
 
 #### Visual Compose Editor and Environment Variable Completion
