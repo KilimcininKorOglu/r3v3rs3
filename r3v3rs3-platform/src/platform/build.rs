@@ -3,6 +3,7 @@
 //! old deployments are removed.
 
 use super::Platform;
+use super::deploy::until_cancelled;
 use crate::agent::executor::BUILD_REPOSITORY_PREFIX;
 use crate::build::{Revision, context_archive};
 use crate::runtime::ContainerRuntime;
@@ -12,6 +13,8 @@ use r3v3rs3_api::git::{GitRef, RelPath, RepoUrl};
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::DeploymentStatus;
 use std::path::Path;
+use tokio::sync::SemaphorePermit;
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 /// The directory of the checkouts in the config directory. A checkout exists only during its
@@ -37,22 +40,32 @@ pub(super) struct GitBuild {
 }
 
 impl Platform {
+    /// Waits for a free place among the builds that run at the same time.
+    pub(super) async fn build_permit(
+        &self,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<SemaphorePermit<'_>> {
+        until_cancelled(cancel, async {
+            let permit = self.builds.acquire().await;
+            permit.context("the build queue is closed")
+        })
+        .await
+    }
+
     /// Builds the image of a deployment and returns its image id. The checkout is removed after
-    /// the build, whether the build passed or not.
+    /// the build, whether the build passed or not, and after a cancellation.
     pub(super) async fn build(
         &self,
         runtime: &dyn ContainerRuntime,
         app: ShortId,
         deployment: ShortId,
         source: &GitBuild,
+        cancel: &CancellationToken,
     ) -> anyhow::Result<String> {
-        let _permit = self
-            .builds
-            .acquire()
-            .await
-            .context("the build queue is closed")?;
+        let _permit = self.build_permit(cancel).await?;
         let dir = self.build_dir.join(deployment.to_string());
-        let result = self.build_in(runtime, app, deployment, source, &dir).await;
+        let build = self.build_in(runtime, app, deployment, source, &dir);
+        let result = until_cancelled(cancel, build).await;
         if let Err(err) = remove_dir(&dir).await {
             error!(dir = %dir.display(), "failed to remove a checkout: {err:#}");
         }

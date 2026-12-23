@@ -3,19 +3,20 @@
 //! changed services, so a Compose app deploys by recreate, not blue-green.
 
 use super::build::remove_dir;
-use super::deploy::DEPLOYMENT_LABEL;
+use super::deploy::{DEPLOYMENT_LABEL, until_cancelled};
 use super::{Backend, Platform};
 use crate::agent::executor::RESOURCE_PREFIX;
 use crate::build::Revision;
 use crate::build::compose::{ComposeModel, ComposePort, ComposeProject, ComposeRunner};
 use crate::runtime::ContainerRuntime;
-use anyhow::{Context as _, bail};
+use anyhow::bail;
 use r3v3rs3_api::container::{APP_LABEL, ContainerName, EnvVar, ProjectName, ServiceName};
 use r3v3rs3_api::git::{CommitSha, GitRef, RelPath, RepoUrl};
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::DeploymentStatus;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 /// The directory of the Compose checkouts in the config directory. The checkout of the running
@@ -77,36 +78,48 @@ pub(super) struct ComposeJob<'a> {
 }
 
 impl Platform {
-    /// Checks out the source and starts the services. The checkouts of the older deployments of
-    /// the app are removed once the services use the new one.
-    pub(super) async fn compose_up(&self, job: &ComposeJob<'_>) -> anyhow::Result<()> {
-        let _permit = self
-            .builds
-            .acquire()
-            .await
-            .context("the build queue is closed")?;
-        let app_dir = self.compose_dir.join(job.app.to_string());
-        let dir = app_dir.join(job.deployment.to_string());
-        let files = match self.prepare_compose(job, &dir).await {
-            Ok(files) => files,
-            Err(err) => {
-                if let Err(err) = remove_dir(&dir).await {
-                    error!(dir = %dir.display(), "failed to remove a checkout: {err:#}");
-                }
-                return Err(err);
-            }
-        };
-        self.store
-            .set_status(job.deployment, DeploymentStatus::Deploying)
-            .await?;
+    /// Checks out the source of a new deployment and returns the files of its project. A failure
+    /// and a cancellation remove the checkout.
+    pub(super) async fn check_out_compose(
+        &self,
+        job: &ComposeJob<'_>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        let dir = self.compose_checkout(job.app, job.deployment);
+        let files = until_cancelled(cancel, self.prepare_compose(job, &dir)).await;
+        if files.is_err() {
+            self.remove_compose_checkout(job.app, job.deployment).await;
+        }
+        files
+    }
+
+    /// Starts the services from the checkout of the deployment. The checkouts of the older
+    /// deployments of the app are removed once the services use the new one.
+    pub(super) async fn compose_up(
+        &self,
+        job: &ComposeJob<'_>,
+        files: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        let dir = self.compose_checkout(job.app, job.deployment);
         let name = project_name(job.app)?;
-        job.runner.up(&project(&name, &dir, &files, job.env)).await
+        job.runner.up(&project(&name, &dir, files, job.env)).await
+    }
+
+    fn compose_checkout(&self, app: ShortId, deployment: ShortId) -> PathBuf {
+        let app_dir = self.compose_dir.join(app.to_string());
+        app_dir.join(deployment.to_string())
+    }
+
+    pub(super) async fn remove_compose_checkout(&self, app: ShortId, deployment: ShortId) {
+        let dir = self.compose_checkout(app, deployment);
+        if let Err(err) = remove_dir(&dir).await {
+            error!(dir = %dir.display(), "failed to remove a checkout: {err:#}");
+        }
     }
 
     /// Re-starts the previous Compose checkout without re-fetching or rebuilding.
     pub(super) async fn rollback_compose(&self, job: &ComposeJob<'_>) -> anyhow::Result<()> {
-        let app_dir = self.compose_dir.join(job.app.to_string());
-        let dir = app_dir.join(job.deployment.to_string());
+        let dir = self.compose_checkout(job.app, job.deployment);
         let files = if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
             let checkout = dir.join("src");
             let file = Self::resolve_compose_file(&checkout, job).await?;
@@ -115,8 +128,7 @@ impl Platform {
         } else {
             self.prepare_compose(job, &dir).await?
         };
-        let name = project_name(job.app)?;
-        job.runner.up(&project(&name, &dir, &files, job.env)).await
+        self.compose_up(job, &files).await
     }
 
     /// Checks out the source, writes the override file and validates the files. Returns the files

@@ -3,16 +3,16 @@
 //! the new container and the old container stops after a drain period. A Compose app deploys by
 //! recreate instead (`compose.rs`).
 
-use super::build::{GitBuild, remove_dir};
-use super::compose::{ComposeBuild, ComposeJob, SourceRevision};
+use super::build::GitBuild;
+use super::compose::{ComposeBuild, ComposeJob, SourceRevision, project_name};
 use super::notices::DeploymentRef;
 use super::store::{NewDeployment, StoredEnv};
-use super::{Backend, Platform, not_found, proxy};
+use super::{Backend, Platform, is_local, not_found, proxy};
 use crate::agent::executor::RESOURCE_PREFIX;
 use crate::clock::unix_ms;
 use crate::notify::NotificationEvent;
 use crate::runtime::ContainerRuntime;
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, anyhow, bail, ensure};
 use r3v3rs3_api::container::{
     APP_LABEL, AppName, ContainerName, ContainerSpec, EnvVar, ImageInfo, ImageRef, NetworkName,
     RestartPolicy, VolumeMount,
@@ -29,7 +29,11 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+
+/// The error of the step that a cancellation ended.
+const CANCELLED: &str = "the deployment was cancelled";
 
 /// The label that names the deployment of a container.
 pub const DEPLOYMENT_LABEL: &str = "r3v3rs3.deployment";
@@ -90,15 +94,47 @@ struct Job {
     app_target: ShortId,
     trigger: DeploymentTrigger,
     deployment: ShortId,
+    /// The name of the container that receives the requests of the new deployment.
+    container: ContainerName,
     /// The runtime and the Compose runner of the target of the app at the start of the
     /// deployment.
     backend: Backend,
     spec: AppSpec,
     env: Vec<StoredEnv>,
     image: JobImage,
+    /// A cancellation ends the step that waits, and the job then takes its changes back. A stop
+    /// of the platform cancels the job too.
+    cancel: CancellationToken,
+}
+
+/// What a deployment changed on its targets before it serves. Its failure and its cancellation
+/// take these changes back.
+#[derive(Default)]
+struct Changes {
+    /// The targets that can have the new container.
+    reached: Vec<ShortId>,
+    /// The old containers that gave their host port to the new one.
+    stopped: Vec<(ShortId, Vec<ContainerName>)>,
+    /// The Compose deployment whose services the new one replaces.
+    previous: Option<PreviousCompose>,
+}
+
+/// Runs a step until it ends or `cancel` fires, which drops the step at its current await.
+pub(super) async fn until_cancelled<T>(
+    cancel: &CancellationToken,
+    step: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let result = cancel.run_until_cancelled(step).await;
+    result.unwrap_or_else(|| Err(anyhow!(CANCELLED)))
 }
 
 impl Job {
+    /// Fails after a cancellation. A step that must not stop halfway checks it before its start.
+    fn ensure_active(&self) -> anyhow::Result<()> {
+        ensure!(!self.cancel.is_cancelled(), CANCELLED);
+        Ok(())
+    }
+
     fn notice(&self) -> DeploymentRef<'_> {
         DeploymentRef {
             id: self.deployment,
@@ -293,41 +329,15 @@ impl Platform {
 
     fn spawn_job(self: &Arc<Self>, lock: AppLock, job: Job) {
         let platform = self.clone();
-        let cancel_token = tokio_util::sync::CancellationToken::new();
-        platform.register_cancellation(job.deployment, cancel_token.clone());
+        platform.register_cancellation(job.deployment, job.cancel.clone());
         let _guard = platform.track_job();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = platform.run_job(&job) => {}
-                _ = cancel_token.cancelled() => {
-                    platform.handle_cancelled_job(&job).await;
-                }
-            }
+            platform.run_job(&job).await;
             platform.remove_cancellation(job.deployment);
             drop(lock);
             platform.run_queued_hook(job.app).await;
             drop(_guard);
         });
-    }
-
-    async fn handle_cancelled_job(&self, job: &Job) {
-        info!(deployment = %job.deployment, "deployment cancelled");
-        self.cleanup_cancelled_job(job).await;
-        self.notify_deployment(
-            NotificationEvent::DeploymentFailed,
-            job.notice(),
-            Some("Cancelled".to_string()),
-        )
-        .await;
-    }
-
-    async fn cleanup_cancelled_job(&self, job: &Job) {
-        if let Ok(name) = proxy::container_name(job.app, job.deployment) {
-            for target in job.spec.targets_or_default(job.app_target) {
-                let runtime = &*self.backend(target).runtime;
-                let _ = runtime.remove_container(&name).await;
-            }
-        }
     }
 
     /// Starts a deployment of the current spec and environment of an app, and returns it while
@@ -481,9 +491,14 @@ impl Platform {
         }
         let message = format!("Cancelled by {username}");
         let now = unix_ms();
-        self.store
+        let cancelled = self
+            .store
             .fail_deployment(id, DeploymentStatus::Cancelled, &message, now)
             .await?;
+        if !cancelled {
+            // The deployment serves or ended since it was read.
+            return Err(Error::DeploymentNotActive { id }.into());
+        }
         // The job releases the app itself. Without a job, whoever holds the app is another job.
         self.cancel_running_job(id);
         self.deployment(id).await
@@ -513,10 +528,12 @@ impl Platform {
             app_target: app.target,
             trigger: entry.trigger,
             deployment: entry.id,
+            container: proxy::container_name(entry.app, entry.id)?,
             backend: self.backend(app.target),
             spec,
             env,
             image,
+            cancel: CancellationToken::new(),
         })
     }
 
@@ -527,6 +544,7 @@ impl Platform {
         new: NewDeployment<'_>,
         image: JobImage,
     ) -> anyhow::Result<DeploymentEntry> {
+        let container = proxy::container_name(new.app, new.id)?;
         self.store.insert_deployment(&new).await?;
         let entry = self
             .store
@@ -539,10 +557,12 @@ impl Platform {
             app_target: app.target,
             trigger: new.trigger,
             deployment: new.id,
+            container,
             backend: self.backend(app.target),
             spec: new.spec.clone(),
             env: new.env.to_vec(),
             image,
+            cancel: CancellationToken::new(),
         };
         self.spawn_job(lock, job);
         Ok(entry)
@@ -566,52 +586,145 @@ impl Platform {
 
     async fn run_pipeline(&self, job: &Job) {
         info!(app = %job.app, deployment = %job.deployment, "deployment started");
-        self.notify_deployment(NotificationEvent::DeploymentStarted, job.notice(), None)
-            .await;
-        let result = match self.start_job_container(job).await {
-            Ok(name) => self.switch(job, &name).await,
-            Err(err) => Err(err),
-        };
-        let Err(err) = result else {
-            if job.spec.database.is_some() && job.spec.project_id.is_none() {
-                self.restore_tenants(job.app).await;
-            }
-            self.run_post_deploy_hook(job).await;
-            info!(app = %job.app, deployment = %job.deployment, "deployment finished");
-            self.notify_deployment(NotificationEvent::DeploymentRunning, job.notice(), None)
-                .await;
+        let started = NotificationEvent::DeploymentStarted;
+        let notice = self.notify_deployment(started, job.notice(), None);
+        job.cancel.run_until_cancelled(notice).await;
+        let mut changes = Changes::default();
+        if let Err(err) = self.start_and_serve(job, &mut changes).await {
+            self.take_back(job, &changes).await;
+            self.end_failed_job(job, &err).await;
             return;
-        };
-        let message = format!("{err:#}");
-        error!(app = %job.app, deployment = %job.deployment, %message, "deployment failed");
-        let failed = self
-            .store
-            .fail_deployment(
-                job.deployment,
-                DeploymentStatus::Failed,
-                &message,
-                unix_ms(),
-            )
-            .await;
-        if let Err(err) = failed {
-            error!(deployment = %job.deployment, "failed to store the failure: {err:#}");
         }
-        // The notification follows the stored state, so a reader of the API sees the failure.
-        let event = NotificationEvent::DeploymentFailed;
-        self.notify_deployment(event, job.notice(), Some(message))
+        self.publish().await;
+        if let Err(err) = self.remove_replaced(job).await {
+            // The deployment serves already, so only the log shows the failed end of its job.
+            error!(app = %job.app, deployment = %job.deployment, "failed to end the deployment: {err:#}");
+        }
+        if job.spec.database.is_some() && job.spec.project_id.is_none() {
+            self.restore_tenants(job.app).await;
+        }
+        self.run_post_deploy_hook(job).await;
+        info!(app = %job.app, deployment = %job.deployment, "deployment finished");
+        self.notify_deployment(NotificationEvent::DeploymentRunning, job.notice(), None)
             .await;
     }
 
-    /// Starts the container that receives the requests of the new deployment, and waits for its
-    /// health check.
-    async fn start_job_container(&self, job: &Job) -> anyhow::Result<ContainerName> {
-        let JobImage::Compose(source) = &job.image else {
-            return self.start_container(job).await;
+    /// Starts the new container and marks the deployment running once it passed its health
+    /// check. `changes` names what an error leaves to take back.
+    async fn start_and_serve(&self, job: &Job, changes: &mut Changes) -> anyhow::Result<()> {
+        match &job.image {
+            JobImage::Compose(source) => self.start_compose(job, source, changes).await?,
+            _ => self.start_container(job, changes).await?,
+        }
+        job.ensure_active()?;
+        if !self.store.serve_deployment(job.app, job.deployment).await? {
+            // The cancellation is stored, but it did not reach the job yet.
+            job.cancel.cancel();
+            bail!(CANCELLED);
+        }
+        // The new container answers the requests from now on, so a shutdown must not cancel the
+        // job any more.
+        self.remove_cancellation(job.deployment);
+        Ok(())
+    }
+
+    /// Takes the changes of a deployment that does not serve back: the new container goes, and
+    /// the old containers run again.
+    async fn take_back(&self, job: &Job, changes: &Changes) {
+        if changes.reached.is_empty() && changes.stopped.is_empty() {
+            return;
+        }
+        if matches!(job.image, JobImage::Compose(_)) {
+            self.take_back_compose(job, changes).await;
+        } else {
+            // The new container holds the host port that the old ones need.
+            self.remove_new_container(job, &changes.reached).await;
+            self.restart_stopped(&changes.stopped).await;
+        }
+        // A container can have another port after its start. A stopping platform does not send
+        // the routes, because the server loop waits for it; the next start sends them.
+        let publish = self.publish();
+        self.shutdown_token.run_until_cancelled(publish).await;
+    }
+
+    /// Starts the services of the previous Compose deployment again. A failed deployment without
+    /// a previous one keeps its services for their log; a cancelled one removes them.
+    async fn take_back_compose(&self, job: &Job, changes: &Changes) {
+        let previous = changes.previous.as_ref();
+        if job.cancel.is_cancelled() {
+            let kept = previous.map(|previous| previous.targets.as_slice());
+            for &target in &changes.reached {
+                if !kept.is_some_and(|kept| kept.contains(&target)) {
+                    self.take_compose_down(job.app, target).await;
+                }
+            }
+        }
+        if let Some(previous) = previous {
+            self.rollback_previous_compose(job.app, previous).await;
+        }
+        self.remove_compose_checkout(job.app, job.deployment).await;
+    }
+
+    async fn take_compose_down(&self, app: ShortId, target: ShortId) {
+        let down = match project_name(app) {
+            Ok(name) => self.backend(target).compose.down(&name).await,
+            Err(err) => Err(err),
         };
-        let name = proxy::container_name(job.app, job.deployment)?;
+        if let Err(err) = down {
+            error!(app = %app, target = %target, "failed to remove the cancelled services: {err:#}");
+        }
+    }
+
+    /// Stores and reports the end of a deployment that does not serve. A cancellation by a user
+    /// is stored already. After a cancellation by a stop of the platform, the next start ends the
+    /// deployment and reports it.
+    async fn end_failed_job(&self, job: &Job, err: &anyhow::Error) {
+        let message = format!("{err:#}");
+        if !job.cancel.is_cancelled() && self.store_failure(job, &message).await {
+            error!(app = %job.app, deployment = %job.deployment, %message, "deployment failed");
+            // The notification follows the stored state, so a reader of the API sees the failure.
+            return self.notify_failure(job, message).await;
+        }
+        info!(app = %job.app, deployment = %job.deployment, "deployment cancelled");
+        match self.deployment(job.deployment).await {
+            Ok(entry) if entry.status == DeploymentStatus::Cancelled => {
+                self.notify_failure(job, "Cancelled".to_string()).await;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                error!(deployment = %job.deployment, "failed to read the cancelled deployment: {err:#}");
+            }
+        }
+    }
+
+    /// Returns false when a cancellation ended the deployment first.
+    async fn store_failure(&self, job: &Job, message: &str) -> bool {
+        let (id, status) = (job.deployment, DeploymentStatus::Failed);
+        let stored = self.store.fail_deployment(id, status, message, unix_ms());
+        stored.await.unwrap_or_else(|err| {
+            error!(deployment = %id, "failed to store the failure: {err:#}");
+            true
+        })
+    }
+
+    /// Does not wait for the server loop while the platform stops, because the loop waits for
+    /// the platform.
+    async fn notify_failure(&self, job: &Job, message: String) {
+        let event = NotificationEvent::DeploymentFailed;
+        let notice = self.notify_deployment(event, job.notice(), Some(message));
+        self.shutdown_token.run_until_cancelled(notice).await;
+    }
+
+    /// Starts the services of a Compose deployment on its targets in turn, and waits for the
+    /// health check of the container that receives the requests.
+    async fn start_compose(
+        &self,
+        job: &Job,
+        source: &ComposeBuild,
+        changes: &mut Changes,
+    ) -> anyhow::Result<()> {
         let env = self.effective_env(job).await?;
-        let previous = self.previous_compose(job.app).await;
-        let mut started = false;
+        changes.previous = self.previous_compose(job.app).await;
         for target in job.spec.targets_or_default(job.app_target) {
             let backend = self.backend(target);
             let compose = ComposeJob {
@@ -621,26 +734,36 @@ impl Platform {
                 port: job.spec.port,
                 source,
                 env: &env,
-                container: &name,
+                container: &job.container,
             };
-            if let Err(err) = self.compose_up(&compose).await {
-                if started {
-                    self.rollback_previous_compose(job.app, &previous).await;
-                }
-                return Err(err);
-            }
-            started = true;
-            if let Err(err) = self.wait_healthy(&*backend.runtime, &name, &job.spec).await {
-                self.rollback_previous_compose(job.app, &previous).await;
-                let dir = self
-                    .compose_dir
-                    .join(job.app.to_string())
-                    .join(job.deployment.to_string());
-                let _ = remove_dir(&dir).await;
-                return Err(err);
-            }
+            self.start_services(job, target, &compose, changes).await?;
+            let healthy = self.wait_healthy(&*backend.runtime, &job.container, &job.spec);
+            until_cancelled(&job.cancel, healthy).await?;
         }
-        Ok(name)
+        Ok(())
+    }
+
+    async fn start_services(
+        &self,
+        job: &Job,
+        target: ShortId,
+        compose: &ComposeJob<'_>,
+        changes: &mut Changes,
+    ) -> anyhow::Result<()> {
+        let _permit = self.build_permit(&job.cancel).await?;
+        let files = self.check_out_compose(compose, &job.cancel).await?;
+        self.store
+            .set_status(job.deployment, DeploymentStatus::Deploying)
+            .await?;
+        job.ensure_active()?;
+        changes.reached.push(target);
+        let up = self.compose_up(compose, &files);
+        if is_local(target) {
+            return until_cancelled(&job.cancel, up).await;
+        }
+        // An agent runs the command to its end, also when nobody waits for the answer. The
+        // previous services can start only after it.
+        up.await
     }
 
     async fn previous_compose(&self, app: ShortId) -> Option<PreviousCompose> {
@@ -672,10 +795,7 @@ impl Platform {
         })
     }
 
-    async fn rollback_previous_compose(&self, app: ShortId, previous: &Option<PreviousCompose>) {
-        let Some(prev) = previous else {
-            return;
-        };
+    async fn rollback_previous_compose(&self, app: ShortId, prev: &PreviousCompose) {
         for &target in &prev.targets {
             let backend = self.backend(target);
             let compose = ComposeJob {
@@ -696,53 +816,29 @@ impl Platform {
                 );
             }
         }
-        self.publish().await;
     }
 
-    /// Starts the new container on all target nodes and waits for health checks.
-    async fn start_container(&self, job: &Job) -> anyhow::Result<ContainerName> {
+    /// Starts the new container on the targets in turn and waits for its health checks.
+    async fn start_container(&self, job: &Job, changes: &mut Changes) -> anyhow::Result<()> {
         let digest = self.prepare_image(job).await?;
         self.store.set_image_digest(job.deployment, &digest).await?;
         self.warn_unmounted_volumes(job, &digest).await?;
         self.run_pre_deploy_hook(job, &digest).await?;
-        let name = proxy::container_name(job.app, job.deployment)?;
         let targets = job.spec.targets_or_default(job.app_target);
-        let stopped = self.stop_old_on_targets(job, &targets).await;
-        let result = self.deploy_targets(job, &name, &digest, &targets).await;
-        if result.is_err() {
-            self.restart_stopped(&stopped).await;
-        }
-        result.map(|()| name)
-    }
-
-    /// Starts the new container on the targets in turn. A failure on one of them removes the new
-    /// container from every target that it reached.
-    async fn deploy_targets(
-        &self,
-        job: &Job,
-        name: &ContainerName,
-        digest: &str,
-        targets: &[ShortId],
-    ) -> anyhow::Result<()> {
-        for (index, &target) in targets.iter().enumerate() {
-            if let Err(err) = self.deploy_target(job, name, digest, target).await {
-                self.cleanup_failed_targets(name, &targets[..=index]).await;
-                return Err(err);
-            }
+        job.ensure_active()?;
+        changes.stopped = self.stop_old_on_targets(job, &targets).await;
+        for target in targets {
+            changes.reached.push(target);
+            self.deploy_target(job, &digest, target).await?;
         }
         Ok(())
     }
 
-    async fn deploy_target(
-        &self,
-        job: &Job,
-        name: &ContainerName,
-        digest: &str,
-        target: ShortId,
-    ) -> anyhow::Result<()> {
+    async fn deploy_target(&self, job: &Job, digest: &str, target: ShortId) -> anyhow::Result<()> {
         let backend = self.backend(target);
-        self.ensure_target_image(&*backend.runtime, job).await?;
-        self.run_container(&backend, job, name, digest).await
+        let image = self.ensure_target_image(&*backend.runtime, job);
+        until_cancelled(&job.cancel, image).await?;
+        self.run_container(&backend, job, digest).await
     }
 
     async fn ensure_target_image(
@@ -756,11 +852,11 @@ impl Platform {
         Ok(())
     }
 
-    async fn cleanup_failed_targets(&self, name: &ContainerName, targets: &[ShortId]) {
+    async fn remove_new_container(&self, job: &Job, targets: &[ShortId]) {
         for &target in targets {
             let runtime = self.runtime(target);
-            if let Err(err) = runtime.remove_container(name).await {
-                error!(container = %name, target = %target, "failed to remove a failed container: {err:#}");
+            if let Err(err) = runtime.remove_container(&job.container).await {
+                error!(container = %job.container, target = %target, "failed to remove the new container: {err:#}");
             }
         }
     }
@@ -831,14 +927,16 @@ impl Platform {
                 self.store
                     .set_status(deployment, DeploymentStatus::Deploying)
                     .await?;
-                self.resolve_image(&*job.backend.runtime, image).await
+                let digest = self.resolve_image(&*job.backend.runtime, image);
+                until_cancelled(&job.cancel, digest).await
             }
             JobImage::Build(source) => {
                 self.store
                     .set_status(deployment, DeploymentStatus::Building)
                     .await?;
+                let runtime = &*job.backend.runtime;
                 let id = self
-                    .build(&*job.backend.runtime, job.app, deployment, source)
+                    .build(runtime, job.app, deployment, source, &job.cancel)
                     .await?;
                 self.store
                     .set_status(deployment, DeploymentStatus::Deploying)
@@ -920,18 +1018,21 @@ impl Platform {
         &self,
         backend: &Backend,
         job: &Job,
-        name: &ContainerName,
         digest: &str,
     ) -> anyhow::Result<()> {
-        let runtime = &*backend.runtime;
+        let (runtime, name) = (&*backend.runtime, &job.container);
         let app_label = app_label(job.app)?;
         let network = ensure_shared_network(runtime).await?;
         let spec = self
             .build_container_spec(job, name, digest, runtime, &app_label, &network)
             .await?;
+        job.ensure_active()?;
         runtime.create_container(&spec).await?;
         runtime.start_container(name).await?;
-        self.wait_healthy(runtime, name, &job.spec).await?;
+        let healthy = self.wait_healthy(runtime, name, &job.spec);
+        until_cancelled(&job.cancel, healthy).await?;
+        // The database step has its own time limit. It must not stop halfway, because it changes
+        // the data that the old container uses again.
         self.prepare_database(backend, job, name).await
     }
 
@@ -1249,9 +1350,11 @@ impl Platform {
             cmd.to_string(),
         ]);
         let _ = runtime.remove_container(&hook_name).await;
+        job.ensure_active()?;
         runtime.create_container(&spec).await?;
         runtime.start_container(&hook_name).await?;
-        let result = Self::wait_hook_exit(runtime, &hook_name, self.timing.health_timeout).await;
+        let exit = Self::wait_hook_exit(runtime, &hook_name, self.timing.health_timeout);
+        let result = until_cancelled(&job.cancel, exit).await;
         let _ = runtime.remove_container(&hook_name).await;
         result
     }
@@ -1351,22 +1454,18 @@ impl Platform {
         }
     }
 
-    /// Routes the app to the new container, marks the deployment running, and removes the old
-    /// containers after the drain period. A Compose deployment has no drain period, because
-    /// Compose stopped the old container already.
-    async fn switch(&self, job: &Job, name: &ContainerName) -> anyhow::Result<()> {
-        self.store.serve_deployment(job.app, job.deployment).await?;
-        // The new container answers the requests from now on, so a shutdown must not cancel the
-        // job any more: a cancelled job removes its container.
-        self.remove_cancellation(job.deployment);
-        self.publish().await;
+    /// Removes the containers that a serving deployment replaced, after the drain period, and
+    /// ends its job. A Compose deployment has no drain period, because Compose stopped the old
+    /// container already.
+    async fn remove_replaced(&self, job: &Job) -> anyhow::Result<()> {
         let compose = matches!(job.image, JobImage::Compose(_));
         if !compose {
             tokio::time::sleep(self.timing.drain).await;
         }
         for target in job.spec.targets_or_default(job.app_target) {
             let backend = self.backend(target);
-            if let Err(err) = self.remove_old(&backend, job.app, name, compose).await {
+            let keep = &job.container;
+            if let Err(err) = self.remove_old(&backend, job.app, keep, compose).await {
                 // The deployment serves already, so only the log shows the failed cleanup.
                 error!(app = %job.app, target = %target, "failed to remove the old containers: {err:#}");
             }
@@ -1747,9 +1846,11 @@ mod tests {
     use super::super::build::KEPT_BUILDS;
     use super::super::compose::OVERRIDE_FILE;
     use super::super::fake::{COMMIT, DIGEST, FakeCompose, FakeFetcher, FakeRuntime};
+    use super::super::remote_tests::route_port;
     use super::super::tests::{TempDir, platform_with, request};
     use super::*;
     use crate::build::compose::{ComposePort, DockerCompose};
+    use crate::command::ServerCommand;
     use r3v3rs3_api::platform::{AppRequest, EnvEntry, PlatformConfig};
 
     /// Installs the embedded engine catalog for the tests that connect apps to a database.
@@ -1799,13 +1900,25 @@ mod tests {
 
     /// `setup_with` with the test durations that `change` sets.
     async fn setup_timed(
+        app: AppRequest,
+        change: impl FnOnce(&mut Timing),
+    ) -> anyhow::Result<Setup> {
+        // Most tests read no proxy snapshots.
+        let (command, _) = mpsc::channel(1);
+        setup_on(command, app, change).await
+    }
+
+    /// `setup_timed` on a platform that sends its proxies and its notifications to `command`.
+    async fn setup_on(
+        command: mpsc::Sender<ServerCommand>,
         mut app: AppRequest,
         change: impl FnOnce(&mut Timing),
     ) -> anyhow::Result<Setup> {
-        // The tests read no proxy snapshots.
-        let (command, _) = mpsc::channel(1);
-        let (mut platform, runtime, dir) =
-            platform_with(&PlatformConfig::default(), command).await?;
+        let config = PlatformConfig {
+            proxy_ports: vec!["http".into()],
+            ..Default::default()
+        };
+        let (mut platform, runtime, dir) = platform_with(&config, command).await?;
         change(&mut platform.timing);
         let fetcher = Arc::new(FakeFetcher::default());
         platform.fetcher = fetcher.clone();
@@ -3440,6 +3553,248 @@ mod tests {
         assert!(matches!(other, Err(Error::AppBusy { .. })));
         drop(lock);
         assert!(setup.platform.lock_app(&setup.app).is_ok());
+        Ok(())
+    }
+
+    /// A health check that lasts longer than the tests wait, so a job that ignores its
+    /// cancellation fails them.
+    fn check_health_long(timing: &mut Timing) {
+        timing.health_timeout = Duration::from_secs(60);
+    }
+
+    /// An image app with a host port, which the old container has to free before the new one
+    /// starts.
+    fn host_port_request() -> anyhow::Result<AppRequest> {
+        let mut shop = request("shop");
+        shop.spec.host_port = Some(super::super::allocate_host_port()?);
+        shop.spec.domains = vec!["shop.example.com".parse()?];
+        Ok(shop)
+    }
+
+    fn is_running(setup: &Setup, container: &str) -> bool {
+        let state = setup.runtime.state();
+        state
+            .containers
+            .get(container)
+            .is_some_and(|info| info.running)
+    }
+
+    /// Publishes the port of the app on another host port, as a new start of a container can.
+    fn publish_on(setup: &Setup, container: &str, host_port: u16) {
+        let mut state = setup.runtime.state();
+        let info = state.containers.get_mut(container).unwrap();
+        info.published.insert(setup.app.spec.port, host_port);
+    }
+
+    async fn wait_until(what: &str, ready: impl Fn() -> bool) -> anyhow::Result<()> {
+        for _ in 0..500 {
+            if ready() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        bail!("timed out: {what}")
+    }
+
+    /// Starts a deployment and returns it while its job runs.
+    async fn start(setup: &Setup) -> anyhow::Result<DeploymentEntry> {
+        let (app, manual) = (setup.app.id, DeploymentTrigger::Manual);
+        setup.platform.deploy(app, "alice", manual).await
+    }
+
+    /// Starts a deployment whose container never passes its health check, and returns it as soon
+    /// as that container runs.
+    async fn start_unhealthy(setup: &Setup) -> anyhow::Result<DeploymentEntry> {
+        setup.runtime.state().host_port = app_server(503).await?;
+        let entry = start(setup).await?;
+        let name = container_of(setup, &entry);
+        wait_until("the new container runs", || is_running(setup, &name)).await?;
+        Ok(entry)
+    }
+
+    /// Waits until the job of a cancelled deployment released the app.
+    async fn released(setup: &Setup, id: ShortId) -> anyhow::Result<DeploymentEntry> {
+        tokio::time::timeout(Duration::from_secs(10), finished(setup, id))
+            .await
+            .context("the cancelled job still holds the app")?
+    }
+
+    async fn cancel(setup: &Setup, id: ShortId) -> anyhow::Result<DeploymentEntry> {
+        let cancelled = setup.platform.cancel_deployment(id, "bob").await?;
+        assert_eq!(cancelled.status, DeploymentStatus::Cancelled);
+        let ended = released(setup, id).await?;
+        assert_eq!(ended.status, DeploymentStatus::Cancelled);
+        assert_eq!(ended.message.as_deref(), Some("Cancelled by bob"));
+        Ok(ended)
+    }
+
+    /// Asserts that `first` serves again and is the only deployment with a container. The caller
+    /// calls it as soon as the app is free, because the next deployment may start from there on.
+    async fn assert_serves_again(setup: &Setup, first: &DeploymentEntry) -> anyhow::Result<()> {
+        let container = container_of(setup, first);
+        assert_eq!(setup.runtime.names(), std::slice::from_ref(&container));
+        assert!(is_running(setup, &container));
+        let first = setup.platform.deployment(first.id).await?;
+        assert_eq!(first.status, DeploymentStatus::Running);
+        Ok(())
+    }
+
+    /// A cancelled deployment changes nothing: the old container, which gave its host port to the
+    /// new one, runs again before the app is free, and its requests reach it on the port that
+    /// Docker gave it at its new start.
+    #[tokio::test]
+    async fn a_cancel_brings_the_old_container_and_its_route_back() -> anyhow::Result<()> {
+        let (command, mut commands) = mpsc::channel(64);
+        let setup = setup_on(command, host_port_request()?, check_health_long).await?;
+        let first = deploy(&setup).await?;
+        assert_eq!(first.status, DeploymentStatus::Running);
+        let old = container_of(&setup, &first);
+        let old_port = route_port(&mut commands)?;
+
+        let second = start_unhealthy(&setup).await?;
+        assert!(!is_running(&setup, &old));
+        let new_port = app_server(200).await?;
+        assert_ne!(new_port, old_port);
+        publish_on(&setup, &old, new_port);
+        cancel(&setup, second.id).await?;
+        assert_serves_again(&setup, &first).await?;
+        assert_eq!(route_port(&mut commands)?, new_port);
+        Ok(())
+    }
+
+    /// The cancellation can land after the last health check and before the switch. The cancelled
+    /// deployment must not serve, and its end is the same as that of an earlier cancellation.
+    #[tokio::test]
+    async fn a_deployment_cancelled_before_its_switch_does_not_serve() -> anyhow::Result<()> {
+        let setup = setup_timed(host_port_request()?, check_health_long).await?;
+        let first = deploy(&setup).await?;
+        let second = start_unhealthy(&setup).await?;
+        let cancelled = DeploymentStatus::Cancelled;
+        let store = &setup.platform.store;
+        store
+            .fail_deployment(second.id, cancelled, "Cancelled by bob", 9)
+            .await?;
+        let healthy = app_server(200).await?;
+        publish_on(&setup, &container_of(&setup, &second), healthy);
+        let ended = released(&setup, second.id).await?;
+        assert_eq!(ended.status, cancelled);
+        assert_eq!(ended.message.as_deref(), Some("Cancelled by bob"));
+        assert_serves_again(&setup, &first).await
+    }
+
+    /// A stop of the platform is no decision of a user: the old container comes back, and the
+    /// next start ends the deployment and reports it.
+    #[tokio::test]
+    async fn a_stopped_platform_leaves_the_end_to_the_next_start() -> anyhow::Result<()> {
+        let setup = setup_timed(host_port_request()?, check_health_long).await?;
+        let first = deploy(&setup).await?;
+        let second = start_unhealthy(&setup).await?;
+        setup.platform.cancel_all_running_jobs();
+        let ended = released(&setup, second.id).await?;
+        assert_eq!(ended.status, DeploymentStatus::Deploying);
+        assert_serves_again(&setup, &first).await?;
+        let unfinished = setup.platform.store.fail_unfinished(9).await?;
+        let unfinished = unfinished.iter().map(|d| d.id).collect::<Vec<_>>();
+        assert_eq!(unfinished, [second.id]);
+        Ok(())
+    }
+
+    /// The server loop stops the platform when a platform setting changes, and it takes no
+    /// command until the platform stopped. A job that sends one would hold it up for the whole
+    /// timeout.
+    #[tokio::test]
+    async fn a_shutdown_brings_the_old_container_back_without_the_server_loop() -> anyhow::Result<()>
+    {
+        let (command, mut commands) = mpsc::channel(64);
+        let setup = setup_on(command.clone(), host_port_request()?, check_health_long).await?;
+        let first = deploy(&setup).await?;
+        start_unhealthy(&setup).await?;
+        while commands.try_recv().is_ok() {}
+        while command.try_send(ServerCommand::CheckGeoIpUpdate).is_ok() {}
+        setup.platform.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(setup.platform.active_job_count(), 0);
+        let old = container_of(&setup, &first);
+        assert_eq!(setup.runtime.names(), std::slice::from_ref(&old));
+        assert!(is_running(&setup, &old));
+        Ok(())
+    }
+
+    /// Compose stops the old container before the new one starts, so a cancelled deployment has
+    /// to start the services of the previous one again.
+    #[tokio::test]
+    async fn a_cancel_starts_the_previous_compose_deployment_again() -> anyhow::Result<()> {
+        let setup = setup_timed(compose_request()?, check_health_long).await?;
+        let first = deploy_mode(&setup, "blue").await?;
+        let second = start_unhealthy(&setup).await?;
+        cancel(&setup, second.id).await?;
+        assert_serves_again(&setup, &first).await?;
+        assert!(checkout_dir(&setup, &first).exists());
+        assert!(!checkout_dir(&setup, &second).exists());
+        Ok(())
+    }
+
+    /// The same holds when the cancellation stops `docker compose up` itself, after it removed
+    /// the old containers.
+    #[tokio::test]
+    async fn a_cancel_during_compose_up_starts_the_previous_one_again() -> anyhow::Result<()> {
+        let setup = setup_timed(compose_request()?, check_health_long).await?;
+        let first = deploy_mode(&setup, "blue").await?;
+        setup.compose.state().up_delay = Some(Duration::from_secs(60));
+        let second = start(&setup).await?;
+        wait_until("the old container goes", || {
+            setup.runtime.names().is_empty()
+        })
+        .await?;
+        cancel(&setup, second.id).await?;
+        assert_serves_again(&setup, &first).await?;
+        assert!(!checkout_dir(&setup, &second).exists());
+        Ok(())
+    }
+
+    /// Without a previous deployment nothing has to run, so a cancelled one leaves none of its
+    /// services and no checkout.
+    #[tokio::test]
+    async fn a_cancel_takes_a_first_compose_deployment_down() -> anyhow::Result<()> {
+        let setup = setup_timed(compose_request()?, check_health_long).await?;
+        let first = start_unhealthy(&setup).await?;
+        cancel(&setup, first.id).await?;
+        assert!(setup.runtime.names().is_empty());
+        let calls = setup.compose.state().calls.clone();
+        assert_eq!(calls.last(), Some(&format!("down {}", project(&setup))));
+        assert!(!checkout_dir(&setup, &first).exists());
+        Ok(())
+    }
+
+    /// A cancelled deployment must not leave its pre-deploy hook running, which could change the
+    /// data of the old container.
+    #[tokio::test]
+    async fn a_cancel_removes_the_container_of_a_running_hook() -> anyhow::Result<()> {
+        let mut shop = request("shop");
+        shop.spec.lifecycle_hooks = Some(r3v3rs3_api::platform::DeploymentLifecycleHooks {
+            pre_deploy: Some("migrate".into()),
+            post_deploy: None,
+        });
+        let setup = setup_timed(shop, check_health_long).await?;
+        let first = deploy(&setup).await?;
+        setup.runtime.state().hook_hang = true;
+        let second = start(&setup).await?;
+        let hook = format!("r3v3rs3-hook-{}-{}", setup.app.id, second.id);
+        wait_until("the hook runs", || is_running(&setup, &hook)).await?;
+        cancel(&setup, second.id).await?;
+        assert_serves_again(&setup, &first).await
+    }
+
+    /// The checkout of a build exists only during the build, also when a cancellation ends it.
+    #[tokio::test]
+    async fn a_cancel_during_a_build_removes_its_checkout() -> anyhow::Result<()> {
+        let setup = setup_with(git_request()?).await?;
+        setup.runtime.state().build_hang = true;
+        let entry = start(&setup).await?;
+        let dir = setup.platform.build_dir.join(entry.id.to_string());
+        let dockerfile = dir.join("src/app/Dockerfile");
+        wait_until("the checkout exists", || dockerfile.exists()).await?;
+        cancel(&setup, entry.id).await?;
+        assert!(!dir.exists());
         Ok(())
     }
 

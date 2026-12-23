@@ -98,7 +98,7 @@ async fn deploy(setup: &Setup) -> anyhow::Result<DeploymentEntry> {
 
 /// The port of the first route server of the last proxy snapshot. The notifications between the
 /// snapshots do not matter here.
-fn route_port(commands: &mut mpsc::Receiver<ServerCommand>) -> anyhow::Result<u16> {
+pub(super) fn route_port(commands: &mut mpsc::Receiver<ServerCommand>) -> anyhow::Result<u16> {
     let mut last = None;
     while let Ok(command) = commands.try_recv() {
         if let ServerCommand::SetDiscovery { snapshot } = command {
@@ -271,6 +271,39 @@ async fn a_compose_app_on_an_agent_runs_from_its_files_there() -> anyhow::Result
     assert!(!app_dir.exists());
     let master_dir = setup.platform.compose_dir.join(setup.app.id.to_string());
     assert!(!master_dir.exists());
+    Ok(())
+}
+
+/// An agent runs a request to its end, also when the server does not wait for the answer. The
+/// previous services must start after the cancelled `up` ended, or that `up` replaces them again.
+#[tokio::test]
+async fn a_cancel_waits_for_compose_up_on_an_agent() -> anyhow::Result<()> {
+    let setup = setup_with(compose_request()?).await?;
+    let first = deploy(&setup).await?;
+    assert_eq!(first.status, DeploymentStatus::Running, "{first:?}");
+    let delay = Duration::from_millis(500);
+    setup.agent.compose.state().up_delay = Some(delay);
+    let (app, manual) = (setup.app.id, DeploymentTrigger::Manual);
+    let second = setup.platform.deploy(app, "alice", manual).await?;
+    for _ in 0..500 {
+        if setup.agent.runtime.names().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(setup.agent.runtime.names().is_empty());
+    setup.platform.cancel_deployment(second.id, "bob").await?;
+    for _ in 0..500 {
+        if !setup.platform.busy_apps().contains(&app) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!setup.platform.busy_apps().contains(&app));
+    // A cancelled `up` that still runs would end in this time.
+    tokio::time::sleep(2 * delay).await;
+    let container = format!("r3v3rs3-{app}-{}", first.id);
+    assert_eq!(setup.agent.runtime.names(), [container]);
     Ok(())
 }
 

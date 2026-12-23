@@ -2,7 +2,7 @@
 //! variables and their deployments. The schema is created at the first connection, and every query
 //! binds its values.
 
-use anyhow::{Context as _, anyhow};
+use anyhow::{Context as _, anyhow, ensure};
 use r3v3rs3_api::container::{AppName, ResourceLimits};
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{
@@ -1018,11 +1018,14 @@ impl PlatformStore {
 
     /// Sets the status of a deployment that has not finished.
     pub async fn set_status(&self, id: ShortId, status: DeploymentStatus) -> anyhow::Result<()> {
-        sqlx::query("UPDATE deployments SET status = ? WHERE id = ?")
-            .bind(status.as_str())
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE deployments SET status = ?
+            WHERE id = ? AND status IN ('queued', 'pending_approval', 'building', 'deploying')",
+        )
+        .bind(status.as_str())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1035,14 +1038,17 @@ impl PlatformStore {
         Ok(())
     }
 
-    /// Sets the message of a deployment that has not failed, such as a warning; a failure
+    /// Sets the message of a deployment that has not finished, such as a warning; a failure
     /// replaces it with its reason.
     pub async fn set_message(&self, id: ShortId, message: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE deployments SET message = ? WHERE id = ?")
-            .bind(message)
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE deployments SET message = ?
+            WHERE id = ? AND status IN ('queued', 'pending_approval', 'building', 'deploying')",
+        )
+        .bind(message)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1055,22 +1061,26 @@ impl PlatformStore {
         Ok(())
     }
 
-    /// Ends a deployment with `failed` or `cancelled` and the reason.
+    /// Ends a deployment with `failed` or `cancelled` and the reason. Returns false and changes
+    /// nothing when the deployment serves or ended already.
     pub async fn fail_deployment(
         &self,
         id: ShortId,
         status: DeploymentStatus,
         message: &str,
         now: u64,
-    ) -> anyhow::Result<()> {
-        sqlx::query("UPDATE deployments SET status = ?, message = ?, finished_at = ? WHERE id = ?")
-            .bind(status.as_str())
-            .bind(message)
-            .bind(sql_int(now))
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    ) -> anyhow::Result<bool> {
+        let res = sqlx::query(
+            "UPDATE deployments SET status = ?, message = ?, finished_at = ?
+            WHERE id = ? AND status IN ('queued', 'pending_approval', 'building', 'deploying')",
+        )
+        .bind(status.as_str())
+        .bind(message)
+        .bind(sql_int(now))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Marks a deployment `running` and ends its job at `now`.
@@ -1080,7 +1090,8 @@ impl PlatformStore {
         id: ShortId,
         now: u64,
     ) -> anyhow::Result<()> {
-        self.serve_deployment(app, id).await?;
+        let served = self.serve_deployment(app, id).await?;
+        ensure!(served, "the deployment {id} ended already");
         self.end_deployment(id, now).await
     }
 
@@ -1096,9 +1107,20 @@ impl PlatformStore {
 
     /// Marks a deployment `running` and the running deployment of the same app `superseded`, in
     /// one transaction. Its job goes on until `end_deployment`. A deployment that serves runs
-    /// its containers, so a stopped app runs again.
-    pub async fn serve_deployment(&self, app: ShortId, id: ShortId) -> anyhow::Result<()> {
+    /// its containers, so a stopped app runs again. Returns false and changes nothing when the
+    /// deployment ended already, such as by a cancellation.
+    pub async fn serve_deployment(&self, app: ShortId, id: ShortId) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
+        let served = sqlx::query(
+            "UPDATE deployments SET status = 'running'
+            WHERE id = ? AND status IN ('queued', 'pending_approval', 'building', 'deploying')",
+        )
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if served.rows_affected() == 0 {
+            return Ok(false);
+        }
         sqlx::query("UPDATE apps SET stopped = 0 WHERE id = ?")
             .bind(app.to_string())
             .execute(&mut *tx)
@@ -1111,12 +1133,8 @@ impl PlatformStore {
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE deployments SET status = 'running' WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Ends the deployments that a stopped server left unfinished, and returns them.
@@ -2037,6 +2055,54 @@ mod tests {
         assert_eq!(entry.status, DeploymentStatus::Failed);
         assert_eq!(entry.finished_at, Some(8));
         assert!(store.running_deployments().await?.is_empty());
+        Ok(())
+    }
+
+    /// The writes that a job can still send after the end of its deployment.
+    async fn write_late(store: &PlatformStore, app: ShortId, id: ShortId) -> anyhow::Result<()> {
+        store.set_status(id, DeploymentStatus::Deploying).await?;
+        store.set_message(id, "a warning").await?;
+        assert!(!store.serve_deployment(app, id).await?);
+        let failed = DeploymentStatus::Failed;
+        assert!(!store.fail_deployment(id, failed, "an error", 11).await?);
+        Ok(())
+    }
+
+    /// The job of a deployment runs on for a moment after a cancellation. Its writes must not
+    /// bring the cancelled deployment back or take the running one away.
+    #[tokio::test]
+    async fn a_cancelled_deployment_takes_no_write_of_its_job() -> anyhow::Result<()> {
+        let (store, _path) = store().await?;
+        let shop = app("abc-def", "shop");
+        let (_, running) = deploy_twice(&store, &shop, &[]).await?;
+        let cancelled = new_deployment("fff-dfg", &shop, &[]);
+        store.insert_deployment(&cancelled).await?;
+        let (id, status) = (cancelled.id, DeploymentStatus::Cancelled);
+        store.fail_deployment(id, status, "by bob", 10).await?;
+
+        write_late(&store, shop.id, id).await?;
+        let entry = store.deployment(id).await?.context("cancelled")?;
+        assert_eq!(entry.status, status);
+        assert_eq!(entry.message.as_deref(), Some("by bob"));
+        assert_eq!(entry.finished_at, Some(10));
+        let entry = store.deployment(running).await?.context("running")?;
+        assert_eq!(entry.status, DeploymentStatus::Running);
+        Ok(())
+    }
+
+    /// A cancellation that arrives after the switch is too late: the deployment serves.
+    #[tokio::test]
+    async fn a_running_deployment_takes_no_cancellation() -> anyhow::Result<()> {
+        let (store, _path) = store().await?;
+        let shop = app("abc-def", "shop");
+        let (_, running) = deploy_twice(&store, &shop, &[]).await?;
+        let cancelled = DeploymentStatus::Cancelled;
+        store
+            .fail_deployment(running, cancelled, "by bob", 10)
+            .await?;
+        let entry = store.deployment(running).await?.context("running")?;
+        assert_eq!(entry.status, DeploymentStatus::Running);
+        assert_eq!((entry.message, entry.finished_at), (None, Some(9)));
         Ok(())
     }
 

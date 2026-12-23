@@ -38,6 +38,10 @@ pub struct FakeState {
     pub start_error: Option<String>,
     /// When true, hook containers fail or exit with code 1.
     pub hook_fail: bool,
+    /// When true, hook containers keep running after their start.
+    pub hook_hang: bool,
+    /// When true, a build never ends.
+    pub build_hang: bool,
     /// The port of 127.0.0.1 that a started container publishes.
     pub host_port: u16,
     /// Every build fails with this error.
@@ -165,6 +169,9 @@ pub struct ComposeState {
     pub extra_ports: Vec<(String, ComposePort)>,
     /// Every `up` fails with this error.
     pub up_error: Option<String>,
+    /// The next `up` waits this long between the removal of the old containers and the start of
+    /// the new one.
+    pub up_delay: Option<Duration>,
     /// The commands in their order, as `<command> <project>`.
     pub calls: Vec<String>,
     /// The variables of the last command.
@@ -262,8 +269,12 @@ impl ComposeRunner for FakeCompose {
         let mut labels: BTreeMap<String, String> =
             serde_json::from_value(service["labels"].clone())?;
         labels.insert(COMPOSE_PROJECT_LABEL.into(), project.name.to_string());
+        remove_project(&mut *self.runtime.check()?, project.name);
+        let delay = self.state().up_delay.take();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut state = self.runtime.check()?;
-        remove_project(&mut state, project.name);
         let published = [(override_port(&service)?, state.host_port)];
         let mut info = container(&name, labels, !state.crash, &published);
         info.exit_code = i64::from(state.crash);
@@ -405,6 +416,10 @@ impl ContainerRuntime for FakeRuntime {
         tag: &ImageRef,
         buildkit: Option<&BuildKitConfig>,
     ) -> anyhow::Result<String> {
+        let hang = self.check()?.build_hang;
+        if hang {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.check()?;
         if let Some(error) = &state.build_error {
             bail!("failed to build {tag}: {error}");
@@ -481,11 +496,12 @@ impl ContainerRuntime for FakeRuntime {
         }
         let crash = state.crash;
         let hook_fail = state.hook_fail;
+        let hook_hang = state.hook_hang;
         let Some(info) = state.containers.get_mut(name.as_str()) else {
             bail!("no container is named {name}");
         };
         if name.as_str().contains("-hook-") {
-            info.running = false;
+            info.running = hook_hang;
             info.exit_code = if hook_fail { 1 } else { 0 };
         } else {
             info.running = !crash;
