@@ -6,7 +6,7 @@ weight = 9
 
 ## Worker Süreçleri
 
-Varsayılan olarak admin API'yi çalıştıran aynı süreç her portu da servis eder. `config.toml` içinde `worker_mode = "workers"` ayarıyla r3v3rs3 portları sunan bir worker süreci başlatır. Master süreç durumu, admin API'yi, WebUI'yi ve deployment platformunu tutar. Worker'ın çökmesi admin API'yi düşürmez ve master worker'ı bir backoff ile yeniden başlatır. Master, takılan bir worker'ı da yeniler: 45 saniye boyunca yanıt vermeyen worker zorla sonlandırılır, açık bağlantıları kapanır ve yeni bir worker başlar. Yeni başlayan bir worker'ın ilk yanıtı için iki dakikası vardır.
+Varsayılan olarak admin API'yi çalıştıran aynı süreç her portu da servis eder. `config.toml` içinde `worker_mode = "workers"` ayarıyla r3v3rs3 portları sunan bir worker süreci başlatır. Master süreç durumu, admin API'yi, WebUI'yi ve deployment platformunu tutar. Worker'ın çökmesi admin API'yi düşürmez ve master worker'ı bir backoff ile yeniden başlatır. Master, takılan bir worker'ı da yeniler: 45 saniye boyunca yanıt vermeyen worker zorla sonlandırılır, açık bağlantıları kapanır ve yeni bir worker başlar. Yeni başlayan bir worker'ın ilk yanıtı için iki dakikası vardır. Yeni worker, bağlantı kabul etmeden önce karantinadaki adresleri devralır. Bu yüzden worker'ın yeniden başlaması hiçbir karantinayı kaldırmaz.
 
 ```toml
 worker_mode = "workers"

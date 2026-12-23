@@ -6,7 +6,7 @@ weight = 9
 
 ## Worker Processes
 
-By default the same process that runs the admin API also serves every port. With `worker_mode = "workers"` in `config.toml`, r3v3rs3 starts one worker process that serves the ports while the master process keeps the storage, the admin API, the WebUI and the deployment platform. A crash of the worker does not take the admin API down, and the master restarts the worker with a backoff. The master also replaces a worker that hangs: a worker that gives no answer for 45 seconds is killed, which closes its open connections, and a new one starts. A worker that just started has two minutes for its first answer.
+By default the same process that runs the admin API also serves every port. With `worker_mode = "workers"` in `config.toml`, r3v3rs3 starts one worker process that serves the ports while the master process keeps the storage, the admin API, the WebUI and the deployment platform. A crash of the worker does not take the admin API down, and the master restarts the worker with a backoff. The master also replaces a worker that hangs: a worker that gives no answer for 45 seconds is killed, which closes its open connections, and a new one starts. A worker that just started has two minutes for its first answer. A new worker takes over the quarantined addresses before it accepts a connection, so a restart of the worker lifts no quarantine.
 
 ```toml
 worker_mode = "workers"

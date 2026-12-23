@@ -150,6 +150,7 @@ fn send_handshake(
         &Handshake {
             protocol: PROTOCOL_VERSION,
             listeners: metas,
+            quarantined: Vec::new(),
         },
     )?;
     write_frame(master, config)?;
@@ -698,6 +699,60 @@ async fn an_access_list_change_of_the_master_reaches_the_worker() -> anyhow::Res
         "another client was refused"
     );
     master.stop().await
+}
+
+/// Requirement: a crash of the worker lifts no quarantine, or an attacker who crashes the worker
+/// gets in again. The client connects right after the crash, so it is among the first connections
+/// of the next worker.
+#[tokio::test]
+async fn a_restarted_worker_still_refuses_a_quarantined_client() -> anyhow::Result<()> {
+    use r3v3rs3::server::rpc::quarantine::GetQuarantinedList;
+
+    let storage = common::TestStorage::builder();
+    let mut master = start_http_supervised("wqrestart", storage, Default::default()).await?;
+    let url = master.url()?;
+    quarantine_client(&mut master.channels, &url, "203.0.113.86").await?;
+    crash_worker(&mut master.channels).await?;
+    assert!(
+        !served(&url, "203.0.113.86").await,
+        "the next worker served the quarantined client"
+    );
+    assert!(
+        served(&url, "198.51.100.87").await,
+        "another client was refused"
+    );
+    assert!(
+        !served(&url, "203.0.113.86").await,
+        "the next worker served the quarantined client later"
+    );
+    let listed = common::call(&mut master.channels, GetQuarantinedList).await??;
+    let listed = listed.iter().map(|entry| entry.ip.to_string());
+    assert_eq!(listed.collect::<Vec<_>>(), ["203.0.113.86"]);
+    master.stop().await
+}
+
+/// Quarantines the client `ip` as the admin and waits until the worker refuses it.
+async fn quarantine_client(
+    channels: &mut r3v3rs3::server::ServerChannels,
+    url: &url::Url,
+    ip: &str,
+) -> anyhow::Result<()> {
+    let quarantine = r3v3rs3::server::rpc::quarantine::QuarantineIp {
+        ip: ip.parse()?,
+        reason: "manual".into(),
+        duration_seconds: 600,
+    };
+    common::call(channels, quarantine).await??;
+    let refused = || async { Ok(!served(url, ip).await) };
+    common::wait_until(refused, "the worker serves the quarantined client").await
+}
+
+/// Kills the worker and waits until its process is gone.
+async fn crash_worker(channels: &mut r3v3rs3::server::ServerChannels) -> anyhow::Result<()> {
+    let pid = worker_pid(channels).await?;
+    signal_worker(pid, libc::SIGKILL)?;
+    let ended = || async { Ok(signal_worker(pid, 0).is_err()) };
+    common::wait_until(ended, "the worker did not end").await
 }
 
 /// An HTTP proxy with the rules of `rules` to an upstream that answers every request. It trusts

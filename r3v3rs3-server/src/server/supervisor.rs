@@ -301,7 +301,11 @@ impl WorkerSync {
         let Some(sent) = &self.sent else {
             return;
         };
-        let Some(WorkerSnapshot { config, listeners }) = snapshot(command).await else {
+        // The worker gets every quarantine change as a command.
+        let Some(WorkerSnapshot {
+            config, listeners, ..
+        }) = snapshot(command).await
+        else {
             return;
         };
         let current = Sent {
@@ -550,6 +554,7 @@ fn hand_over(ipc: &mut UnixStream, snapshot: &WorkerSnapshot) -> std::io::Result
         &Handshake {
             protocol: PROTOCOL_VERSION,
             listeners: metas(&snapshot.listeners),
+            quarantined: snapshot.quarantined.clone(),
         },
     )?;
     write_frame(ipc, &snapshot.config)?;
@@ -639,6 +644,14 @@ mod tests {
         }
     }
 
+    fn snapshot_of(config: WorkerConfig, listeners: Vec<Arc<ListenerFd>>) -> WorkerSnapshot {
+        WorkerSnapshot {
+            config,
+            listeners,
+            quarantined: Vec::new(),
+        }
+    }
+
     /// Answers one request for the state of the master.
     async fn answer_snapshot(
         commands: &mut mpsc::Receiver<ServerCommand>,
@@ -648,7 +661,7 @@ mod tests {
         let Some(ServerCommand::WorkerConfigSnapshot { reply }) = commands.recv().await else {
             panic!("the supervisor did not ask for the configuration");
         };
-        let snapshot = WorkerSnapshot { config, listeners };
+        let snapshot = snapshot_of(config, listeners);
         reply.send(snapshot).await.unwrap();
     }
 
@@ -724,8 +737,7 @@ mod tests {
         // The start of the worker fails after this answer.
         while let Some(command) = commands.recv().await {
             if let ServerCommand::WorkerConfigSnapshot { reply } = command {
-                let (config, listeners) = (config("first"), Vec::new());
-                let snapshot = WorkerSnapshot { config, listeners };
+                let snapshot = snapshot_of(config("first"), Vec::new());
                 reply.send(snapshot).await.unwrap();
                 break;
             }
@@ -779,8 +791,7 @@ mod tests {
         async fn answer_next_snapshot(&mut self, config: WorkerConfig) {
             while let Some(command) = self.commands.recv().await {
                 if let ServerCommand::WorkerConfigSnapshot { reply } = command {
-                    let listeners = Vec::new();
-                    let snapshot = WorkerSnapshot { config, listeners };
+                    let snapshot = snapshot_of(config, Vec::new());
                     // A start that took too long asks again.
                     let _ = reply.send(snapshot).await;
                     return;

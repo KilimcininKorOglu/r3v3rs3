@@ -184,6 +184,7 @@ fn write_handover(
         &Handshake {
             protocol: crate::ipc::PROTOCOL_VERSION,
             listeners: listeners.to_vec(),
+            quarantined: Vec::new(),
         },
     )?;
     Ok(())

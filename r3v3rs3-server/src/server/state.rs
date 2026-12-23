@@ -40,6 +40,7 @@ use r3v3rs3_api::event::ServerEvent;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::port::PortEntry;
 use r3v3rs3_api::proxy::{Proxy, ProxyEntry, ProxyKind};
+use r3v3rs3_api::quarantine::QuarantinedIpEntry;
 use rand::seq::IndexedRandom;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -483,8 +484,7 @@ impl ServerState {
             self.config.error_page_themes.clone()
         };
         self.registries.error_page_themes.store(Arc::new(themes));
-        let (tx, mut rx) =
-            tokio::sync::mpsc::unbounded_channel::<r3v3rs3_api::quarantine::QuarantinedIpEntry>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<QuarantinedIpEntry>();
         self.registries.quarantine.set_notifier(tx);
         let platform_handle = self.platform.clone();
         tokio::spawn(async move {
@@ -933,7 +933,8 @@ impl ServerState {
         }
     }
 
-    /// The configuration and the sockets that a worker process serves.
+    /// The configuration and the sockets that a worker process serves, and the addresses that it
+    /// refuses.
     fn worker_snapshot(&mut self) -> WorkerSnapshot {
         WorkerSnapshot {
             config: self.worker_config(),
@@ -942,6 +943,14 @@ impl ServerState {
                 .as_mut()
                 .map(HeldListeners::hand_over)
                 .unwrap_or_default(),
+            quarantined: self.registries.quarantine.list_quarantined(),
+        }
+    }
+
+    /// Takes over the quarantined addresses of the master.
+    pub(super) fn restore_quarantines(&self, quarantined: &[QuarantinedIpEntry]) {
+        for entry in quarantined {
+            self.registries.quarantine.restore(entry);
         }
     }
 

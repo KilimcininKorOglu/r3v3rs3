@@ -39,11 +39,14 @@ impl From<&ListenerFd> for ListenerMeta {
     }
 }
 
-/// What a master hands to its worker: the configuration and the listening sockets.
+/// What a master hands to its worker: the configuration, the listening sockets and the quarantined
+/// addresses.
 #[derive(Debug)]
 pub struct WorkerSnapshot {
     pub config: WorkerConfig,
     pub listeners: Vec<Arc<ListenerFd>>,
+    /// Only a worker that starts takes them. A running worker gets every change as a command.
+    pub quarantined: Vec<QuarantinedIpEntry>,
 }
 
 /// The first frame of the channel. The descriptors of `listeners` arrive over the same socket
@@ -52,6 +55,10 @@ pub struct WorkerSnapshot {
 pub struct Handshake {
     pub protocol: u32,
     pub listeners: Vec<ListenerMeta>,
+    /// The addresses that the new process refuses from its first connection on. A process of an
+    /// older version sends none.
+    #[serde(default)]
+    pub quarantined: Vec<QuarantinedIpEntry>,
 }
 
 /// What the master tells a worker.
@@ -194,6 +201,15 @@ mod tests {
         value.as_object_mut().unwrap().remove("challenges").unwrap();
         let read: WorkerConfig = serde_json::from_value(value).unwrap();
         assert!(read.challenges.is_empty());
+    }
+
+    /// An upgrade starts the new binary from a process of the old version, whose handshake names no
+    /// quarantined addresses. The new process must read it, or the upgrade fails.
+    #[test]
+    fn a_handshake_of_an_older_version_holds_no_quarantined_addresses() {
+        let older = r#"{"protocol":2,"listeners":[]}"#;
+        let read: Handshake = serde_json::from_str(older).unwrap();
+        assert!(read.quarantined.is_empty());
     }
 
     #[test]

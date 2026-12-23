@@ -7,6 +7,7 @@ use crate::config::storage::Storage;
 use crate::fdmanifest;
 use r3v3rs3_api::app::AppInfo;
 use r3v3rs3_api::event::ServerEvent;
+use r3v3rs3_api::quarantine::QuarantinedIpEntry;
 use state::Received;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
@@ -147,11 +148,13 @@ impl Server {
     }
 
     /// A worker server of a master process. It serves the listeners that the master hands over
-    /// and starts no platform, discovery or ACME task.
+    /// and starts no platform, discovery or ACME task. It refuses the `quarantined` addresses from
+    /// its first connection on.
     pub async fn new_worker(
         app_info: AppInfo,
         storage: Arc<dyn Storage>,
         listeners: Vec<fdmanifest::ListenerFd>,
+        quarantined: &[QuarantinedIpEntry],
     ) -> (Self, ServerChannels) {
         let (command_send, command_recv) = mpsc::channel(1);
         let (callback_send, callback_recv) = mpsc::channel(16);
@@ -167,6 +170,8 @@ impl Server {
             listeners,
         )
         .await;
+        // The server takes no connection before its start.
+        server_state.restore_quarantines(quarantined);
         let accounts = server_state.account_directory();
         let server = Self {
             app_info,

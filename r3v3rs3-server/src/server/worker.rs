@@ -16,6 +16,7 @@ use crate::ipc::{
 use crate::server::Server;
 use anyhow::{Context, anyhow, bail};
 use r3v3rs3_api::app::AppInfo;
+use r3v3rs3_api::quarantine::QuarantinedIpEntry;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ pub async fn run(ipc_fd: i32, config_dir: &Path, log_dir: &Path) -> anyhow::Resu
     ipc.set_nonblocking(false)
         .context("failed to configure the IPC socket")?;
 
-    let (config, listeners) = receive_handover(&mut ipc)?;
+    let (config, listeners, quarantined) = receive_handover(&mut ipc)?;
     info!(
         listeners = listeners.len(),
         ports = config.ports.len(),
@@ -52,7 +53,8 @@ pub async fn run(ipc_fd: i32, config_dir: &Path, log_dir: &Path) -> anyhow::Resu
         certs.clone(),
         config.challenges.clone(),
     ));
-    let (server, channels) = Server::new_worker(app_info, storage.clone(), listeners).await;
+    let (server, channels) =
+        Server::new_worker(app_info, storage.clone(), listeners, &quarantined).await;
     let started_at = std::time::Instant::now();
     // The master publishes the status of this worker to its own event stream, so the admin
     // API and the WebUI see the runtime state that the worker serves.
@@ -70,8 +72,11 @@ pub async fn run(ipc_fd: i32, config_dir: &Path, log_dir: &Path) -> anyhow::Resu
     result
 }
 
-/// Reads the handshake, the configuration and the listening sockets that the master hands over.
-fn receive_handover(ipc: &mut UnixStream) -> anyhow::Result<(WorkerConfig, Vec<ListenerFd>)> {
+/// Reads the configuration, the listening sockets and the quarantined addresses that the master
+/// hands over.
+fn receive_handover(
+    ipc: &mut UnixStream,
+) -> anyhow::Result<(WorkerConfig, Vec<ListenerFd>, Vec<QuarantinedIpEntry>)> {
     let handshake: Handshake = read_frame(ipc)?;
     if handshake.protocol != PROTOCOL_VERSION {
         bail!(
@@ -82,7 +87,7 @@ fn receive_handover(ipc: &mut UnixStream) -> anyhow::Result<(WorkerConfig, Vec<L
     let config: WorkerConfig = read_frame(ipc)?;
     let fds = recv_fds(ipc)?;
     let listeners = super::upgrade::pair_listeners(&handshake.listeners, fds)?;
-    Ok((config, listeners))
+    Ok((config, listeners, handshake.quarantined))
 }
 
 /// The writing half of the IPC socket. The command loop and the quarantine reports share it, so
