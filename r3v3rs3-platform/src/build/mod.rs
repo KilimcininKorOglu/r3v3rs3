@@ -11,12 +11,16 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use r3v3rs3_api::git::{CommitSha, GitRef, RelPath, RepoUrl};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt as _;
+use tracing::warn;
 
 /// The largest build context. The context is held in memory while it is sent to Docker.
 pub const MAX_CONTEXT_BYTES: u64 = 512 << 20;
 
 /// The largest text file of a repository that the server reads into its memory.
 const MAX_TEXT_BYTES: u64 = 1 << 20;
+
+/// The file that names the paths that stay out of the build context.
+const DOCKERIGNORE: &str = ".dockerignore";
 
 /// The version of a repository that a checkout holds.
 #[derive(Debug, Clone, Copy)]
@@ -109,10 +113,10 @@ pub fn context_archive(
         std::fs::remove_dir_all(&git_dir)?;
     }
     let filter = Filter {
-        ignore: load_dockerignore(&dir, Some(&root)),
+        ignore: load_dockerignore(&dir, &root)?,
         keep: vec![
             Path::new(dockerfile.as_str()).to_path_buf(),
-            Path::new(".dockerignore").to_path_buf(),
+            Path::new(DOCKERIGNORE).to_path_buf(),
         ],
     };
     directory_archive_filtered(&dir, &filter)
@@ -121,11 +125,12 @@ pub fn context_archive(
 /// Packs a directory into a tar archive of at most [`MAX_CONTEXT_BYTES`] of files,
 /// respecting any `.dockerignore` file in `dir`. Symbolic links stay links.
 pub fn directory_archive(dir: &Path) -> anyhow::Result<Vec<u8>> {
+    let dir = dir.canonicalize()?;
     let filter = Filter {
-        ignore: load_dockerignore(dir, None),
+        ignore: load_dockerignore(&dir, &dir)?,
         keep: Vec::new(),
     };
-    directory_archive_filtered(dir, &filter)
+    directory_archive_filtered(&dir, &filter)
 }
 
 /// The `.dockerignore` patterns of an archive, and the paths that stay despite them.
@@ -153,23 +158,26 @@ impl Filter {
     }
 }
 
-/// Loads `.dockerignore` patterns from the directory or optionally from the checkout root.
-pub fn load_dockerignore(dir: &Path, root: Option<&Path>) -> Option<Gitignore> {
-    let dir_ignore = dir.join(".dockerignore");
-    if dir_ignore.is_file() {
-        let mut builder = GitignoreBuilder::new(dir);
-        let _ = builder.add(dir_ignore);
-        return builder.build().ok();
+/// Loads the `.dockerignore` patterns of `dir`, or those of `root` when `dir` has no such file.
+/// Both paths are canonical. The file must stay inside `root` after every link is resolved,
+/// because a repository is untrusted and git keeps its symbolic links.
+fn load_dockerignore(dir: &Path, root: &Path) -> anyhow::Result<Option<Gitignore>> {
+    let files = [dir.join(DOCKERIGNORE), root.join(DOCKERIGNORE)];
+    let Some(file) = files.iter().find(|file| file.is_file()) else {
+        return Ok(None);
+    };
+    let file = file.canonicalize()?;
+    if !file.starts_with(root) {
+        bail!("{DOCKERIGNORE} is not a file of the repository");
     }
-    if let Some(root) = root {
-        let root_ignore = root.join(".dockerignore");
-        if root_ignore.is_file() {
-            let mut builder = GitignoreBuilder::new(dir);
-            let _ = builder.add(root_ignore);
-            return builder.build().ok();
-        }
+    if file.metadata()?.len() > MAX_TEXT_BYTES {
+        bail!("{DOCKERIGNORE} is larger than {} MiB", MAX_TEXT_BYTES >> 20);
     }
-    None
+    let mut builder = GitignoreBuilder::new(dir);
+    if let Some(err) = builder.add(&file) {
+        warn!("{DOCKERIGNORE} has patterns that are not used: {err}");
+    }
+    Ok(Some(builder.build()?))
 }
 
 fn directory_archive_filtered(dir: &Path, filter: &Filter) -> anyhow::Result<Vec<u8>> {
@@ -432,6 +440,41 @@ mod tests {
                 "{text}: {names:?}"
             );
         }
+    }
+
+    /// The context archive of a checkout whose `path` is a link to `target`.
+    fn archive_with_link(path: &str, target: &Path) -> anyhow::Result<Vec<String>> {
+        let dir = checkout()?;
+        write_files(&dir.0, &[("shared/ignore", "src\n")])?;
+        std::os::unix::fs::symlink(target, dir.0.join(path)).expect("a new link");
+        archive_names(&dir.0, "Dockerfile")
+    }
+
+    /// The attack: git keeps the symbolic links of a repository, so a `.dockerignore` that is a
+    /// link could make the server read a file of the host.
+    #[test]
+    fn a_dockerignore_must_stay_inside_the_checkout() -> anyhow::Result<()> {
+        let outside = checkout()?;
+        let host = outside.0.join("host.conf");
+        std::fs::write(&host, "src\n")?;
+        for path in ["app/.dockerignore", ".dockerignore"] {
+            let archive = archive_with_link(path, &host);
+            assert!(archive.is_err(), "{path}: {archive:?}");
+        }
+        let names = archive_with_link("app/.dockerignore", Path::new("../shared/ignore"))?;
+        assert_names(&names, &["Dockerfile:file"], &["main.txt"]);
+        Ok(())
+    }
+
+    /// The attack: the server holds the patterns in its memory, so a huge `.dockerignore` could
+    /// use all of it.
+    #[test]
+    fn a_dockerignore_has_a_size_limit() -> anyhow::Result<()> {
+        let dir = checkout()?;
+        let huge = "#".repeat((1 << 20) + 1);
+        write_files(&dir.0, &[("app/.dockerignore", &huge)])?;
+        assert!(archive_names(&dir.0, "Dockerfile").is_err());
+        Ok(())
     }
 
     #[test]
