@@ -316,6 +316,12 @@ fn build_account_create_payload(
     }
 }
 
+/// The path of an account. A username can hold `?`, `#` and `%`.
+fn account_path(username: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
+    format!("/api/accounts/{encoded}")
+}
+
 fn build_account_update_payload(
     password: Option<String>,
     role: Option<String>,
@@ -2860,7 +2866,7 @@ impl ApiClient {
         let res = self
             .request(
                 Method::PUT,
-                &format!("/api/accounts/{username}"),
+                &account_path(username),
                 Some(&serde_json::to_value(&val)?),
             )
             .await?;
@@ -2869,7 +2875,7 @@ impl ApiClient {
     }
 
     pub async fn delete_account(&self, username: &str) -> anyhow::Result<()> {
-        self.request(Method::DELETE, &format!("/api/accounts/{username}"), None)
+        self.request(Method::DELETE, &account_path(username), None)
             .await?;
         println!("account/{username} deleted");
         Ok(())
@@ -4000,6 +4006,15 @@ protocol: http
         assert_eq!(val.client_secret.as_deref(), Some("secret456"));
 
         assert!(build_git_connection_payload(None, None, None, None, None, None).is_err());
+    }
+
+    /// Source: RFC 3986 2.1 and 3.3. A raw `?` or `#` ends the path, so `delete ops?old` would
+    /// delete the account `ops`.
+    #[test]
+    fn an_account_path_names_the_whole_username() {
+        assert_eq!(account_path("ops.team-1"), "/api/accounts/ops.team-1");
+        assert_eq!(account_path("ops?old"), "/api/accounts/ops%3Fold");
+        assert_eq!(account_path("a#b%2F+"), "/api/accounts/a%23b%252F%2B");
     }
 
     #[test]
