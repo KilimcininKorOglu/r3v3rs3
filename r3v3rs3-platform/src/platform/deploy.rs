@@ -1351,12 +1351,23 @@ impl Platform {
         ]);
         let _ = runtime.remove_container(&hook_name).await;
         job.ensure_active()?;
-        runtime.create_container(&spec).await?;
-        runtime.start_container(&hook_name).await?;
-        let exit = Self::wait_hook_exit(runtime, &hook_name, self.timing.health_timeout);
-        let result = until_cancelled(&job.cancel, exit).await;
-        let _ = runtime.remove_container(&hook_name).await;
+        let result = self.run_hook_container(job, runtime, &spec).await;
+        if let Err(err) = runtime.remove_container(&hook_name).await {
+            error!(container = %hook_name, "failed to remove the hook container: {err:#}");
+        }
         result
+    }
+
+    async fn run_hook_container(
+        &self,
+        job: &Job,
+        runtime: &dyn ContainerRuntime,
+        spec: &ContainerSpec,
+    ) -> anyhow::Result<()> {
+        runtime.create_container(spec).await?;
+        runtime.start_container(&spec.name).await?;
+        let exit = Self::wait_hook_exit(runtime, &spec.name, self.timing.health_timeout);
+        until_cancelled(&job.cancel, exit).await
     }
 
     async fn run_post_deploy_hook(&self, job: &Job) {
@@ -3571,6 +3582,16 @@ mod tests {
         Ok(shop)
     }
 
+    /// An app that runs a command in its own container before the new one starts.
+    fn hook_request() -> AppRequest {
+        let mut shop = request("shop");
+        shop.spec.lifecycle_hooks = Some(r3v3rs3_api::platform::DeploymentLifecycleHooks {
+            pre_deploy: Some("migrate".into()),
+            post_deploy: None,
+        });
+        shop
+    }
+
     fn is_running(setup: &Setup, container: &str) -> bool {
         let state = setup.runtime.state();
         state
@@ -3769,12 +3790,7 @@ mod tests {
     /// data of the old container.
     #[tokio::test]
     async fn a_cancel_removes_the_container_of_a_running_hook() -> anyhow::Result<()> {
-        let mut shop = request("shop");
-        shop.spec.lifecycle_hooks = Some(r3v3rs3_api::platform::DeploymentLifecycleHooks {
-            pre_deploy: Some("migrate".into()),
-            post_deploy: None,
-        });
-        let setup = setup_timed(shop, check_health_long).await?;
+        let setup = setup_timed(hook_request(), check_health_long).await?;
         let first = deploy(&setup).await?;
         setup.runtime.state().hook_hang = true;
         let second = start(&setup).await?;
@@ -3782,6 +3798,20 @@ mod tests {
         wait_until("the hook runs", || is_running(&setup, &hook)).await?;
         cancel(&setup, second.id).await?;
         assert_serves_again(&setup, &first).await
+    }
+
+    /// A failed deployment leaves nothing behind: a hook container that Docker creates but cannot
+    /// start goes away too, because no later deployment uses its name again.
+    #[tokio::test]
+    async fn a_hook_that_cannot_start_leaves_no_container() -> anyhow::Result<()> {
+        let setup = setup_with(hook_request()).await?;
+        setup.runtime.state().start_error = Some("exec format error".into());
+        let failed = deploy(&setup).await?;
+        assert_eq!(failed.status, DeploymentStatus::Failed);
+        let message = failed.message.context("message")?;
+        assert!(message.contains("exec format error"), "{message}");
+        assert!(setup.runtime.names().is_empty());
+        Ok(())
     }
 
     /// The checkout of a build exists only during the build, also when a cancellation ends it.
