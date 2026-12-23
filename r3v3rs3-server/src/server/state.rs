@@ -419,7 +419,10 @@ impl ServerState {
             ports,
             storage,
             sessions,
-            registries: ProxyRegistries::default(),
+            registries: ProxyRegistries {
+                config_dir: config_dir.to_path_buf(),
+                ..ProxyRegistries::default()
+            },
             config,
             tcp_pool,
             udp_pool,

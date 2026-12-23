@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
@@ -23,6 +24,10 @@ const DEFAULT_REALM: &str = "r3v3rs3";
 const MAX_VERIFIED_CREDENTIALS: usize = 1024;
 const MAX_BASIC_ATTEMPTS: u32 = 10;
 const BASIC_ATTEMPTS_RESET: Duration = Duration::from_secs(60);
+
+/// Maximum size of a basic auth user file. A larger file is refused, so a `user_file` pointed at an
+/// endless device such as `/dev/zero` cannot exhaust memory.
+const MAX_USER_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Hash that the password of an unknown user is verified against, so the response time does not
 /// reveal which usernames exist.
@@ -54,11 +59,37 @@ struct FileUsers {
     users: HashMap<String, StoredPassword>,
 }
 
+/// A basic auth user file: the server configuration directory and the validated relative path. The
+/// path is resolved on every read, so a file created later is picked up and the confinement to the
+/// configuration directory is rechecked each time.
+#[derive(Debug)]
+struct UserFile {
+    base: PathBuf,
+    relative: PathBuf,
+}
+
+impl UserFile {
+    /// Resolves the user file inside the configuration directory. Returns the canonical path only
+    /// when it stays inside the configuration directory and is a regular file. The path is never
+    /// resolved against the process working directory.
+    fn resolve(&self) -> Option<PathBuf> {
+        let base = std::fs::canonicalize(&self.base).ok()?;
+        let candidate = std::fs::canonicalize(base.join(&self.relative)).ok()?;
+        if !candidate.starts_with(&base) {
+            return None;
+        }
+        std::fs::metadata(&candidate)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|_| candidate)
+    }
+}
+
 /// HTTP Basic authentication (RFC 7617) with argon2 password hashes or user file.
 pub struct BasicAuthenticator {
     /// Password hash of each username defined in configuration.
     users: HashMap<String, StoredPassword>,
-    user_file: Option<PathBuf>,
+    user_file: Option<UserFile>,
     file_users: Mutex<FileUsers>,
     challenge: HeaderValue,
     /// SHA-256 digests of credentials that passed verification.
@@ -99,8 +130,62 @@ fn parse_user_file(content: &str) -> HashMap<String, StoredPassword> {
     content.lines().filter_map(parse_user_line).collect()
 }
 
+/// Reads the user file resolved inside the configuration directory. Returns its modification time
+/// and the parsed users, or `None` when the path is missing, escapes the directory, is not a
+/// regular file, or exceeds the size limit.
+fn read_user_file(
+    file: &UserFile,
+) -> Option<(
+    Option<std::time::SystemTime>,
+    HashMap<String, StoredPassword>,
+)> {
+    let path = file.resolve()?;
+    let modified = std::fs::metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let content = read_bounded(&path)?;
+    Some((modified, parse_user_file(&content)))
+}
+
+/// Reads a file into a string, refusing one larger than `MAX_USER_FILE_BYTES`.
+fn read_bounded(path: &Path) -> Option<String> {
+    let mut content = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_USER_FILE_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    if content.len() as u64 > MAX_USER_FILE_BYTES {
+        error!(path = ?path, "basic auth user_file exceeds the size limit; ignoring it");
+        return None;
+    }
+    Some(content)
+}
+
+/// Validates and resolves the configured `user_file`. An invalid or unsafe path is rejected with a
+/// log line and leaves no file users.
+fn build_user_file(config_dir: &Path, user_file: Option<String>) -> (Option<UserFile>, FileUsers) {
+    let Some(path) = user_file else {
+        return (None, FileUsers::default());
+    };
+    if r3v3rs3_api::policy::validate_user_file_path(&path).is_err() {
+        error!(path = %path, "rejecting basic auth user_file with invalid or unsafe path");
+        return (None, FileUsers::default());
+    }
+    let file = UserFile {
+        base: config_dir.to_path_buf(),
+        relative: PathBuf::from(path),
+    };
+    let mut users = FileUsers::default();
+    if let Some((modified, parsed)) = read_user_file(&file) {
+        users.last_modified = modified;
+        users.users = parsed;
+    }
+    (Some(file), users)
+}
+
 impl BasicAuthenticator {
-    pub fn new(config: BasicAuth) -> Self {
+    pub fn new(config: BasicAuth, config_dir: &Path) -> Self {
         let users = config
             .users
             .into_iter()
@@ -113,28 +198,11 @@ impl BasicAuthenticator {
             })
             .map(|user| (user.username, StoredPassword::Argon2(user.password_hash)))
             .collect();
-        let (user_file, file_users) = match config.user_file {
-            Some(path) if r3v3rs3_api::policy::validate_user_file_path(&path).is_ok() => {
-                let path = PathBuf::from(path);
-                let mut users = FileUsers::default();
-                if let Ok(meta) = std::fs::metadata(&path) {
-                    users.last_modified = meta.modified().ok();
-                    if let Ok(content) = std::fs::read_to_string(&path) {
-                        users.users = parse_user_file(&content);
-                    }
-                }
-                (Some(path), Mutex::new(users))
-            }
-            Some(path) => {
-                error!(path = %path, "rejecting basic auth user_file with invalid or unsafe path");
-                (None, Mutex::new(FileUsers::default()))
-            }
-            None => (None, Mutex::new(FileUsers::default())),
-        };
+        let (user_file, file_users) = build_user_file(config_dir, config.user_file);
         Self {
             users,
             user_file,
-            file_users,
+            file_users: Mutex::new(file_users),
             challenge: challenge(&config.realm),
             verified: Mutex::new(HashSet::new()),
             attempts: Mutex::new(HashMap::new()),
@@ -214,34 +282,41 @@ impl BasicAuthenticator {
         if let Some(user) = self.users.get(username) {
             return Some(user.clone());
         }
-        if let Some(path) = &self.user_file {
-            self.reload_file_if_modified(path);
+        let file = self.user_file.as_ref()?;
+        self.reload_file_if_modified(file);
+        let state = self
+            .file_users
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.users.get(username).cloned()
+    }
+
+    fn reload_file_if_modified(&self, file: &UserFile) {
+        let Some(path) = file.resolve() else {
+            return;
+        };
+        let modified = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        {
             let state = self
                 .file_users
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            return state.users.get(username).cloned();
+            if state.last_modified == modified && !state.users.is_empty() {
+                return;
+            }
         }
-        None
-    }
-
-    fn reload_file_if_modified(&self, path: &Path) {
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Some(content) = read_bounded(&path) else {
             return;
         };
-        let modified = meta.modified().ok();
         let mut state = self
             .file_users
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if state.last_modified == modified && !state.users.is_empty() {
-            return;
-        }
         state.last_modified = modified;
-        if let Ok(content) = std::fs::read_to_string(path) {
-            state.users = parse_user_file(&content);
-            self.lock_verified().clear();
-        }
+        state.users = parse_user_file(&content);
+        self.lock_verified().clear();
     }
 
     async fn verify(&self, username: &str, password: String) -> Result<bool, ProxyError> {
@@ -360,29 +435,39 @@ mod tests {
     use super::*;
     use r3v3rs3_api::policy::BasicAuthUser;
 
+    /// Creates a unique temporary configuration directory for a test.
+    fn temp_config_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("r3-basic-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     fn authenticator(realm: &str) -> BasicAuthenticator {
         let hash = Argon2::default()
             .hash_password(b"s3cr:et")
             .unwrap()
             .to_string();
-        BasicAuthenticator::new(BasicAuth {
-            realm: realm.into(),
-            users: vec![
-                BasicAuthUser {
-                    username: "alice".into(),
-                    password: String::new(),
-                    password_hash: hash,
-                    password_set: false,
-                },
-                BasicAuthUser {
-                    username: "broken".into(),
-                    password: String::new(),
-                    password_hash: "not-a-hash".into(),
-                    password_set: false,
-                },
-            ],
-            user_file: None,
-        })
+        BasicAuthenticator::new(
+            BasicAuth {
+                realm: realm.into(),
+                users: vec![
+                    BasicAuthUser {
+                        username: "alice".into(),
+                        password: String::new(),
+                        password_hash: hash,
+                        password_set: false,
+                    },
+                    BasicAuthUser {
+                        username: "broken".into(),
+                        password: String::new(),
+                        password_hash: "not-a-hash".into(),
+                        password_set: false,
+                    },
+                ],
+                user_file: None,
+            },
+            Path::new("."),
+        )
     }
 
     fn basic(credentials: &str) -> HeaderMap {
@@ -448,24 +533,31 @@ mod tests {
         assert_eq!(auth.lock_verified().len(), 1);
     }
 
+    fn file_authenticator(config_dir: &Path, relative: &str) -> BasicAuthenticator {
+        BasicAuthenticator::new(
+            BasicAuth {
+                realm: "FileRealm".into(),
+                users: vec![],
+                user_file: Some(relative.into()),
+            },
+            config_dir,
+        )
+    }
+
     #[tokio::test]
-    async fn authorize_with_user_file() {
-        let file_name = format!("test-users-unit-{}.txt", std::process::id());
+    async fn loads_a_user_file_inside_the_config_directory() {
+        let config_dir = temp_config_dir("inside");
         let hash = Argon2::default()
             .hash_password(b"argonpass")
             .unwrap()
             .to_string();
         std::fs::write(
-            &file_name,
+            config_dir.join("users.txt"),
             format!("# Comments\nplainuser:plainpass\nhashuser:{hash}\n"),
         )
         .unwrap();
 
-        let auth = BasicAuthenticator::new(BasicAuth {
-            realm: "FileRealm".into(),
-            users: vec![],
-            user_file: Some(file_name.clone()),
-        });
+        let auth = file_authenticator(&config_dir, "users.txt");
         let client_ip = IpAddr::from([127, 0, 0, 1]);
 
         let mut headers = basic("plainuser:plainpass");
@@ -476,8 +568,61 @@ mod tests {
 
         let mut headers = basic("plainuser:wrong");
         assert!(auth.authorize(&mut headers, client_ip).await.is_err());
+    }
 
-        let _ = std::fs::remove_file(&file_name);
+    // A user_file whose real path leaves the config directory through a symlink must be refused,
+    // so a proxy cannot read an arbitrary host file as a credential list.
+    #[tokio::test]
+    async fn refuses_a_user_file_symlinked_outside_the_config_directory() {
+        let config_dir = temp_config_dir("escape-base");
+        let outside = temp_config_dir("escape-outside");
+        std::fs::write(outside.join("secrets.txt"), "root:rootpass\n").unwrap();
+        let link = config_dir.join("link.txt");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(outside.join("secrets.txt"), &link).unwrap();
+
+        let auth = file_authenticator(&config_dir, "link.txt");
+        let client_ip = IpAddr::from([127, 0, 0, 1]);
+
+        let mut headers = basic("root:rootpass");
+        assert!(auth.authorize(&mut headers, client_ip).await.is_err());
+        assert!(auth.get_user("root").is_none());
+    }
+
+    // A user_file larger than the limit must be refused, so a user_file pointed at an endless
+    // device cannot exhaust memory.
+    #[tokio::test]
+    async fn refuses_a_user_file_larger_than_the_limit() {
+        let config_dir = temp_config_dir("oversize");
+        let mut content = String::from("plainuser:plainpass\n");
+        while (content.len() as u64) <= MAX_USER_FILE_BYTES {
+            content.push_str("# padding comment line\n");
+        }
+        std::fs::write(config_dir.join("big.txt"), &content).unwrap();
+
+        let auth = file_authenticator(&config_dir, "big.txt");
+        let client_ip = IpAddr::from([127, 0, 0, 1]);
+
+        let mut headers = basic("plainuser:plainpass");
+        assert!(auth.authorize(&mut headers, client_ip).await.is_err());
+        assert!(auth.get_user("plainuser").is_none());
+    }
+
+    // The path is resolved on every read, so a user_file created after the proxy is configured is
+    // picked up without a restart.
+    #[tokio::test]
+    async fn loads_a_user_file_created_after_configuration() {
+        let config_dir = temp_config_dir("later");
+        let auth = file_authenticator(&config_dir, "late.txt");
+        let client_ip = IpAddr::from([127, 0, 0, 1]);
+
+        let mut headers = basic("lateuser:latepass");
+        assert!(auth.authorize(&mut headers, client_ip).await.is_err());
+
+        std::fs::write(config_dir.join("late.txt"), "lateuser:latepass\n").unwrap();
+
+        let mut headers = basic("lateuser:latepass");
+        assert!(auth.authorize(&mut headers, client_ip).await.is_ok());
     }
 
     #[tokio::test]

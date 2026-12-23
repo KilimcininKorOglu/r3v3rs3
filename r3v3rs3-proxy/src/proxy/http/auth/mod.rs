@@ -5,7 +5,9 @@ use http_body_util::Full;
 use hyper::{HeaderMap, Request, Response, body::Body};
 use once_cell::sync::Lazy;
 use r3v3rs3_api::{id::ShortId, policy::AuthPolicy, vhost::VirtualHost};
-use std::{error::Error, fmt, net::IpAddr, ops::ControlFlow, sync::Arc, time::Duration};
+use std::{
+    error::Error, fmt, net::IpAddr, ops::ControlFlow, path::Path, sync::Arc, time::Duration,
+};
 use tokio::sync::Semaphore;
 use tokio_rustls::rustls::ClientConfig;
 
@@ -106,10 +108,13 @@ impl Authenticator {
         tls_client_config: &Arc<ClientConfig>,
         sessions: &Arc<SessionService>,
         proxy: ShortId,
+        config_dir: &Path,
     ) -> Option<Arc<Self>> {
         let authenticator = match policy {
             AuthPolicy::None => return None,
-            AuthPolicy::Basic(basic) => Self::Basic(Box::new(BasicAuthenticator::new(basic))),
+            AuthPolicy::Basic(basic) => {
+                Self::Basic(Box::new(BasicAuthenticator::new(basic, config_dir)))
+            }
             AuthPolicy::Bearer(bearer) => Self::Bearer(BearerAuthenticator::new(bearer)),
             AuthPolicy::Forward(forward) => Self::Forward(Box::new(ForwardAuthenticator::new(
                 *forward,

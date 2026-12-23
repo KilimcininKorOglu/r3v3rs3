@@ -15,6 +15,7 @@ use r3v3rs3_api::{
 };
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::{io::BufStream, net::TcpStream};
 use tokio_rustls::rustls::ServerConfig;
@@ -62,6 +63,8 @@ pub struct ProxyRegistries {
     pub quarantine: Arc<crate::security::AutoQuarantineTracker>,
     pub error_page_themes:
         Arc<arc_swap::ArcSwap<Vec<r3v3rs3_api::error_page_theme::ErrorPageTheme>>>,
+    /// Server configuration directory, used to resolve a basic auth `user_file` inside it.
+    pub config_dir: PathBuf,
 }
 
 pub(crate) fn is_client_io_error(err: &std::io::Error) -> bool {

@@ -670,7 +670,7 @@ Geçerli kullanıcı adı ve parola göndermeyen istemciler `WWW-Authenticate: B
 
 - **Realm**: Tarayıcının giriş penceresinde gösterdiği ad. Boş bırakılırsa `r3v3rs3` kullanılır.
 - **Kullanıcılar**: Doğrudan proxy üzerinde tanımlanan kullanıcı adları ve parolalar. Kullanıcı adında iki nokta üst üste bulunamaz.
-- **Kullanıcı Listesi Dosyası (`user_file`)**: Disk üzerindeki bir kullanıcı listesi dosyasının mutlak yolu (`username:password` veya `username:$argon2id$...`, her satırda bir kullanıcı; boş satırlar ve `#` ile başlayan satırlar yoksayılır). Statik siteler veya harici kullanıcı listeleri için idealdir. Düz metin parolalar sabit sürede (constant-time) karşılaştırılır; ayrıca Argon2 hash'leri de desteklenir. Dosya diskte güncellendiğinde r3v3rs3 proxy'yi yeniden başlatmaya gerek kalmadan dosyayı otomatik olarak yeniden yükler.
+- **Kullanıcı Listesi Dosyası (`user_file`)**: Yapılandırma dizinine göreli bir kullanıcı listesi dosyasının yolu (`username:password` veya `username:$argon2id$...`, her satırda bir kullanıcı; boş satırlar ve `#` ile başlayan satırlar yoksayılır). Dosya yapılandırma dizininin içinde kalmalıdır: mutlak yol, `..` bileşeni veya hedefi dışarıda olan bir symlink reddedilir, 8 MiB'den büyük bir dosya yoksayılır. Statik siteler veya harici kullanıcı listeleri için idealdir. Düz metin parolalar sabit sürede (constant-time) karşılaştırılır; ayrıca Argon2 hash'leri de desteklenir. Dosya diskte güncellendiğinde r3v3rs3 proxy'yi yeniden başlatmaya gerek kalmadan dosyayı otomatik olarak yeniden yükler.
 
 r3v3rs3 `users` içinde tanımlanan parolaları argon2 hash olarak saklar; düz metin parolayı hiçbir zaman kaydetmez. Admin API hash'i döndürmez. Parolası olan kullanıcı için `password_set: true` döndürür. Parolayı değiştirmek istemiyorsanız parola alanını boş bırakın. r3v3rs3, isteği upstream sunucuya göndermeden önce `Authorization` header'ını siler.
 
@@ -682,7 +682,7 @@ Argon2 kasıtlı olarak CPU harcar. r3v3rs3 her kimlik bilgisini bir kez doğrul
 [my-proxy]
 protocol = "http"
 vhosts = ["example.com"]
-auth = { type = "basic", realm = "Staff", user_file = "/etc/r3v3rs3/users.txt" }
+auth = { type = "basic", realm = "Staff", user_file = "users.txt" }
 routes = [
   { path = "/", servers = [{ url = "http://127.0.0.1:8080/" }] },
   { path = "/health", servers = [{ url = "http://127.0.0.1:8080/health" }], auth = { type = "none" } },

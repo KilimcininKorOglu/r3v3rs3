@@ -60,7 +60,13 @@ impl Router {
             let proxy_concurrency_limiter = registries
                 .concurrency_limiters
                 .limiter((id, None), http.concurrency_limit);
-            let proxy_auth = Authenticator::new(http.auth, &tls_client_config, sessions, id);
+            let proxy_auth = Authenticator::new(
+                http.auth,
+                &tls_client_config,
+                sessions,
+                id,
+                &registries.config_dir,
+            );
             let proxy_header_rules = Arc::new(CompiledHeaderRules::new(&http.headers));
             let compression = (!http.compression.is_disabled()).then(|| Arc::new(http.compression));
             let proxy_cache = registries.caches.cache_for(id, &http.cache);
@@ -102,7 +108,15 @@ impl Router {
                     .unwrap_or_else(|| proxy_ip_filter.clone());
                 let auth = route.auth.map_or_else(
                     || proxy_auth.clone(),
-                    |policy| Authenticator::new(policy, &tls_client_config, sessions, id),
+                    |policy| {
+                        Authenticator::new(
+                            policy,
+                            &tls_client_config,
+                            sessions,
+                            id,
+                            &registries.config_dir,
+                        )
+                    },
                 );
                 let header_rules = route.headers.as_ref().map_or_else(
                     || proxy_header_rules.clone(),

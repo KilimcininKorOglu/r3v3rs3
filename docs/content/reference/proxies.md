@@ -670,7 +670,7 @@ Clients without a valid username and password receive `401 Unauthorized` with a 
 
 - **Realm**: The name that the browser shows in the login dialog. Empty uses `r3v3rs3`.
 - **Users**: Usernames and passwords configured directly on the proxy. A username must not contain a colon.
-- **User List File (`user_file`)**: An optional absolute path to a text file on disk containing credentials (`username:password` or `username:$argon2id$...`), one entry per line (empty lines and lines starting with `#` are skipped). This is convenient for static sites or external user lists. Plaintext passwords are verified using constant-time comparison, and Argon2 hashes are supported. When the file's modification time changes, r3v3rs3 automatically hot-reloads it without restarting the proxy.
+- **User List File (`user_file`)**: An optional path, relative to the server configuration directory, to a text file containing credentials (`username:password` or `username:$argon2id$...`), one entry per line (empty lines and lines starting with `#` are skipped). The file must stay inside the configuration directory: an absolute path, a `..` component, or a symlink whose target is outside is rejected, and a file over 8 MiB is ignored. This is convenient for static sites or external user lists. Plaintext passwords are verified using constant-time comparison, and Argon2 hashes are supported. When the file's modification time changes, r3v3rs3 automatically hot-reloads it without restarting the proxy.
 
 r3v3rs3 stores each password as an argon2 hash and never saves the plain text password. The admin API does not return the hash. It returns `password_set: true` for a user with a password. Leave the password field empty to keep the current password. r3v3rs3 removes the `Authorization` header before it sends the request to the upstream server.
 
@@ -682,7 +682,7 @@ In `proxies.toml`, you can write a `password` instead of a `password_hash`. r3v3
 [my-proxy]
 protocol = "http"
 vhosts = ["example.com"]
-auth = { type = "basic", realm = "Staff", user_file = "/etc/r3v3rs3/users.txt" }
+auth = { type = "basic", realm = "Staff", user_file = "users.txt" }
 routes = [
   { path = "/", servers = [{ url = "http://127.0.0.1:8080/" }] },
   { path = "/health", servers = [{ url = "http://127.0.0.1:8080/health" }], auth = { type = "none" } },
