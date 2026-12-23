@@ -3,9 +3,11 @@
 //! waits. The refused accounts follow OWASP A01 (Broken Access Control).
 
 use async_compression::tokio::write::GzipEncoder;
+use axum::body::Body;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Redirect, Response};
+use futures::{StreamExt, stream};
 use r3v3rs3::server::rpc::geoip::RefreshGeoIpDatabase;
 use r3v3rs3::{
     admin::start_admin, command::ServerCommand, config::new_appinfo, log::DatabaseLayer,
@@ -36,6 +38,10 @@ const UPDATE: &str = "/api/security/geoip/update";
 const STATUS: &str = "/api/security/geoip/status";
 const CONFIG: &str = "/api/security/geoip/config";
 
+/// The `suffix` parameter of the two files that an update downloads.
+const ARCHIVE: &str = "tar.gz";
+const CHECKSUM: &str = "tar.gz.sha256";
+
 /// The longest time that the server may need for an answer while a download waits.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
@@ -47,6 +53,39 @@ struct Download {
     requests: AtomicUsize,
     /// An archive request waits for a permit, so a test decides when the download ends.
     gate: Semaphore,
+    fault: Mutex<Option<Fault>>,
+}
+
+/// A download that fails without an HTTP error status.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The server redirects the request of this suffix to its own URL without end.
+    Redirect(&'static str),
+    /// The connection breaks in the body of the answer to the request of this suffix.
+    BrokenBody(&'static str),
+}
+
+impl Fault {
+    /// The answer to a request, or `None` for a request that does not fail.
+    fn answer(self, suffix: &str, uri: &Uri) -> Option<Response> {
+        match self {
+            Self::Redirect(failing) if failing == suffix => {
+                Some(Redirect::temporary(&uri.to_string()).into_response())
+            }
+            Self::BrokenBody(failing) if failing == suffix => {
+                let start = stream::iter([Ok("part")]);
+                let body = start.chain(stream::once(break_connection()));
+                Some(Body::from_stream(body).into_response())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Lets the server send the start of the answer first, so the client fails in the body.
+async fn break_connection() -> std::io::Result<&'static str> {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    Err(std::io::Error::other("the connection broke"))
 }
 
 type Downloads = Arc<Mutex<HashMap<String, Arc<Download>>>>;
@@ -86,6 +125,7 @@ fn start_download_server() -> anyhow::Result<Downloads> {
 async fn serve_download(
     State(downloads): State<Downloads>,
     Query(query): Query<HashMap<String, String>>,
+    uri: Uri,
 ) -> Response {
     let download = query
         .get("license_key")
@@ -93,7 +133,12 @@ async fn serve_download(
     let Some(download) = download else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if query.get("suffix").is_some_and(|suffix| suffix == "tar.gz") {
+    let suffix = query.get("suffix").map_or("", String::as_str);
+    let fault = *download.fault.lock().unwrap();
+    if let Some(answer) = fault.and_then(|fault| fault.answer(suffix, &uri)) {
+        return answer;
+    }
+    if suffix == ARCHIVE {
         download.requests.fetch_add(1, Ordering::SeqCst);
         download.gate.acquire().await.unwrap().forget();
         return download.archive.clone().into_response();
@@ -152,6 +197,7 @@ async fn add_download(license_key: &str) -> anyhow::Result<Arc<Download>> {
         archive,
         requests: AtomicUsize::new(0),
         gate: Semaphore::new(0),
+        fault: Mutex::new(None),
     });
     downloads()?
         .lock()
@@ -506,6 +552,35 @@ async fn a_failed_update_keeps_the_loaded_database() -> anyhow::Result<()> {
         *panel.download.checksum.lock().unwrap() = checksum;
         panel.check_update(200).await?;
         panel.wait_for_audited("update_geoip_database", 1).await
+    })
+    .await
+}
+
+/// The license key is a credential, and `get_geoip_status` tells only that one is set. The download
+/// URL holds it, and the reason of a failure goes to the caller, to the log and to the webhooks
+/// (OWASP A09, CWE-532).
+#[tokio::test]
+async fn a_failed_download_does_not_tell_the_license_key() -> anyhow::Result<()> {
+    with_panel("geoip-secret", with_database, |panel| async move {
+        panel.release_downloads();
+        let before = panel.status().await?;
+        let mut leaks = Vec::new();
+        for fault in [
+            Fault::Redirect(ARCHIVE),
+            Fault::BrokenBody(ARCHIVE),
+            Fault::Redirect(CHECKSUM),
+            Fault::BrokenBody(CHECKSUM),
+        ] {
+            *panel.download.fault.lock().unwrap() = Some(fault);
+            let (code, body) = panel.start_update().await??;
+            assert_eq!(code, 502, "{fault:?}: {body}");
+            if body.contains(panel.name) {
+                leaks.push((fault, body));
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
+        assert_eq!(panel.status().await?, before);
+        Ok(())
     })
     .await
 }

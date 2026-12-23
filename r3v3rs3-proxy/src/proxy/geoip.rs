@@ -333,7 +333,8 @@ fn license_key(config: &GeoIpConfig) -> Result<&str, anyhow::Error> {
         .context("MaxMind license key is required for GeoIP database updates")
 }
 
-/// Downloads the archive and the text of its SHA256 checksum file.
+/// Downloads the archive and the text of its SHA256 checksum file. The URLs hold the license key,
+/// so an error must not name them: its text goes to the API, to the log and to the webhooks.
 async fn download_archive(
     client: &reqwest::Client,
     license_key: &str,
@@ -345,25 +346,22 @@ async fn download_archive(
         "{base}?edition_id=GeoLite2-Country&license_key={license_key}&suffix=tar.gz.sha256"
     );
 
-    let tar_bytes = fetch_url_bytes(client, &tar_url).await?;
-    let sha_text = fetch_url_text(client, &sha_url).await?;
-    Ok((tar_bytes, sha_text))
+    let archive = fetch(client, &tar_url).await?.bytes().await;
+    let archive = archive.map_err(reqwest::Error::without_url)?.to_vec();
+    let checksum = fetch(client, &sha_url).await?.text().await;
+    Ok((archive, checksum.map_err(reqwest::Error::without_url)?))
 }
 
-async fn fetch_url_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, anyhow::Error> {
-    let res = client.get(url).send().await?;
+async fn fetch(client: &reqwest::Client, url: &str) -> Result<reqwest::Response, anyhow::Error> {
+    let res = client
+        .get(url)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     if !res.status().is_success() {
         anyhow::bail!("download failed with HTTP {}", res.status());
     }
-    Ok(res.bytes().await?.to_vec())
-}
-
-async fn fetch_url_text(client: &reqwest::Client, url: &str) -> Result<String, anyhow::Error> {
-    let res = client.get(url).send().await?;
-    if !res.status().is_success() {
-        anyhow::bail!("download failed with HTTP {}", res.status());
-    }
-    Ok(res.text().await?)
+    Ok(res)
 }
 
 fn verify_sha256(expected_text: &str, data: &[u8]) -> Result<(), anyhow::Error> {
