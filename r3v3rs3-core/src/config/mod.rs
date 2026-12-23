@@ -16,6 +16,12 @@ pub const DATABASE_FILE: &str = "r3v3rs3.db";
 /// The encryption key of the stored secrets in the config directory.
 pub const KEY_FILE: &str = "r3v3rs3.key";
 
+/// The encryption key before the last rotation.
+pub const KEY_FILE_OLD: &str = "r3v3rs3.key.old";
+
+/// The new encryption key of a rotation that has not finished.
+pub const KEY_FILE_NEW: &str = "r3v3rs3.key.new";
+
 mod build_info {
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
 }

@@ -586,9 +586,6 @@ impl ServerState {
                     let _ = applied.send(());
                 }
             }
-            ServerCommand::InvalidateStorageSecrets => {
-                self.storage.invalidate_secrets().await;
-            }
             ServerCommand::SuspendListeners => {
                 self.suspend_listeners().await;
             }

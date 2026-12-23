@@ -15,7 +15,7 @@ use tracing::{error, info};
 pub(super) const MIGRATED_FILE: &str = "acme.toml.migrated";
 
 /// The id and the stored value of an entry.
-type StoredRow = (String, String);
+pub(super) type StoredRow = (String, String);
 
 /// The associated data that binds a sealed entry to its id.
 fn kv_key(id: &str) -> String {
@@ -70,13 +70,15 @@ pub(super) async fn save(
     Ok(())
 }
 
+pub(super) async fn sealed_rows(pool: &SqlitePool) -> sqlx::Result<Vec<StoredRow>> {
+    sqlx::query_as("SELECT id, data FROM acme_configs ORDER BY rowid ASC")
+        .fetch_all(pool)
+        .await
+}
+
 /// The entries that open. The server serves its ports without an entry that does not open, and the
 /// entry stays in the database.
-pub(super) async fn load(pool: &SqlitePool, keys: &ClusterKeys) -> anyhow::Result<Vec<AcmeEntry>> {
-    let rows: Vec<StoredRow> =
-        sqlx::query_as("SELECT id, data FROM acme_configs ORDER BY rowid ASC")
-            .fetch_all(pool)
-            .await?;
+pub(super) fn open_rows(keys: &ClusterKeys, rows: Vec<StoredRow>) -> Vec<AcmeEntry> {
     let mut entries = Vec::with_capacity(rows.len());
     for (id, data) in rows {
         match open_entry(keys, &id, &data) {
@@ -84,7 +86,7 @@ pub(super) async fn load(pool: &SqlitePool, keys: &ClusterKeys) -> anyhow::Resul
             Err(err) => error!(%id, "cannot open the ACME entry: {err:#}"),
         }
     }
-    Ok(entries)
+    entries
 }
 
 async fn plain_rows(executor: impl SqliteExecutor<'_>) -> sqlx::Result<Vec<StoredRow>> {

@@ -45,7 +45,11 @@ At its first start the platform creates two essential files in the config direct
 
 #### Key Rotation
 
-To rotate the encryption key, click **Rotate Key** in the **Settings** page under **Deployment Platform**, run `r3 platform rotate-key` in the CLI, or send `POST /api/platform/key/rotate`. This generates a fresh 256-bit AES key, decrypts every stored secret in `r3v3rs3.db` using the existing key, re-encrypts them with the new key in a single atomic transaction, writes the new `r3v3rs3.key`, and safely archives the previous key to `r3v3rs3.key.old` (with mode `0600`).
+To rotate the encryption key, click **Rotate Platform Key** in the **Settings** page under **Deployment Platform**, run `r3 platform rotate-key` in the CLI, or send `POST /api/platform/key/rotate`. This generates a fresh 256-bit AES key and re-encrypts every stored secret in `r3v3rs3.db` with it in a single transaction. Then `r3v3rs3.key` holds the new key and `r3v3rs3.key.old` the previous one. Both files have the mode `0600`.
+
+A rotation that stops, for example because the server crashes, loses no secret. The new key waits in `r3v3rs3.key.new`, and the next start of the platform or the next rotation finishes the work with it. Do not delete this file.
+
+When the server cannot open a secret of the platform, for example an environment value or a registry password, the rotation fails and changes nothing. The server log names the table and the secret. Save the secret again or delete it, then rotate the key again. A DNS credential or an ACME entry that does not open does not stop the rotation. It keeps its value, and the server log names it.
 
 Access to the Docker socket is equal to root access on the host. Enable the platform only on a server where r3v3rs3 may control every container.
 

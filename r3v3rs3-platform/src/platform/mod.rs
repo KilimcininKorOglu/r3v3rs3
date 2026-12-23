@@ -103,10 +103,7 @@ const DASHBOARD_LOG_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
-pub use crate::config::{DATABASE_FILE, KEY_FILE};
-
-/// The archived previous encryption key after rotation.
-pub const KEY_FILE_OLD: &str = "r3v3rs3.key.old";
+pub use crate::config::{DATABASE_FILE, KEY_FILE, KEY_FILE_NEW, KEY_FILE_OLD};
 
 /// The most deployments that one list returns.
 pub const DEPLOYMENT_LIST_LIMIT: u32 = 100;
@@ -350,8 +347,9 @@ impl Platform {
         audit: Option<Arc<AuditLog>>,
         pool: Option<sqlx::SqlitePool>,
     ) -> anyhow::Result<Self> {
-        let keys = open_keys(config_dir).await?;
+        let keys = std::sync::RwLock::new(open_keys(config_dir).await?);
         let store = open_platform_store(config_dir, pool).await?;
+        rotate::finish_interrupted(store.pool(), config_dir, &keys).await;
         let now = crate::clock::unix_ms();
         store.ensure_local_target(now).await?;
         notices::notify_unfinished(&command, store.fail_unfinished(now).await?);
@@ -373,7 +371,7 @@ impl Platform {
             agents,
             audit,
             store,
-            keys: std::sync::RwLock::new(keys),
+            keys,
             local: Arc::new(local),
             config: config.platform.clone(),
             config_dir: config_dir.to_path_buf(),
@@ -1618,12 +1616,18 @@ impl Platform {
         String::from_utf8(value).context("an environment value is not UTF-8")
     }
 
-    /// Rotates the platform encryption key: generates a new primary key, moves the previous
-    /// primary to older keys, re-seals all stored secrets in SQLite, and persists the new key.
+    /// Rotates the platform encryption key: seals all stored secrets with a new key and keeps the
+    /// previous key in `r3v3rs3.key.old`. The rotation goes on when the caller goes away.
     pub async fn rotate_platform_key(
-        &self,
+        self: &Arc<Self>,
     ) -> anyhow::Result<r3v3rs3_api::platform::KeyRotationReport> {
-        rotate::run_key_rotation(self.store.pool(), &self.config_dir, &self.keys).await
+        let platform = self.clone();
+        let job = self.track_job();
+        tokio::spawn(async move {
+            let _job = job;
+            rotate::run_key_rotation(platform.pool(), &platform.config_dir, &platform.keys).await
+        })
+        .await?
     }
 
     pub async fn is_host_port_available(
@@ -1762,13 +1766,7 @@ fn new_id() -> anyhow::Result<ShortId> {
 /// The key of the environment values, created at the first start.
 async fn open_keys(config_dir: &Path) -> anyhow::Result<ClusterKeys> {
     ensure_key_files(config_dir).await?;
-    let key_path = config_dir.join(KEY_FILE);
-    let mut paths = vec![key_path];
-    let old_key_path = config_dir.join("r3v3rs3.key.old");
-    if tokio::fs::try_exists(&old_key_path).await? {
-        paths.push(old_key_path);
-    }
-    load_keys(&paths).await
+    load_keys(config_dir).await
 }
 
 async fn database_exists(config_dir: &Path) -> bool {
@@ -1796,7 +1794,7 @@ async fn ensure_key_files(config_dir: &Path) -> anyhow::Result<()> {
 }
 
 async fn migrate_old_key_file(config_dir: &Path) -> anyhow::Result<()> {
-    let old_key = config_dir.join("r3v3rs3.key.old");
+    let old_key = config_dir.join(KEY_FILE_OLD);
     let legacy_old = config_dir.join("platform.key.old");
     if !tokio::fs::try_exists(&old_key).await? && tokio::fs::try_exists(&legacy_old).await? {
         tokio::fs::rename(&legacy_old, &old_key).await?;

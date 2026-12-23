@@ -124,8 +124,6 @@ pub enum ServerCommand {
         pid: u32,
         status: Option<crate::ipc::WorkerStatus>,
     },
-    /// Master key was rotated, so cached encryption keys in storage must be invalidated.
-    InvalidateStorageSecrets,
     /// A supervisor gives the master the channel that carries commands to its worker.
     SetWorkerLink {
         sender: tokio::sync::mpsc::Sender<crate::ipc::WorkerCommand>,
@@ -223,7 +221,6 @@ impl std::fmt::Debug for ServerCommand {
                 .field("tls_alpn", &challenges.tls_alpn.len())
                 .field("listeners", &listeners.len())
                 .finish(),
-            Self::InvalidateStorageSecrets => f.debug_struct("InvalidateStorageSecrets").finish(),
             Self::SuspendListeners => f.debug_struct("SuspendListeners").finish(),
             Self::WorkerConfigSnapshot { .. } => f.debug_struct("WorkerConfigSnapshot").finish(),
             Self::SetWorkerStatus { pid, status } => f

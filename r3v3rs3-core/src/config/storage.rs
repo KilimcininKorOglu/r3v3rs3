@@ -27,9 +27,6 @@ pub trait Storage: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Invalidates cached encryption keys so subsequent operations reload them.
-    async fn invalidate_secrets(&self) {}
-
     /// Returns the underlying SQLite pool if this storage backend is backed by SQLite.
     fn sqlite_pool(&self) -> Option<sqlx::SqlitePool> {
         None

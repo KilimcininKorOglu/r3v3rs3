@@ -173,6 +173,7 @@ The directory holds these files:
 | `r3v3rs3.db`                                        | The settings and all other data of the server. SQLite keeps `-wal` and `-shm` files beside it |
 | `r3v3rs3.key`                                       | The master encryption key. The sealed values in the database do not open without it           |
 | `r3v3rs3.key.old`                                   | The key before the last [key rotation](@/reference/platform.md#key-rotation)                  |
+| `r3v3rs3.key.new`                                   | The new key of a rotation that has not finished. The last step of the rotation renames it     |
 | `certs/`                                            | The certificates and their private keys                                                       |
 | `cdn-ranges.json`, `app-store.json`, `engines.json` | The downloaded catalogs                                                                       |
 | `backups/`                                          | The backups of the databases and volumes of the platform                                      |

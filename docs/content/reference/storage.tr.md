@@ -173,6 +173,7 @@ Dizinde şu dosyalar bulunur:
 | `r3v3rs3.db`                                        | Ayarlar ve sunucunun diğer bütün verileri. SQLite, yanında `-wal` ve `-shm` dosyalarını tutar       |
 | `r3v3rs3.key`                                       | Ana şifreleme anahtarı. Veritabanındaki şifreli değerler bu anahtar olmadan açılmaz                 |
 | `r3v3rs3.key.old`                                   | Son [anahtar yenilemeden](@/reference/platform.tr.md#anahtar-rotasyonu-key-rotation) önceki anahtar |
+| `r3v3rs3.key.new`                                   | Bitmemiş bir yenilemenin yeni anahtarı. Yenilemenin son adımı bu dosyayı yeniden adlandırır         |
 | `certs/`                                            | Sertifikalar ve private key'leri                                                                    |
 | `cdn-ranges.json`, `app-store.json`, `engines.json` | İndirilen kataloglar                                                                                |
 | `backups/`                                          | Platformdaki veritabanlarının ve volume'lerin yedekleri                                             |

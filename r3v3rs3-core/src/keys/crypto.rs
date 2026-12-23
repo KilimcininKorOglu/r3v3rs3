@@ -83,8 +83,10 @@ impl ClusterKeys {
     /// Sets `new_primary` as the primary key that seals, and moves the previous primary key to
     /// the front of `older` so that it still opens.
     pub fn rotate(&mut self, new_primary: ClusterKey) {
+        let id = new_primary.id;
         let old_primary = std::mem::replace(&mut self.primary, new_primary);
         self.older.insert(0, old_primary);
+        self.older.retain(|key| key.id != id);
     }
 
     pub fn seal(&self, kv_key: &str, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {

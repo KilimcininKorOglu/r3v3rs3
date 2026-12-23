@@ -45,7 +45,11 @@ Platform ilk başlangıçta yapılandırma dizininde iki temel dosya oluşturur:
 
 #### Anahtar Rotasyonu (Key Rotation)
 
-Platform anahtarını yenilemek için **Ayarlar** sayfasındaki **Deployment Platform** kartında **Anahtarı Yenile** butonuna tıklayın, CLI'da `r3 platform rotate-key` çalıştırın veya `POST /api/platform/key/rotate` çağrısı yapın. Bu işlem yeni bir 256-bit AES anahtarı üretir, `r3v3rs3.db` içindeki tüm gizli verileri eski anahtarla çözüp tek bir veritabanı işleminde yeni anahtarla yeniden mühürler, yeni `r3v3rs3.key` dosyasını yazar ve önceki anahtarı güvenli biçimde `r3v3rs3.key.old` (`0600` moduyla) dosyasına arşivler.
+Platform anahtarını yenilemek için **Ayarlar** sayfasındaki **Deployment Platform** kartında **Platform Şifreleme Anahtarını Döndür** butonuna tıklayın, CLI'da `r3 platform rotate-key` çalıştırın veya `POST /api/platform/key/rotate` isteği gönderin. Bu işlem yeni bir 256-bit AES anahtarı oluşturur ve `r3v3rs3.db` içindeki bütün secret'ları tek bir transaction'da bu anahtarla yeniden şifreler. Ardından yeni anahtar `r3v3rs3.key` dosyasında, önceki anahtar `r3v3rs3.key.old` dosyasında durur. İki dosyanın modu da `0600` olur.
+
+Yarıda kalan bir yenileme, örneğin sunucu çöktüğünde, hiçbir secret'ı kaybettirmez. Yeni anahtar `r3v3rs3.key.new` dosyasında bekler. Platformun bir sonraki açılışı veya bir sonraki yenileme işlemi bu anahtarla tamamlar. Bu dosyayı silmeyin.
+
+Sunucu platformun bir secret'ını, örneğin bir ortam değişkenini veya registry parolasını açamazsa yenileme hata verir ve hiçbir şeyi değiştirmez. Sunucu log'u tablonun ve secret'ın adını yazar. Secret'ı yeniden kaydedin veya silin, ardından anahtarı yeniden yenileyin. Açılmayan bir DNS kimlik bilgisi veya ACME kaydı yenilemeyi durdurmaz. Değeri aynı kalır ve sunucu log'u adını yazar.
 
 Docker socket'ine erişim, host üzerinde root erişimine eşittir. Platformu yalnız r3v3rs3'ün her container'ı yönetebileceği bir sunucuda açın.
 

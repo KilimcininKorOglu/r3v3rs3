@@ -2,10 +2,13 @@
 //! that start with `#` are ignored.
 
 use super::crypto::{ClusterKey, ClusterKeys, KEY_LEN, KeyId};
+use crate::config::{KEY_FILE, KEY_FILE_NEW, KEY_FILE_OLD};
 use anyhow::{Context as _, anyhow};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::io::ErrorKind;
+use std::path::Path;
 use tokio::io::AsyncWriteExt;
 
 pub fn parse_key_file(text: &str) -> anyhow::Result<ClusterKey> {
@@ -23,18 +26,36 @@ pub fn parse_key_file(text: &str) -> anyhow::Result<ClusterKey> {
     ClusterKey::new(&bytes)
 }
 
-/// Reads the key files in their order. The first key seals.
-pub async fn load_keys(paths: &[PathBuf]) -> anyhow::Result<ClusterKeys> {
-    let mut keys = Vec::with_capacity(paths.len());
-    for path in paths {
-        let text = tokio::fs::read_to_string(path)
-            .await
-            .with_context(|| format!("failed to read the key file {}", path.display()))?;
-        let key = parse_key_file(&text)
-            .with_context(|| format!("invalid key file {}", path.display()))?;
-        keys.push(key);
-    }
-    ClusterKeys::new(keys)
+/// Reads a key file. `None` when the file does not exist.
+async fn read_key(path: &Path) -> anyhow::Result<Option<ClusterKey>> {
+    let text = match tokio::fs::read_to_string(path).await {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        text => text.with_context(|| format!("failed to read the key file {}", path.display()))?,
+    };
+    let key =
+        parse_key_file(&text).with_context(|| format!("invalid key file {}", path.display()))?;
+    Ok(Some(key))
+}
+
+/// Reads the keys of the config directory. `r3v3rs3.key` seals. The key before the last rotation
+/// and the key of an unfinished rotation only open.
+///
+/// A rotation renames `r3v3rs3.key.new` to `r3v3rs3.key`, so the new file is read first: a rename
+/// between the reads cannot hide the new key. For the same reason, read a sealed value before the
+/// keys that open it.
+pub async fn load_keys(config_dir: &Path) -> anyhow::Result<ClusterKeys> {
+    let new = read_key(&config_dir.join(KEY_FILE_NEW)).await?;
+    let path = config_dir.join(KEY_FILE);
+    let primary = read_key(&path)
+        .await?
+        .with_context(|| format!("the key file {} is missing", path.display()))?;
+    let old = read_key(&config_dir.join(KEY_FILE_OLD)).await?;
+    // Two files hold the same key after an interrupted rotation, and after the restore of a backup
+    // from before the last rotation.
+    let mut ids = HashSet::from([primary.id()]);
+    let others = [new, old].into_iter().flatten();
+    let keys = std::iter::once(primary).chain(others.filter(|key| ids.insert(key.id())));
+    ClusterKeys::new(keys.collect())
 }
 
 /// The text of a key file with a new random key.
@@ -91,22 +112,20 @@ mod tests {
 
     #[tokio::test]
     async fn keygen_creates_an_owner_only_file_and_does_not_overwrite() -> anyhow::Result<()> {
-        let path = std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "r3v3rs3-cluster-key-{}",
             hex::encode(rand::random::<[u8; 8]>())
         ));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(KEY_FILE);
         let id = write_new_key_file(&path).await?;
-        let keys = load_keys(std::slice::from_ref(&path)).await?;
-        assert_eq!(keys.primary_id(), id);
+        assert_eq!(load_keys(&dir).await?.primary_id(), id);
         let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
         let again = write_new_key_file(&path).await;
-        assert_eq!(
-            load_keys(std::slice::from_ref(&path)).await?.primary_id(),
-            id
-        );
-        std::fs::remove_file(&path)?;
+        assert_eq!(load_keys(&dir).await?.primary_id(), id);
+        std::fs::remove_dir_all(&dir)?;
         assert!(again.is_err());
         Ok(())
     }

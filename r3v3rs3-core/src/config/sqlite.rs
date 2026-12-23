@@ -4,7 +4,7 @@
 //! ACME configs, sealed DNS credentials, accounts, certificate metadata, and sent notifications
 //! in a single unified SQLite database (`r3v3rs3.db`).
 
-use super::{DATABASE_FILE, KEY_FILE, account, acme_rows, storage::Storage};
+use super::{DATABASE_FILE, KEY_FILE, KEY_FILE_OLD, account, acme_rows, storage::Storage};
 use crate::audit::AuditStore;
 use crate::cdn::CdnRanges;
 use crate::certs::{Cert, acme::AcmeEntry};
@@ -128,7 +128,6 @@ pub struct SqliteStorage {
     dir: PathBuf,
     db_path: PathBuf,
     pool: SqlitePool,
-    secrets: tokio::sync::RwLock<Option<std::sync::Arc<ClusterKeys>>>,
 }
 
 impl SqliteStorage {
@@ -146,7 +145,6 @@ impl SqliteStorage {
             dir: dir.to_owned(),
             db_path,
             pool,
-            secrets: tokio::sync::RwLock::new(None),
         };
 
         storage.migrate().await?;
@@ -181,8 +179,8 @@ impl SqliteStorage {
     }
 
     async fn try_load_acmes(&self) -> anyhow::Result<Vec<AcmeEntry>> {
-        let keys = self.secret_keys().await?;
-        acme_rows::load(&self.pool, &keys).await
+        let rows = acme_rows::sealed_rows(&self.pool).await?;
+        Ok(acme_rows::open_rows(&self.secret_keys().await?, rows))
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -204,32 +202,10 @@ impl SqliteStorage {
         Ok(AppConfig::default())
     }
 
-    async fn secret_keys(&self) -> anyhow::Result<std::sync::Arc<ClusterKeys>> {
-        {
-            let guard = self.secrets.read().await;
-            if let Some(keys) = guard.as_ref() {
-                return Ok(keys.clone());
-            }
-        }
-        let mut guard = self.secrets.write().await;
-        if let Some(keys) = guard.as_ref() {
-            return Ok(keys.clone());
-        }
-        let key_path = self.dir.join(KEY_FILE);
-        let mut paths = vec![key_path];
-        let old_key_path = self.dir.join("r3v3rs3.key.old");
-        if fs::try_exists(&old_key_path).await? {
-            paths.push(old_key_path);
-        }
-        let loaded = std::sync::Arc::new(load_keys(&paths).await?);
-        *guard = Some(loaded.clone());
-        Ok(loaded)
-    }
-
-    /// Invalidates cached encryption keys so subsequent operations reload them.
-    pub async fn invalidate_secrets(&self) {
-        let mut guard = self.secrets.write().await;
-        *guard = None;
+    /// The keys in the key files. The platform can rotate them at any time, so they are read for
+    /// each use.
+    async fn secret_keys(&self) -> anyhow::Result<ClusterKeys> {
+        load_keys(&self.dir).await
     }
 }
 
@@ -264,7 +240,7 @@ async fn ensure_primary_key(dir: &Path) -> anyhow::Result<()> {
 }
 
 async fn ensure_old_key(dir: &Path) -> anyhow::Result<()> {
-    let old_key = dir.join("r3v3rs3.key.old");
+    let old_key = dir.join(KEY_FILE_OLD);
     let legacy_old = dir.join("platform.key.old");
     if !fs::try_exists(&old_key).await? && fs::try_exists(&legacy_old).await? {
         fs::rename(&legacy_old, &old_key).await?;
@@ -695,10 +671,6 @@ impl Storage for SqliteStorage {
             .await
             .map_err(|_| Error::FailedToSaveConfig)?;
         Ok(())
-    }
-
-    async fn invalidate_secrets(&self) {
-        self.invalidate_secrets().await;
     }
 
     fn sqlite_pool(&self) -> Option<SqlitePool> {

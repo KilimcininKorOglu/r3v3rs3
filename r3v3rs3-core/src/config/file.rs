@@ -54,7 +54,14 @@ async fn write_atomic_impl(path: &Path, contents: &[u8], mode: Option<u32>) -> a
         let _ = fs::remove_file(&tmp_path).await;
         return Err(err.into());
     }
+    sync_dir(parent).await?;
     Ok(())
+}
+
+/// Writes the names in a directory to the disk, so a renamed file keeps its new name after a power
+/// failure.
+pub async fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir).await?.sync_all().await
 }
 
 /// Writes a file that holds secrets, such as ACME account keys, so only the owner can read it.
