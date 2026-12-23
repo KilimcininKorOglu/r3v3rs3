@@ -28,8 +28,18 @@ async fn write_tmp_file(
             .await?;
     }
     file.write_all(contents).await?;
-    file.sync_all().await?;
+    sync_file(&mut file).await?;
     Ok(())
+}
+
+/// Writes the content of a file to the disk. Call it after the last write, because the file writes
+/// in the background: `sync_all` alone does not return the error of that write, for example on a
+/// full disk.
+pub async fn sync_file(file: &mut fs::File) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    file.flush().await?;
+    file.sync_all().await
 }
 
 /// Atomically writes contents to `path` via a temporary file in the same directory, fsync, and rename.
@@ -144,6 +154,22 @@ mod tests {
         write_atomic(&path, "atomic test content").await?;
         assert_eq!(std::fs::read_to_string(&path)?, "atomic test content");
         std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// Requirement: a file that did not reach the disk is an error, so it never replaces the old
+    /// file. A handle without write access makes the write fail like a full disk does.
+    #[tokio::test]
+    async fn a_failed_write_is_an_error() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("r3v3rs3-failed-{}", rand::random::<u64>()));
+        std::fs::write(&path, "")?;
+
+        let options = fs::OpenOptions::new().read(true).clone();
+        let written = write_tmp_file(&options, &path, b"new content", None).await;
+        let contents = std::fs::read_to_string(&path)?;
+        std::fs::remove_file(&path)?;
+        assert_eq!(contents, "", "the test needs a write that fails");
+        assert!(written.is_err());
         Ok(())
     }
 

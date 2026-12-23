@@ -3,6 +3,7 @@
 
 use crate::cdn::fetch::HttpClient;
 use crate::certs::dns::sigv4::{self, SigningInput};
+use crate::config::file::sync_file;
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -356,7 +357,7 @@ async fn write_body(
         size += data.len() as u64;
         out.write_all(&data).await?;
     }
-    out.sync_all().await?;
+    sync_file(&mut out).await?;
     Ok(size)
 }
 

@@ -9,6 +9,7 @@ use super::Platform;
 use super::backup::{backup_id, gzip};
 use super::transfer::{Scratch, fetch_to_file, gunzip_file, gzip_file, push_file};
 use crate::clock::unix_ms;
+use crate::config::file::sync_file;
 use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, bail, ensure};
 use r3v3rs3_api::container::{
@@ -134,7 +135,7 @@ pub(super) async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()
     let temp = path.with_file_name(format!(".{name}.tmp"));
     let mut file = tokio::fs::File::create(&temp).await?;
     file.write_all(bytes).await?;
-    file.sync_all().await?;
+    sync_file(&mut file).await?;
     drop(file);
     tokio::fs::rename(&temp, path).await?;
     Ok(())

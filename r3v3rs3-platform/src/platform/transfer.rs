@@ -4,6 +4,7 @@
 //! keeps at most one piece in memory and works on every runtime that runs a command and writes
 //! a file, the local Docker Engine and an agent alike.
 
+use crate::config::file::sync_file;
 use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::ContainerName;
@@ -92,7 +93,7 @@ async fn fetch_in_pieces(
         out.write_all(&bytes).await?;
         at += count;
     }
-    out.sync_all().await?;
+    sync_file(&mut out).await?;
     Ok(size - offset)
 }
 
@@ -341,7 +342,7 @@ pub(super) async fn copy_within<R: tokio::io::AsyncRead + Unpin>(
         out.write_all(&buf[..n]).await?;
         written += n as u64;
     }
-    out.sync_all().await?;
+    sync_file(&mut out).await?;
     Ok(written)
 }
 

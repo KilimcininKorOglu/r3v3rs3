@@ -9,6 +9,7 @@
 use super::Platform;
 use super::transfer::{DiskRoom, Scratch, fetch_to_file, push_file};
 use crate::clock::unix_ms;
+use crate::config::file::sync_file;
 use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, bail};
 use r3v3rs3_api::container::{
@@ -486,7 +487,7 @@ where
         size += piece.len() as u64;
         out.write_all(&piece).await?;
     }
-    out.sync_all().await?;
+    sync_file(&mut out).await?;
     Ok(size)
 }
 
