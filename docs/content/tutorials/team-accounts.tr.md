@@ -135,6 +135,8 @@ $ curl -s -o /dev/null -w '%{http_code}\n' -c app.txt -X POST \
 303
 ```
 
+TOTP'si açık bir hesap, parolayı ve kodu aynı istekte gönderir. Parola olmadan gönderilen kod 401 alır.
+
 Bundan sonra uygulama her zamanki gibi yanıt verir. `POST /.r3v3rs3/auth/logout` oturumu bitirir ve sonraki istek yeniden yönlendirilir.
 
 **Giriş yapabilmek için hesabın o proxy'yi görmesi gerekir.** Proxy listesinde bu proxy olmayan bir hesap, parolası doğru olsa da giriş formunda 401 alır. İnsanları şaşırtan nokta budur: proxy listesi yalnız paneli değil, uygulama erişimini de belirler.

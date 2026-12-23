@@ -164,6 +164,15 @@ fn verify_totp(name: &str, account: &mut Account, token: &str) -> Result<LoginRe
     Ok(LoginResponse::Success)
 }
 
+/// The TOTP code that the account accepts now, for the sign-in tests. `None` when the account has
+/// no TOTP secret.
+#[cfg(any(test, feature = "test-util"))]
+pub fn current_totp_code(account: &Account) -> Option<String> {
+    let secret = Secret::try_from_base32(account.totp.as_ref()?).ok()?;
+    let totp = Builder::new().with_secret(secret).build_noncompliant();
+    Some(totp.generate_current().to_string())
+}
+
 pub fn decode_base64_or_hex(input: &str) -> Option<Vec<u8>> {
     let trimmed = input.trim().trim_end_matches('=');
     if let Ok(bytes) = hex::decode(trimmed) {

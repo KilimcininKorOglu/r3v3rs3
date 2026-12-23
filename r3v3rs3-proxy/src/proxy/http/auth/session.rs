@@ -269,17 +269,9 @@ impl SessionService {
         state.ban_tracker.clear(client_ip);
     }
 
-    /// Checks the password, and the TOTP code when the account requires one.
-    async fn verify(&self, form: &LoginForm, has_login_session: bool) -> Verification {
-        if has_login_session && !form.totp.is_empty() {
-            let totp = LoginMethod::Totp {
-                token: form.totp.clone(),
-            };
-            return match self.verify_account(&form.username, totp).await {
-                Ok(LoginResponse::Success) => Verification::Success,
-                _ => Verification::Failed,
-            };
-        }
+    /// Checks the password, and the TOTP code when the account requires one. Every request carries
+    /// both, so no earlier request can replace the password.
+    async fn verify(&self, form: &LoginForm) -> Verification {
         let password = LoginMethod::Password {
             password: form.password.clone(),
         };
@@ -403,19 +395,6 @@ impl SessionAuthenticator {
         Ok(())
     }
 
-    async fn has_valid_login_session(&self, headers: &HeaderMap) -> bool {
-        let Some(token) = session_token(headers) else {
-            return false;
-        };
-        self.service
-            .backend
-            .get(SessionScope::Login, token)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    }
-
     async fn complete_login(
         &self,
         record: SessionRecord,
@@ -438,43 +417,11 @@ impl SessionAuthenticator {
         redirect_response(StatusCode::SEE_OTHER, &form.redirect, Some(&cookie))
     }
 
-    async fn issue_totp_challenge(
-        &self,
-        record: SessionRecord,
-        form: &LoginForm,
-        ctx: &AuthContext<'_>,
-    ) -> Response<Full<Bytes>> {
-        let expiry = Duration::from_secs(300);
-        let path = cookie_path(ctx);
-        let cookie = match self
-            .service
-            .backend
-            .create(SessionScope::Login, record, expiry)
-            .await
-        {
-            Ok(token) => Some(format!(
-                "{COOKIE_NAME}={token}; Path={path}; Max-Age={}; HttpOnly; SameSite=Lax{}",
-                expiry.as_secs(),
-                secure_attribute(ctx)
-            )),
-            Err(_) => None,
-        };
-        render_login_page(
-            form,
-            ctx,
-            TOTP_REQUIRED,
-            true,
-            StatusCode::UNAUTHORIZED,
-            cookie.as_deref(),
-        )
-    }
-
     async fn login<B>(&self, req: Request<B>, ctx: &AuthContext<'_>) -> Response<Full<Bytes>>
     where
         B: Body<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let has_login_session = self.has_valid_login_session(req.headers()).await;
         let Some(form) = read_form(req.into_body()).await else {
             return text_response(StatusCode::BAD_REQUEST, "Bad Request");
         };
@@ -488,11 +435,10 @@ impl SessionAuthenticator {
                 TOO_MANY_ATTEMPTS,
                 false,
                 StatusCode::TOO_MANY_REQUESTS,
-                None,
             );
         }
         let record = SessionRecord::proxy(ctx.host.unwrap_or_default(), &form.username);
-        let verification = match self.service.verify(&form, has_login_session).await {
+        let verification = match self.service.verify(&form).await {
             Verification::Failed => Verification::Failed,
             // An account that does not see the proxy gets the answer of a wrong password.
             _ if !self.service.can_open(&record, self.proxy) => Verification::Failed,
@@ -505,7 +451,7 @@ impl SessionAuthenticator {
             }
             Verification::TotpRequired => {
                 self.service.release_attempt(&key);
-                self.issue_totp_challenge(record, &form, ctx).await
+                render_login_page(&form, ctx, TOTP_REQUIRED, true, StatusCode::UNAUTHORIZED)
             }
             Verification::Failed => {
                 warn!(peer = %ctx.peer, "sign-in failed");
@@ -516,7 +462,6 @@ impl SessionAuthenticator {
                     INVALID_CREDENTIALS,
                     false,
                     StatusCode::UNAUTHORIZED,
-                    None,
                 )
             }
         }
@@ -672,7 +617,6 @@ fn render_login_page(
     error_key: &str,
     totp: bool,
     status: StatusCode,
-    cookie: Option<&str>,
 ) -> Response<Full<Bytes>> {
     let template = LoginTemplate {
         username: &form.username,
@@ -681,13 +625,7 @@ fn render_login_page(
         totp,
         preferences: ctx.preferences,
     };
-    let mut res = login_page(template, status);
-    if let Some(cookie) = cookie
-        && let Ok(val) = HeaderValue::try_from(cookie)
-    {
-        res.headers_mut().insert(SET_COOKIE, val);
-    }
-    res
+    login_page(template, status)
 }
 
 #[derive(TemplateOnce)]

@@ -13,7 +13,7 @@ use r3v3rs3::{
     cdn::CdnRanges,
     certs::{Cert, acme::AcmeEntry},
     command::ServerCommand,
-    config::{new_appinfo, storage::Storage},
+    config::{account::verify_and_update, new_appinfo, storage::Storage},
     server::{
         Server, ServerChannels,
         rpc::{ErasedRpcMethod, RpcMethod, RpcWrapper, discovery::GetDiscoveryStatus},
@@ -447,17 +447,19 @@ impl Storage for TestStorage {
     }
 
     async fn verify_account(&self, request: LoginRequest) -> Result<LoginResponse, Error> {
-        let password = match request.method {
-            LoginMethod::Password { password } => password,
-            _ => return Err(Error::InvalidLoginCredentials),
+        let mut inner = self.inner.lock().await;
+        let LoginMethod::Password { password } = &request.method else {
+            let (response, _) = verify_and_update(&mut inner.accounts, request)?;
+            return Ok(response);
         };
-        let inner = self.inner.lock().await;
-        if let Some(account) = inner.accounts.get(&request.username)
-            && password_matches(&account.password, &password)
-        {
-            return Ok(LoginResponse::Success);
+        match inner.accounts.get(&request.username) {
+            Some(account) if !password_matches(&account.password, password) => {
+                Err(Error::InvalidLoginCredentials)
+            }
+            Some(account) if account.totp.is_some() => Ok(LoginResponse::TotpRequired),
+            Some(_) => Ok(LoginResponse::Success),
+            None => Err(Error::InvalidLoginCredentials),
         }
-        Err(Error::InvalidLoginCredentials)
     }
 
     async fn load_accounts(&self) -> Result<HashMap<String, Account>, Error> {
@@ -558,13 +560,17 @@ impl TestStorageBuilder {
 
     /// Adds an account with a role and an optional proxy list.
     pub fn account(
-        mut self,
+        self,
         name: &str,
         password: &str,
         role: Role,
         proxies: Option<BTreeSet<ShortId>>,
     ) -> Self {
-        let account = plain_account(password, role, proxies);
+        self.stored_account(name, plain_account(password, role, proxies))
+    }
+
+    /// Adds an account as it is, for example with a TOTP secret.
+    pub fn stored_account(mut self, name: &str, account: Account) -> Self {
         self.inner.accounts.insert(name.to_string(), account);
         self
     }

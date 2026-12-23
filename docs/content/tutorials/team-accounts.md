@@ -135,6 +135,8 @@ $ curl -s -o /dev/null -w '%{http_code}\n' -c app.txt -X POST \
 303
 ```
 
+An account with TOTP sends the password and the code in the same request. A code without the password gets 401.
+
 After that the application answers as usual. `POST /.r3v3rs3/auth/logout` ends the session, and the next request is redirected again.
 
 **Only an account that sees the proxy can sign in.** An account with a proxy list that does not hold this proxy gets 401 on the sign-in form, with the right password. This is the part that surprises people: the proxy list controls the application access too, not only the panel.

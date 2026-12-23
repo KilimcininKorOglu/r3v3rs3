@@ -1,7 +1,13 @@
-use r3v3rs3::server::{ServerChannels, rpc::accounts::UpdateAccount};
+use r3v3rs3::{
+    config::{
+        account::{current_totp_code, new_account},
+        storage::Storage,
+    },
+    server::{ServerChannels, rpc::accounts::UpdateAccount},
+};
 use r3v3rs3_api::{
     app::AppConfig,
-    auth::{AccountUpdate, Role},
+    auth::{Account, AccountUpdate, Role},
     i18n::Locale,
     id::ShortId,
     policy::AuthPolicy,
@@ -368,6 +374,147 @@ async fn check_session_ends_with_the_proxy(
     .await
     .map_err(|_| anyhow::anyhow!("the session is still valid"))??;
     Ok(())
+}
+
+/// A viewer with the password and a TOTP secret.
+fn totp_account(password: &str) -> anyhow::Result<Account> {
+    Ok(Account {
+        role: Role::Viewer,
+        ..new_account(password, true)?
+    })
+}
+
+/// A protected proxy and two accounts with TOTP, `member` and `victim`. The password of an
+/// account is its name with `-secret`.
+fn totp_storage(port: &TestPort, upstream: &str) -> anyhow::Result<TestStorage> {
+    let proxy = HttpProxy {
+        routes: vec![http_route("/", upstream, None)],
+        upgrade_insecure: false,
+        auth: AuthPolicy::Session,
+        ..Default::default()
+    };
+    Ok(TestStorage::builder()
+        .stored_account("member", totp_account("member-secret")?)
+        .stored_account("victim", totp_account("victim-secret")?)
+        .ports(vec![http_port_entry("session", port)])
+        .proxies(vec![http_proxy_entry("proxy1", "session", proxy)])
+        .build())
+}
+
+/// The cookie pair that the response sets, or an empty string.
+fn set_cookie(resp: &reqwest::Response) -> anyhow::Result<String> {
+    let Some(value) = resp.headers().get(SET_COOKIE) else {
+        return Ok(String::new());
+    };
+    Ok(value.to_str()?.split(';').next().unwrap_or_default().into())
+}
+
+/// The TOTP code that the stored account accepts now.
+async fn stored_totp_code(storage: &TestStorage, username: &str) -> anyhow::Result<String> {
+    current_totp_code(&storage.load_accounts().await?[username])
+        .ok_or_else(|| anyhow::anyhow!("the account has no TOTP secret"))
+}
+
+/// The member passes the password step. Then a request with the answer of that step and a valid
+/// TOTP code of `username`, but without a password, must not sign in.
+async fn check_the_code_alone_is_refused(username: &'static str) -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let mut upstream = mockito::Server::new_async().await;
+    upstream.mock("GET", "/").create_async().await;
+    let storage = totp_storage(&port, &upstream.url())?;
+    let code = stored_totp_code(&storage, username).await?;
+
+    with_server(storage.clone(), move |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        send_the_code_alone(&client, &port, username, &code).await?;
+        // The refused request did not use the code up, so the owner still signs in with it.
+        assert_eq!(storage.load_accounts().await?[username].totp_step, 0);
+        sign_in_with_code(&client, &port, username, &code).await
+    })
+    .await
+}
+
+/// Sends the TOTP code of `username` with the answer of the password step of the member.
+async fn send_the_code_alone(
+    client: &reqwest::Client,
+    port: &TestPort,
+    username: &str,
+    code: &str,
+) -> anyhow::Result<()> {
+    let login_url = port.http_url("/.r3v3rs3/auth/login");
+    let resp = sign_in(client, &login_url, "member", "member-secret").await?;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let password_step = set_cookie(&resp)?;
+
+    let resp = client
+        .post(login_url)
+        .header(COOKIE, &password_step)
+        .form(&[("username", username), ("totp", code)])
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(set_cookie(&resp)?, "");
+    let resp = get_private(client, port, &password_step).await?;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    Ok(())
+}
+
+/// Signs in with the password and the TOTP code in one request, and opens the protected page.
+async fn sign_in_with_code(
+    client: &reqwest::Client,
+    port: &TestPort,
+    username: &str,
+    code: &str,
+) -> anyhow::Result<()> {
+    let password = format!("{username}-secret");
+    let resp = client
+        .post(port.http_url("/.r3v3rs3/auth/login"))
+        .form(&[
+            ("username", username),
+            ("password", &password),
+            ("totp", code),
+        ])
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let resp = get_private(client, port, &set_cookie(&resp)?).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    Ok(())
+}
+
+/// Two factors protect an account only when both are its own: the password step of another account
+/// and a stolen code must not be enough.
+#[tokio::test]
+async fn the_password_step_of_another_account_does_not_replace_the_password() -> anyhow::Result<()>
+{
+    check_the_code_alone_is_refused("victim").await
+}
+
+/// The password can change between two requests, so an earlier password step proves nothing.
+#[tokio::test]
+async fn an_earlier_password_step_does_not_replace_the_password() -> anyhow::Result<()> {
+    check_the_code_alone_is_refused("member").await
+}
+
+/// A sign-in that lacks the second factor gives the client nothing to continue with.
+#[tokio::test]
+async fn the_password_without_the_code_sets_no_cookie() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let storage = totp_storage(&port, "http://127.0.0.1:9")?;
+    with_server(storage, |_| async move {
+        let login_url = port.http_url("/.r3v3rs3/auth/login");
+        let client = reqwest::Client::new();
+        let resp = sign_in(&client, &login_url, "member", "member-secret").await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(set_cookie(&resp)?, "");
+        // The page asks for the missing code.
+        let body = resp.text().await?;
+        assert!(body.contains(Locale::En.t("login.totp_required")), "{body}");
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
