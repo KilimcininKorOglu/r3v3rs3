@@ -1,4 +1,5 @@
 use super::super::cookie::{cookie_values, remove_cookie};
+use super::super::origin;
 use super::session::{ENDPOINT_PREFIX, safe_redirect};
 use super::{AuthContext, AuthRejection};
 use crate::cdn::fetch::HttpClient;
@@ -471,18 +472,19 @@ fn resolve_userinfo_endpoint(config: &OidcAuth) -> String {
     }
 }
 
-fn resolve_callback_host(ctx: &AuthContext<'_>) -> String {
+/// The host and the port of the callback address. A host that the proxy does not serve is replaced,
+/// and the port that came with it is dropped.
+fn resolve_callback_host(ctx: &AuthContext<'_>) -> (String, Option<u16>) {
     let raw_host = ctx.host.unwrap_or("localhost");
     if is_host_allowed(raw_host, ctx.vhosts) {
-        return raw_host.to_string();
+        return (raw_host.to_string(), ctx.port);
     }
-    if let Some(vhost) = ctx.vhosts.first() {
-        return match vhost {
-            VirtualHost::SubjectName(SubjectName::WildcardDnsName(name)) => name.to_string(),
-            _ => vhost.to_string(),
-        };
-    }
-    "localhost".to_string()
+    let host = match ctx.vhosts.first() {
+        Some(VirtualHost::SubjectName(SubjectName::WildcardDnsName(name))) => name.to_string(),
+        Some(vhost) => vhost.to_string(),
+        None => "localhost".to_string(),
+    };
+    (host, None)
 }
 
 fn is_host_allowed(host: &str, vhosts: &[VirtualHost]) -> bool {
@@ -502,10 +504,13 @@ fn is_host_allowed(host: &str, vhosts: &[VirtualHost]) -> bool {
 }
 
 fn callback_uri(ctx: &AuthContext<'_>) -> String {
-    let host = resolve_callback_host(ctx);
+    let (host, port) = resolve_callback_host(ctx);
     format!(
-        "{}://{}{}/{}/{}/oidc/callback",
-        ctx.proto, host, ctx.base_path, ENDPOINT_PREFIX[0], ENDPOINT_PREFIX[1]
+        "{}{}/{}/{}/oidc/callback",
+        origin(ctx.proto, &host, port),
+        ctx.base_path,
+        ENDPOINT_PREFIX[0],
+        ENDPOINT_PREFIX[1]
     )
 }
 
@@ -825,7 +830,7 @@ fn verify_origin(headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
     let Ok(origin_url) = url::Url::parse(origin_val) else {
         return false;
     };
-    let expected_host = ctx
+    let host = ctx
         .host
         .or_else(|| {
             headers
@@ -833,7 +838,10 @@ fn verify_origin(headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
                 .and_then(|v| v.to_str().ok())
         })
         .unwrap_or_default();
-    matches_origin_host(&origin_url, expected_host)
+    match ctx.port {
+        Some(port) => matches_origin_host(&origin_url, &format!("{host}:{port}")),
+        None => matches_origin_host(&origin_url, host),
+    }
 }
 
 fn text_response(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
@@ -961,6 +969,8 @@ mod tests {
         assert!(text.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     }
 
+    /// OIDC Core 3.1.2.1 compares `redirect_uri` as a string, so the default port of the scheme
+    /// stays out (RFC 3986 6.2.3). A forged `Host` must not send the code to another site or port.
     #[test]
     fn callback_uri_rejects_untrusted_host_header() {
         use std::str::FromStr;
@@ -971,6 +981,7 @@ mod tests {
             client: "127.0.0.1".parse().unwrap(),
             peer: "127.0.0.1".parse().unwrap(),
             host: Some("app.example.com"),
+            port: Some(443),
             proto: "https",
             base_path: "",
             path_segments: &[],
@@ -987,6 +998,7 @@ mod tests {
             client: "127.0.0.1".parse().unwrap(),
             peer: "127.0.0.1".parse().unwrap(),
             host: Some("attacker.com"),
+            port: Some(8443),
             proto: "https",
             base_path: "",
             path_segments: &[],
@@ -1002,7 +1014,8 @@ mod tests {
         let loopback_ctx = AuthContext {
             client: "127.0.0.1".parse().unwrap(),
             peer: "127.0.0.1".parse().unwrap(),
-            host: Some("127.0.0.1:8080"),
+            host: Some("127.0.0.1"),
+            port: Some(8080),
             proto: "http",
             base_path: "/sub",
             path_segments: &[],
@@ -1019,6 +1032,7 @@ mod tests {
             client: "127.0.0.1".parse().unwrap(),
             peer: "127.0.0.1".parse().unwrap(),
             host: Some("evil.com"),
+            port: Some(8443),
             proto: "https",
             base_path: "",
             path_segments: &[],
@@ -1069,7 +1083,8 @@ mod tests {
         let ctx = AuthContext {
             client: "127.0.0.1".parse().unwrap(),
             peer: "127.0.0.1".parse().unwrap(),
-            host: Some("example.com:443"),
+            host: Some("example.com"),
+            port: Some(443),
             proto: "https",
             base_path: "",
             path_segments: &[],
@@ -1108,7 +1123,8 @@ mod tests {
         let ctx = AuthContext {
             client: "127.0.0.1".parse()?,
             peer: "127.0.0.1".parse()?,
-            host: Some("[2001:db8::1]:8443"),
+            host: Some("[2001:db8::1]"),
+            port: Some(8443),
             proto: "https",
             base_path: "",
             path_segments: &[],

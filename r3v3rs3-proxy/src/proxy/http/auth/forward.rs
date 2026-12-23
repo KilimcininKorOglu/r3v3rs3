@@ -301,6 +301,7 @@ mod tests {
             client: "198.51.100.7".parse().unwrap(),
             peer: "198.51.100.7".parse().unwrap(),
             host: Some("example.com"),
+            port: None,
             proto: "h3",
             base_path: "",
             path_segments: &[],

@@ -51,7 +51,11 @@ pub enum Authenticator {
 pub struct AuthContext<'a> {
     pub client: IpAddr,
     pub peer: IpAddr,
+    /// Host of the request without its port.
     pub host: Option<&'a str>,
+    /// Port that the client sent with the host. It is not the port of the listener, which differs
+    /// behind a port forwarding.
+    pub port: Option<u16>,
     pub proto: &'static str,
     /// Path of the matched route without a trailing slash, e.g. `/admin`. Empty for `/`.
     pub base_path: &'a str,

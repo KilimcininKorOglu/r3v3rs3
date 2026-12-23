@@ -1590,6 +1590,7 @@ where
         client: client.ip,
         peer: client.peer,
         host: request_host.as_deref(),
+        port: client_port(&req).flatten(),
         proto: info.proto,
         base_path: &route.base_path,
         path_segments: &res.path_segments,

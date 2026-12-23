@@ -4,7 +4,7 @@ use r3v3rs3_api::{
 };
 use reqwest::{
     StatusCode,
-    header::{COOKIE, SET_COOKIE},
+    header::{COOKIE, HeaderMap, LOCATION, ORIGIN, SET_COOKIE},
     redirect::Policy,
 };
 
@@ -484,6 +484,84 @@ async fn oidc_callback_rejects_a_wrong_or_missing_state() -> anyhow::Result<()> 
             assert!(!sets_session(&resp), "{url} got a session");
         }
         token_mock.assert_async().await;
+        Ok(())
+    })
+    .await
+}
+
+/// The `redirect_uri` that a login response sends to the provider.
+fn redirect_uri(headers: &HeaderMap) -> anyhow::Result<Option<String>> {
+    let location = headers[LOCATION].to_str()?.parse::<reqwest::Url>()?;
+    Ok(location
+        .query_pairs()
+        .find_map(|(name, value)| (name == "redirect_uri").then(|| value.into_owned())))
+}
+
+/// OIDC Core 3.1.2.1: the provider sends the browser back to `redirect_uri`, so it names the port
+/// of the site.
+#[tokio::test]
+async fn oidc_callback_address_holds_the_port_of_the_site() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let provider = "http://127.0.0.1:1";
+    let storage = oidc_storage(
+        &port,
+        format!("{provider}/authorize"),
+        format!("{provider}/token"),
+    );
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let resp = client
+            .get(port.http_url("/.r3v3rs3/auth/oidc/login"))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let callback = port.http_url("/.r3v3rs3/auth/oidc/callback").to_string();
+        assert_eq!(redirect_uri(resp.headers())?, Some(callback));
+        Ok(())
+    })
+    .await
+}
+
+/// RFC 6454 4: the port is a part of the origin, so only a page of the site itself signs a
+/// visitor out. A refused request keeps the session.
+#[tokio::test]
+async fn oidc_logout_accepts_only_the_origin_of_the_site() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let claims =
+        r#"{"email":"alice@example.com","sub":"sub123","aud":"test-client-id","exp":9999999999}"#;
+    let (_server, _mock, auth, token) = token_server(claims, "test-client-secret", 1).await;
+    with_server(oidc_storage(&port, auth, token), |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let base = port.http_url("");
+        let (state_val, state_token) = do_oidc_login(&client, base.as_str()).await?;
+        let session = do_oidc_callback(&client, base.as_str(), &state_val, &state_token).await?;
+
+        let own_origin = base.origin().ascii_serialization();
+        // The upstream is closed: a request with a session gets 502, one without goes to the login.
+        let refused = (StatusCode::FORBIDDEN, StatusCode::BAD_GATEWAY);
+        for (origin, (logout, page)) in [
+            ("http://localhost:1", refused),
+            ("http://localhost", refused),
+            (own_origin.as_str(), (StatusCode::FOUND, StatusCode::FOUND)),
+        ] {
+            let resp = client
+                .post(port.http_url("/.r3v3rs3/auth/oidc/logout"))
+                .header(COOKIE, &session)
+                .header(ORIGIN, origin)
+                .send()
+                .await?;
+            assert_eq!(resp.status(), logout, "{origin}");
+            let resp = client
+                .get(port.http_url("/protected"))
+                .header(COOKIE, &session)
+                .send()
+                .await?;
+            assert_eq!(resp.status(), page, "the session after {origin}");
+        }
         Ok(())
     })
     .await
