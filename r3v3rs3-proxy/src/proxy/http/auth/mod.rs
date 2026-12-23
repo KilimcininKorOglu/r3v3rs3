@@ -68,13 +68,9 @@ pub struct AuthContext<'a> {
 }
 
 impl AuthContext<'_> {
-    /// Scheme of the site address. HTTP/3 serves `https` addresses (RFC 9114 3.1).
+    /// Scheme of the site address.
     fn scheme(&self) -> &'static str {
-        if self.proto == "http" {
-            "http"
-        } else {
-            "https"
-        }
+        super::request_scheme(self.proto)
     }
 }
 

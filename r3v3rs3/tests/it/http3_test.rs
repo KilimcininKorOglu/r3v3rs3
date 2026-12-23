@@ -10,7 +10,7 @@ use r3v3rs3_api::{
     proxy::HttpProxy,
     tls::ClientAuthMode,
 };
-use reqwest::StatusCode;
+use reqwest::{StatusCode, header::HeaderMap};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -384,6 +384,37 @@ async fn http3_resets_a_response_that_the_upstream_cuts() -> anyhow::Result<()> 
             anyhow::bail!("the proxy did not reset the stream: {err:?}");
         };
         assert_eq!(*code, Code::H3_REQUEST_CANCELLED);
+        Ok(())
+    })
+    .await
+}
+
+/// `proto` of `Forwarded` is the URI scheme of the request (RFC 7239 section 5.4), and HTTP/3 serves
+/// `https` addresses (RFC 9114 section 3.1). An application that reads another value takes the
+/// client for one without TLS.
+#[tokio::test]
+async fn http3_tells_the_upstream_that_the_client_uses_https() -> anyhow::Result<()> {
+    let echo = |headers: HeaderMap| async move {
+        let value = |name: &str| {
+            let value = headers.get(name).and_then(|value| value.to_str().ok());
+            value.unwrap_or_default().to_string()
+        };
+        let forwarded = value("forwarded");
+        let proto = forwarded.rsplit(';').next().unwrap_or_default();
+        format!("{}|{proto}", value("x-forwarded-proto"))
+    };
+    let upstream = serve_http_upstream(Router::new().route("/", get(echo))).await?;
+    let pki = Pki::new();
+    let port = alloc_udp_port().await?;
+    let storage = open_h3_storage(&pki, &port, &upstream);
+
+    with_server(storage, |_| async move {
+        let endpoint = quic_endpoint(&pki.root, None)?;
+        let addr = port.socket_addr();
+        wait_for_quic(&endpoint, addr, "localhost").await?;
+        let url = port.https_url("/").to_string();
+        let answer = h3_get(&endpoint, addr, "localhost", &url, &[]).await?;
+        assert_eq!(answer, (StatusCode::OK, "https|proto=https".to_string()));
         Ok(())
     })
     .await

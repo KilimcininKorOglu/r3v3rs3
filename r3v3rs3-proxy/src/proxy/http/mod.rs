@@ -1445,11 +1445,7 @@ fn no_route_fallback<B>(
     let fallback_vars = header_rules::HeaderVariables {
         client_ip: info.remote.ip(),
         host: request_host.unwrap_or_default(),
-        scheme: if info.proto == "http" {
-            "http"
-        } else {
-            "https"
-        },
+        scheme: request_scheme(info.proto),
         request_id,
         route: String::new(),
         client_cert_subject: client_cert.subject,
@@ -1777,8 +1773,13 @@ fn canonical_origin<B>(
     if let (true, Some(port)) = (upgrades, route.https_port) {
         return Some(origin("https", canonical, Some(port)));
     }
-    let scheme = if proto == "http" { "http" } else { "https" };
-    Some(origin(scheme, canonical, client_port(req)?))
+    Some(origin(request_scheme(proto), canonical, client_port(req)?))
+}
+
+/// The URI scheme of a request with the protocol name of [`RequestInfo`]. HTTP/3 serves `https`
+/// addresses (RFC 9114 3.1).
+fn request_scheme(proto: &str) -> &'static str {
+    if proto == "http" { "http" } else { "https" }
 }
 
 /// The port that the client sent in `Host`, or in the URI authority of a request without `Host`:
@@ -1952,9 +1953,12 @@ where
     auth::remove_auth_cookies(req.headers_mut());
     let method = req.method().clone();
     rewriter::remove_hop_by_hop_headers(req.headers_mut(), &method);
-    shared
-        .header_rewriter
-        .pre_process(req.headers_mut(), client, request_host.clone(), info.proto);
+    shared.header_rewriter.pre_process(
+        req.headers_mut(),
+        client,
+        request_host.clone(),
+        request_scheme(info.proto),
+    );
     shared.header_rewriter.post_process(req.headers_mut());
     let response_rewriter = apply_header_rules(
         route,
@@ -2045,11 +2049,7 @@ fn apply_header_rules(
     let variables = HeaderVariables {
         client_ip: client,
         host: host.unwrap_or_default(),
-        scheme: if info.proto == "http" {
-            "http"
-        } else {
-            "https"
-        },
+        scheme: request_scheme(info.proto),
         request_id,
         route: if route.base_path.is_empty() {
             "/".to_string()
