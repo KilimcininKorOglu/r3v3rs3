@@ -7,9 +7,12 @@
 use super::fdpass::recv_fds;
 use crate::fdmanifest::ListenerFd;
 use crate::ipc::{Handshake, read_frame, write_frame};
+use crate::security::AutoQuarantineTracker;
 use anyhow::{Context, bail};
+use r3v3rs3_api::quarantine::QuarantinedIpEntry;
 use std::os::fd::{AsRawFd as _, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
@@ -26,14 +29,28 @@ pub enum ProcessRequest {
     Restart,
 }
 
+/// What the old process of an upgrade hands to the new one.
+pub struct Handover {
+    pub listeners: Vec<ListenerFd>,
+    /// The new process gets the addresses that are quarantined at the time of the upgrade.
+    pub quarantine: Arc<AutoQuarantineTracker>,
+}
+
+/// What the new process of an upgrade gets from the old one. A fresh start gets nothing.
+#[derive(Default)]
+pub struct Inherited {
+    pub listeners: Vec<ListenerFd>,
+    pub quarantined: Vec<QuarantinedIpEntry>,
+}
+
 /// The child answers this byte when its state is loaded and it can inherit the listeners.
 const READY: u8 = b'R';
 
 /// The longest time that the old process waits for the new one to become ready.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The side of the new process: announces that it is ready and inherits the listeners.
-pub async fn child_handover(ipc_fd: i32) -> anyhow::Result<Vec<ListenerFd>> {
+/// The side of the new process: announces that it is ready and takes the handover.
+pub async fn child_handover(ipc_fd: i32) -> anyhow::Result<Inherited> {
     // SAFETY: the previous process put the socket on this descriptor for this function alone, so
     // nothing else in this process owns it.
     let mut ipc = UnixStream::from(unsafe { OwnedFd::from_raw_fd(ipc_fd) });
@@ -50,7 +67,10 @@ pub async fn child_handover(ipc_fd: i32) -> anyhow::Result<Vec<ListenerFd>> {
     if handshake.protocol != crate::ipc::PROTOCOL_VERSION {
         bail!("the previous process speaks another upgrade protocol");
     }
-    pair_listeners(&handshake.listeners, fds)
+    Ok(Inherited {
+        listeners: pair_listeners(&handshake.listeners, fds)?,
+        quarantined: handshake.quarantined,
+    })
 }
 
 /// Joins the metadata of the listeners with their descriptors. Both lists have the same order.
@@ -72,27 +92,32 @@ pub(super) fn pair_listeners(
         .collect())
 }
 
-/// The side of the old process: starts the new one and hands the listeners over.
-pub async fn hand_over(exe_args: &[String], manifest: &[ListenerFd]) -> anyhow::Result<()> {
+/// The side of the old process: starts the new one and hands the listeners and the quarantined
+/// addresses over.
+pub async fn hand_over(exe_args: &[String], handover: &Handover) -> anyhow::Result<()> {
     let (mut ipc, child_half) = UnixStream::pair()?;
     let mut command = new_upgrade_command(exe_args, child_half.as_raw_fd())?;
     // The new process runs on its own; this one only hands the listeners over and drains.
     let mut child = command.spawn().context("failed to start the new process")?;
     std::mem::drop(child_half);
 
-    let metas = manifest
+    let metas = handover
+        .listeners
         .iter()
         .map(|listener| crate::ipc::ListenerMeta {
             proto: listener.proto,
             addr: listener.addr,
         })
         .collect::<Vec<_>>();
-    let fds = manifest
+    let fds = handover
+        .listeners
         .iter()
         .map(|listener| listener.raw_fd())
         .collect::<Vec<_>>();
-    let handover = tokio::task::spawn_blocking(move || write_handover(&mut ipc, &metas, &fds));
-    match tokio::time::timeout(READY_TIMEOUT, handover).await {
+    let quarantine = handover.quarantine.clone();
+    let written =
+        tokio::task::spawn_blocking(move || write_handover(&mut ipc, &metas, &fds, &quarantine));
+    match tokio::time::timeout(READY_TIMEOUT, written).await {
         Ok(result) => {
             result.map_err(|err| anyhow::anyhow!("the handover task failed: {err}"))??
         }
@@ -165,11 +190,13 @@ fn new_upgrade_command(
 
 /// Waits for the ready byte of the new process, sends the descriptors, and then the metadata.
 /// The descriptors go first, so that the read of the other end starts at the beginning of the
-/// descriptor message and keeps its ancillary data.
+/// descriptor message and keeps its ancillary data. The quarantine is read last, because this
+/// process can refuse more addresses while the new one starts.
 fn write_handover(
     ipc: &mut UnixStream,
     listeners: &[crate::ipc::ListenerMeta],
     fds: &[std::os::fd::RawFd],
+    quarantine: &AutoQuarantineTracker,
 ) -> anyhow::Result<()> {
     use std::io::Read as _;
     let mut ready = [0u8; 1];
@@ -184,7 +211,7 @@ fn write_handover(
         &Handshake {
             protocol: crate::ipc::PROTOCOL_VERSION,
             listeners: listeners.to_vec(),
-            quarantined: Vec::new(),
+            quarantined: quarantine.list_quarantined(),
         },
     )?;
     Ok(())
@@ -206,7 +233,9 @@ mod tests {
         };
         let (mut old, new) = UnixStream::pair().unwrap();
         let sender = std::thread::spawn(move || {
-            write_handover(&mut old, &[meta.clone(), meta], &[listener.as_raw_fd()])
+            let listeners = [meta.clone(), meta];
+            let quarantine = AutoQuarantineTracker::default();
+            write_handover(&mut old, &listeners, &[listener.as_raw_fd()], &quarantine)
         });
 
         let result = child_handover(new.into_raw_fd()).await;

@@ -17,7 +17,7 @@ use r3v3rs3::config::storage::Storage;
 use r3v3rs3::log::DatabaseLayer;
 use r3v3rs3::platform::dr_restore::{apply_pending_restore, has_pending_restore};
 use r3v3rs3::runtime::docker::DockerCli;
-use r3v3rs3::server::upgrade::{ProcessRequest, UPGRADE_IPC_FD};
+use r3v3rs3::server::upgrade::{Handover, Inherited, ProcessRequest, UPGRADE_IPC_FD};
 use r3v3rs3::server::{Server, ServerChannels};
 use r3v3rs3_api::app::{AppConfig, AppInfo};
 use r3v3rs3_api::auth::MIN_PASSWORD_LENGTH;
@@ -197,10 +197,10 @@ async fn new_server(
     app_info: AppInfo,
     _local: AppConfig,
     config_dir: &Path,
-    listeners: Vec<r3v3rs3::fdmanifest::ListenerFd>,
+    inherited: Inherited,
 ) -> anyhow::Result<(Server, ServerChannels)> {
     let storage = Arc::new(SqliteStorage::open(config_dir).await?);
-    Ok(Server::new_shared_inheriting(app_info, storage, listeners).await)
+    Ok(Server::new_shared_inheriting(app_info, storage, inherited).await)
 }
 
 /// The ways to ask this process for an upgrade or a restart.
@@ -277,10 +277,13 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
     // upgrade restarts it. The listener of the WebUI travels with the ports of a master upgrade,
     // so the new process serves the panel without a bind that the old one holds. A process that
     // started from an upgrade owns its inherited listeners and hands their copies over again.
-    let manifest = if local.worker_mode == r3v3rs3_api::app::WorkerMode::Workers {
+    let handover = if local.worker_mode == r3v3rs3_api::app::WorkerMode::Workers {
         None
     } else {
-        Some(manifest_with_webui(&server, webui_listener.listener())?)
+        Some(Handover {
+            listeners: manifest_with_webui(&server, webui_listener.listener())?,
+            quarantine: server.quarantine(),
+        })
     };
     let server_task = tokio::spawn(server.start());
     let (event_send, command_send) = (channels.event.clone(), channels.command.clone());
@@ -292,7 +295,7 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
         requests,
         &mut stop_signals,
         &exe_args,
-        manifest,
+        handover,
         &config_dir,
     );
     let stop = serve_admin(app_info, channels, webui_listener, request_sender, stop).await?;
@@ -392,12 +395,12 @@ async fn prepare(
     fs::create_dir_all(&config_dir)?;
 
     let app_info = new_appinfo(&config_dir, &log_dir);
-    let (local, (listeners, inherited_webui)) =
+    let (local, (inherited, inherited_webui)) =
         load_state(&config_dir, args.webui, previous).await?;
     let webui_listener = admin_serve(args, &local, inherited_webui).await?;
 
     let (server, channels) =
-        new_server(app_info.clone(), local.clone(), &config_dir, listeners).await?;
+        new_server(app_info.clone(), local.clone(), &config_dir, inherited).await?;
     Ok((
         log_guards,
         app_info,
@@ -416,17 +419,17 @@ async fn load_state(
     config_dir: &Path,
     webui: SocketAddr,
     previous: Option<u32>,
-) -> anyhow::Result<(AppConfig, InheritedListeners)> {
+) -> anyhow::Result<(AppConfig, InheritedState)> {
     if !has_pending_restore(config_dir)? {
         let local = read_local_config(config_dir).await?;
-        return Ok((local, inherit_listeners(webui).await?));
+        return Ok((local, inherit(webui).await?));
     }
-    let listeners = inherit_listeners(webui).await?;
+    let inherited = inherit(webui).await?;
     if let Some(previous) = previous {
         wait_for_end_of(previous).await;
     }
     apply_pending_restore(config_dir).await?;
-    Ok((read_local_config(config_dir).await?, listeners))
+    Ok((read_local_config(config_dir).await?, inherited))
 }
 
 /// Waits until the parent process ended. The kernel then gives this process another parent. The
@@ -485,21 +488,23 @@ async fn admin_serve(
     }
 }
 
-/// The listeners of the ports and the listener of the WebUI.
-type InheritedListeners = (
-    Vec<r3v3rs3::fdmanifest::ListenerFd>,
-    Option<tokio::net::TcpListener>,
-);
+/// What the server takes over from the previous process, and the listener of the WebUI.
+type InheritedState = (Inherited, Option<tokio::net::TcpListener>);
 
-/// After a SIGUSR2 the new process inherits the listeners of the previous one. The entry that
-/// carries the WebUI address becomes the listener of the admin server, the rest are the ports.
-async fn inherit_listeners(webui: SocketAddr) -> anyhow::Result<InheritedListeners> {
+/// After a SIGUSR2 the new process inherits the listeners and the quarantined addresses of the
+/// previous one. The listener that carries the WebUI address becomes the listener of the admin
+/// server, the rest are the ports.
+async fn inherit(webui: SocketAddr) -> anyhow::Result<InheritedState> {
     let Ok(fd) = std::env::var(UPGRADE_IPC_FD) else {
-        return Ok((Vec::new(), None));
+        return Ok((Inherited::default(), None));
     };
-    let listeners = r3v3rs3::server::upgrade::child_handover(fd.parse()?).await?;
+    let Inherited {
+        listeners,
+        quarantined,
+    } = r3v3rs3::server::upgrade::child_handover(fd.parse()?).await?;
     info!(
         listeners = listeners.len(),
+        quarantined = quarantined.len(),
         "inherited the listeners of the previous process"
     );
     let mut ports = Vec::new();
@@ -514,7 +519,11 @@ async fn inherit_listeners(webui: SocketAddr) -> anyhow::Result<InheritedListene
             ports.push(listener);
         }
     }
-    Ok((ports, webui_listener))
+    let inherited = Inherited {
+        listeners: ports,
+        quarantined,
+    };
+    Ok((inherited, webui_listener))
 }
 
 /// Runs the worker supervisor in the background when the worker mode is on. Its task ends after the
@@ -541,7 +550,7 @@ fn spawn_supervisor(
 }
 
 /// Waits for a reason to stop. A failed upgrade is none: this process keeps serving. The listeners
-/// of `manifest` close when this returns, because an open copy would keep the ports open.
+/// of `handover` close when this returns, because an open copy would keep the ports open.
 ///
 /// SQLite forbids to replace a database that another process has open
 /// (https://www.sqlite.org/howtocorrupt.html, 4.2), so after an upgrade a restart waits until the
@@ -550,7 +559,7 @@ async fn wait_for_stop(
     requests: ProcessRequests,
     stop_signals: &mut StopSignals,
     exe_args: &[String],
-    manifest: Option<Vec<r3v3rs3::fdmanifest::ListenerFd>>,
+    handover: Option<Handover>,
     config_dir: &Path,
 ) -> Stop {
     let ProcessRequests {
@@ -575,9 +584,9 @@ async fn wait_for_stop(
             }
         };
         info!(?request, "received a request for this process");
-        match (request, &manifest) {
-            (ProcessRequest::HandOver, Some(manifest)) => {
-                if try_hand_over(exe_args, manifest).await {
+        match (request, &handover) {
+            (ProcessRequest::HandOver, Some(handover)) => {
+                if try_hand_over(exe_args, handover).await {
                     return Stop::HandedOver;
                 }
             }
@@ -685,8 +694,8 @@ fn admin_api(
 
 /// Hands the listeners to a new process. Returns `false` when the handover failed and this
 /// process must keep serving.
-async fn try_hand_over(exe_args: &[String], manifest: &[r3v3rs3::fdmanifest::ListenerFd]) -> bool {
-    match r3v3rs3::server::upgrade::hand_over(exe_args, manifest).await {
+async fn try_hand_over(exe_args: &[String], handover: &Handover) -> bool {
+    match r3v3rs3::server::upgrade::hand_over(exe_args, handover).await {
         Ok(()) => true,
         Err(err) => {
             error!(err = ?err, "the upgrade failed, this process keeps serving");

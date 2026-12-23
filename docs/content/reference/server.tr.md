@@ -32,7 +32,7 @@ Yükseltmede HTTP/3 farklı davranır. Bir portun bütün HTTP/3 bağlantıları
 
 `kill -USR2 <pid>` dinleyicileri yeni bir sürece devreder. Eski süreç yeni binary'yi başlatır, yeni sürecin durumunu yüklemesini bekler, dinleme socket'lerinin descriptor'larını bir Unix socket üzerinden geçirir ve ardından açık bağlantılarını ve aktif platform arka plan görevlerini (veritabanı dump'ları, deployment'lar ve zamanlanmış komutlar) `shutdown_graceful_timeout` (varsayılan 30 saniye) süresince koordine ederek boşaltıp 0 çıkış koduyla çıkar. Kapanma sırasında cancellation token'lar zamanlayıcıları ve çalışan deployment'ları uyararak güvenli temizlik sağlar, bozuk container durumlarını veya hasarlı yedek dosyalarını engeller.
 
-Yeni süreç aynı dizinden yapılandırmayı okur, bu yüzden yükseltme `config.toml` içindeki her ayar için geçerli olur.
+Yeni süreç aynı dizinden yapılandırmayı okur, bu yüzden yükseltme `config.toml` içindeki her ayar için geçerli olur. Yeni süreç, bağlantı kabul etmeden önce karantinadaki adresleri devralır. Bu yüzden yükseltme hiçbir karantinayı kaldırmaz. Durdurulup yeniden başlatılan sunucu ise boş bir karantina listesiyle açılır.
 
 `worker_mode = "workers"` ile yükseltme kesintisiz değildir. Portları worker tuttuğu için sunucu hiçbir şey devretmez. Süren istekleri [Sunucuyu durdurma](#sunucuyu-durdurma) bölümündeki gibi bitirir ve aynı process id'siyle, yeni binary ile yeniden başlar. Yeni sürüm hizmete girene kadar portlar kapalı kalır.
 
@@ -214,7 +214,7 @@ r3v3rs3, gelen canlı HTTP ve TCP trafiğini izleyerek dış tehdit istihbaratı
   - `allowed_ips` listesindeki adresler ve CIDR ağları hiçbir zaman karantinaya alınmaz, örneğin yöneticilerin ağı. Karantinadaki bir adresi listeye eklemek karantinasını hemen kaldırır. İzinli bir adresi elle karantinaya alma isteği `quarantine_allowed_ip` hatasıyla reddedilir.
 - **Her Portta Drop Yaptırımı**:
   - Karantinaya alınan IP'lerden gelen bağlantılar, HTTP istek çözümlemesi veya TLS handshake yapılmadan TCP dinleyici seviyesinde anında kapatılır (TCP Drop / Reset). Sunucu CPU ve bellek tüketimi sıfıra indirilir.
-  - UDP portunda karantinadaki IP'nin paketleri atılır ve açık session'ı kapanır. Upstream sunucu bu paketleri almaz ve cevap vermez.
+  - UDP portunda karantinadaki IP'nin paketleri atılır ve açık session'ı kapanır. Upstream sunucu bu paketleri almaz ve yanıt vermez.
   - PROXY protocol header'ı okuyan bir TCP portunda client, header'daki kaynak adrestir. Header'ı karantinadaki bir IP'yi gösteren bağlantı, upstream sunucuya ulaşmadan kapanır.
 - **Webhook Bildirimi**:
   - Bir IP karantinaya alındığında otomatik olarak `security.threat_detected` webhook olayı tetiklenir.

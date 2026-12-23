@@ -757,7 +757,7 @@ async fn crash_worker(channels: &mut r3v3rs3::server::ServerChannels) -> anyhow:
 
 /// An HTTP proxy with the rules of `rules` to an upstream that answers every request. It trusts
 /// `X-Forwarded-For` from 127.0.0.1, so a test on loopback can act as any client address.
-async fn http_proxy_with(
+pub(crate) async fn http_proxy_with(
     rules: r3v3rs3_api::proxy::HttpProxy,
 ) -> anyhow::Result<r3v3rs3_api::proxy::HttpProxy> {
     let upstream =

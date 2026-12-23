@@ -5,6 +5,7 @@ use crate::audit::{AuditStore, SqliteAuditStore};
 use crate::command::ServerCommand;
 use crate::config::storage::Storage;
 use crate::fdmanifest;
+use crate::security::AutoQuarantineTracker;
 use r3v3rs3_api::app::AppInfo;
 use r3v3rs3_api::event::ServerEvent;
 use r3v3rs3_api::quarantine::QuarantinedIpEntry;
@@ -91,6 +92,11 @@ impl Server {
         self.server_state.listener_manifest()
     }
 
+    /// The addresses that the server refuses. The value stays current while the server runs.
+    pub fn quarantine(&self) -> Arc<AutoQuarantineTracker> {
+        self.server_state.quarantine()
+    }
+
     /// The check interval that the update check task reads again on every round.
     pub fn update_check_interval(&self) -> watch::Receiver<std::time::Duration> {
         self.server_state.update_check_interval()
@@ -106,11 +112,12 @@ impl Server {
         .await
     }
 
-    /// A master that inherits the listeners of the process before it, after an upgrade.
+    /// A master that takes over from the process before it, after an upgrade. It refuses the
+    /// quarantined addresses from its first connection on.
     pub async fn new_shared_inheriting(
         app_info: AppInfo,
         storage: Arc<dyn Storage>,
-        listeners: Vec<fdmanifest::ListenerFd>,
+        inherited: upgrade::Inherited,
     ) -> (Self, ServerChannels) {
         let (command_send, command_recv) = mpsc::channel(1);
         let (callback_send, callback_recv) = mpsc::channel(16);
@@ -128,9 +135,11 @@ impl Server {
             command_send.clone(),
             callback_send,
             event_send.clone(),
-            listeners,
+            inherited.listeners,
         )
         .await;
+        // The server takes no connection before its start.
+        server_state.restore_quarantines(&inherited.quarantined);
         let accounts = server_state.account_directory();
         let server = Self {
             app_info,

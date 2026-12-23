@@ -32,7 +32,7 @@ An upgrade treats HTTP/3 differently. All HTTP/3 connections of a port use one U
 
 `kill -USR2 <pid>` hands the listeners to a new process. The old process starts the new binary, waits until the new process loads its state, passes the descriptors of the listening sockets over a Unix socket, and then drains its open connections and coordinates active platform background tasks (database dumps, deployments, and scheduled commands) up to `shutdown_graceful_timeout` (30 seconds by default) before it exits with status 0. During shutdown, cancellation tokens notify schedulers and running deployments to checkpoint and clean up safely, preventing broken container states or corrupt backup files.
 
-The new process reads the configuration from the same directory, so the upgrade takes effect for every setting that `config.toml` holds.
+The new process reads the configuration from the same directory, so the upgrade takes effect for every setting that `config.toml` holds. It takes over the quarantined addresses before it accepts a connection, so an upgrade lifts no quarantine. A server that stops and starts again begins with an empty quarantine.
 
 With `worker_mode = "workers"` the upgrade is not free of downtime. The worker holds the ports, so the server hands nothing over. It finishes the running requests as in [Stopping the Server](#stopping-the-server) and starts again with the new binary under the same process id. The ports are closed until the new version serves.
 

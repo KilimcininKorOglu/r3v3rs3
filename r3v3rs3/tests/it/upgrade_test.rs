@@ -2,10 +2,11 @@
 //! port while the old one drains.
 
 use crate::common;
+use crate::worker_test::{http_proxy_with, served};
 use anyhow::Context as _;
 use axum::{Router, routing::get};
 use common::{
-    alloc_tcp_port, alloc_udp_port, http_proxy_entry, http_route,
+    alloc_tcp_port, alloc_udp_port, http_port_entry, http_proxy_entry, http_route,
     pki::{Pki, tls_port},
     port_entry,
     process::{send_signal, wait_for_exit},
@@ -201,6 +202,56 @@ async fn an_upgrade_moves_an_http3_port_to_the_new_process() -> anyhow::Result<(
 
     stop_new_process(exe, &dir).await?;
     std::fs::remove_dir_all(&dir).map_err(Into::into)
+}
+
+/// Requirement: an upgrade lifts no quarantine, or a scanner that r3v3rs3 refuses gets in again with
+/// every release. The scanner asks for `/.env`, a file that holds secrets, until it is refused.
+#[tokio::test]
+async fn an_upgrade_still_refuses_a_quarantined_client() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-upgrade-ban-{}", std::process::id()));
+    write_http_config(&dir, &port).await?;
+    let url = url::Url::parse(&format!("http://{}/", port.socket_addr()))?;
+
+    let exe = env!("CARGO_BIN_EXE_r3-server");
+    let mut first = start_server(exe, &dir)?;
+    drop(wait_for_proxy(&port.socket_addr()).await?);
+    scan_until_refused(&url, "203.0.113.90").await?;
+    send_signal(&first, libc::SIGUSR2);
+    let status = wait_for_exit(&mut first).await?;
+    assert!(status.success(), "{status}");
+
+    let scanner_served = served(&url, "203.0.113.90").await;
+    let other_served = served(&url, "198.51.100.91").await;
+    stop_new_process(exe, &dir).await?;
+    std::fs::remove_dir_all(&dir)?;
+    assert!(other_served, "the new process refused another client");
+    assert!(
+        !scanner_served,
+        "the new process served the quarantined client"
+    );
+    Ok(())
+}
+
+/// Asks for `/.env` as `client` until the server refuses the client.
+async fn scan_until_refused(url: &url::Url, client: &str) -> anyhow::Result<()> {
+    let scanned = url.join("/.env")?;
+    let refused = || async { Ok(!served(&scanned, client).await) };
+    common::wait_until(refused, "the scanner was not quarantined").await
+}
+
+/// Writes the config of an HTTP port whose clients name their address.
+async fn write_http_config(dir: &std::path::Path, port: &common::TestPort) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let proxy = http_proxy_with(HttpProxy::default()).await?;
+    let storage = SqliteStorage::open(dir).await?;
+    storage.save_app_config(&AppConfig::default()).await?;
+    storage.save_ports(&[http_port_entry("http", port)]).await?;
+    storage
+        .save_proxies(&[http_proxy_entry("proxy", "http", proxy)])
+        .await?;
+    storage.pool().close().await;
+    Ok(())
 }
 
 /// Writes the config of an HTTP/3 port in front of an upstream that never answers `/slow`.

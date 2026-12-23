@@ -947,7 +947,11 @@ impl ServerState {
         }
     }
 
-    /// Takes over the quarantined addresses of the master.
+    pub(super) fn quarantine(&self) -> Arc<crate::security::AutoQuarantineTracker> {
+        self.registries.quarantine.clone()
+    }
+
+    /// Takes over the quarantined addresses of the master, or of the process before an upgrade.
     pub(super) fn restore_quarantines(&self, quarantined: &[QuarantinedIpEntry]) {
         for entry in quarantined {
             self.registries.quarantine.restore(entry);
