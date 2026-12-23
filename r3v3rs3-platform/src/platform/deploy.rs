@@ -1353,6 +1353,9 @@ impl Platform {
     /// Compose stopped the old container already.
     async fn switch(&self, job: &Job, name: &ContainerName) -> anyhow::Result<()> {
         self.store.serve_deployment(job.app, job.deployment).await?;
+        // The new container answers the requests from now on, so a shutdown must not cancel the
+        // job any more: a cancelled job removes its container.
+        self.remove_cancellation(job.deployment);
         self.publish().await;
         let compose = matches!(job.image, JobImage::Compose(_));
         if !compose {
@@ -1787,11 +1790,20 @@ mod tests {
     }
 
     /// A platform with the app of `request`, whose container answers its health check.
-    async fn setup_with(mut app: AppRequest) -> anyhow::Result<Setup> {
+    async fn setup_with(app: AppRequest) -> anyhow::Result<Setup> {
+        setup_timed(app, |_| ()).await
+    }
+
+    /// `setup_with` with the test durations that `change` sets.
+    async fn setup_timed(
+        mut app: AppRequest,
+        change: impl FnOnce(&mut Timing),
+    ) -> anyhow::Result<Setup> {
         // The tests read no proxy snapshots.
         let (command, _) = mpsc::channel(1);
         let (mut platform, runtime, dir) =
             platform_with(&PlatformConfig::default(), command).await?;
+        change(&mut platform.timing);
         let fetcher = Arc::new(FakeFetcher::default());
         platform.fetcher = fetcher.clone();
         let compose = Arc::new(FakeCompose::new(runtime.clone()));
@@ -3333,38 +3345,50 @@ mod tests {
     /// `AppBusy` until then, so a deployment that serves already shows no `finished_at` yet.
     #[tokio::test]
     async fn a_deployment_ends_only_after_its_old_container_drains() -> anyhow::Result<()> {
-        let (command, _) = mpsc::channel(1);
-        let (mut platform, runtime, _dir) =
-            platform_with(&PlatformConfig::default(), command).await?;
-        platform.fetcher = Arc::new(FakeFetcher::default());
-        platform.compose = Arc::new(FakeCompose::new(runtime.clone()));
-        platform.timing.drain = Duration::from_millis(500);
-        let platform = Arc::new(platform);
-        runtime.state().host_port = app_server(200).await?;
-        let mut shop = request("shop");
-        shop.spec.health_check_path = Some("/healthz".into());
-        let app = platform.add_app(shop, 1).await?;
-        let queued = platform
-            .deploy(app.id, "alice", DeploymentTrigger::Manual)
-            .await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let serving = loop {
-            let entry = platform
-                .store
-                .deployment(queued.id)
-                .await?
-                .context("entry")?;
-            if entry.status == DeploymentStatus::Running {
-                break entry;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "never ran");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        assert!(platform.busy_apps().contains(&app.id));
+        let setup = setup_timed(request("shop"), drain_visibly).await?;
+        let serving = deploy_until_it_serves(&setup).await?;
+        assert!(setup.platform.busy_apps().contains(&setup.app.id));
         assert_eq!(serving.finished_at, None);
-        let done = settled(&platform, &[app.id], queued.id).await?;
+        let done = finished(&setup, serving.id).await?;
         assert_eq!(done.status, DeploymentStatus::Running);
         assert!(done.finished_at.is_some());
+        Ok(())
+    }
+
+    /// A drain period that is long enough for a test to act in it.
+    fn drain_visibly(timing: &mut Timing) {
+        timing.drain = Duration::from_millis(500);
+    }
+
+    /// Deploys the app and returns the deployment as soon as it serves, while its job still
+    /// drains the old container.
+    async fn deploy_until_it_serves(setup: &Setup) -> anyhow::Result<DeploymentEntry> {
+        let queued = setup
+            .platform
+            .deploy(setup.app.id, "alice", DeploymentTrigger::Manual)
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            let entry = setup.platform.deployment(queued.id).await?;
+            if entry.status == DeploymentStatus::Running {
+                return Ok(entry);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        bail!("the deployment {} never served", queued.id)
+    }
+
+    /// The proxy sends the requests to a deployment as soon as it serves. A shutdown of the
+    /// platform in the drain period of the old container, which a saved platform setting starts
+    /// too, must not remove the container that answers those requests.
+    #[tokio::test]
+    async fn a_shutdown_keeps_the_container_that_serves() -> anyhow::Result<()> {
+        let setup = setup_timed(request("shop"), drain_visibly).await?;
+        deploy(&setup).await?;
+        let second = deploy_until_it_serves(&setup).await?;
+        setup.platform.shutdown(Duration::from_secs(10)).await;
+        assert_eq!(setup.platform.active_job_count(), 0);
+        assert_eq!(setup.runtime.names(), [container_of(&setup, &second)]);
         Ok(())
     }
 
