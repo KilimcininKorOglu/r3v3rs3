@@ -197,7 +197,9 @@ impl GeoIpResolver {
             .clone()
             .unwrap_or_else(|| config_dir.join("GeoLite2-Country.mmdb"));
 
+        // The URL holds the license key, so a server that the download redirects to must not get it.
         let client = reqwest::Client::builder()
+            .referer(false)
             .timeout(std::time::Duration::from_secs(60))
             .build()?;
 

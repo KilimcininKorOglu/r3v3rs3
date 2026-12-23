@@ -5,7 +5,7 @@
 use async_compression::tokio::write::GzipEncoder;
 use axum::body::Body;
 use axum::extract::{Query, State};
-use axum::http::{StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use futures::{StreamExt, stream};
 use r3v3rs3::server::rpc::geoip::RefreshGeoIpDatabase;
@@ -54,11 +54,15 @@ struct Download {
     /// An archive request waits for a permit, so a test decides when the download ends.
     gate: Semaphore,
     fault: Mutex<Option<Fault>>,
+    /// The `Referer` header of each request that followed a redirect to the file storage.
+    referers: Mutex<Vec<Option<HeaderValue>>>,
 }
 
-/// A download that fails without an HTTP error status.
+/// An answer other than the requested file.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    /// The files are on a storage server, and the answer redirects there.
+    Stored,
     /// The server redirects the request of this suffix to its own URL without end.
     Redirect(&'static str),
     /// The connection breaks in the body of the answer to the request of this suffix.
@@ -66,9 +70,13 @@ enum Fault {
 }
 
 impl Fault {
-    /// The answer to a request, or `None` for a request that does not fail.
+    /// The answer to a request, or `None` for a request that gets its file.
     fn answer(self, suffix: &str, uri: &Uri) -> Option<Response> {
         match self {
+            Self::Stored => {
+                let target = format!("/storage?{}", uri.query().unwrap_or_default());
+                Some(Redirect::temporary(&target).into_response())
+            }
             Self::Redirect(failing) if failing == suffix => {
                 Some(Redirect::temporary(&uri.to_string()).into_response())
             }
@@ -105,6 +113,7 @@ fn start_download_server() -> anyhow::Result<Downloads> {
     let downloads = Downloads::default();
     let app = axum::Router::new()
         .route("/geoip_download", axum::routing::get(serve_download))
+        .route("/storage", axum::routing::get(serve_storage))
         .with_state(downloads.clone());
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
@@ -141,6 +150,27 @@ async fn serve_download(
     if suffix == ARCHIVE {
         download.requests.fetch_add(1, Ordering::SeqCst);
         download.gate.acquire().await.unwrap().forget();
+        return download.archive.clone().into_response();
+    }
+    let checksum = download.checksum.lock().unwrap().clone();
+    checksum.into_response()
+}
+
+/// The storage server that a redirected request reaches.
+async fn serve_storage(
+    State(downloads): State<Downloads>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let download = query
+        .get("license_key")
+        .and_then(|key| downloads.lock().unwrap().get(key).cloned());
+    let Some(download) = download else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let referer = headers.get(header::REFERER).cloned();
+    download.referers.lock().unwrap().push(referer);
+    if query.get("suffix").is_some_and(|suffix| suffix == ARCHIVE) {
         return download.archive.clone().into_response();
     }
     let checksum = download.checksum.lock().unwrap().clone();
@@ -198,6 +228,7 @@ async fn add_download(license_key: &str) -> anyhow::Result<Arc<Download>> {
         requests: AtomicUsize::new(0),
         gate: Semaphore::new(0),
         fault: Mutex::new(None),
+        referers: Mutex::new(Vec::new()),
     });
     downloads()?
         .lock()
@@ -580,6 +611,21 @@ async fn a_failed_download_does_not_tell_the_license_key() -> anyhow::Result<()>
         }
         assert!(leaks.is_empty(), "{leaks:#?}");
         assert_eq!(panel.status().await?, before);
+        Ok(())
+    })
+    .await
+}
+
+/// The server of the downloads can redirect to the storage of another company. The URL of the first
+/// request holds the license key, and RFC 9110, section 17.9, warns that `Referer` gives such a URL
+/// to the next server.
+#[tokio::test]
+async fn a_redirected_download_sends_no_referer() -> anyhow::Result<()> {
+    with_panel("geoip-redirected", no_changes, |panel| async move {
+        *panel.download.fault.lock().unwrap() = Some(Fault::Stored);
+        panel.check_update(200).await?;
+        let referers = panel.download.referers.lock().unwrap().clone();
+        assert_eq!(referers, [None, None]);
         Ok(())
     })
     .await
