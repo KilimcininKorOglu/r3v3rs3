@@ -40,7 +40,7 @@ use r3v3rs3_api::{
 use socket2::{Domain, Socket, Type};
 use std::{
     collections::{BTreeSet, HashMap},
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
 };
@@ -743,32 +743,46 @@ pub async fn serve_http_upstream(app: axum::Router) -> anyhow::Result<Url> {
     Ok(port.http_url("/"))
 }
 
-pub async fn alloc_tcp_port() -> Result<TestPort, std::io::Error> {
-    let (conf, mut opts) = read_system_conf().unwrap_or_default();
-    opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-    let mut builder = Resolver::builder_with_config(
-        conf,
-        hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
-    );
-    *builder.options_mut() = opts;
-    let resolver = builder.build().map_err(std::io::Error::other)?;
+/// The ports that the tests hand to the servers they start. The range lies below the ephemeral
+/// ports of Linux and macOS, so no socket that asks the kernel for any port, such as a mock server
+/// or a client connection of a test running in parallel, gets one of them.
+const TEST_PORTS: std::ops::Range<u16> = 20_000..30_000;
 
-    let addr = "localhost:0".to_socket_addrs().unwrap().next().unwrap();
-    let addr = SocketAddr::new(
-        resolver
-            .lookup_ip("localhost")
-            .await
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap(),
-        addr.port(),
-    );
-    let addr = bind_reusable(addr, Type::STREAM)?;
-    Ok(TestPort { addr })
+/// The locks of the ports that this process took. They stay until the process ends, because a
+/// test hands the bare number to its server and drops the `TestPort`.
+static HELD_PORTS: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+
+pub async fn alloc_tcp_port() -> Result<TestPort, std::io::Error> {
+    alloc_port(Type::STREAM).await
 }
 
 pub async fn alloc_udp_port() -> Result<TestPort, std::io::Error> {
+    alloc_port(Type::DGRAM).await
+}
+
+/// Takes a free port of `TEST_PORTS` that no other test holds, in this process or another one.
+async fn alloc_port(kind: Type) -> Result<TestPort, std::io::Error> {
+    let ip = localhost_ip().await?;
+    let start = rand::random_range(TEST_PORTS);
+    for port in (start..TEST_PORTS.end).chain(TEST_PORTS.start..start) {
+        let Some(lock) = lock_port(port)? else {
+            continue;
+        };
+        if is_free(port, kind)? {
+            HELD_PORTS
+                .lock()
+                .map_err(|_| std::io::Error::other("a test panicked while it took a port"))?
+                .push(lock);
+            return Ok(TestPort {
+                addr: SocketAddr::new(ip, port),
+            });
+        }
+    }
+    Err(std::io::Error::other("every test port is in use"))
+}
+
+/// The address that the resolver of the server gives first for `localhost`.
+async fn localhost_ip() -> Result<IpAddr, std::io::Error> {
     let (conf, mut opts) = read_system_conf().unwrap_or_default();
     opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
     let mut builder = Resolver::builder_with_config(
@@ -777,46 +791,84 @@ pub async fn alloc_udp_port() -> Result<TestPort, std::io::Error> {
     );
     *builder.options_mut() = opts;
     let resolver = builder.build().map_err(std::io::Error::other)?;
-
-    let addr = "localhost:0".to_socket_addrs().unwrap().next().unwrap();
-    let addr = SocketAddr::new(
-        resolver
-            .lookup_ip("localhost")
-            .await
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap(),
-        addr.port(),
-    );
-    let addr = bind_reusable(addr, Type::DGRAM)?;
-    Ok(TestPort { addr })
+    let found = resolver
+        .lookup_ip("localhost")
+        .await
+        .map_err(std::io::Error::other)?;
+    found
+        .iter()
+        .next()
+        .ok_or_else(|| std::io::Error::other("localhost has no address"))
 }
 
-/// Binds a socket with SO_REUSEADDR and returns the address the kernel picked, so that a test can
-/// hand the port to the server it starts.
-fn bind_reusable(addr: SocketAddr, kind: Type) -> Result<SocketAddr, std::io::Error> {
-    let domain = if addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-    let socket = Socket::new(domain, kind, None)?;
-    socket.set_reuse_address(true)?;
-    socket.bind(&addr.into())?;
-    socket.local_addr()?.as_socket().ok_or_else(|| {
-        std::io::Error::other(format!("the bound address of {addr} is not an IP address"))
-    })
+/// The lock of a test port, or nothing while another test holds it.
+fn lock_port(port: u16) -> Result<Option<std::fs::File>, std::io::Error> {
+    let dir = std::env::temp_dir().join("r3v3rs3-test-ports");
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(port.to_string()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
 }
 
-/// A TCP port that refuses every connection. The port of `alloc_tcp_port` is free only at the
-/// moment of the call: a test running in parallel can listen on it, and a connection to a free
-/// port can pick it as its own source port and connect to itself. Port 1 is outside the
-/// ephemeral range, so neither can happen. A socket that is bound but does not listen is no
-/// replacement: macOS drops the connection attempt instead of refusing it.
+/// Whether no program uses the port on a loopback address. A client that connects to `localhost`
+/// tries both families, so a listener on the other family would answer it too.
+fn is_free(port: u16, kind: Type) -> Result<bool, std::io::Error> {
+    let loopback: [IpAddr; 2] = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+    for ip in loopback {
+        let addr = SocketAddr::new(ip, port);
+        let socket = Socket::new(Domain::for_address(addr), kind, None)?;
+        match socket.bind(&addr.into()) {
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => return Ok(false),
+            // A host without IPv6 has no `::1`.
+            Err(err) if err.kind() != std::io::ErrorKind::AddrNotAvailable => return Err(err),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
+/// The ports that the kernel gives to a socket that asks for any port: the setting of Linux
+/// (ip(7), `ip_local_port_range`), else the dynamic ports of RFC 6335, which macOS uses.
+fn ephemeral_ports() -> anyhow::Result<std::ops::RangeInclusive<u16>> {
+    let setting = Path::new("/proc/sys/net/ipv4/ip_local_port_range");
+    if !setting.exists() {
+        return Ok(49_152..=65_535);
+    }
+    let text = std::fs::read_to_string(setting)?;
+    let (first, last) = text
+        .trim()
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| anyhow::anyhow!("unexpected port range {text:?}"))?;
+    Ok(first.parse()?..=last.trim().parse()?)
+}
+
+/// A test hands its port to a server that listens on it later. In that time no other socket may
+/// get the port: neither from the kernel nor from another test.
+#[tokio::test]
+async fn an_allocated_port_goes_to_no_other_socket() -> anyhow::Result<()> {
+    let ephemeral = ephemeral_ports()?;
+    for port in [alloc_tcp_port().await?, alloc_udp_port().await?] {
+        let port = port.socket_addr().port();
+        assert!(!ephemeral.contains(&port), "{port} is in {ephemeral:?}");
+        assert!(lock_port(port)?.is_none(), "another test can take {port}");
+    }
+    Ok(())
+}
+
+/// A TCP port that refuses every connection: no program listens on port 1, and it is no ephemeral
+/// port, so a connection to it cannot pick it as its own source port and connect to itself. A
+/// socket that is bound but does not listen is no replacement: macOS drops the connection attempt
+/// instead of refusing it.
 pub fn closed_tcp_port() -> TestPort {
     TestPort {
-        addr: (std::net::Ipv4Addr::LOCALHOST, 1).into(),
+        addr: (Ipv4Addr::LOCALHOST, 1).into(),
     }
 }
 
