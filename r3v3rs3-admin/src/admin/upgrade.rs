@@ -12,7 +12,8 @@ use tracing::error;
 
 /// Installs the newest release of the server binary and starts the version that carries it.
 /// The running server hands its listeners over and drains, so the upgrade does not drop the
-/// connections. The panel reloads onto the new process.
+/// connections. With `worker_mode = "workers"` the server finishes its running requests and starts
+/// again instead, so the ports are closed for a short time.
 #[utoipa::path(
     post,
     path = "/",
@@ -54,18 +55,19 @@ pub async fn upgrade(
         return Err(log_upgrade_failure(&err, "the server upgrade could not be installed").into());
     }
 
+    // The release is on the disk now, and the server can stop right after the request below.
+    let record = AuditRecord::new(AuditAction::UpgradeServer);
+    state
+        .record_audit(&caller.username, caller.client, record)
+        .await;
+
     set_stage(&state, Some(UpgradeStage::HandingOver));
-    // The server process picks this up and hands the listeners to the new process.
+    // The server process picks this up and starts the new version.
     if state.process.try_send(ProcessRequest::HandOver).is_err() {
         set_stage(&state, None);
         return Err(Error::UpgradeFailed.into());
     }
     set_stage(&state, Some(UpgradeStage::Done));
-
-    let record = AuditRecord::new(AuditAction::UpgradeServer);
-    state
-        .record_audit(&caller.username, caller.client, record)
-        .await;
     Ok(Json(UpgradeStarted { tag: release.tag }))
 }
 

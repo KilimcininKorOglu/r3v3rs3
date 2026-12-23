@@ -1498,7 +1498,7 @@ impl McpServer {
 
     /// Get the current status and step of the server self-upgrade.
     #[tool(
-        description = "Show the stage of the server self-upgrade that runs at the moment: `checking_release`, `downloading`, `installing`, `handing_over` or `done`; `null` when no upgrade runs. Poll it after `upgrade_server` until the stage is `done`. Takes no arguments. Read-only; any account can call it."
+        description = "Show the stage of the server self-upgrade that runs at the moment: `checking_release`, `downloading`, `installing`, `handing_over` or `done`; `null` when no upgrade runs, also after the new version started. Takes no arguments. Read-only; any account can call it."
     )]
     async fn get_upgrade_status(
         &self,
@@ -1516,7 +1516,7 @@ impl McpServer {
 
     /// Run server self-upgrade to the latest release.
     #[tool(
-        description = "Upgrade this server to the newest GitHub release: download and install the binary, start the new version and hand the listening sockets over to it, so open connections are not dropped. The call returns the release tag as soon as the upgrade starts; follow it with `get_upgrade_status`. Takes no arguments. Needs a token with the edit scope and an admin account."
+        description = "Upgrade this server to the newest GitHub release: download and install the binary, start the new version and hand the listening sockets over to it, so open connections are not dropped. With `worker_mode` `workers` the server finishes its running requests and starts again instead, so its ports are closed for a short time. The call returns the release tag as soon as the new version is installed; call `server_status` after it to see the running version. Takes no arguments. Needs a token with the edit scope and an admin account."
     )]
     async fn upgrade_server(
         &self,

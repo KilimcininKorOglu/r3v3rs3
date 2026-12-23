@@ -19,7 +19,8 @@ pub const UPGRADE_IPC_FD: &str = "R3V3RS3_UPGRADE_IPC_FD";
 /// What the admin API asks the server process to do with itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessRequest {
-    /// Start the installed binary and hand the listeners to it.
+    /// Start the installed binary and hand the listeners to it. In the workers mode there is
+    /// nothing to hand over, so the server restarts with the installed binary.
     HandOver,
     /// Finish the running requests, then start again and load the restored state.
     Restart,

@@ -308,7 +308,8 @@ Environment=R3V3RS3_WEBUI=$webui
 # two arenas bound that retained memory on a long-running server.
 Environment=MALLOC_ARENA_MAX=2
 ExecStart=$BIN start
-# SIGUSR2 hands the listeners to a new process without dropping the connections.
+# SIGUSR2 hands the listeners to a new process without dropping the connections. With
+# worker_mode = "workers" the server finishes its requests and restarts itself instead.
 ExecReload=/bin/kill -USR2 \$MAINPID
 # The server shuts down gracefully on SIGINT.
 KillSignal=SIGINT

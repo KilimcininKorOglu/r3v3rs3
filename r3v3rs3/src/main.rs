@@ -273,9 +273,9 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
         server.update_check_interval(),
     );
     let supervisor = spawn_supervisor(&app_info, &local, &channels)?;
-    // The workers serve the ports, so the worker master hands no ports to a new process. The
-    // listener of the WebUI travels with the ports of a master upgrade, so the
-    // new process serves the panel without a bind that the old one holds. A process that
+    // The workers serve the ports, so the worker master hands no ports to a new process, and an
+    // upgrade restarts it. The listener of the WebUI travels with the ports of a master upgrade,
+    // so the new process serves the panel without a bind that the old one holds. A process that
     // started from an upgrade owns its inherited listeners and hands their copies over again.
     let manifest = if local.worker_mode == r3v3rs3_api::app::WorkerMode::Workers {
         None
@@ -558,6 +558,7 @@ async fn wait_for_stop(
         mut panel,
         mut previous,
     } = requests;
+    let mut restart_waits = false;
     loop {
         let request = tokio::select! {
             () = stop_signals.recv() => return Stop::Requested,
@@ -567,21 +568,24 @@ async fn wait_for_stop(
             Some(request) = panel.recv() => request,
             () = end_of_previous(previous) => {
                 previous = None;
-                if !restore_waits(config_dir) {
+                if !restart_waits && !restore_waits(config_dir) {
                     continue;
                 }
                 ProcessRequest::Restart
             }
         };
         info!(?request, "received a request for this process");
-        match request {
-            ProcessRequest::HandOver => {
-                if try_hand_over(exe_args, manifest.as_deref()).await {
+        match (request, &manifest) {
+            (ProcessRequest::HandOver, Some(manifest)) => {
+                if try_hand_over(exe_args, manifest).await {
                     return Stop::HandedOver;
                 }
             }
-            ProcessRequest::Restart if previous.is_none() => return Stop::Restart,
-            ProcessRequest::Restart => {
+            // The workers hold the ports, so an upgrade has nothing to hand over. The restart runs
+            // the installed release.
+            _ if previous.is_none() => return Stop::Restart,
+            _ => {
+                restart_waits = true;
                 info!("the restart waits for the end of the previous process");
             }
         }
@@ -680,22 +684,12 @@ fn admin_api(
 }
 
 /// Hands the listeners to a new process. Returns `false` when the handover failed and this
-/// process must keep serving, for example when the process itself started from an upgrade.
-async fn try_hand_over(
-    exe_args: &[String],
-    manifest: Option<&[r3v3rs3::fdmanifest::ListenerFd]>,
-) -> bool {
-    match manifest {
-        Some(manifest) => match r3v3rs3::server::upgrade::hand_over(exe_args, manifest).await {
-            Ok(()) => true,
-            Err(err) => {
-                error!(err = ?err, "the upgrade failed, this process keeps serving");
-                false
-            }
-        },
-        None => {
-            // The workers hold the listeners, so a master upgrade would hand over nothing.
-            error!("the workers hold the listeners, so this master does not upgrade");
+/// process must keep serving.
+async fn try_hand_over(exe_args: &[String], manifest: &[r3v3rs3::fdmanifest::ListenerFd]) -> bool {
+    match r3v3rs3::server::upgrade::hand_over(exe_args, manifest).await {
+        Ok(()) => true,
+        Err(err) => {
+            error!(err = ?err, "the upgrade failed, this process keeps serving");
             false
         }
     }

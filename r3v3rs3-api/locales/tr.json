@@ -1278,7 +1278,7 @@
   "settings.remaining_time": "Kalan Süre",
   "settings.failures_count": "Hatalı Giriş",
   "settings.upgrade_button": "Güncelle",
-  "settings.upgrade_hint": "En yeni release'i kontrol eder, kurar ve bağlantıları kesmeden yeni sürümü başlatır. Yeni süreç hizmete girdiğinde panel yenilenir.",
+  "settings.upgrade_hint": "En yeni release'i kontrol eder, kurar ve bağlantıları kesmeden yeni sürümü başlatır. Worker modunda ise sunucu yeniden başlar ve portları kısa süre kapalı kalır. Yeni sürüm hizmete girdiğinde panel yenilenir.",
   "settings.upgrade_check_interval": "Güncelleme Kontrolü Sıklığı",
   "settings.upgrade_check_interval_hint": "Sunucu bu sıklıkta release API'sine yeni sürüm olup olmadığını sorar. En kısa sıklık bir dakikadır.",
   "settings.upgrade_started": "{tag} kuruldu. Panel yenileniyor.",

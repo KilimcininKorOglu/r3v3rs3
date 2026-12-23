@@ -1608,7 +1608,7 @@ pub enum PlatformCommand {
         #[arg(long)]
         max_time_wait: Option<u32>,
     },
-    /// Triggers zero-downtime server binary upgrade to the latest release.
+    /// Upgrades the server binary to the latest release and starts it.
     UpgradeServer,
     /// Shows the current progress of a running server upgrade.
     GetUpgradeStatus,

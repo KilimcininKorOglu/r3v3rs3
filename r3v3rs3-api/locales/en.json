@@ -1278,7 +1278,7 @@
   "settings.remaining_time": "Remaining",
   "settings.failures_count": "Failures",
   "settings.upgrade_button": "Upgrade",
-  "settings.upgrade_hint": "Checks the newest release, installs it and starts the new version without dropping the connections. The panel reloads when the new process serves.",
+  "settings.upgrade_hint": "Checks the newest release, installs it and starts the new version without dropping the connections. In the workers mode the server restarts instead, and its ports are closed for a short time. The panel reloads when the new version serves.",
   "settings.upgrade_check_interval": "Update Check Interval",
   "settings.upgrade_check_interval_hint": "How often the server asks the release API whether a newer version exists. The shortest interval is one minute.",
   "settings.upgrade_started": "Version {tag} is installed. The panel reloads.",

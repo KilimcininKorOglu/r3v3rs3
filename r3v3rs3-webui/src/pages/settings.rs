@@ -1697,9 +1697,8 @@ fn mcp_sessions_table(
     list_view(locale, content, None, &options)
 }
 
-/// The card of the server upgrade: it installs the newest release and restarts the server
-/// without dropping the connections. While the upgrade runs, a blocking dialog covers the
-/// page and shows the step that runs at the moment.
+/// The card of the server upgrade: it installs the newest release and starts it. While the upgrade
+/// runs, a blocking dialog covers the page and shows the step that runs at the moment.
 #[function_component(UpgradeCard)]
 fn upgrade_card() -> Html {
     let locale = use_locale();
@@ -1733,10 +1732,9 @@ fn upgrade_card() -> Html {
                         notice.set(Some(Notice::Success(
                             locale.tf("settings.upgrade_started", &[("tag", started.tag.as_str())]),
                         )));
-                        task_stage.set(Some(UpgradeStage::Done));
-                        // The old process drains and the new one serves, so the panel loads
-                        // the bundle of the new version after a short wait.
-                        gloo_timers::future::TimeoutFuture::new(2000).await;
+                        *task_polling.borrow_mut() = false;
+                        task_stage.set(Some(UpgradeStage::HandingOver));
+                        wait_for_new_version().await;
                         if let Some(window) = web_sys::window() {
                             let _ = window.location().reload();
                         }
@@ -1788,6 +1786,30 @@ fn spawn_stage_poll(
             }
         }
     });
+}
+
+/// Waits until the new version answers, for at most a minute. The ports can be closed until then, so
+/// a failed request is expected.
+async fn wait_for_new_version() {
+    for _ in 0..60 {
+        gloo_timers::future::TimeoutFuture::new(1000).await;
+        if matches!(new_version_answers().await, Ok(true)) {
+            return;
+        }
+    }
+}
+
+/// Tells whether the new version answers. The sessions end with the old process, so the new one
+/// refuses the session. Only a process that upgrades knows a step.
+async fn new_version_answers() -> Result<bool, gloo_net::Error> {
+    let response = Request::get(&format!("{API_ENDPOINT}/upgrade/status"))
+        .send()
+        .await?;
+    if !response.ok() {
+        return Ok(response.status() == 401);
+    }
+    let status: UpgradeStageResponse = response.json().await?;
+    Ok(status.stage.is_none())
 }
 
 /// The blocking dialog of a running upgrade: it covers the page until the panel reloads.

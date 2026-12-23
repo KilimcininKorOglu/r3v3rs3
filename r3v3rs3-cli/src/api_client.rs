@@ -3019,7 +3019,7 @@ impl ApiClient {
 
     pub async fn upgrade_server(&self) -> anyhow::Result<()> {
         let res = self.request(Method::POST, "/api/upgrade", None).await?;
-        println!("server zero-downtime upgrade initiated");
+        println!("the new version is installed and starts now");
         print_json(&res)
     }
 

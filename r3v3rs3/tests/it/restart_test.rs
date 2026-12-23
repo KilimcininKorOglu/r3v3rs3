@@ -1,6 +1,7 @@
-//! The restart after a disaster recovery restore. The requirement: the server answers the restore,
-//! finishes its running requests, and then serves the restored state without a service manager. The
-//! process keeps its id, because systemd and a container runtime watch that process.
+//! The restart after a disaster recovery restore, and after an upgrade in the workers mode. The
+//! requirement: the server answers the restore, finishes its running requests, and then serves the
+//! restored state without a service manager. The process keeps its id, because systemd and a
+//! container runtime watch that process.
 
 use crate::common;
 use crate::upgrade_test::stop_new_process;
@@ -137,11 +138,7 @@ impl RestoreServer {
 
     async fn wait_for_closed_ports(&self) -> anyhow::Result<()> {
         let closed = || async { Ok(!accepts(&self.later).await?) };
-        wait_until(
-            closed,
-            "the server keeps the port that the backup does not have",
-        )
-        .await
+        wait_until(closed, "the server keeps the later port open").await
     }
 
     /// Waits until the server serves the state of the backup, whose audit log names who restored it.
@@ -278,18 +275,91 @@ async fn idle_connection(panel: &TestPort) -> anyhow::Result<TcpStream> {
     Ok(client)
 }
 
+/// Waits until the server closes the connection, and fails with `message` when it does not.
+async fn wait_for_close(mut client: TcpStream, message: &'static str) -> anyhow::Result<()> {
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), client.read_to_end(&mut rest))
+        .await
+        .context(message)??;
+    Ok(())
+}
+
+/// Puts a program at the path of the server binary, as an upgrade does. The program creates `marker`
+/// and becomes the server.
+fn install_release(exe: &Path, marker: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let staged = exe.with_extension("new");
+    let script = format!(
+        "#!/bin/sh\n: > '{}'\nexec '{SERVER_EXE}' \"$@\"\n",
+        marker.display()
+    );
+    std::fs::write(&staged, script)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&staged, exe)?;
+    Ok(())
+}
+
+/// An upgrade must run the installed release (`systemctl reload` and the upgrade of the panel ask
+/// the same way). The workers hold the ports, so the server restarts instead of a handover. It
+/// finishes its running requests first, and the process keeps its id.
+#[tokio::test]
+async fn an_upgrade_restarts_a_server_with_workers_on_the_installed_release() -> anyhow::Result<()>
+{
+    let prepared = Prepared::new("restart-release", WorkerMode::Workers).await?;
+    let exe = prepared.dir.0.join("r3-server");
+    std::fs::copy(SERVER_EXE, &exe)?;
+    let mut server = prepared.start(&exe, true).await?;
+    let marker = server.dir.0.join("installed-release-ran");
+    install_release(&exe, &marker)?;
+
+    let answer = server.begin_request().await?;
+    send_signal(&server.process.0, libc::SIGUSR2);
+    server.wait_for_closed_ports().await?;
+    server.gate.release.notify_one();
+    assert_eq!(answer.await??, "finished");
+    wait_for_panel(&server.panel).await?;
+    assert!(marker.exists(), "the old release serves the panel");
+    server.stop().await
+}
+
+/// The new process of an upgrade reads the config again, so it can be the first one with workers.
+/// An upgrade that it gets while the previous process still runs must not get lost.
+#[tokio::test]
+async fn an_upgrade_with_workers_waits_for_the_previous_process() -> anyhow::Result<()> {
+    let (mut server, answer, pid) =
+        start_upgraded("restart-to-workers", WorkerMode::Workers).await?;
+    wait_for_panel(&server.panel).await?;
+    let idle = idle_connection(&server.panel).await?;
+    crate::worker_test::signal_worker(pid, libc::SIGUSR2)?;
+    end_previous_process(&mut server, answer).await?;
+    wait_for_close(idle, "the server never restarted").await?;
+    wait_for_panel(&server.panel).await?;
+    stop_restarted(&server, pid).await
+}
+
+async fn save_worker_mode(dir: &ServerDir, worker_mode: WorkerMode) -> anyhow::Result<()> {
+    let storage = SqliteStorage::open(&dir.0).await?;
+    let config = AppConfig {
+        worker_mode,
+        ..storage.load_app_config().await
+    };
+    storage.save_app_config(&config).await?;
+    storage.pool().close().await;
+    Ok(())
+}
+
 /// Starts the server and upgrades it while a request holds the previous process. The new process
-/// serves the ports then, and it read the state before the restore.
+/// runs in `worker_mode` and serves the ports then, and it read the state before the restore.
 async fn start_upgraded(
     name: &str,
+    worker_mode: WorkerMode,
 ) -> anyhow::Result<(RestoreServer, JoinHandle<reqwest::Result<String>>, u32)> {
     let server = RestoreServer::start(name, WorkerMode::Off, true).await?;
+    save_worker_mode(&server.dir, worker_mode).await?;
     let answer = server.begin_request().await?;
-    let mut idle = idle_connection(&server.panel).await?;
+    let idle = idle_connection(&server.panel).await?;
     send_signal(&server.process.0, libc::SIGUSR2);
-    tokio::time::timeout(Duration::from_secs(15), idle.read_to_end(&mut Vec::new()))
-        .await
-        .context("the previous process handed nothing over")??;
+    wait_for_close(idle, "the previous process handed nothing over").await?;
     let pid = new_process(&server)?;
     Ok((server, answer, pid))
 }
@@ -302,6 +372,26 @@ fn new_process(server: &RestoreServer) -> anyhow::Result<u32> {
     Ok(pids[0])
 }
 
+/// Lets the previous process of the upgrade answer its request and end.
+async fn end_previous_process(
+    server: &mut RestoreServer,
+    answer: JoinHandle<reqwest::Result<String>>,
+) -> anyhow::Result<()> {
+    server.gate.release.notify_one();
+    assert_eq!(answer.await??, "finished");
+    server.wait_for_success().await
+}
+
+/// Stops the process that the upgrade started, which keeps its id over a restart.
+async fn stop_restarted(server: &RestoreServer, pid: u32) -> anyhow::Result<()> {
+    assert_eq!(
+        new_process(server)?,
+        pid,
+        "the restart changed the process id"
+    );
+    stop_new_process(SERVER_EXE, &server.dir.0).await
+}
+
 /// Lets the previous process of the upgrade end, and expects that the new one restarts with the
 /// restored state.
 async fn check_upgraded_restart(
@@ -309,16 +399,9 @@ async fn check_upgraded_restart(
     answer: JoinHandle<reqwest::Result<String>>,
     pid: u32,
 ) -> anyhow::Result<()> {
-    server.gate.release.notify_one();
-    assert_eq!(answer.await??, "finished");
-    server.wait_for_success().await?;
+    end_previous_process(&mut server, answer).await?;
     server.wait_for_restored_state().await?;
-    assert_eq!(
-        new_process(&server)?,
-        pid,
-        "the restart changed the process id"
-    );
-    stop_new_process(SERVER_EXE, &server.dir.0).await
+    stop_restarted(&server, pid).await
 }
 
 /// After an upgrade the previous process keeps the database open while it finishes its requests, and
@@ -326,7 +409,7 @@ async fn check_upgraded_restart(
 /// new process serves until then, so the wait is no outage.
 #[tokio::test]
 async fn a_restore_after_an_upgrade_waits_for_the_previous_process() -> anyhow::Result<()> {
-    let (server, answer, pid) = start_upgraded("restart-upgraded").await?;
+    let (server, answer, pid) = start_upgraded("restart-upgraded", WorkerMode::Off).await?;
     // The new process closes this connection as soon as it stops taking requests.
     let mut idle = idle_connection(&server.panel).await?;
     server.restore().await?;
@@ -345,7 +428,7 @@ async fn a_restore_after_an_upgrade_waits_for_the_previous_process() -> anyhow::
 /// the restored state would wait for the next start and then drop every change until that day.
 #[tokio::test]
 async fn a_restore_of_the_previous_process_restarts_the_new_one() -> anyhow::Result<()> {
-    let (server, answer, pid) = start_upgraded("restart-late").await?;
+    let (server, answer, pid) = start_upgraded("restart-late", WorkerMode::Off).await?;
     let staged = stage_backup_restore(&server.dir.0, &server.backup, Some(PASSPHRASE)).await?;
     let record = r3v3rs3::audit::AuditRecord::new(
         r3v3rs3_api::audit::AuditAction::RestoreDisasterRecoveryBackup,
