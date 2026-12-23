@@ -1430,7 +1430,7 @@ pub enum AccountCommand {
         /// New password. It also deletes the passkeys of the account.
         #[arg(short, long)]
         password: Option<String>,
-        /// New role: admin, editor, or viewer.
+        /// New role: admin, editor, or viewer. Without it the account keeps its role.
         #[arg(short, long)]
         role: Option<String>,
         /// Your current password. Required when you change the password of your own account.

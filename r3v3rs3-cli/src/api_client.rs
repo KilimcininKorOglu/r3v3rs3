@@ -322,31 +322,27 @@ fn account_path(username: &str) -> String {
     format!("/api/accounts/{encoded}")
 }
 
-fn build_account_update_payload(
+/// The API replaces the role and the proxy list, so the update repeats the current values that the
+/// command does not name. An admin has no proxy list.
+fn build_account_update(
+    current: r3v3rs3_api::auth::AccountInfo,
     password: Option<String>,
     role: Option<String>,
     confirmation: r3v3rs3_api::auth::Reauthentication,
-    payload: Option<String>,
 ) -> anyhow::Result<r3v3rs3_api::auth::AccountUpdate> {
-    if let Some(p) = payload {
-        load_typed_payload(&p)
-    } else {
-        let r = match role.as_deref() {
-            Some("admin") => r3v3rs3_api::auth::Role::Admin,
-            Some("editor") => r3v3rs3_api::auth::Role::Editor,
-            Some("viewer") => r3v3rs3_api::auth::Role::Viewer,
-            Some(other) => {
-                anyhow::bail!("unknown role: {other}. Expected admin, editor, or viewer")
-            }
-            None => r3v3rs3_api::auth::Role::Editor,
-        };
-        Ok(r3v3rs3_api::auth::AccountUpdate {
-            password,
-            role: r,
-            proxies: None,
-            confirmation,
-        })
-    }
+    let role = match role.as_deref() {
+        Some("admin") => r3v3rs3_api::auth::Role::Admin,
+        Some("editor") => r3v3rs3_api::auth::Role::Editor,
+        Some("viewer") => r3v3rs3_api::auth::Role::Viewer,
+        Some(other) => anyhow::bail!("unknown role: {other}. Expected admin, editor, or viewer"),
+        None => current.role,
+    };
+    Ok(r3v3rs3_api::auth::AccountUpdate {
+        password,
+        role,
+        proxies: current.proxies.filter(|_| !role.is_admin()),
+        confirmation,
+    })
 }
 
 fn build_token_create_payload(
@@ -2854,6 +2850,14 @@ impl ApiClient {
         print_json(&res)
     }
 
+    async fn account(&self, username: &str) -> anyhow::Result<r3v3rs3_api::auth::AccountInfo> {
+        let accounts: Vec<r3v3rs3_api::auth::AccountInfo> = self.get_json("/api/accounts").await?;
+        accounts
+            .into_iter()
+            .find(|account| account.username == username)
+            .with_context(|| format!("account '{username}' not found"))
+    }
+
     pub async fn update_account(
         &self,
         username: &str,
@@ -2862,7 +2866,13 @@ impl ApiClient {
         confirmation: r3v3rs3_api::auth::Reauthentication,
         payload: Option<String>,
     ) -> anyhow::Result<()> {
-        let val = build_account_update_payload(password, role, confirmation, payload)?;
+        let val = match payload {
+            Some(payload) => load_typed_payload(&payload)?,
+            None => {
+                let current = self.account(username).await?;
+                build_account_update(current, password, role, confirmation)?
+            }
+        };
         let res = self
             .request(
                 Method::PUT,
@@ -4017,6 +4027,49 @@ protocol: http
         assert_eq!(account_path("a#b%2F+"), "/api/accounts/a%23b%252F%2B");
     }
 
+    fn scoped_viewer() -> r3v3rs3_api::auth::AccountInfo {
+        r3v3rs3_api::auth::AccountInfo {
+            username: "alice".into(),
+            role: r3v3rs3_api::auth::Role::Viewer,
+            proxies: Some(["web".parse().unwrap()].into()),
+            totp: false,
+            passkeys: Vec::new(),
+            tokens: Vec::new(),
+        }
+    }
+
+    /// Source: least privilege. A new password for a viewer with a proxy list gives the account no
+    /// new right. A role that the command names does not lift the limit of the proxy list either.
+    #[test]
+    fn an_account_update_keeps_the_rights_that_it_does_not_name() {
+        let current = scoped_viewer();
+        let password = Some("new-secret".to_string());
+        let update =
+            build_account_update(current.clone(), password, None, Default::default()).unwrap();
+        assert_eq!(update.password.as_deref(), Some("new-secret"));
+        assert_eq!(update.role, current.role);
+        assert_eq!(update.proxies, current.proxies);
+
+        let role = Some("editor".to_string());
+        let update = build_account_update(current.clone(), None, role, Default::default()).unwrap();
+        assert_eq!(update.password, None);
+        assert_eq!(update.role, r3v3rs3_api::auth::Role::Editor);
+        assert_eq!(update.proxies, current.proxies);
+    }
+
+    /// Source: the account rules of the API. An admin manages every proxy, and the server refuses
+    /// a proxy list for one.
+    #[test]
+    fn an_account_that_becomes_an_admin_loses_its_proxy_list() {
+        let role = Some("admin".to_string());
+        let update = build_account_update(scoped_viewer(), None, role, Default::default()).unwrap();
+        assert_eq!(update.role, r3v3rs3_api::auth::Role::Admin);
+        assert_eq!(update.proxies, None);
+
+        let unknown = Some("root".to_string());
+        assert!(build_account_update(scoped_viewer(), None, unknown, Default::default()).is_err());
+    }
+
     #[test]
     fn build_account_and_token_payloads_construct_valid_json() {
         let acc = build_account_create_payload(
@@ -4029,16 +4082,6 @@ protocol: http
         assert_eq!(acc.username, "alice");
         assert_eq!(acc.password, "pw123");
         assert_eq!(acc.role, r3v3rs3_api::auth::Role::Admin);
-
-        let update = build_account_update_payload(
-            Some("newpw".to_string()),
-            Some("viewer".to_string()),
-            Default::default(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(update.password.as_deref(), Some("newpw"));
-        assert_eq!(update.role, r3v3rs3_api::auth::Role::Viewer);
 
         let tok = build_token_create_payload(Some("my-token".to_string()), "edit", None).unwrap();
         assert_eq!(tok.name, "my-token");
