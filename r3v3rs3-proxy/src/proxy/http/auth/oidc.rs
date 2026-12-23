@@ -827,9 +827,15 @@ fn verify_origin(headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
     else {
         return true;
     };
-    let Ok(origin_url) = url::Url::parse(origin_val) else {
+    url::Url::parse(origin_val).is_ok_and(|origin| is_site_origin(&origin, headers, ctx))
+}
+
+/// Whether the origin is the address of the site.
+fn is_site_origin(origin: &url::Url, headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
+    // An `https` origin can reach a plain HTTP port through a proxy that ends TLS.
+    if origin.scheme() != "https" && ctx.scheme() == "https" {
         return false;
-    };
+    }
     let host = ctx
         .host
         .or_else(|| {
@@ -839,8 +845,8 @@ fn verify_origin(headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
         })
         .unwrap_or_default();
     match ctx.port {
-        Some(port) => matches_origin_host(&origin_url, &format!("{host}:{port}")),
-        None => matches_origin_host(&origin_url, host),
+        Some(port) => matches_origin_host(origin, &format!("{host}:{port}")),
+        None => matches_origin_host(origin, host),
     }
 }
 
@@ -1114,6 +1120,37 @@ mod tests {
             "https://example.com".parse().unwrap(),
         );
         assert!(verify_origin(&headers, &ctx));
+    }
+
+    /// The scheme is a part of the origin (RFC 6454 4). Anyone on the network path can write the
+    /// `http` page of a site, so that page must not end a session of the `https` site. A site
+    /// behind a proxy that ends TLS gets plain HTTP requests from its own `https` pages.
+    #[test]
+    fn an_https_site_refuses_the_origin_of_its_http_page() -> anyhow::Result<()> {
+        for (proto, port, origin, allowed) in [
+            ("https", None, "http://example.com", false),
+            ("https", Some(8443), "http://example.com:8443", false),
+            ("h3", None, "http://example.com", false),
+            ("https", None, "https://example.com", true),
+            ("h3", None, "https://example.com", true),
+            ("http", None, "http://example.com", true),
+            ("http", None, "https://example.com", true),
+        ] {
+            let ctx = AuthContext {
+                client: "127.0.0.1".parse()?,
+                peer: "127.0.0.1".parse()?,
+                host: Some("example.com"),
+                port,
+                proto,
+                base_path: "",
+                path_segments: &[],
+                preferences: Default::default(),
+                vhosts: &[],
+            };
+            let headers = HeaderMap::from_iter([(hyper::header::ORIGIN, origin.parse()?)]);
+            assert_eq!(verify_origin(&headers, &ctx), allowed, "{proto} {origin}");
+        }
+        Ok(())
     }
 
     /// Source: RFC 3986 3.2.2 (an IPv6 host is in brackets, its colons are not the port) and
