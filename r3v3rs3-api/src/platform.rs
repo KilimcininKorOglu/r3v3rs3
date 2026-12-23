@@ -546,7 +546,7 @@ pub struct S3BackupSnapshot {
 /// Request to restore a database from an S3 remote backup snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RestoreFromS3Request {
-    /// The S3 object key to restore from.
+    /// The full S3 object key to restore from, as the S3 backup list shows it.
     pub key: String,
     /// Optional target database ID (to restore into an existing database).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -589,7 +589,7 @@ pub struct S3SnapshotsQuery {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct S3DownloadQuery {
-    /// The S3 object key to download.
+    /// The full S3 object key to download, as the S3 backup list shows it.
     pub key: String,
 }
 

@@ -921,12 +921,16 @@ impl Platform {
     }
 
     /// Downloads one S3 backup snapshot into a dump file under the backup directory. The
-    /// snapshot is outside input, so it is bounded like a decompressed dump.
+    /// snapshot is outside input, so it is bounded like a decompressed dump. Only a key that
+    /// the backup list can show is read, so a caller reaches no other object of the bucket.
     async fn download_s3_dump(&self, key: &str) -> anyhow::Result<DumpFile> {
         let config = self.backup_config().await?;
         let (Some(s3), Some(secret)) = (config.s3, self.s3_secret().await?) else {
             return Err(Error::S3NotConfigured.into());
         };
+        if parse_backup_snapshot(&s3.prefix, key, 0, "").is_none() {
+            return Err(Error::BackupNotFound { id: key.into() }.into());
+        }
         let s3 = r3v3rs3_api::platform::S3Config {
             secret_key: secret,
             ..s3
@@ -3005,20 +3009,22 @@ fn is_gzipped(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
 }
 
-/// Extracts the database name and backup ID from an S3 object key.
+/// Extracts the database name and backup ID from an S3 object key. A key that names no dump
+/// under the configured prefix gives nothing, also one with a `.` or `..` segment, because a
+/// server that resolves it would leave the prefix.
 pub(crate) fn parse_backup_snapshot(
     prefix: &str,
     key: &str,
     size: u64,
     last_modified: &str,
 ) -> Option<S3BackupSnapshot> {
-    let clean_prefix = prefix.trim_matches('/');
-    let clean_key = key.trim_start_matches('/');
-    let path = if !clean_prefix.is_empty() && clean_key.starts_with(clean_prefix) {
-        clean_key[clean_prefix.len()..].trim_start_matches('/')
-    } else {
-        clean_key
+    let path = match prefix.trim_matches('/') {
+        "" => key,
+        prefix => key.strip_prefix(prefix)?.strip_prefix('/')?,
     };
+    if path.split('/').any(|part| matches!(part, "." | "..")) {
+        return None;
+    }
 
     let (stem, _ext) = strip_dump_extension(path)?;
     let parts: Vec<&str> = stem.split('/').filter(|s| !s.is_empty()).collect();
@@ -3450,6 +3456,68 @@ mod tests {
         assert!(
             parse_backup_snapshot("databases", "disaster-recovery/123.r3bundle", 100, "").is_none()
         );
+    }
+
+    /// A bucket can hold the objects of others beside the prefix, and S3 compares a prefix as
+    /// plain text. So only a key under `prefix/` is a backup, and the name of a database stays
+    /// whole when it starts with the text of the prefix.
+    #[test]
+    fn a_snapshot_key_is_read_only_under_the_prefix() {
+        let name = |key| parse_backup_snapshot("shop", key, 1, "").map(|snap| snap.database_name);
+        assert_eq!(name("shop/shop-db/1.dump.gz").as_deref(), Some("shop-db"));
+        assert_eq!(name("shop/shop/1.dump.gz").as_deref(), Some("shop"));
+        for key in [
+            "shop-db/users/1.dump.gz",
+            "other/users/1.dump.gz",
+            "shop/../other/1.dump.gz",
+            "shop/./users/1.dump.gz",
+        ] {
+            assert_eq!(name(key), None, "{key}");
+        }
+    }
+
+    /// The key of a download or a restore comes from the caller, who may read the backups under
+    /// the prefix but no other object of the bucket. A refused key must reach no bucket and
+    /// leave no file; the listed key next to it proves that the bucket answers.
+    #[tokio::test]
+    async fn an_s3_download_stays_under_the_prefix() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let mut server = mockito::Server::new_async().await;
+        let bucket = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_body("dump")
+            .expect(1)
+            .create_async()
+            .await;
+        let s3 = r3v3rs3_api::platform::S3Config {
+            endpoint: format!("{}/bucket", server.url()),
+            region: "us-east-1".into(),
+            prefix: "shop".into(),
+            access_key: "AKID".into(),
+            secret_key: "secret".into(),
+        };
+        let config = BackupConfig {
+            s3: Some(s3),
+            ..Default::default()
+        };
+        platform.set_backup_config(config).await?;
+        for key in [
+            "users/1.dump.gz",
+            "shop-db/users/1.dump.gz",
+            "shop/../other/1.dump.gz",
+            "shop/disaster-recovery/1.r3bundle",
+        ] {
+            let err = platform.open_s3_backup(key).await.err().context(key)?;
+            assert!(
+                matches!(err.downcast_ref(), Some(Error::BackupNotFound { id }) if id == key),
+                "{key}: {err:#}"
+            );
+        }
+        assert!(!platform.backup_dir.exists(), "a refused key left files");
+        let (_file, size) = platform.open_s3_backup("shop/users/1.dump.gz").await?;
+        assert_eq!(size, 4);
+        bucket.assert_async().await;
+        Ok(())
     }
 
     #[test]

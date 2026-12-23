@@ -7,7 +7,7 @@ use crate::config::file::sync_file;
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
-use http::{Method, Request};
+use http::{HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use r3v3rs3_api::platform::{BackupEntry, S3Config};
@@ -24,6 +24,10 @@ const AWS_QUERY_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'.')
     .remove(b'~');
+
+/// Characters preserved in the path of an object: SigV4 encodes every byte of the key but the
+/// unreserved characters and the slash.
+const AWS_PATH_SET: &AsciiSet = &AWS_QUERY_SET.remove(b'/');
 
 /// An S3 object entry returned from `ListObjectsV2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,53 +55,21 @@ pub(crate) async fn upload_key(
     key: &str,
     content: Vec<u8>,
 ) -> anyhow::Result<()> {
-    let url = url::Url::parse(&config.endpoint).context("the S3 endpoint is not a URL")?;
-    let scheme = url.scheme();
-    if scheme != "https" && scheme != "http" {
-        bail!("the S3 endpoint must be an http or https URL");
-    }
-    let host = host(&url);
-    let path = object_key_path(&url, config, key);
-
-    let amz_date = sigv4::amz_date(OffsetDateTime::now_utc());
-    let payload_hash = hex::encode(Sha256::digest(&content));
-    let authorization = sigv4::authorization(
-        &config.access_key,
-        &config.secret_key,
-        &SigningInput {
-            method: "PUT",
-            host: &host,
-            path: &path,
-            query: "",
-            amz_date: &amz_date,
-            payload: &content,
-            region: &config.region,
-            service: "s3",
-        },
-    )?;
-    let base = format!("{scheme}://{host}");
-    let request = Request::builder()
-        .method(Method::PUT)
-        .uri(format!("{base}{path}"))
-        .header("host", &host)
-        .header("x-amz-date", &amz_date)
-        .header("x-amz-content-sha256", &payload_hash)
-        .header("authorization", authorization)
-        .header(CONTENT_TYPE, "application/octet-stream")
-        .body(Full::new(Bytes::from(content)))?;
-    let response = tokio::time::timeout(UPLOAD_TIMEOUT, client.request(request)).await??;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("the S3 bucket answered {status}");
-    }
-    Ok(())
+    let object = ObjectUrl::new(config, &object_key(config, key))?;
+    let mut request = object.signed(config, (Method::PUT, ""), Bytes::from(content))?;
+    request.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    send(client, request).await.map(|_| ())
 }
 
 /// The size of one part of a multipart upload. S3 needs at least 5 MiB for every part but the
 /// last, and allows 10,000 parts; the panel holds one part in memory at a time.
 pub(crate) const PART_SIZE: u64 = 16 * 1024 * 1024;
 
-/// The scheme and host, the host header and the URI path of the object `key`.
+/// The scheme and host, the host header and the URI path of one object. The object is named by
+/// its full key, the one that a list answers with.
 struct ObjectUrl {
     base: String,
     host: String,
@@ -112,9 +84,11 @@ impl ObjectUrl {
             bail!("the S3 endpoint must be an http or https URL");
         }
         let host = host(&url);
+        let bucket = bucket_path(&url);
+        let key = utf8_percent_encode(key, AWS_PATH_SET);
         Ok(Self {
             base: format!("{scheme}://{host}"),
-            path: object_key_path(&url, config, key),
+            path: format!("{}/{key}", bucket.trim_end_matches('/')),
             host,
         })
     }
@@ -195,7 +169,7 @@ pub(crate) async fn upload_file(
     if size <= PART_SIZE {
         return upload_key(client, config, key, tokio::fs::read(src).await?).await;
     }
-    let object = ObjectUrl::new(config, key)?;
+    let object = ObjectUrl::new(config, &object_key(config, key))?;
     let upload_id = create_multipart(client, config, &object).await?;
     let sent = upload_parts(client, config, (&object, &upload_id), src).await;
     let done = match sent {
@@ -307,7 +281,8 @@ async fn abort_multipart(
     send(client, request).await.map(|_| ())
 }
 
-/// Downloads `{prefix}/{key}` into the local file `dest` piece by piece and returns its size.
+/// Downloads the object with the full key `key`, prefix included, into the local file `dest`
+/// piece by piece and returns its size.
 /// The object is outside input: a download that passes the room of the disk fails, and every
 /// piece must arrive within the request timeout.
 pub(crate) async fn download_to_file(
@@ -465,14 +440,17 @@ fn list_query_string(config: &S3Config, filter_prefix: &str, token: Option<&str>
     query
 }
 
+/// The prefix that a list asks for. S3 compares it as plain text, so the configured prefix ends
+/// with its slash; without it the prefix `shop` also lists the objects of `shop-db/`.
 fn list_query_prefix(config: &S3Config, filter: &str) -> String {
-    let prefix = config.prefix.trim_matches('/');
-    let filter = filter.trim_matches('/');
-    match (prefix.is_empty(), filter.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => prefix.to_string(),
-        (true, false) => filter.to_string(),
-        (false, false) => format!("{prefix}/{filter}"),
+    object_key(config, filter.trim_matches('/'))
+}
+
+/// The full key of the object that r3v3rs3 stores as `name` under the configured prefix.
+fn object_key(config: &S3Config, name: &str) -> String {
+    match config.prefix.trim_matches('/') {
+        "" => name.to_string(),
+        prefix => format!("{prefix}/{name}"),
     }
 }
 
@@ -491,28 +469,6 @@ fn host(url: &url::Url) -> String {
         Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
         None => url.host_str().unwrap_or_default().to_string(),
     }
-}
-
-/// The URI path of one object: the bucket path of the endpoint, the prefix and the key.
-fn object_key_path(url: &url::Url, config: &S3Config, key: &str) -> String {
-    let bucket = url.path().trim_matches('/');
-    let prefix = config.prefix.trim_matches('/');
-    let mut clean_key = key.trim_start_matches('/');
-    if !prefix.is_empty() && clean_key.starts_with(prefix) {
-        clean_key = clean_key[prefix.len()..].trim_start_matches('/');
-    }
-    let parts = [bucket, prefix, clean_key];
-    let mut path = String::new();
-    for part in parts {
-        if !part.is_empty() {
-            path.push('/');
-            path.push_str(part);
-        }
-    }
-    if path.is_empty() {
-        path.push('/');
-    }
-    path
 }
 
 /// Parses `<Contents>` items from an S3 `ListObjectsV2` XML response.
@@ -605,13 +561,6 @@ fn parse_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 #[cfg(test)]
-/// The URI path of one backup object: the bucket path of the endpoint, the prefix and the file.
-fn object_path(url: &url::Url, config: &S3Config, entry: &BackupEntry) -> String {
-    let key = format!("{}/{}.dump.gz", entry.name, entry.id);
-    object_key_path(url, config, &key)
-}
-
-#[cfg(test)]
 mod tests {
     use super::super::transfer::DiskRoom;
     use super::*;
@@ -641,36 +590,55 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_object_sits_under_the_bucket_and_the_prefix() {
-        let entry = entry();
-        let path = object_path(
-            &url::Url::parse("https://s3.example.com/bucket").unwrap(),
-            &config("https://s3.example.com/bucket", "databases"),
-            &entry,
-        );
+    /// The path that the backup of the database `name` is uploaded to, with the bucket path
+    /// `bucket` in the endpoint and the key prefix `prefix`.
+    async fn upload_path(bucket: &str, prefix: &str, name: &str) -> String {
+        let (server, seen) = multipart_bucket(None).await;
+        let (_dir, file, _) = random_file(4).await;
+        let client = crate::cdn::fetch::build_client().await.unwrap();
+        let config = config(&format!("{}{bucket}", server.url()), prefix);
+        let entry = BackupEntry {
+            name: name.to_string(),
+            ..entry()
+        };
+        upload(&client, &config, &entry, &file).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        seen[0].1.clone()
+    }
+
+    #[tokio::test]
+    async fn the_object_sits_under_the_bucket_and_the_prefix() {
+        let path = upload_path("/bucket", "databases", "shop").await;
         assert_eq!(path, "/bucket/databases/shop/1a2b.dump.gz");
     }
 
-    #[test]
-    fn an_empty_prefix_and_bucket_still_give_a_key() {
-        let entry = entry();
-        let path = object_path(
-            &url::Url::parse("https://s3.example.com").unwrap(),
-            &config("https://s3.example.com", "/"),
-            &entry,
-        );
+    #[tokio::test]
+    async fn an_empty_prefix_and_bucket_still_give_a_key() {
+        let path = upload_path("", "/", "shop").await;
         assert_eq!(path, "/shop/1a2b.dump.gz");
     }
 
+    /// Two databases must never share a place in the bucket, so the name of a database stays
+    /// whole when it starts with the text of the prefix or equals it.
+    #[tokio::test]
+    async fn a_database_named_like_the_prefix_keeps_its_name() {
+        let path = upload_path("/bucket", "shop", "shop-db").await;
+        assert_eq!(path, "/bucket/shop/shop-db/1a2b.dump.gz");
+        let path = upload_path("/bucket", "shop", "shop").await;
+        assert_eq!(path, "/bucket/shop/shop/1a2b.dump.gz");
+    }
+
+    /// SigV4 for S3: the path holds every byte of the key URI-encoded but the unreserved
+    /// characters and the slash. So a key can add no query and no encoded `..` to the request.
     #[test]
-    fn prefix_already_present_in_key_is_not_duplicated() {
-        let path = object_key_path(
-            &url::Url::parse("https://s3.example.com/bucket").unwrap(),
-            &config("https://s3.example.com/bucket", "databases"),
-            "databases/shop/1a2b.dump.gz",
+    fn the_path_of_an_object_is_encoded() {
+        let config = config("https://s3.example.com/bucket", "databases");
+        let object = ObjectUrl::new(&config, "databases/a b+c/%2e%2e/x?acl~_-.gz").unwrap();
+        assert_eq!(
+            object.path,
+            "/bucket/databases/a%20b%2Bc/%252e%252e/x%3Facl~_-.gz"
         );
-        assert_eq!(path, "/bucket/databases/shop/1a2b.dump.gz");
     }
 
     #[test]
@@ -741,6 +709,10 @@ mod tests {
         let conf = config("https://s3.example.com/bucket", "databases");
         let q = list_query_string(&conf, "shop", None);
         assert_eq!(q, "list-type=2&prefix=databases%2Fshop");
+
+        // S3 compares the prefix as plain text, so the slash keeps `databases-old/` out.
+        let q_all = list_query_string(&conf, "", None);
+        assert_eq!(q_all, "list-type=2&prefix=databases%2F");
 
         let conf_empty = config("https://s3.example.com/bucket", "");
         let q_empty = list_query_string(&conf_empty, "", None);
