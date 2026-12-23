@@ -3508,6 +3508,7 @@ dependencies = [
  "r3v3rs3-proxy",
  "rand 0.10.2",
  "rcgen",
+ "regex-automata",
  "serde",
  "serde_derive",
  "serde_json",

@@ -29,6 +29,7 @@ Her panel hesabının bir rolü vardır. Editör ve izleyici hesaplarının bir 
 - Proxy listesi olmayan hesap bütün proxy'leri görür. Admin her zaman bütün proxy'leri görür. Bu yüzden admin hesabının proxy listesi olamaz.
 - Proxy listesi yalnız var olan proxy'leri içerir. Var olmayan bir proxy'nin id'si `400 unknown_scope_proxy` hatası verir. Böylece yanlış yazılmış bir id, hesaba hiçbir proxy'yle eşleşmeyen bir liste bırakmaz.
 - Hesabın listesinde olmayan proxy, bu hesap için yoktur. Yönetim API'si `404 id_not_found` döndürür.
+- Proxy listesi olan editör, paylaşılan bir portta görmediği bir proxy'nin host'uyla eşleşebilen virtual host'lara sahip bir proxy'yi kaydedemez. Böyle bir kayıt `403 forbidden` alır. r3v3rs3 her kalıbın eşleştiği host'ları karşılaştırır, bu yüzden bir wildcard veya regex, görmediği proxy'nin host'unu farklı bir yazımla alamaz. r3v3rs3'ün ayrık olduğunu kanıtlayamadığı çift çakışma sayılır.
 - Rolün izin vermediği işlem `403 forbidden` alır.
 - Viewer, admin API'ye gönderdiği GET dışındaki her istek için, istek gövdesi okunmadan `403 forbidden` alır. İstisnalar şunlardır: kendi passkey'leri ve API token'ları ile yalnız sonuç hesaplayan istekler. Bu istekler proxy dry run'ı, bir proxy'nin gRPC reflection ve sağlık kontrolü, sertifika kapsam kontrolü ve güvenlik header analizidir.
 - WebUI, rolün açamadığı sayfaları gizler.

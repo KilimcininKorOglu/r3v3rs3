@@ -109,6 +109,12 @@ rcgen = { version = "0.14.10", default-features = false, features = [
     "pem",
     "x509-parser",
 ] }
+regex-automata = { version = "0.4.18", default-features = false, features = [
+    "std",
+    "syntax",
+    "unicode",
+    "hybrid",
+] }
 reqwest = { version = "0.13.5", default-features = false, features = [
     "rustls-no-provider",
     "http2",

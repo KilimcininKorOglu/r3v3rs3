@@ -5,6 +5,7 @@ use crate::proxy::tls::upstream_client_config;
 use crate::server::credentials::{mask_proxy, restore_secrets, seal};
 use crate::server::proxy_list::ProxyContext;
 use crate::server::state::ServerState;
+use crate::server::vhost_overlap;
 use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::discovery::DiscoverySource;
 use r3v3rs3_api::error::Error;
@@ -15,7 +16,6 @@ use r3v3rs3_api::proxy::{HttpProxy, Proxy, ProxyEntry, ProxyKind, ProxyStatus};
 use r3v3rs3_api::security_headers::{
     SecurityHeadersAudit, SecurityProfile, analyze_response_rules, apply_profile_to_rules,
 };
-use r3v3rs3_api::subject_name::SubjectName;
 use r3v3rs3_api::vhost::VirtualHost;
 
 pub struct GetProxyList;
@@ -527,40 +527,14 @@ fn ensure_client_cert_allowed(proxy: &Proxy, caller: &Caller) -> Result<(), Erro
     Ok(())
 }
 
-fn subject_names_overlap(a: &SubjectName, b: &SubjectName) -> bool {
-    match (a, b) {
-        (SubjectName::DnsName(n1), SubjectName::DnsName(n2)) => n1.eq_ignore_ascii_case(n2),
-        (SubjectName::IPAddress(ip1), SubjectName::IPAddress(ip2)) => ip1 == ip2,
-        (SubjectName::WildcardDnsName(w1), SubjectName::WildcardDnsName(w2)) => {
-            w1.eq_ignore_ascii_case(w2)
-        }
-        (SubjectName::WildcardDnsName(_), SubjectName::DnsName(d)) => a.test(d),
-        (SubjectName::DnsName(d), SubjectName::WildcardDnsName(_)) => b.test(d),
-        _ => false,
-    }
-}
-
-fn vhosts_overlap(a: &VirtualHost, b: &VirtualHost) -> bool {
-    match (a, b) {
-        (VirtualHost::SubjectName(s1), VirtualHost::SubjectName(s2)) => {
-            subject_names_overlap(s1, s2)
-        }
-        (VirtualHost::Regex(r), VirtualHost::SubjectName(s))
-        | (VirtualHost::SubjectName(s), VirtualHost::Regex(r)) => match s {
-            SubjectName::DnsName(name) => r.is_match(name),
-            SubjectName::IPAddress(ip) => r.is_match(&ip.to_string()),
-            SubjectName::WildcardDnsName(name) => {
-                r.as_str() == name || r.is_match(&format!("sub.{name}"))
-            }
-        },
-        (VirtualHost::Regex(r1), VirtualHost::Regex(r2)) => r1.as_str() == r2.as_str(),
-    }
-}
-
-fn has_vhost_overlap(vhosts_a: &[VirtualHost], vhosts_b: &[VirtualHost]) -> bool {
+fn has_vhost_overlap(
+    vhosts_a: &[VirtualHost],
+    vhosts_b: &[VirtualHost],
+    budget: &mut usize,
+) -> bool {
     for a in vhosts_a {
         for b in vhosts_b {
-            if vhosts_overlap(a, b) {
+            if vhost_overlap::vhosts_overlap(a, b, budget) {
                 return true;
             }
         }
@@ -568,11 +542,11 @@ fn has_vhost_overlap(vhosts_a: &[VirtualHost], vhosts_b: &[VirtualHost]) -> bool
     false
 }
 
-fn http_proxies_overlap(a: &HttpProxy, b: &HttpProxy) -> bool {
+fn http_proxies_overlap(a: &HttpProxy, b: &HttpProxy, budget: &mut usize) -> bool {
     if a.vhosts.is_empty() || b.vhosts.is_empty() {
         return true;
     }
-    has_vhost_overlap(&a.vhosts, &b.vhosts)
+    has_vhost_overlap(&a.vhosts, &b.vhosts, budget)
 }
 
 fn shares_any_port(a: &[ShortId], b: &[ShortId]) -> bool {
@@ -591,6 +565,7 @@ fn ensure_no_unseen_host_overlap(
     let ProxyKind::Http(http) = &proxy.kind else {
         return Ok(());
     };
+    let mut budget = vhost_overlap::OVERLAP_BUDGET;
     for unseen in state.proxies.entries() {
         if Some(unseen.id) == proxy_id || allowed.contains(&unseen.id) {
             continue;
@@ -599,7 +574,7 @@ fn ensure_no_unseen_host_overlap(
             continue;
         };
         if shares_any_port(&proxy.ports, &unseen.proxy.ports)
-            && http_proxies_overlap(http, unseen_http)
+            && http_proxies_overlap(http, unseen_http, &mut budget)
         {
             return Err(Error::Forbidden);
         }

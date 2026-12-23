@@ -274,6 +274,87 @@ async fn a_restricted_editor_cannot_overlap_hosts_of_an_unseen_proxy() -> anyhow
     .await
 }
 
+/// The host overlap check compares regex virtual hosts by the host set they actually match, not
+/// by their source text. So a restricted editor cannot take the hosts of an unseen proxy with a
+/// wildcard or a differently written regex, yet a regex that shares no host is still accepted.
+/// Source: BUG-464 and the router's `VirtualHost::test`.
+#[tokio::test]
+async fn a_restricted_editor_cannot_overlap_a_regex_host_of_an_unseen_proxy() -> anyhow::Result<()>
+{
+    let port_id: ShortId = "p1".parse().unwrap();
+    let web_id: ShortId = "web".parse().unwrap();
+    let other_id: ShortId = "other".parse().unwrap();
+
+    // The unseen proxy matches exactly admin.example.com with a regex.
+    let other_proxy = port_vhost_proxy(port_id, r"^admin\.example\.com$", "http://127.0.0.1:1/");
+    let web_proxy = port_vhost_proxy(port_id, "web.example.com", "http://127.0.0.1:2/");
+
+    let storage = TestStorage::builder()
+        .proxies(vec![
+            ProxyEntry {
+                id: web_id,
+                proxy: web_proxy,
+                source: None,
+                status: None,
+            },
+            ProxyEntry {
+                id: other_id,
+                proxy: other_proxy,
+                source: None,
+                status: None,
+            },
+        ])
+        .account("admin", "admin-secret", Role::Admin, None)
+        .account("editor", "editor-secret", Role::Editor, web_only())
+        .build();
+
+    with_server(storage.clone(), |mut channels| async move {
+        let editor = caller(Role::Editor, web_only());
+
+        // A wildcard that matches admin.example.com is rejected.
+        let wildcard = port_vhost_proxy(port_id, "*.example.com", "http://127.0.0.1:3/");
+        assert_update_rejected(&mut channels, editor.clone(), web_id, wildcard).await;
+
+        // A differently written regex that still matches admin.example.com is rejected.
+        let overlap = port_vhost_proxy(
+            port_id,
+            r"^(app|admin)\.example\.com$",
+            "http://127.0.0.1:4/",
+        );
+        assert_add_rejected(&mut channels, editor.clone(), overlap).await;
+
+        // The refusals changed nothing: the editor still sees only web, and web keeps its host.
+        assert_eq!(storage.load_accounts().await?["editor"].proxies, web_only());
+        let web = call_as(&mut channels, editor.clone(), GetProxy { id: web_id }).await??;
+        let hosts = vhost_strings(&web.proxy);
+        assert_eq!(hosts, vec!["web.example.com".to_string()], "{hosts:?}");
+
+        // A regex that shares no host with the unseen proxy is accepted.
+        let disjoint = port_vhost_proxy(
+            port_id,
+            r"^web-[0-9]+\.example\.com$",
+            "http://127.0.0.1:5/",
+        );
+        let add = AddProxy {
+            entry: disjoint,
+            owner: Some("editor".into()),
+        };
+        let res = call_as(&mut channels, editor, add).await.expect("rpc call");
+        assert!(res.is_ok(), "a disjoint regex must be accepted: {res:?}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// The virtual host patterns of an HTTP proxy as strings, for an assertion on its hosts.
+fn vhost_strings(proxy: &Proxy) -> Vec<String> {
+    match &proxy.kind {
+        ProxyKind::Http(http) => http.vhosts.iter().map(|v| v.to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn tcp_proxy_with_port(port: ShortId) -> Proxy {
     Proxy {
         kind: ProxyKind::Tcp(r3v3rs3_api::proxy::TcpProxy::default()),

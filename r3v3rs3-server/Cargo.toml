@@ -29,6 +29,7 @@ quinn.workspace = true
 r3v3rs3-api.workspace = true
 rand.workspace = true
 rcgen.workspace = true
+regex-automata.workspace = true
 serde.workspace = true
 serde_derive.workspace = true
 serde_json.workspace = true

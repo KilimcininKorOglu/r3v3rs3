@@ -33,6 +33,7 @@ pub mod supervisor;
 mod tcp;
 mod udp;
 pub mod upgrade;
+mod vhost_overlap;
 pub mod worker;
 
 pub struct Server {

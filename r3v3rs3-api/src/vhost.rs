@@ -18,6 +18,25 @@ impl VirtualHost {
             VirtualHost::Regex(r) => r.is_match(name),
         }
     }
+
+    /// An anchored regex that matches exactly the hosts [`VirtualHost::test`] accepts. A subject
+    /// name becomes a case-insensitive pattern, because `test` compares it case-insensitively; a
+    /// wildcard keeps the one-label-before-the-domain rule of [`SubjectName::test`]. Used to
+    /// decide whether two virtual hosts can share a host.
+    pub fn pattern(&self) -> String {
+        match self {
+            VirtualHost::Regex(r) => r.as_str().to_string(),
+            VirtualHost::SubjectName(SubjectName::DnsName(n)) => {
+                format!("(?i)^{}$", regex::escape(n))
+            }
+            VirtualHost::SubjectName(SubjectName::IPAddress(ip)) => {
+                format!("(?i)^{}$", regex::escape(&ip.to_string()))
+            }
+            VirtualHost::SubjectName(SubjectName::WildcardDnsName(n)) => {
+                format!(r"(?i)^[^.]*(?:\.+|$){}$", regex::escape(n))
+            }
+        }
+    }
 }
 
 impl PartialEq for VirtualHost {
@@ -95,5 +114,42 @@ mod test {
         assert_eq!(host.to_string(), "^([a-z]+\\.)+my\\.vow$");
         assert!(!host.test("localhost"));
         assert!(host.test("sphinx.of.black.quartz.judge.my.vow"));
+    }
+
+    /// The pattern of a virtual host accepts exactly the hosts that `test` accepts, so a regex
+    /// built from the pattern can stand in for `test` when two hosts are compared for overlap.
+    #[test]
+    fn pattern_matches_the_same_hosts_as_test() {
+        use super::VirtualHost;
+        use regex::Regex;
+        use std::str::FromStr;
+
+        let hosts = [
+            "app.example.com",
+            "App.Example.Com",
+            "example.com",
+            "a.example.com",
+            "a.b.example.com",
+            "a..example.com",
+            ".example.com",
+            "localhost",
+            "10.0.0.1",
+        ];
+        for vhost in [
+            "app.example.com",
+            "*.example.com",
+            "10.0.0.1",
+            r"^\w+\.example\.com$",
+        ] {
+            let host = VirtualHost::from_str(vhost).unwrap();
+            let pattern = Regex::new(&host.pattern()).unwrap();
+            for name in hosts {
+                assert_eq!(
+                    pattern.is_match(name),
+                    host.test(name),
+                    "{vhost} pattern and test disagree on {name}"
+                );
+            }
+        }
     }
 }
