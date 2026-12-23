@@ -318,8 +318,10 @@ fn build_account_create_payload(
 
 /// The path of an account. A username can hold `?`, `#` and `%`.
 fn account_path(username: &str) -> String {
-    let encoded: String = url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
-    format!("/api/accounts/{encoded}")
+    format!(
+        "/api/accounts/{}",
+        crate::oauth::urlencoding_escape(username)
+    )
 }
 
 /// The API replaces the role and the proxy list, so the update repeats the current values that the
@@ -4025,6 +4027,8 @@ protocol: http
         assert_eq!(account_path("ops.team-1"), "/api/accounts/ops.team-1");
         assert_eq!(account_path("ops?old"), "/api/accounts/ops%3Fold");
         assert_eq!(account_path("a#b%2F+"), "/api/accounts/a%23b%252F%2B");
+        // A plus sign is a literal plus in a path (RFC 3986 3.3), so "a b" must not name "a+b".
+        assert_eq!(account_path("a b"), "/api/accounts/a%20b");
     }
 
     fn scoped_viewer() -> r3v3rs3_api::auth::AccountInfo {

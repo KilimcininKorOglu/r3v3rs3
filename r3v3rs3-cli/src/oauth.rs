@@ -308,8 +308,8 @@ pub async fn valid_tokens(client: &reqwest::Client, server: &str) -> anyhow::Res
     refresh(client, &stored).await
 }
 
-/// The percent encoding that a query value needs.
-fn urlencoding_escape(value: &str) -> String {
+/// The percent encoding that a query value or a path segment needs.
+pub(crate) fn urlencoding_escape(value: &str) -> String {
     let mut escaped = String::new();
     for byte in value.bytes() {
         match byte {
