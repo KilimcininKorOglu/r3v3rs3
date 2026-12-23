@@ -341,8 +341,7 @@ async fn migrate_config_file(dir: &Path, pool: &SqlitePool) -> anyhow::Result<()
         .bind(now)
         .execute(pool)
         .await?;
-    let _ = fs::rename(&file, dir.join("config.toml.migrated")).await;
-    info!("migrated config.toml to database");
+    retire_legacy(dir, "config.toml").await;
     Ok(())
 }
 
@@ -369,8 +368,7 @@ async fn migrate_ports_file(dir: &Path, pool: &SqlitePool) -> anyhow::Result<()>
         .execute(pool)
         .await?;
     }
-    let _ = fs::rename(&file, dir.join("ports.toml.migrated")).await;
-    info!("migrated ports.toml to database");
+    retire_legacy(dir, "ports.toml").await;
     Ok(())
 }
 
@@ -396,9 +394,41 @@ async fn migrate_proxies_file(dir: &Path, pool: &SqlitePool) -> anyhow::Result<(
         .execute(pool)
         .await?;
     }
-    let _ = fs::rename(&file, dir.join("proxies.toml.migrated")).await;
-    info!("migrated proxies.toml to database");
+    retire_legacy(dir, "proxies.toml").await;
     Ok(())
+}
+
+/// Reads a legacy file. The server also starts without a file that does not parse, so the file
+/// stays and the log names it.
+fn parse_legacy<T: DeserializeOwned>(name: &str, content: &str) -> Option<T> {
+    match toml::from_str::<Versioned<T>>(content) {
+        Ok(file) => Some(file.data),
+        Err(err) => {
+            let before = err.span().and_then(|span| content.get(..span.start));
+            report_unread_file(name, before.map(|text| text.matches('\n').count() + 1));
+            None
+        }
+    }
+}
+
+/// The message of a parser can quote a secret of the file, so the log gets only the line.
+fn report_unread_file(name: &str, line: Option<usize>) {
+    error!(
+        file = name,
+        line, "cannot parse the legacy file, so its content is not in the database"
+    );
+}
+
+/// Renames a file whose content is in the database. A file that keeps its name replaces the newer
+/// content of the database at the next start.
+async fn retire_legacy(dir: &Path, name: &str) {
+    match fs::rename(dir.join(name), dir.join(format!("{name}.migrated"))).await {
+        Ok(()) => info!("migrated {name} to database"),
+        Err(err) => error!(
+            file = name,
+            "cannot rename the legacy file, so the next start migrates it again: {err}"
+        ),
+    }
 }
 
 async fn migrate_access_lists_file(dir: &Path, pool: &SqlitePool) -> anyhow::Result<()> {
@@ -407,9 +437,11 @@ async fn migrate_access_lists_file(dir: &Path, pool: &SqlitePool) -> anyhow::Res
         return Ok(());
     }
     let content = fs::read_to_string(&file).await?;
-    if let Ok(table) = toml::from_str::<Versioned<IndexMap<ShortId, AccessList>>>(&content) {
+    if let Some(lists) =
+        parse_legacy::<IndexMap<ShortId, AccessList>>("access_lists.toml", &content)
+    {
         let now = crate::clock::unix_ms() as i64;
-        for (id, list) in table.data {
+        for (id, list) in lists {
             let entry = AccessListEntry { id, list };
             let json = serde_json::to_string(&entry)?;
             sqlx::query(
@@ -422,8 +454,7 @@ async fn migrate_access_lists_file(dir: &Path, pool: &SqlitePool) -> anyhow::Res
             .execute(pool)
             .await?;
         }
-        let _ = fs::rename(&file, dir.join("access_lists.toml.migrated")).await;
-        info!("migrated access_lists.toml to database");
+        retire_legacy(dir, "access_lists.toml").await;
     }
     Ok(())
 }
@@ -438,10 +469,10 @@ async fn migrate_acme_file(
         return Ok(());
     }
     let content = fs::read_to_string(&file).await?;
-    if let Ok(table) =
-        toml::from_str::<Versioned<IndexMap<ShortId, crate::certs::acme::AcmeAccount>>>(&content)
+    if let Some(accounts) =
+        parse_legacy::<IndexMap<ShortId, crate::certs::acme::AcmeAccount>>("acme.toml", &content)
     {
-        for account in table.data {
+        for account in accounts {
             acme_rows::save(pool, keys, &account.into()).await?;
         }
         // `acme_rows::remove_plain_text` deletes the renamed file.
@@ -461,10 +492,11 @@ async fn migrate_dns_file(
         return Ok(());
     }
     let content = fs::read_to_string(&file).await?;
-    if let Ok(table) = toml::from_str::<Versioned<IndexMap<ShortId, StoredDnsCredential>>>(&content)
+    if let Some(credentials) =
+        parse_legacy::<IndexMap<ShortId, StoredDnsCredential>>("dns-credentials.toml", &content)
     {
         let now = crate::clock::unix_ms() as i64;
-        for (id, cred) in table.data {
+        for (id, cred) in credentials {
             sqlx::query(
                 "INSERT OR REPLACE INTO dns_credentials (id, name, provider, sealed, created_at) VALUES (?, ?, ?, ?, ?)",
             )
@@ -476,8 +508,7 @@ async fn migrate_dns_file(
             .execute(pool)
             .await?;
         }
-        let _ = fs::rename(&file, dir.join("dns-credentials.toml.migrated")).await;
-        info!("migrated dns-credentials.toml to database");
+        retire_legacy(dir, "dns-credentials.toml").await;
     }
     Ok(())
 }
@@ -488,9 +519,9 @@ async fn migrate_accounts_file(dir: &Path, pool: &SqlitePool) -> anyhow::Result<
         return Ok(());
     }
     let content = fs::read_to_string(&file).await?;
-    if let Ok(table) = toml::from_str::<Versioned<HashMap<String, Account>>>(&content) {
+    if let Some(accounts) = parse_legacy::<HashMap<String, Account>>("accounts.toml", &content) {
         let now = crate::clock::unix_ms() as i64;
-        for (name, account) in table.data {
+        for (name, account) in accounts {
             let json = serde_json::to_string(&account)?;
             sqlx::query(
                 "INSERT OR REPLACE INTO accounts (username, data, updated_at) VALUES (?, ?, ?)",
@@ -501,8 +532,7 @@ async fn migrate_accounts_file(dir: &Path, pool: &SqlitePool) -> anyhow::Result<
             .execute(pool)
             .await?;
         }
-        let _ = fs::rename(&file, dir.join("accounts.toml.migrated")).await;
-        info!("migrated accounts.toml to database");
+        retire_legacy(dir, "accounts.toml").await;
     }
     Ok(())
 }
@@ -513,18 +543,22 @@ async fn migrate_notifications_file(dir: &Path, pool: &SqlitePool) -> anyhow::Re
         return Ok(());
     }
     let bytes = fs::read(&file).await?;
-    if let Ok(keys) = serde_json::from_slice::<HashSet<String>>(&bytes) {
-        let now = crate::clock::unix_ms() as i64;
-        for key in keys {
-            sqlx::query("INSERT OR IGNORE INTO sent_notifications (id, sent_at) VALUES (?, ?)")
-                .bind(key)
-                .bind(now)
-                .execute(pool)
-                .await?;
+    let keys: HashSet<String> = match serde_json::from_slice(&bytes) {
+        Ok(keys) => keys,
+        Err(err) => {
+            report_unread_file("notifications.json", Some(err.line()));
+            return Ok(());
         }
-        let _ = fs::rename(&file, dir.join("notifications.json.migrated")).await;
-        info!("migrated notifications.json to database");
+    };
+    let now = crate::clock::unix_ms() as i64;
+    for key in keys {
+        sqlx::query("INSERT OR IGNORE INTO sent_notifications (id, sent_at) VALUES (?, ?)")
+            .bind(key)
+            .bind(now)
+            .execute(pool)
+            .await?;
     }
+    retire_legacy(dir, "notifications.json").await;
     Ok(())
 }
 
