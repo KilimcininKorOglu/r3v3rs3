@@ -83,6 +83,8 @@ struct PreviousCompose {
     env: Vec<EnvVar>,
     container: ContainerName,
     targets: Vec<ShortId>,
+    /// Whether a user stopped the app.
+    stopped: bool,
 }
 
 /// What one deployment runs. The pipeline reads only this snapshot, so an edit of the app during
@@ -792,7 +794,22 @@ impl Platform {
             env,
             container,
             targets,
+            stopped: app_entry.stopped,
         })
+    }
+
+    /// Brings the services of the previous deployment back. The services of a stopped app exist
+    /// for its next start, but they do not run.
+    async fn restore_services(
+        &self,
+        compose: &ComposeJob<'_>,
+        stopped: bool,
+    ) -> anyhow::Result<()> {
+        self.rollback_compose(compose).await?;
+        if stopped {
+            compose.runner.stop(&project_name(compose.app)?).await?;
+        }
+        Ok(())
     }
 
     async fn rollback_previous_compose(&self, app: ShortId, prev: &PreviousCompose) {
@@ -807,7 +824,7 @@ impl Platform {
                 env: &prev.env,
                 container: &prev.container,
             };
-            if let Err(err) = self.rollback_compose(&compose).await {
+            if let Err(err) = self.restore_services(&compose, prev.stopped).await {
                 error!(
                     app = %app,
                     deployment = %prev.deployment,
@@ -3812,6 +3829,23 @@ mod tests {
         assert!(message.contains("exec format error"), "{message}");
         assert!(setup.runtime.names().is_empty());
         Ok(())
+    }
+
+    /// A user stopped the app, and only a deployment that serves or a start runs it again. The
+    /// containers of the previous deployment come back for that start, but they do not run.
+    #[tokio::test]
+    async fn a_cancel_leaves_a_stopped_compose_app_stopped() -> anyhow::Result<()> {
+        let setup = setup_timed(compose_request()?, check_health_long).await?;
+        let first = deploy_mode(&setup, "blue").await?;
+        setup.platform.stop_app(setup.app.id).await?;
+        let second = start_unhealthy(&setup).await?;
+        cancel(&setup, second.id).await?;
+        assert!(setup.platform.app(setup.app.id).await?.stopped);
+        let old = container_of(&setup, &first);
+        assert_eq!(setup.runtime.names(), std::slice::from_ref(&old));
+        assert!(!is_running(&setup, &old));
+        setup.platform.start_app(setup.app.id).await?;
+        assert_serves_again(&setup, &first).await
     }
 
     /// The checkout of a build exists only during the build, also when a cancellation ends it.
