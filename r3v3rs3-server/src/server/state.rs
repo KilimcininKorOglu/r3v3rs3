@@ -1029,9 +1029,7 @@ impl ServerState {
         ) -> Result<bool, Error>
         + Send,
     ) -> Result<(), Error> {
-        let mut accounts = self.storage.load_accounts().await?;
-        if edit(&mut accounts)? {
-            self.storage.save_accounts(&accounts).await?;
+        if self.storage.edit_accounts(Box::new(edit)).await? {
             self.reload_accounts().await;
         }
         Ok(())

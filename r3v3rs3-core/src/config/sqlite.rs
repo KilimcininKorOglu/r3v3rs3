@@ -4,7 +4,8 @@
 //! ACME configs, sealed DNS credentials, accounts, certificate metadata, and sent notifications
 //! in a single unified SQLite database (`r3v3rs3.db`).
 
-use super::{DATABASE_FILE, KEY_FILE, KEY_FILE_OLD, account, acme_rows, storage::Storage};
+use super::storage::{AccountEdit, Storage};
+use super::{DATABASE_FILE, KEY_FILE, KEY_FILE_OLD, account, account_rows, acme_rows};
 use crate::audit::AuditStore;
 use crate::cdn::CdnRanges;
 use crate::certs::{Cert, acme::AcmeEntry};
@@ -18,7 +19,7 @@ use r3v3rs3_api::{
     acme::{DnsCredentialInfo, DnsProvider},
     app::AppConfig,
     app_proxy::AppProxySettings,
-    auth::{Account, LoginRequest, LoginResponse, Role},
+    auth::{Account, LoginMethod, LoginRequest, LoginResponse, Role},
     cert::CertKind,
     error::Error,
     git_connection::PublicUrl,
@@ -975,19 +976,19 @@ impl Storage for SqliteStorage {
         role: Role,
     ) -> Result<Account, Error> {
         r3v3rs3_api::auth::validate_username(name)?;
-        let mut accounts = self.load_accounts().await?;
-        let existing = accounts.get(name);
         let mut account =
             account::new_account(password, totp).map_err(|_| Error::FailedToCreateAccount)?;
         account.role = role;
-        if let Some(prev) = existing {
-            account.credentials_changed_at = account
-                .credentials_changed_at
-                .max(prev.credentials_changed_at);
-        }
-        accounts.insert(name.to_string(), account.clone());
-        self.save_accounts(&accounts).await?;
-        Ok(account)
+        account_rows::edit(&self.pool, move |accounts| {
+            if let Some(prev) = accounts.get(name) {
+                account.credentials_changed_at = account
+                    .credentials_changed_at
+                    .max(prev.credentials_changed_at);
+            }
+            accounts.insert(name.to_string(), account.clone());
+            Ok((account, true))
+        })
+        .await
     }
 
     async fn verify_account(
@@ -995,65 +996,31 @@ impl Storage for SqliteStorage {
         request: LoginRequest,
         public_url: Option<&PublicUrl>,
     ) -> Result<LoginResponse, Error> {
-        let mut accounts = self.load_accounts().await?;
-        let public_url = public_url.cloned();
-        let (result, accounts) = tokio::task::spawn_blocking(move || {
-            let res = account::verify_and_update(&mut accounts, request, public_url.as_ref());
-            (res, accounts)
+        // A password sign-in changes no account, and its slow hash must not hold up the writes.
+        if matches!(request.method, LoginMethod::Password { .. }) {
+            let mut accounts = self.load_accounts().await?;
+            let (response, _) = tokio::task::spawn_blocking(move || {
+                account::verify_and_update(&mut accounts, request, None)
+            })
+            .await
+            .map_err(|_| Error::InvalidLoginCredentials)??;
+            return Ok(response);
+        }
+        account_rows::edit(&self.pool, move |accounts| {
+            account::verify_and_update(accounts, request, public_url)
         })
         .await
-        .map_err(|_| Error::InvalidLoginCredentials)?;
-        let (response, updated) = result?;
-        if updated {
-            self.save_accounts(&accounts).await?;
-        }
-        Ok(response)
     }
 
     async fn load_accounts(&self) -> Result<HashMap<String, Account>, Error> {
-        let rows = sqlx::query("SELECT username, data FROM accounts")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|err| {
-                error!(%err, "failed to query accounts table");
-                Error::FailedToLoadAccounts
-            })?;
-        let mut map = HashMap::new();
-        for r in rows {
-            let username: String = r.get(0);
-            let data: String = r.get(1);
-            let acc = serde_json::from_str::<Account>(&data).map_err(|err| {
-                error!(username = %username, %err, "corrupted account record in database");
-                Error::FailedToLoadAccounts
-            })?;
-            map.insert(username, acc);
-        }
-        Ok(map)
+        account_rows::load(&self.pool).await
     }
 
-    async fn save_accounts(&self, accounts: &HashMap<String, Account>) -> Result<(), Error> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| Error::FailedToSaveConfig)?;
-        sqlx::query("DELETE FROM accounts")
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| Error::FailedToSaveConfig)?;
-        let now = crate::clock::unix_ms() as i64;
-        for (name, acc) in accounts {
-            let json = serde_json::to_string(acc).map_err(|_| Error::FailedToSaveConfig)?;
-            sqlx::query("INSERT INTO accounts (username, data, updated_at) VALUES (?, ?, ?)")
-                .bind(name)
-                .bind(json)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| Error::FailedToSaveConfig)?;
-        }
-        tx.commit().await.map_err(|_| Error::FailedToSaveConfig)?;
-        Ok(())
+    async fn edit_accounts(&self, edit: AccountEdit<'_>) -> Result<bool, Error> {
+        account_rows::edit(&self.pool, move |accounts| {
+            edit(accounts).map(|changed| (changed, changed))
+        })
+        .await
     }
 
     async fn save_cdn_ranges(&self, ranges: &CdnRanges) -> Result<(), Error> {
@@ -1343,7 +1310,6 @@ async fn sync_access_lists(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r3v3rs3_api::auth::LoginMethod;
 
     fn temp_test_dir(name: &str) -> PathBuf {
         let rand_hex = hex::encode(rand::random::<[u8; 8]>());

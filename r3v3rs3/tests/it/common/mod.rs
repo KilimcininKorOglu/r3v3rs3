@@ -13,7 +13,11 @@ use r3v3rs3::{
     cdn::CdnRanges,
     certs::{Cert, acme::AcmeEntry},
     command::ServerCommand,
-    config::{account::verify_and_update, new_appinfo, storage::Storage},
+    config::{
+        account::verify_and_update,
+        new_appinfo,
+        storage::{AccountEdit, Storage},
+    },
     server::{
         Server, ServerChannels,
         rpc::{ErasedRpcMethod, RpcMethod, RpcWrapper, discovery::GetDiscoveryStatus},
@@ -471,8 +475,15 @@ impl Storage for TestStorage {
         Ok(self.inner.lock().await.accounts.clone())
     }
 
-    async fn save_accounts(&self, accounts: &HashMap<String, Account>) -> Result<(), Error> {
-        self.save(|inner| inner.accounts = accounts.clone()).await
+    async fn edit_accounts(&self, edit: AccountEdit<'_>) -> Result<bool, Error> {
+        let mut inner = self.inner.lock().await;
+        let mut accounts = inner.accounts.clone();
+        let changed = edit(&mut accounts)?;
+        if changed {
+            fail_with(&inner.save_error)?;
+            inner.accounts = accounts;
+        }
+        Ok(changed)
     }
 
     async fn save_cdn_ranges(&self, ranges: &CdnRanges) -> Result<(), Error> {

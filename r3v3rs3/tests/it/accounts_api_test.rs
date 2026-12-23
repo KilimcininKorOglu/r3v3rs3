@@ -1,11 +1,13 @@
-use r3v3rs3::{admin::start_admin, config::new_appinfo, log::DatabaseLayer};
-use r3v3rs3_api::auth::Role;
+use r3v3rs3::config::{new_appinfo, sqlite::SqliteStorage, storage::Storage};
+use r3v3rs3::{admin::start_admin, log::DatabaseLayer};
+use r3v3rs3_api::{app::AppConfig, auth::Role};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, path::Path, time::Duration};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
+use common::process::{PASSWORD, ServerDir, USERNAME};
 use common::{
     TestStorage, alloc_tcp_port, http_port_entry, http_proxy_entry, login_when_allowed, send,
     session_cookie, wait_for_listener, with_server,
@@ -96,7 +98,24 @@ where
         )])
         .build();
 
-    let app_info = new_appinfo(&dir, &dir);
+    serve_panel(&dir, addr, storage, func).await?;
+
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Runs the admin API at `addr` with the storage.
+async fn serve_panel<F, O>(
+    dir: &Path,
+    addr: SocketAddr,
+    storage: impl Storage,
+    func: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(SocketAddr) -> O + Send + 'static,
+    O: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let app_info = new_appinfo(dir, dir);
     with_server(storage, |channels| async move {
         tokio::spawn(start_admin(
             app_info,
@@ -109,9 +128,53 @@ where
         wait_for_listener(addr).await?;
         func(addr).await
     })
-    .await?;
+    .await
+}
 
-    std::fs::remove_dir_all(&dir)?;
+/// Source: an account that `add-user` creates on the host stays, and so does the change that the
+/// panel saves at the same moment. Both wait for a third process that writes to the database, so
+/// both start from the accounts before the other change.
+#[tokio::test]
+async fn an_account_change_keeps_the_account_of_add_user() -> anyhow::Result<()> {
+    let dir = ServerDir::new("account-race", &AppConfig::default()).await?;
+    let add_user = SqliteStorage::open(&dir.0).await?;
+    add_user
+        .add_account("viewer", "viewer-secret", false, Role::Viewer)
+        .await?;
+    DatabaseLayer::new(&dir.0.join("log.db"), LevelFilter::INFO).await?;
+
+    let addr = alloc_tcp_port().await?.socket_addr();
+    let storage = SqliteStorage::open(&dir.0).await?;
+    serve_panel(&dir.0, addr, storage, |addr| {
+        change_role_during_add_user(addr, add_user)
+    })
+    .await
+}
+
+async fn change_role_during_add_user(
+    addr: SocketAddr,
+    add_user: SqliteStorage,
+) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, USERNAME, PASSWORD).await?;
+    let third = add_user.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let raise = Some(json!({"role": "editor"}));
+    let mut changes = Box::pin(async {
+        tokio::join!(
+            send(addr, Method::PUT, "/api/accounts/viewer", &admin, raise),
+            add_user.add_account("late", "late-secret", false, Role::Viewer),
+        )
+    });
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut changes).await;
+    assert!(early.is_err(), "the changes did not wait for the database");
+    third.rollback().await?;
+    let (changed, added) = changes.await;
+    let (status, body) = changed?;
+    assert_eq!(status, 200, "{body}");
+    added?;
+
+    let accounts = add_user.load_accounts().await?;
+    assert_eq!(accounts["viewer"].role, Role::Editor);
+    assert!(accounts.contains_key("late"));
     Ok(())
 }
 

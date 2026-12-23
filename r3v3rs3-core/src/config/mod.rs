@@ -2,6 +2,7 @@ use r3v3rs3_api::app::AppInfo;
 use std::path::Path;
 
 pub mod account;
+mod account_rows;
 pub mod acme_rows;
 pub mod cache_share;
 pub mod file;

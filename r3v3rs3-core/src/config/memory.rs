@@ -4,6 +4,7 @@
 use crate::cdn::CdnRanges;
 use crate::certs::Cert;
 use crate::certs::challenges::ServedChallenges;
+use crate::config::storage::AccountEdit;
 use r3v3rs3_api::access_list::AccessListEntry;
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::auth::{Account, LoginRequest, Role};
@@ -200,7 +201,7 @@ impl crate::config::storage::Storage for MemoryStorage {
         Ok(HashMap::new())
     }
 
-    async fn save_accounts(&self, _accounts: &HashMap<String, Account>) -> Result<(), Error> {
+    async fn edit_accounts(&self, _edit: AccountEdit<'_>) -> Result<bool, Error> {
         Err(Error::FailedToSaveConfig)
     }
 

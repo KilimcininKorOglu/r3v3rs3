@@ -20,6 +20,10 @@ use r3v3rs3_api::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// A change of the accounts by their user names. It returns whether it changed one.
+pub type AccountEdit<'a> =
+    Box<dyn FnOnce(&mut HashMap<String, Account>) -> Result<bool, Error> + Send + 'a>;
+
 #[async_trait::async_trait]
 pub trait Storage: Send + Sync + 'static {
     /// Fails when the storage cannot save a change now. The server calls it before a change
@@ -100,9 +104,10 @@ pub trait Storage: Send + Sync + 'static {
     /// Every account by its user name.
     async fn load_accounts(&self) -> Result<HashMap<String, Account>, Error>;
 
-    /// Replaces every account. In a cluster the save is a conflict when another node changed an
-    /// account after the last load, so a check of the loaded accounts holds for the saved ones.
-    async fn save_accounts(&self, accounts: &HashMap<String, Account>) -> Result<(), Error>;
+    /// Changes the accounts and returns whether `edit` changed one. No other change comes between
+    /// the read and the save, so a check that `edit` makes holds for the saved accounts. An error
+    /// of `edit` saves nothing.
+    async fn edit_accounts(&self, edit: AccountEdit<'_>) -> Result<bool, Error>;
     async fn save_cdn_ranges(&self, ranges: &CdnRanges) -> Result<(), Error>;
     async fn load_cdn_ranges(&self) -> Option<CdnRanges>;
 
