@@ -844,6 +844,12 @@ fn preview_app_spec(parent: &AppEntry, pr: &PrPayload, domain: SubjectName) -> A
     spec.preview = None;
     spec.environment_id = None;
     spec.env_groups = Vec::new();
+    // Isolate the preview from the production app's data and side effects: it inherits no named
+    // volumes (so a PR container cannot read or corrupt production volumes), no host firewall
+    // ports, and no lifecycle hooks (so production migrations never run in the untrusted container).
+    spec.volumes = Vec::new();
+    spec.host_ports = Vec::new();
+    spec.lifecycle_hooks = None;
     spec.preview_of = Some(PreviewParent {
         parent_id: parent.id,
         pr_number: pr.number,
@@ -1719,6 +1725,56 @@ mod tests {
         let spec = preview_app_spec(&parent, &pr, "pr-7.app.example.com".parse()?);
         assert_eq!(spec.domains, ["pr-7.app.example.com".parse()?]);
         assert_eq!(spec.canonical_domain, None);
+        spec.validate()?;
+        Ok(())
+    }
+
+    /// The requirement: a preview is isolated from production data and side effects, so it must
+    /// not inherit the parent's named volumes, host firewall ports, or lifecycle hooks. Otherwise
+    /// untrusted PR code reaches production volumes and the parent's migration hooks run in it.
+    #[test]
+    fn a_preview_does_not_inherit_parent_volumes_ports_or_hooks() -> anyhow::Result<()> {
+        let mut request = git_request("parent-app");
+        request.spec.domains = vec!["app.example.com".parse()?];
+        request.spec.volumes = vec![r3v3rs3_api::container::VolumeMount {
+            volume: "app-data".parse()?,
+            target: "/var/lib/app".parse()?,
+            read_only: false,
+        }];
+        request.spec.host_ports = vec![r3v3rs3_api::firewall::HostPort::single(
+            r3v3rs3_api::firewall::Transport::Udp,
+            3478,
+        )];
+        request.spec.lifecycle_hooks = Some(r3v3rs3_api::platform::DeploymentLifecycleHooks {
+            pre_deploy: Some("migrate --force".to_string()),
+            post_deploy: None,
+        });
+        let parent = AppEntry {
+            id: "p1".parse()?,
+            name: request.name,
+            target: request.target,
+            spec: request.spec,
+            git_token_set: false,
+            webhook_secret_set: false,
+            hook: None,
+            update: None,
+            catalog_update: None,
+            stopped: false,
+            deploy_needed: false,
+            running_rollback: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let pr = PrPayload {
+            action: PrAction::Opened,
+            number: 7,
+            branch: "feature".into(),
+            commit: None,
+        };
+        let spec = preview_app_spec(&parent, &pr, "pr-7.app.example.com".parse()?);
+        assert!(spec.volumes.is_empty());
+        assert!(spec.host_ports.is_empty());
+        assert_eq!(spec.lifecycle_hooks, None);
         spec.validate()?;
         Ok(())
     }

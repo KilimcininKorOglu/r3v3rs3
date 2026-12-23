@@ -583,7 +583,7 @@ Git ve Compose uygulamaları için r3v3rs3, her pull request veya merge request 
 
 - **WebUI'de Açma**: Uygulama ayarları formunda **Geçici Pull Request Önizleme Ortamları** seçeneğini işaretleyin.
 - **Alan Adı Şablonu**: `{pr}` ve `{app}` yer tutucularını kullanarak isteğe bağlı bir alan adı kalıbı belirleyin (örn. `pr-{pr}.app.example.com`). Boş bırakıldığında r3v3rs3 uygulamanın birincil alan adını önekler (`pr-{pr}.<alan_adi>`) veya `pr-{pr}-{app}.localhost` kullanır.
-- **Ortam Değişkenleri & Secret'lar**: Önizleme ortamları ana uygulamanın tüm ortam değişkenlerini, şifrelenmiş secret'larını ve Git erişim token'larını otomatik olarak devralır. Host portları ana uygulama veya diğer önizlemelerle port çakışmasını önlemek için dinamik olarak serbest bırakılır.
+- **Ortam Değişkenleri & Secret'lar**: Önizleme ortamları ana uygulamanın tüm ortam değişkenlerini, şifrelenmiş secret'larını ve Git erişim token'larını otomatik olarak devralır. Bir önizleme ana uygulamanın named volume'lerini, sabit host portunu, host firewall portlarını ve lifecycle hook'larını devralmaz. Böylece güvenilmeyen pull request kodu, production uygulamasının verisine erişemez, host portuyla çakışmaz, firewall portlarını açmaz ve deploy hook'larını çalıştırmaz.
 - **Otomatik Yaşam Döngüsü**: Pull Request açıldığında veya yeniden açıldığında r3v3rs3 önizleme uygulamasını oluşturur ve trafiği ona yönlendirir. Pull request'e gönderilen yeni commit'ler güncellemeleri tetikler (`synchronize`). Pull Request kapatıldığında veya merge edildiğinde r3v3rs3 önizleme uygulamasını, konteynerlerini, proxy route'larını ve volume'lerini tamamen temizler.
 
 ## Git sağlayıcıları

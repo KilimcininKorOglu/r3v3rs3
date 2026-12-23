@@ -583,7 +583,7 @@ For Git and Compose apps, r3v3rs3 can automatically deploy temporary preview env
 
 - **Enable in WebUI**: In the app settings form, toggle **Ephemeral Pull Request Previews**.
 - **Domain Template**: Configure an optional domain pattern using `{pr}` and `{app}` placeholders, such as `pr-{pr}.app.example.com`. When left blank, r3v3rs3 automatically prefixes the app's primary domain (`pr-{pr}.<primary_domain>`), or falls back to `pr-{pr}-{app}.localhost`.
-- **Environment & Secrets**: Preview environments inherit all environment variables, sealed secrets, and Git access tokens from the parent app. Host ports are automatically unpinned so preview containers never conflict with the primary application or other preview environments.
+- **Environment & Secrets**: Preview environments inherit all environment variables, sealed secrets, and Git access tokens from the parent app. A preview does not inherit the parent's named volumes, fixed host port, host firewall ports, or lifecycle hooks, so untrusted pull request code never reaches the production app's data, conflicts with its host port, opens its firewall ports, or runs its deploy hooks.
 - **Automated Lifecycle**: When a pull request is opened or reopened, r3v3rs3 provisions the preview app and routes traffic to it. New commits pushed to the pull request trigger updates (`synchronize`). When the pull request is closed or merged, r3v3rs3 automatically removes the preview app, stops its containers, and cleans up all associated proxy routes and volumes.
 
 ## Git Providers
