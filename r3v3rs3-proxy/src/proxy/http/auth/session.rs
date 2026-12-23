@@ -155,14 +155,15 @@ impl SessionService {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Returns true when the token belongs to an unexpired session of the host, and the account
-    /// of the session still sees the proxy.
-    async fn is_valid(&self, token: &str, host: &str, proxy: ShortId) -> bool {
+    /// Returns true when the token belongs to an unexpired session of the host that this
+    /// authenticator started (`binding`), and the account of the session still sees the proxy.
+    async fn is_valid(&self, token: &str, host: &str, proxy: ShortId, binding: &str) -> bool {
         let expiry = self.state().expiry();
         match self.backend.get(SessionScope::Proxy, token).await {
             Ok(record) => record.is_some_and(|record| {
                 record.is_active(expiry)
                     && record.subject.eq_ignore_ascii_case(host)
+                    && record.binding.as_deref() == Some(binding)
                     && self.can_open(&record, proxy)
             }),
             Err(err) => {
@@ -196,16 +197,27 @@ impl SessionService {
         &self,
         host: &str,
         account: &str,
+        binding: &str,
     ) -> Result<(String, Duration), Error> {
-        let record = SessionRecord::proxy(host, account);
+        let record = SessionRecord::proxy(host, account, binding);
         self.create_session(record).await
     }
 
-    pub(crate) async fn get_proxy_session(&self, token: &str, host: &str) -> Option<String> {
+    /// Returns the account of an unexpired session of the host that the authenticator of `binding`
+    /// started. A token minted by another proxy, route or auth method has a different binding and
+    /// returns `None`.
+    pub(crate) async fn get_proxy_session(
+        &self,
+        token: &str,
+        host: &str,
+        binding: &str,
+    ) -> Option<String> {
         let expiry = self.state().expiry();
         match self.backend.get(SessionScope::Proxy, token).await {
             Ok(Some(record))
-                if record.is_active(expiry) && record.subject.eq_ignore_ascii_case(host) =>
+                if record.is_active(expiry)
+                    && record.subject.eq_ignore_ascii_case(host)
+                    && record.binding.as_deref() == Some(binding) =>
             {
                 record.account
             }
@@ -383,10 +395,23 @@ impl SessionAuthenticator {
         ctx: &AuthContext<'_>,
     ) -> Result<(), AuthRejection> {
         let host = ctx.host.unwrap_or_default();
-        let signed_in = match session_token(req.headers()) {
-            Some(token) => self.service.is_valid(token, host, self.proxy).await,
-            None => false,
-        };
+        let binding = session_binding(self.proxy);
+        // The browser may send a session cookie for every nested route, so try each value and
+        // accept the one this authenticator started.
+        let tokens: Vec<String> = cookie_values(req.headers(), COOKIE_NAME)
+            .map(str::to_string)
+            .collect();
+        let mut signed_in = false;
+        for token in &tokens {
+            if self
+                .service
+                .is_valid(token, host, self.proxy, &binding)
+                .await
+            {
+                signed_in = true;
+                break;
+            }
+        }
         if !signed_in {
             return Err(AuthRejection::Response(Box::new(sign_in_required(
                 req, ctx,
@@ -438,7 +463,11 @@ impl SessionAuthenticator {
                 StatusCode::TOO_MANY_REQUESTS,
             );
         }
-        let record = SessionRecord::proxy(ctx.host.unwrap_or_default(), &form.username);
+        let record = SessionRecord::proxy(
+            ctx.host.unwrap_or_default(),
+            &form.username,
+            &session_binding(self.proxy),
+        );
         let verification = match self.service.verify(&form).await {
             Verification::Failed => Verification::Failed,
             // An account that does not see the proxy gets the answer of a wrong password.
@@ -469,8 +498,18 @@ impl SessionAuthenticator {
     }
 
     async fn logout(&self, headers: &HeaderMap, ctx: &AuthContext<'_>) -> Response<Full<Bytes>> {
-        if let Some(token) = session_token(headers) {
-            self.service.remove_session(token).await;
+        let host = ctx.host.unwrap_or_default();
+        let binding = session_binding(self.proxy);
+        // End only the session this authenticator started, so a logout of one nested route keeps
+        // the sessions of the others.
+        for token in cookie_values(headers, COOKIE_NAME) {
+            if self
+                .service
+                .is_valid(token, host, self.proxy, &binding)
+                .await
+            {
+                self.service.remove_session(token).await;
+            }
         }
         let path = cookie_path(ctx);
         let cookie = format!(
@@ -603,8 +642,10 @@ where
     }
 }
 
-fn session_token(headers: &HeaderMap) -> Option<&str> {
-    cookie_values(headers, COOKIE_NAME).next()
+/// The binding of a panel-account session of `proxy`. A session cookie is accepted only by the
+/// `Session` authenticator of the same proxy, never by another proxy or by an OIDC authenticator.
+fn session_binding(proxy: ShortId) -> String {
+    format!("session:{proxy}")
 }
 
 /// Removes the session cookie, so the upstream server never receives the session token.

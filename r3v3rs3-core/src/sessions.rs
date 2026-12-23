@@ -48,6 +48,12 @@ pub struct SessionRecord {
     /// The account that started a proxy session. A proxy session without an account is invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Binds a proxy session to the authenticator that started it: the proxy id, the auth method,
+    /// and for OIDC the identity of the provider config. A session is valid only for a request
+    /// whose authenticator computes the same binding, so a token minted by one proxy, route or
+    /// auth method is refused elsewhere. `None` for admin and login sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
 }
 
 impl SessionRecord {
@@ -56,13 +62,15 @@ impl SessionRecord {
             subject: subject.to_string(),
             started_at: unix_now(),
             account: None,
+            binding: None,
         }
     }
 
-    /// A session that the account starts on the host of a proxy.
-    pub fn proxy(host: &str, account: &str) -> Self {
+    /// A session that the account starts on the host of a proxy, bound to its authenticator.
+    pub fn proxy(host: &str, account: &str, binding: &str) -> Self {
         Self {
             account: Some(account.to_string()),
+            binding: Some(binding.to_string()),
             ..Self::new(host)
         }
     }
@@ -177,7 +185,7 @@ mod tests {
     #[tokio::test]
     async fn expired_sessions_are_removed() -> Result<(), Error> {
         let sessions = LocalSessions::default();
-        let record = SessionRecord::proxy("example.com", "admin");
+        let record = SessionRecord::proxy("example.com", "admin", "session:web");
         let token = sessions.create(SessionScope::Proxy, record, HOUR).await?;
         sessions.remove_expired(HOUR).await?;
         assert!(sessions.get(SessionScope::Proxy, &token).await?.is_some());
@@ -192,6 +200,7 @@ mod tests {
             subject: "admin".into(),
             started_at: unix_now() - 120 * 1000,
             account: None,
+            binding: None,
         };
         assert!(old.is_active(Duration::from_secs(180)));
         assert!(!old.is_active(Duration::from_secs(60)));

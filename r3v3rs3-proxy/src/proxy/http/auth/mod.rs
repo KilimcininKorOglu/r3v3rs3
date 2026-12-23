@@ -122,6 +122,7 @@ impl Authenticator {
                 *oidc,
                 tls_client_config.clone(),
                 sessions.clone(),
+                proxy,
             ))),
         };
         Some(Arc::new(authenticator))

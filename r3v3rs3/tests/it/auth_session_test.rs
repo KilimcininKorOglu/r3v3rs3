@@ -589,6 +589,89 @@ async fn session_cookie_scoped_to_base_path_and_stripped_on_unprotected_route() 
     .await
 }
 
+/// BUG-465: a panel session is bound to the proxy it was created on. A cookie minted on one
+/// Session proxy is refused by another Session proxy on the same host, and still works on its own.
+#[tokio::test]
+async fn a_panel_session_is_bound_to_its_proxy() -> anyhow::Result<()> {
+    let port_a = alloc_tcp_port().await?;
+    let port_b = alloc_tcp_port().await?;
+    let mut upstream = mockito::Server::new_async().await;
+    upstream
+        .mock("GET", mockito::Matcher::Any)
+        .with_body("ok")
+        .create_async()
+        .await;
+    let make = || HttpProxy {
+        vhosts: vec!["localhost".parse().unwrap()],
+        routes: vec![http_route("/", &upstream.url(), None)],
+        upgrade_insecure: false,
+        auth: AuthPolicy::Session,
+        ..Default::default()
+    };
+    let storage = TestStorage::builder()
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .ports(vec![
+            http_port_entry("sa", &port_a),
+            http_port_entry("sb", &port_b),
+        ])
+        .proxies(vec![
+            http_proxy_entry("psa", "sa", make()),
+            http_proxy_entry("psb", "sb", make()),
+        ])
+        .build();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        verify_session_cross_proxy(&client, &port_a, &port_b).await
+    })
+    .await
+}
+
+/// Signs in on proxy A, then checks that proxy B on the same host refuses the cookie while A keeps
+/// it.
+async fn verify_session_cross_proxy(
+    client: &reqwest::Client,
+    port_a: &TestPort,
+    port_b: &TestPort,
+) -> anyhow::Result<()> {
+    let resp = client
+        .post(port_a.http_url("/.r3v3rs3/auth/login"))
+        .form(&[("username", "admin"), ("password", "secret")])
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let session = resp.headers()[SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let resp = client
+        .get(port_b.http_url("/"))
+        .header(COOKIE, &session)
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FOUND,
+        "another proxy accepted the session"
+    );
+
+    let resp = client
+        .get(port_a.http_url("/"))
+        .header(COOKIE, &session)
+        .send()
+        .await?;
+    assert_ne!(
+        resp.status(),
+        StatusCode::FOUND,
+        "the refusal ended the session"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn app_cookies_preserved_on_proxied_requests() -> anyhow::Result<()> {
     let port = alloc_tcp_port().await?;

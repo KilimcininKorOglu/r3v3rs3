@@ -20,11 +20,12 @@ use hyper::{
 };
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use r3v3rs3_api::app::is_loopback_host;
+use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::policy::{OidcAuth, default_oidc_scopes, is_email_allowed};
 use r3v3rs3_api::subject_name::SubjectName;
 use r3v3rs3_api::vhost::VirtualHost;
 use rand::distr::{Alphanumeric, SampleString};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -44,6 +45,7 @@ pub struct OidcAuthenticator {
     config: OidcAuth,
     client: HttpClient,
     sessions: Arc<SessionService>,
+    binding: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,13 +61,16 @@ impl OidcAuthenticator {
         config: OidcAuth,
         tls_client_config: Arc<ClientConfig>,
         sessions: Arc<SessionService>,
+        proxy: ShortId,
     ) -> Self {
         let client =
             Client::builder(TokioExecutor::new()).build(HttpsConnector::new(tls_client_config));
+        let binding = oidc_binding(proxy, &config);
         Self {
             config,
             client,
             sessions,
+            binding,
         }
     }
 
@@ -96,11 +101,22 @@ impl OidcAuthenticator {
         ctx: &AuthContext<'_>,
     ) -> Result<(), AuthRejection> {
         let host = ctx.host.unwrap_or_default();
-        let token = oidc_token(req.headers());
-        let user = match token {
-            Some(t) => self.sessions.get_proxy_session(&t, host).await,
-            None => None,
-        };
+        // The browser may send an OIDC cookie for every nested route, so try each value and accept
+        // the one this authenticator started (its proxy, route and provider config).
+        let tokens: Vec<String> = cookie_values(req.headers(), COOKIE_NAME)
+            .map(str::to_string)
+            .collect();
+        let mut user = None;
+        for token in &tokens {
+            if let Some(account) = self
+                .sessions
+                .get_proxy_session(token, host, &self.binding)
+                .await
+            {
+                user = Some(account);
+                break;
+            }
+        }
         let Some(user) = user else {
             return Err(AuthRejection::Response(Box::new(sign_in_required(
                 req, ctx,
@@ -170,8 +186,21 @@ impl OidcAuthenticator {
         if !verify_origin(headers, ctx) {
             return text_response(StatusCode::FORBIDDEN, "Cross-origin request rejected\n");
         }
-        if let Some(token) = oidc_token(headers) {
-            self.sessions.remove_proxy_session(&token).await;
+        // End only the session this authenticator started, so a logout on one route or provider
+        // keeps the sessions of the others.
+        let host = ctx.host.unwrap_or_default();
+        let tokens: Vec<String> = cookie_values(headers, COOKIE_NAME)
+            .map(str::to_string)
+            .collect();
+        for token in &tokens {
+            if self
+                .sessions
+                .get_proxy_session(token, host, &self.binding)
+                .await
+                .is_some()
+            {
+                self.sessions.remove_proxy_session(token).await;
+            }
         }
         let secure = secure_attr(ctx);
         let path = cookie_path(ctx);
@@ -294,7 +323,11 @@ impl OidcAuthenticator {
         target: &str,
     ) -> Response<Full<Bytes>> {
         let host = ctx.host.unwrap_or("localhost");
-        let (token, expiry) = match self.sessions.create_proxy_session(host, user).await {
+        let (token, expiry) = match self
+            .sessions
+            .create_proxy_session(host, user, &self.binding)
+            .await
+        {
             Ok(session) => session,
             Err(err) => {
                 error!(%err, "failed to create proxy session");
@@ -530,10 +563,22 @@ fn secure_attr(ctx: &AuthContext<'_>) -> &'static str {
     if ctx.proto == "http" { "" } else { "; Secure" }
 }
 
-fn oidc_token(headers: &HeaderMap) -> Option<String> {
-    cookie_values(headers, COOKIE_NAME)
-        .next()
-        .map(str::to_string)
+/// The binding of an OIDC session: the proxy and a fingerprint of the provider identity, so a
+/// token this authenticator minted is refused by another proxy, another route of the same proxy
+/// with a different config, and the panel `Session` authenticator. `allowed_emails` is left out of
+/// the fingerprint because `authorize` re-checks the allowlist on every request, so a list change
+/// must not sign everyone out.
+fn oidc_binding(proxy: ShortId, config: &OidcAuth) -> String {
+    let identity = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        config.issuer_url,
+        config.authorization_url,
+        config.token_url,
+        config.userinfo_url,
+        config.client_id,
+    );
+    let fingerprint = hex::encode(Sha256::digest(identity.as_bytes()));
+    format!("oidc:{proxy}:{fingerprint}")
 }
 
 pub(crate) fn remove_oidc_cookie(headers: &mut HeaderMap) {

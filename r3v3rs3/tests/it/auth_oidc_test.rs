@@ -1,6 +1,6 @@
 use r3v3rs3_api::{
     policy::{AuthPolicy, OidcAuth},
-    proxy::HttpProxy,
+    proxy::{HttpProxy, Route},
     tls::ClientAuthMode,
 };
 use reqwest::{
@@ -8,6 +8,7 @@ use reqwest::{
     header::{COOKIE, HeaderMap, LOCATION, ORIGIN, SET_COOKIE},
     redirect::Policy,
 };
+use std::collections::HashMap;
 
 use crate::common;
 use common::{
@@ -737,4 +738,361 @@ async fn oidc_cookie_scoped_to_base_path_and_stripped_on_unprotected_route() -> 
         Ok(())
     })
     .await
+}
+
+/// BUG-465: an OIDC session minted by one proxy is refused by another proxy on the same host, and
+/// still works on its own proxy. Safe session management: a proxy session is usable only where it
+/// was created.
+#[tokio::test]
+async fn an_oidc_session_is_bound_to_the_proxy_that_created_it() -> anyhow::Result<()> {
+    let port_a = alloc_tcp_port().await?;
+    let port_b = alloc_tcp_port().await?;
+    let claims =
+        r#"{"email":"alice@example.com","sub":"s","aud":"test-client-id","exp":9999999999}"#;
+    let (_server, _mock, auth, token) = token_server(claims, "test-client-secret", 1).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let up = upstream
+        .mock("GET", "/protected")
+        .with_body("ok")
+        .expect(2)
+        .create_async()
+        .await;
+    // Two OIDC proxies, same host, identical provider config, different proxy ids.
+    let make = || {
+        oidc_proxy(
+            &upstream.url(),
+            auth.clone(),
+            token.clone(),
+            vec!["alice@example.com".into()],
+        )
+    };
+    let storage = TestStorage::builder()
+        .ports(vec![
+            http_port_entry("pa", &port_a),
+            http_port_entry("pb", &port_b),
+        ])
+        .proxies(vec![
+            http_proxy_entry("proxya", "pa", make()),
+            http_proxy_entry("proxyb", "pb", make()),
+        ])
+        .build();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        verify_cross_proxy(&client, &port_a, &port_b).await
+    })
+    .await?;
+    up.assert_async().await;
+    Ok(())
+}
+
+/// Mints a session on proxy A, then checks that proxy B on the same host refuses the cookie while
+/// proxy A still accepts it.
+async fn verify_cross_proxy(
+    client: &reqwest::Client,
+    port_a: &common::TestPort,
+    port_b: &common::TestPort,
+) -> anyhow::Result<()> {
+    let base = port_a.http_url("");
+    let (state_val, state_token) = do_oidc_login(client, base.as_str()).await?;
+    let session = do_oidc_callback(client, base.as_str(), &state_val, &state_token).await?;
+
+    let resp = client
+        .get(port_a.http_url("/protected"))
+        .header(COOKIE, &session)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = client
+        .get(port_b.http_url("/protected"))
+        .header(COOKIE, &session)
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FOUND,
+        "another proxy accepted the session"
+    );
+
+    let resp = client
+        .get(port_a.http_url("/protected"))
+        .header(COOKIE, &session)
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the refusal ended the session"
+    );
+    Ok(())
+}
+
+/// BUG-465: two routes of one proxy may carry different OIDC configs. A session minted on one route
+/// is refused by the other, because the binding carries a fingerprint of the provider config.
+#[tokio::test]
+async fn an_oidc_session_is_bound_to_the_config_of_its_route() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let claims = r#"{"email":"alice@example.com","sub":"s","aud":"client-a","exp":9999999999}"#;
+    let (_server, _mock, auth, token) = token_server(claims, "test-client-secret", 1).await;
+    let mut upstream = mockito::Server::new_async().await;
+    upstream
+        .mock("GET", mockito::Matcher::Any)
+        .with_body("ok")
+        .create_async()
+        .await;
+    let route_a = oidc_route("/a", &upstream.url(), "client-a", &auth, &token);
+    let route_b = oidc_route("/b", &upstream.url(), "client-b", &auth, &token);
+    let proxy = HttpProxy {
+        vhosts: vec!["localhost".parse().unwrap()],
+        routes: vec![route_a, route_b],
+        ..Default::default()
+    };
+    let storage = TestStorage::builder()
+        .ports(vec![http_port_entry("pr", &port)])
+        .proxies(vec![http_proxy_entry("pxr", "pr", proxy)])
+        .build();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        verify_cross_route(&client, &port).await
+    })
+    .await
+}
+
+/// Builds a route whose OIDC override uses `client_id` and admits alice@example.com.
+fn oidc_route(
+    prefix: &str,
+    upstream: &str,
+    client_id: &str,
+    auth_url: &str,
+    token_url: &str,
+) -> Route {
+    let mut route = http_route(prefix, upstream, None);
+    route.auth = Some(AuthPolicy::Oidc(Box::new(OidcAuth {
+        issuer_url: String::new(),
+        authorization_url: auth_url.to_string(),
+        token_url: token_url.to_string(),
+        userinfo_url: String::new(),
+        client_id: client_id.into(),
+        client_secret: "test-client-secret".into(),
+        client_secret_set: true,
+        scopes: vec!["openid".into(), "email".into()],
+        allowed_emails: vec!["alice@example.com".into()],
+    })));
+    route
+}
+
+/// Mints a session under route `/a`, then checks that route `/b` refuses it and `/a` keeps it.
+async fn verify_cross_route(
+    client: &reqwest::Client,
+    port: &common::TestPort,
+) -> anyhow::Result<()> {
+    let base = port.http_url("");
+    let session = oidc_session_under(client, base.as_str(), "/a").await?;
+
+    let resp = client
+        .get(port.http_url("/a/x"))
+        .header(COOKIE, &session)
+        .send()
+        .await?;
+    assert_ne!(
+        resp.status(),
+        StatusCode::FOUND,
+        "the route refused its own session"
+    );
+
+    let resp = client
+        .get(port.http_url("/b/x"))
+        .header(COOKIE, &session)
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FOUND,
+        "a route accepted another config's session"
+    );
+    Ok(())
+}
+
+/// Runs the login and callback under a route prefix and returns the `r3v3rs3_oidc` cookie.
+async fn oidc_session_under(
+    client: &reqwest::Client,
+    base: &str,
+    prefix: &str,
+) -> anyhow::Result<String> {
+    let resp = client
+        .get(format!(
+            "{base}{prefix}/.r3v3rs3/auth/oidc/login?redirect=%2F"
+        ))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let hdr = extract_set_cookie(&resp, "r3v3rs3_oidc_state=");
+    let state_val = hdr
+        .split(';')
+        .next()
+        .unwrap()
+        .trim_start_matches("r3v3rs3_oidc_state=");
+    let (state_token, _) = state_val.split_once(':').unwrap();
+    let resp = client
+        .get(format!(
+            "{base}{prefix}/.r3v3rs3/auth/oidc/callback?code=c&state={state_token}"
+        ))
+        .header(COOKIE, format!("r3v3rs3_oidc_state={state_val}"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    Ok(extract_set_cookie(&resp, "r3v3rs3_oidc=")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string())
+}
+
+/// BUG-465: a panel session token is bound to its `Session` authenticator, so it is refused when
+/// replayed under the OIDC cookie name on an OIDC proxy with an empty allowlist.
+#[tokio::test]
+async fn a_panel_session_token_is_refused_as_an_oidc_cookie() -> anyhow::Result<()> {
+    let port_s = alloc_tcp_port().await?;
+    let port_o = alloc_tcp_port().await?;
+    let mut upstream = mockito::Server::new_async().await;
+    upstream
+        .mock("GET", mockito::Matcher::Any)
+        .with_body("ok")
+        .create_async()
+        .await;
+    let session_proxy = HttpProxy {
+        vhosts: vec!["localhost".parse().unwrap()],
+        routes: vec![http_route("/", &upstream.url(), None)],
+        upgrade_insecure: false,
+        auth: AuthPolicy::Session,
+        ..Default::default()
+    };
+    let storage = TestStorage::builder()
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .ports(vec![
+            http_port_entry("ps", &port_s),
+            http_port_entry("po", &port_o),
+        ])
+        .proxies(vec![
+            http_proxy_entry("pxs", "ps", session_proxy),
+            http_proxy_entry(
+                "pxo",
+                "po",
+                oidc_proxy(
+                    "http://127.0.0.1:1",
+                    "http://127.0.0.1:1/a".into(),
+                    "http://127.0.0.1:1/t".into(),
+                    vec![],
+                ),
+            ),
+        ])
+        .build();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        verify_session_as_oidc(&client, &port_s, &port_o).await
+    })
+    .await
+}
+
+/// Signs in to the Session proxy, then replays the token under the OIDC cookie name on the OIDC
+/// proxy and checks it is refused while the panel session stays valid.
+async fn verify_session_as_oidc(
+    client: &reqwest::Client,
+    port_s: &common::TestPort,
+    port_o: &common::TestPort,
+) -> anyhow::Result<()> {
+    let resp = client
+        .post(port_s.http_url("/.r3v3rs3/auth/login"))
+        .form(&[("username", "admin"), ("password", "secret")])
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let session = resp.headers()[SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let raw = session.strip_prefix("r3v3rs3_session=").unwrap();
+
+    let resp = client
+        .get(port_o.http_url("/x"))
+        .header(COOKIE, format!("r3v3rs3_oidc={raw}"))
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FOUND,
+        "the OIDC proxy accepted a panel session token"
+    );
+
+    let resp = client
+        .get(port_s.http_url("/"))
+        .header(COOKIE, &session)
+        .send()
+        .await?;
+    assert_ne!(
+        resp.status(),
+        StatusCode::FOUND,
+        "the refusal ended the session"
+    );
+    Ok(())
+}
+
+/// BUG-465: with nested OIDC routes a browser may send several `r3v3rs3_oidc` cookies. A wrong
+/// value before the valid one must not lock the visitor out of a login loop.
+#[tokio::test]
+async fn a_second_oidc_cookie_does_not_cause_a_login_loop() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let claims =
+        r#"{"email":"alice@example.com","sub":"s","aud":"test-client-id","exp":9999999999}"#;
+    let (_server, _mock, auth, token) = token_server(claims, "test-client-secret", 1).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let up = upstream
+        .mock("GET", "/protected")
+        .with_body("ok")
+        .expect(1)
+        .create_async()
+        .await;
+    let storage = TestStorage::builder()
+        .ports(vec![http_port_entry("pc", &port)])
+        .proxies(vec![http_proxy_entry(
+            "pxc",
+            "pc",
+            oidc_proxy(
+                &upstream.url(),
+                auth,
+                token,
+                vec!["alice@example.com".into()],
+            ),
+        )])
+        .build();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let base = port.http_url("");
+        let (state_val, state_token) = do_oidc_login(&client, base.as_str()).await?;
+        let session = do_oidc_callback(&client, base.as_str(), &state_val, &state_token).await?;
+        let raw = session.strip_prefix("r3v3rs3_oidc=").unwrap();
+        let resp = client
+            .get(port.http_url("/protected"))
+            .header(
+                COOKIE,
+                format!("r3v3rs3_oidc=junk-token; r3v3rs3_oidc={raw}"),
+            )
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        Ok(())
+    })
+    .await?;
+    up.assert_async().await;
+    Ok(())
 }

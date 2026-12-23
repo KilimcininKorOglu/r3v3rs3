@@ -755,6 +755,8 @@ TOTP kodu yalnız TOTP'si açık hesaplarda istenir. `r3v3rs3_session` cookie'si
 
 Yalnız proxy'yi görebilen hesaplar giriş yapar. Proxy listesi olan bir hesap yalnız listesindeki proxy'leri görür. r3v3rs3 hesabı her istekte kontrol eder. Hesap silinirse, hesap değişirse veya proxy hesabın listesinden çıkarılırsa oturum sona erer. r3v3rs3 oturumun hesabını kaydetmeye başlamadan önce açılan oturumlar geçersizdir. Bu durumda istemci yeniden giriş yapar.
 
+Bir oturum, kendisini oluşturan proxy'ye ve kimlik doğrulama yöntemine bağlıdır. Bir proxy'nin oturum cookie'si aynı host'taki başka bir proxy tarafından reddedilir. OIDC cookie'si Session girişinde, Session cookie'si de OIDC'de reddedilir.
+
 `config.toml` dosyasındaki `[admin]` ayarları bu oturumlara da uygulanır:
 
 - `session_expiry`: Oturumun geçerlilik süresi. En az 5 dakika olabilir.

@@ -265,6 +265,7 @@ mod tests {
             subject: subject.to_string(),
             started_at,
             account: None,
+            binding: None,
         };
         let expected = Caller {
             username: "viewer".to_string(),
@@ -292,6 +293,7 @@ mod tests {
             subject: "viewer".to_string(),
             started_at,
             account: None,
+            binding: None,
         };
         assert_eq!(directory.caller(&session(1_700_000_000_100)), None);
         assert!(directory.caller(&session(1_700_000_000_800)).is_some());
