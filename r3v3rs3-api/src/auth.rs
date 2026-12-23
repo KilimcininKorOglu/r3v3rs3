@@ -219,6 +219,9 @@ pub struct AccountUpdate {
     /// A new password. Absent keeps the password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Needed when an account changes its own password.
+    #[serde(flatten)]
+    pub confirmation: Reauthentication,
 }
 
 /// The result of a new account. The admin API shows the TOTP secret only once.
@@ -287,14 +290,28 @@ pub struct PasskeyChallenge {
     pub rp_id: String,
 }
 
+/// The password and the TOTP code of the caller, which confirm a change of its own sign-in
+/// methods. The type has no `Debug`, so no log holds the password.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Reauthentication {
+    /// The current password of the account that sends the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<String>,
+    /// The TOTP code, when TOTP is on for the account. A code works only once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+}
+
 /// Registration of a new passkey credential.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct PasskeyRegisterRequest {
     pub name: String,
     pub credential_id: String,
     pub public_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_data_json: Option<String>,
+    #[serde(flatten)]
+    pub confirmation: Reauthentication,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]

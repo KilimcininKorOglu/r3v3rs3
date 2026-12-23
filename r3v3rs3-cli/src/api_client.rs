@@ -319,6 +319,7 @@ fn build_account_create_payload(
 fn build_account_update_payload(
     password: Option<String>,
     role: Option<String>,
+    confirmation: r3v3rs3_api::auth::Reauthentication,
     payload: Option<String>,
 ) -> anyhow::Result<r3v3rs3_api::auth::AccountUpdate> {
     if let Some(p) = payload {
@@ -337,6 +338,7 @@ fn build_account_update_payload(
             password,
             role: r,
             proxies: None,
+            confirmation,
         })
     }
 }
@@ -2851,9 +2853,10 @@ impl ApiClient {
         username: &str,
         password: Option<String>,
         role: Option<String>,
+        confirmation: r3v3rs3_api::auth::Reauthentication,
         payload: Option<String>,
     ) -> anyhow::Result<()> {
-        let val = build_account_update_payload(password, role, payload)?;
+        let val = build_account_update_payload(password, role, confirmation, payload)?;
         let res = self
             .request(
                 Method::PUT,
@@ -4015,6 +4018,7 @@ protocol: http
         let update = build_account_update_payload(
             Some("newpw".to_string()),
             Some("viewer".to_string()),
+            Default::default(),
             None,
         )
         .unwrap();

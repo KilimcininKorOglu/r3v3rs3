@@ -929,7 +929,7 @@ async fn an_oauth_token_with_the_read_scope_changes_no_sign_in_data() -> anyhow:
         let token_path = format!("/api/auth/tokens/{id}");
         let refused = [
             (Method::POST, "/api/auth/passkey/register"),
-            (Method::DELETE, "/api/auth/passkey/any"),
+            (Method::POST, "/api/auth/passkey/any/delete"),
             (Method::POST, "/api/auth/tokens"),
             (Method::DELETE, token_path.as_str()),
         ];
@@ -3799,7 +3799,11 @@ async fn change_admin_password(addr: SocketAddr, cookie: &str) -> anyhow::Result
     let res = Client::new()
         .put(format!("http://{addr}/api/accounts/admin"))
         .header("Cookie", cookie)
-        .json(&json!({"role": "admin", "password": "new-password"}))
+        .json(&json!({
+            "role": "admin",
+            "password": "new-password",
+            "current_password": "password",
+        }))
         .send()
         .await?;
     assert_eq!(res.status(), StatusCode::OK);
@@ -4045,14 +4049,7 @@ async fn changing_password_revokes_mcp_access_token() -> anyhow::Result<()> {
 
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let cookie = session(&client, &addr).await?;
-        let update = json!({"role": "admin", "password": "new-password"});
-        let put_res = client
-            .put(format!("http://{addr}/api/accounts/admin"))
-            .header("Cookie", &cookie)
-            .json(&update)
-            .send()
-            .await?;
-        assert_eq!(put_res.status(), StatusCode::OK);
+        change_admin_password(addr, &cookie).await?;
 
         let res = client
             .post(format!("http://{addr}/api/mcp"))
@@ -4298,6 +4295,38 @@ async fn unknown_choices_are_refused() -> anyhow::Result<()> {
         let accounts = mcp_call(&client, "list_accounts", json!({})).await?;
         assert!(!accounts.contains("\"typo\""), "{accounts}");
         assert!(accounts.contains("\"editor\""), "{accounts}");
+        client.cancel().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Source: OWASP ASVS 5.0 7.5.1 (a full re-authentication before a change of the authentication
+/// factors). A client that holds the MCP access of an admin does not take over the account with a
+/// new password. The password of another account needs no confirmation.
+#[tokio::test]
+async fn the_own_password_changes_only_with_the_current_one() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-own-password")?;
+    with_admin(&dir.0, |addr| async move {
+        let client = mcp_client(addr, &access_token(&addr).await?).await?;
+        let own = |password: &str, current: Option<&str>| {
+            json!({ "username": "admin", "role": "admin", "password": password,
+                    "current_password": current })
+        };
+        for current in [None, Some("guess")] {
+            mcp_call(&client, "update_account", own("stolen-secret", current))
+                .await
+                .expect_err("the password changed without the current one");
+        }
+        session_as(&addr, "admin", "password").await?;
+
+        let other = json!({ "username": "editor", "role": "editor", "password": "editor-secret" });
+        let answer = mcp_call(&client, "update_account", other).await?;
+        assert!(answer.contains("updated"), "{answer}");
+        let confirmed = own("new-admin-secret", Some("password"));
+        let answer = mcp_call(&client, "update_account", confirmed).await?;
+        assert!(answer.contains("updated"), "{answer}");
+        session_as(&addr, "admin", "new-admin-secret").await?;
         client.cancel().await?;
         Ok(())
     })

@@ -13,7 +13,72 @@ use common::{
 
 #[tokio::test]
 async fn an_admin_manages_the_accounts_through_the_admin_api() -> anyhow::Result<()> {
-    let dir = std::env::temp_dir().join(format!("r3v3rs3-accounts-api-{}", std::process::id()));
+    with_accounts("accounts-api", manage_the_accounts).await
+}
+
+/// Source: OWASP ASVS 5.0 7.5.1 (a full re-authentication before a change of the authentication
+/// factors). The attack: a person takes over an open session or an edit token of an admin and
+/// sets a new password, so the owner loses the account.
+#[tokio::test]
+async fn an_admin_confirms_a_change_of_its_own_password() -> anyhow::Result<()> {
+    with_accounts("own-password", |addr| async move {
+        let admin = session_cookie(addr, "admin", "secret").await?;
+        check_unconfirmed_own_password(addr, &admin).await?;
+        // The refused changes kept the session and the password.
+        let (status, _) = send(addr, Method::GET, "/api/session", &admin, None).await?;
+        assert_eq!(status, 200);
+        login_when_allowed(addr, "admin", "secret").await?;
+
+        let change = Some(json!({
+            "role": "admin",
+            "password": "new-admin-secret",
+            "current_password": "secret",
+        }));
+        let (status, body) = send(addr, Method::PUT, OWN_PATH, &admin, change).await?;
+        assert_eq!(status, 200, "{body}");
+        let (status, _) = send(addr, Method::GET, "/api/session", &admin, None).await?;
+        assert_eq!(status, 401);
+        login_when_allowed(addr, "admin", "new-admin-secret").await?;
+        Ok(())
+    })
+    .await
+}
+
+const OWN_PATH: &str = "/api/accounts/admin";
+
+/// Neither the session nor an edit token changes the password without the current one.
+async fn check_unconfirmed_own_password(addr: SocketAddr, admin: &str) -> anyhow::Result<()> {
+    let token = Some(json!({"name": "deploy", "scope": "edit"}));
+    let (status, body) = send(addr, Method::POST, "/api/auth/tokens", admin, token).await?;
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body)?;
+    let token = created["token"].as_str().unwrap_or_default();
+    let client = reqwest::Client::new();
+    let changes = [
+        json!({"role": "admin", "password": "stolen-secret"}),
+        json!({"role": "admin", "password": "stolen-secret", "current_password": "guess"}),
+    ];
+    for change in changes {
+        let (status, _) = send(addr, Method::PUT, OWN_PATH, admin, Some(change.clone())).await?;
+        assert_eq!(status, 400, "session: {change}");
+        let response = client
+            .put(format!("http://{addr}{OWN_PATH}"))
+            .bearer_auth(token)
+            .json(&change)
+            .send()
+            .await?;
+        assert_eq!(response.status(), 400, "token: {change}");
+    }
+    Ok(())
+}
+
+/// Runs the admin API with an admin and a viewer.
+async fn with_accounts<F, O>(name: &str, func: F) -> anyhow::Result<()>
+where
+    F: FnOnce(SocketAddr) -> O + Send + 'static,
+    O: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
 
@@ -42,7 +107,7 @@ async fn an_admin_manages_the_accounts_through_the_admin_api() -> anyhow::Result
             channels.accounts.clone(),
         ));
         wait_for_listener(addr).await?;
-        manage_the_accounts(addr).await
+        func(addr).await
     })
     .await?;
 

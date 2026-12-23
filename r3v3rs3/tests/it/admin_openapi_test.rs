@@ -22,7 +22,7 @@ pub(crate) const OPERATIONS: [(&str, &str); 286] = [
     ("get", "/api/session"),
     ("get", "/api/auth/passkey/challenge"),
     ("post", "/api/auth/passkey/register"),
-    ("delete", "/api/auth/passkey/{id}"),
+    ("post", "/api/auth/passkey/{id}/delete"),
     ("get", "/api/auth/tokens"),
     ("post", "/api/auth/tokens"),
     ("delete", "/api/auth/tokens/{id}"),

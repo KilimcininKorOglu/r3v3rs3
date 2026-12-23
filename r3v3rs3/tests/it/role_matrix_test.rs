@@ -20,7 +20,7 @@ const OWN_ACCOUNT_OR_PUBLIC: [&str; 15] = [
     "/api/logout",
     // Every account manages its own passkeys and API tokens.
     "/api/auth/passkey/register",
-    "/api/auth/passkey/{id}",
+    "/api/auth/passkey/{id}/delete",
     "/api/auth/tokens",
     "/api/auth/tokens/{id}",
     // These POST routes only compute a result from the request and the stored configuration,

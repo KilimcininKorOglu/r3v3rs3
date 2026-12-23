@@ -45,6 +45,8 @@ Each panel account has a role. An editor or a viewer can also have a proxy list.
 - At least one admin account remains. A change that removes the last admin gets `400 last_admin`.
 - An account cannot delete itself or change its own role. The admin API answers `400 cannot_change_own_account`.
 - A change of the role, the proxy list or the password ends the sessions that started before the change. This applies to the admin panel sessions and to the Admin Session sign-ins of the proxies.
+- An account that changes its own password sends the current password, and the TOTP code when TOTP is on. The same applies when an account adds or deletes a passkey. A wrong value gets `400 invalid_login_credentials` and counts as a failed sign-in, so repeated wrong values get `429 too_many_login_attempts`.
+- A TOTP code works only once. If you signed in just now, wait for the next code, at most 30 seconds.
 - A deleted account loses its sessions.
 
 User accounts, their password hashes, passkeys, and API tokens are securely stored in the unified SQLite database (`r3v3rs3.db`). Any existing `accounts.toml` file is automatically imported into SQLite on startup and migrated.
@@ -82,15 +84,17 @@ $ curl -b cookies.txt -X PUT -H 'Content-Type: application/json' \
     http://localhost:46492/api/accounts/alice
 ```
 
-An update without `proxies` removes the proxy list, and an update without `password` keeps the password.
+An update without `proxies` removes the proxy list, and an update without `password` keeps the password. A new password for your own account also needs `current_password`, and `totp_code` when TOTP is on.
 
-| Response                    | Cause                                     |
-|-----------------------------|-------------------------------------------|
-| `400 password_too_short`    | The password has fewer than 8 characters. |
-| `400 invalid_username`      | The username breaks the username rules.   |
-| `400 invalid_account_scope` | An admin account has a proxy list.        |
-| `409 account_exists`        | An account with the username exists.      |
-| `404 account_not_found`     | No account has the username.              |
+| Response                        | Cause                                                                                   |
+|---------------------------------|-----------------------------------------------------------------------------------------|
+| `400 password_too_short`        | The password has fewer than 8 characters.                                               |
+| `400 invalid_username`          | The username breaks the username rules.                                                 |
+| `400 invalid_account_scope`     | An admin account has a proxy list.                                                      |
+| `400 invalid_login_credentials` | You change your own password, and `current_password` or `totp_code` is absent or wrong. |
+| `429 too_many_login_attempts`   | `current_password` or `totp_code` was wrong too many times.                             |
+| `409 account_exists`            | An account with the username exists.                                                    |
+| `404 account_not_found`         | No account has the username.                                                            |
 
 `GET /api/session` returns the username, the role and the proxy list of the signed-in account.
 
@@ -105,6 +109,8 @@ r3v3rs3 supports hardware security keys, Touch ID, Face ID, and biometric device
 3. Enter a descriptive label (e.g., "MacBook Touch ID" or "YubiKey 5C") and confirm the browser's biometric/security key prompt.
 4. r3v3rs3 registers the public key and assigns a monotonic counter for replay protection.
 
+Before you add or delete a passkey, fill in **Current password** in the form of your account, and **TOTP Code** when TOTP is on. A new passkey keeps your sessions, API tokens and MCP connections. A deleted passkey ends them all, because another person may hold that passkey, and the panel asks you to sign in again.
+
 Only a signed-in session adds or deletes a passkey. An API token or an OAuth access token gets `403 forbidden`, also with the `edit` scope, because a passkey stays valid after the token is deleted.
 
 > [!NOTE]
@@ -116,12 +122,12 @@ On the login screen, click **Sign in with Passkey**. Supported browsers will pro
 
 ### API Endpoints
 
-| Endpoint                      | Method   | Action                                                                                     |
-|-------------------------------|----------|--------------------------------------------------------------------------------------------|
-| `/api/auth/passkey/challenge` | `GET`    | Obtains a single-use random challenge for WebAuthn authentication or registration.         |
-| `/api/auth/passkey/register`  | `POST`   | Registers a newly created passkey credential for the signed-in caller.                     |
-| `/api/auth/passkey/{id}`      | `DELETE` | Deletes a registered passkey by its credential ID.                                         |
-| `/api/auth/login`             | `POST`   | Authenticates using `LoginMethod::Passkey` with signed WebAuthn assertion and client data. |
+| Endpoint                        | Method | Action                                                                                                                                     |
+|---------------------------------|--------|--------------------------------------------------------------------------------------------------------------------------------------------|
+| `/api/auth/passkey/challenge`   | `GET`  | Obtains a single-use random challenge for WebAuthn authentication or registration.                                                         |
+| `/api/auth/passkey/register`    | `POST` | Registers a newly created passkey credential for the signed-in caller. The body needs `current_password`, and `totp_code` when TOTP is on. |
+| `/api/auth/passkey/{id}/delete` | `POST` | Deletes a registered passkey by its credential ID. The body needs `current_password`, and `totp_code` when TOTP is on.                     |
+| `/api/auth/login`               | `POST` | Authenticates using `LoginMethod::Passkey` with signed WebAuthn assertion and client data.                                                 |
 
 ## API Tokens
 

@@ -180,7 +180,18 @@ impl TotpAttempts {
         if session_exhausted {
             self.sessions.remove(session_token);
         }
+        self.record_account_failure(username, max_account_attempts, reset, now);
+        session_exhausted
+    }
 
+    /// Counts a failed code of an account that is signed in already, so no sign-in step holds it.
+    pub fn record_account_failure(
+        &mut self,
+        username: &str,
+        max_account_attempts: u32,
+        reset: Duration,
+        now: Instant,
+    ) {
         let max = max_account_attempts.max(1);
         let attempt = self
             .accounts
@@ -195,8 +206,6 @@ impl TotpAttempts {
         if attempt.failures >= max {
             attempt.blocked_until = Some(now + reset.min(MAX_DURATION));
         }
-
-        session_exhausted
     }
 
     pub fn is_account_blocked(&mut self, username: &str, reset: Duration, now: Instant) -> bool {
@@ -210,6 +219,10 @@ impl TotpAttempts {
 
     pub fn clear(&mut self, session_token: &str, username: &str) {
         self.sessions.remove(session_token);
+        self.clear_account(username);
+    }
+
+    pub fn clear_account(&mut self, username: &str) {
         self.accounts.remove(username);
     }
 }

@@ -317,6 +317,7 @@ r3 <server> git install-github-app <id>
 r3 <server> account list
 r3 <server> account create --username operator --password <pass> [--role editor]
 r3 <server> account update <username> [--password <pass>] [--role admin]
+r3 <server> account update <your username> --role admin --password <new pass> --current-password <pass> [--totp-code <code>]
 r3 <server> account delete <username>
 r3 <server> token list
 r3 <server> token create --name ci-deploy [--scope edit]

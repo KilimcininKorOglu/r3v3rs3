@@ -1,8 +1,19 @@
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use r3v3rs3::{admin::start_admin, config::new_appinfo, log::DatabaseLayer};
-use r3v3rs3_api::auth::{ApiTokenCreated, ApiTokenInfo, CreateApiTokenRequest, TokenScope};
-use reqwest::header::{AUTHORIZATION, COOKIE, HeaderName};
+use r3v3rs3::{
+    admin::start_admin,
+    config::{
+        account::{current_totp_code, new_account, next_totp_code},
+        new_appinfo,
+    },
+    log::DatabaseLayer,
+};
+use r3v3rs3_api::app::AppConfig;
+use r3v3rs3_api::auth::{
+    Account, ApiTokenCreated, ApiTokenInfo, CreateApiTokenRequest, LoginMethod, LoginRequest,
+    PasskeyCredential, Role, TokenScope,
+};
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderName, SET_COOKIE};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
@@ -10,8 +21,8 @@ use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
 use common::{
-    TestStorage, admin_session_cookie, alloc_tcp_port, login_when_allowed, wait_for_listener,
-    with_server,
+    TestStorage, admin_session_cookie, alloc_tcp_port, login_when_allowed, session_cookie,
+    wait_for_listener, with_server,
 };
 
 #[tokio::test]
@@ -25,20 +36,23 @@ where
     F: FnOnce(SocketAddr) -> O + Send + 'static,
     O: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    let storage = TestStorage::builder()
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .account("viewer", "viewer-secret", Role::Viewer, None)
+        .build();
+    with_storage(name, storage, func).await
+}
+
+/// Runs the admin API on the storage.
+async fn with_storage<F, O>(name: &str, storage: TestStorage, func: F) -> anyhow::Result<()>
+where
+    F: FnOnce(SocketAddr) -> O + Send + 'static,
+    O: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
     let dir = std::env::temp_dir().join(format!("r3v3rs3-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
-
     let addr = alloc_tcp_port().await?.socket_addr();
-    let storage = TestStorage::builder()
-        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
-        .account(
-            "viewer",
-            "viewer-secret",
-            r3v3rs3_api::auth::Role::Viewer,
-            None,
-        )
-        .build();
 
     let app_info = new_appinfo(&dir, &dir);
     with_server(storage, |channels| async move {
@@ -149,18 +163,270 @@ impl Panel {
             "client_data_json": URL_SAFE_NO_PAD.encode(client_data.to_string()),
         }))
     }
+
+    /// Sends the deletion of a passkey with the confirmation of the caller.
+    async fn delete_passkey(
+        &self,
+        credential: Credential,
+        id: &str,
+        confirmation: &Value,
+    ) -> anyhow::Result<StatusCode> {
+        let path = format!("/api/auth/passkey/{id}/delete");
+        let response = self
+            .send(credential, Method::POST, &path, Some(confirmation))
+            .await?;
+        Ok(response.status())
+    }
+
+    async fn register(&self, credential: Credential, body: &Value) -> anyhow::Result<StatusCode> {
+        let response = self
+            .send(credential, Method::POST, REGISTER, Some(body))
+            .await?;
+        Ok(response.status())
+    }
 }
 
 const REGISTER: &str = "/api/auth/passkey/register";
 
-/// No token registers the passkey. The same request then succeeds with the session, which proves
-/// that only the credential of the request was the reason of the refusal.
+/// The request body with the current password of the caller.
+fn confirmed(body: &Value, password: &str) -> Value {
+    let mut body = body.clone();
+    body["current_password"] = json!(password);
+    body
+}
+
+/// The confirmations of a person that holds the session but does not know its password: none, an
+/// empty one, a guess and the password of another account.
+fn unknown_passwords(body: &Value) -> [Value; 4] {
+    [
+        body.clone(),
+        confirmed(body, ""),
+        confirmed(body, "guess"),
+        confirmed(body, "viewer-secret"),
+    ]
+}
+
+/// Source: OWASP ASVS 5.0 7.5.1 (a full re-authentication before a change of the authentication
+/// factors). The attack: a person takes over an open session and adds an own passkey, which opens
+/// the account after the session is gone.
+#[tokio::test]
+async fn a_session_without_the_password_adds_no_passkey() -> anyhow::Result<()> {
+    with_panel("passkey-add", |addr| async move {
+        let cookie = admin_session_cookie(addr).await?;
+        let client = Client::new();
+        let panel = Panel { client, addr };
+        let passkey = panel.new_passkey("stolen-key").await?;
+        let before = panel.stored(&cookie).await?;
+        for body in unknown_passwords(&passkey) {
+            let status = panel.register(session(&cookie), &body).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(panel.stored(&cookie).await?, before);
+        }
+        let body = confirmed(&passkey, "secret");
+        let status = panel.register(session(&cookie), &body).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(panel.stored(&cookie).await?, before);
+        Ok(())
+    })
+    .await
+}
+
+/// Source: OWASP ASVS 5.0 7.5.1. A stolen session does not take a sign-in method away from the
+/// owner of the account.
+#[tokio::test]
+async fn a_session_without_the_password_deletes_no_passkey() -> anyhow::Result<()> {
+    with_panel("passkey-delete", |addr| async move {
+        let cookie = admin_session_cookie(addr).await?;
+        let client = Client::new();
+        let panel = Panel { client, addr };
+        let passkey = confirmed(&panel.new_passkey("admin-key").await?, "secret");
+        let status = panel.register(session(&cookie), &passkey).await?;
+        assert_eq!(status, StatusCode::OK);
+        let before = panel.stored(&cookie).await?;
+        for body in unknown_passwords(&json!({})) {
+            let status = panel
+                .delete_passkey(session(&cookie), "admin-key", &body)
+                .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(panel.stored(&cookie).await?, before);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Source: OWASP ASVS 5.0 7.4.3 (the other sessions end after an authentication factor is
+/// removed). Another person may hold the deleted passkey and the sessions that it opened. An
+/// added passkey ends nothing: the password already proves the owner, and the tokens of scripts
+/// keep working.
+#[tokio::test]
+async fn a_deleted_passkey_ends_the_sessions_and_the_tokens() -> anyhow::Result<()> {
+    with_panel("passkey-sessions", |addr| async move {
+        let cookie = admin_session_cookie(addr).await?;
+        let client = Client::new();
+        let token = create_token(&client, addr, &cookie, "ci", TokenScope::Read).await?;
+        let panel = Panel { client, addr };
+        let passkey = confirmed(&panel.new_passkey("admin-key").await?, "secret");
+        let status = panel.register(session(&cookie), &passkey).await?;
+        assert_eq!(status, StatusCode::OK);
+        check_access(&panel, &cookie, &token, StatusCode::OK).await?;
+
+        // The account compares the start of a session with the deletion.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let confirmation = confirmed(&json!({}), "secret");
+        let status = panel
+            .delete_passkey(session(&cookie), "admin-key", &confirmation)
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        check_access(&panel, &cookie, &token, StatusCode::UNAUTHORIZED).await
+    })
+    .await
+}
+
+/// The session and the token both get the status.
+async fn check_access(
+    panel: &Panel,
+    cookie: &str,
+    token: &ApiTokenCreated,
+    expected: StatusCode,
+) -> anyhow::Result<()> {
+    for credential in [session(cookie), bearer(token)] {
+        let name = credential.0.clone();
+        let response = panel
+            .send(credential, Method::GET, "/api/proxies", None)
+            .await?;
+        assert_eq!(response.status(), expected, "{name}");
+    }
+    Ok(())
+}
+
+/// Source: OWASP ASVS 5.0 6.3.1 (protection against password guessing). The check must not let
+/// the holder of a session guess the password without the limit of the sign-in page.
+#[tokio::test]
+async fn wrong_passwords_of_a_passkey_change_are_limited() -> anyhow::Result<()> {
+    let mut config = AppConfig::default();
+    config.admin.max_login_attempts = 2;
+    config.admin.login_attempts_reset = Duration::from_secs(60);
+    let storage = TestStorage::builder()
+        .config(config)
+        .account("admin", "secret", Role::Admin, None)
+        .build();
+    with_storage("passkey-limit", storage, |addr| async move {
+        let cookie = admin_session_cookie(addr).await?;
+        let client = Client::new();
+        let panel = Panel { client, addr };
+        let passkey = panel.new_passkey("stolen-key").await?;
+        let before = panel.stored(&cookie).await?;
+        let attempts = [
+            ("first guess", StatusCode::BAD_REQUEST),
+            ("second guess", StatusCode::BAD_REQUEST),
+            ("secret", StatusCode::TOO_MANY_REQUESTS),
+        ];
+        for (password, expected) in attempts {
+            let body = confirmed(&passkey, password);
+            let status = panel.register(session(&cookie), &body).await?;
+            assert_eq!(status, expected, "{password}");
+            assert_eq!(panel.stored(&cookie).await?, before, "{password}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Source: OWASP ASVS 5.0 7.5.1 (the re-authentication uses every factor of the account) and RFC
+/// 6238 5.2 (a TOTP code works only once). The password alone changes no passkey of an account
+/// with TOTP, and neither does the code that the sign-in used.
+#[tokio::test]
+async fn a_passkey_change_of_a_totp_account_needs_the_code_too() -> anyhow::Result<()> {
+    let owner = Account {
+        role: Role::Admin,
+        passkeys: vec![PasskeyCredential {
+            id: "owner-key".into(),
+            name: "owner-key".into(),
+            public_key: String::new(),
+            counter: 0,
+            created_at: 0,
+        }],
+        ..new_account("owner-secret", true)?
+    };
+    let mut config = AppConfig::default();
+    config.admin.max_login_attempts = 20;
+    let storage = TestStorage::builder()
+        .config(config)
+        .stored_account("owner", owner.clone())
+        .build();
+    with_storage("passkey-totp", storage, |addr| async move {
+        let client = Client::new();
+        let panel = Panel { client, addr };
+        let used = current_totp_code(&owner).expect("the account has a TOTP secret");
+        let cookie = totp_session(&panel, &used).await?;
+        check_missing_codes(&panel, &cookie, &used).await?;
+
+        let mut confirmation = confirmed(&json!({}), "owner-secret");
+        confirmation["totp_code"] = json!(next_totp_code(&owner));
+        let status = panel
+            .delete_passkey(session(&cookie), "owner-key", &confirmation)
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        Ok(())
+    })
+    .await
+}
+
+/// Signs the owner in with the password and the TOTP code.
+async fn totp_session(panel: &Panel, code: &str) -> anyhow::Result<String> {
+    let step = session_cookie(panel.addr, "owner", "owner-secret").await?;
+    let request = LoginRequest {
+        username: "owner".into(),
+        method: LoginMethod::Totp { token: code.into() },
+        insecure: true,
+    };
+    let response = panel
+        .client
+        .post(format!("http://{}/api/login", panel.addr))
+        .header(COOKIE, step)
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?;
+    let cookie = response
+        .headers()
+        .get(SET_COOKIE)
+        .ok_or_else(|| anyhow::anyhow!("the sign-in set no session cookie"))?;
+    let pair = cookie.to_str()?.split(';').next().unwrap_or_default();
+    Ok(pair.to_string())
+}
+
+/// The right password without a fresh code adds and deletes no passkey.
+async fn check_missing_codes(panel: &Panel, cookie: &str, used: &str) -> anyhow::Result<()> {
+    let passkey = confirmed(&panel.new_passkey("stolen-key").await?, "owner-secret");
+    let deletion = confirmed(&json!({}), "owner-secret");
+    let before = panel.stored(cookie).await?;
+    for code in [Value::Null, json!(""), json!("no-code"), json!(used)] {
+        let mut added = passkey.clone();
+        added["totp_code"] = code.clone();
+        let status = panel.register(session(cookie), &added).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{code}");
+        let mut deleted = deletion.clone();
+        deleted["totp_code"] = code.clone();
+        let status = panel
+            .delete_passkey(session(cookie), "owner-key", &deleted)
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{code}");
+        assert_eq!(panel.stored(cookie).await?, before, "{code}");
+    }
+    Ok(())
+}
+
+/// No token registers the passkey, also with the password of the account. The same request then
+/// succeeds with the session, which proves that only the credential of the request was the reason
+/// of the refusal.
 async fn check_passkey_registration(
     panel: &Panel,
     cookie: &str,
     tokens: [&ApiTokenCreated; 2],
 ) -> anyhow::Result<()> {
-    let passkey = panel.new_passkey("admin-key").await?;
+    let passkey = confirmed(&panel.new_passkey("admin-key").await?, "secret");
     let before = panel.stored(cookie).await?;
     for token in tokens {
         let response = panel
@@ -184,12 +450,13 @@ async fn check_refused_changes(
     read: &ApiTokenCreated,
     edit: &ApiTokenCreated,
 ) -> anyhow::Result<()> {
-    let passkey = "/api/auth/passkey/admin-key".to_string();
+    let passkey = "/api/auth/passkey/admin-key/delete".to_string();
+    let confirmation = confirmed(&json!({}), "secret");
     let edit_token = format!("/api/auth/tokens/{}", edit.id);
     let new_token = json!({ "name": "persistent", "scope": "read" });
     let refused = [
-        (read, Method::DELETE, passkey.clone(), None),
-        (edit, Method::DELETE, passkey, None),
+        (read, Method::POST, passkey.clone(), Some(&confirmation)),
+        (edit, Method::POST, passkey, Some(&confirmation)),
         (read, Method::DELETE, edit_token, None),
         (
             read,
@@ -233,16 +500,14 @@ async fn check_edit_token_manages_tokens(
 /// A viewer account manages its own passkeys in its own session.
 async fn check_viewer_session(panel: &Panel) -> anyhow::Result<()> {
     let viewer = login_when_allowed(panel.addr, "viewer", "viewer-secret").await?;
-    let passkey = panel.new_passkey("viewer-key").await?;
-    let response = panel
-        .send(session(&viewer), Method::POST, REGISTER, Some(&passkey))
+    let passkey = confirmed(&panel.new_passkey("viewer-key").await?, "viewer-secret");
+    let status = panel.register(session(&viewer), &passkey).await?;
+    assert_eq!(status, StatusCode::OK);
+    let confirmation = confirmed(&json!({}), "viewer-secret");
+    let status = panel
+        .delete_passkey(session(&viewer), "viewer-key", &confirmation)
         .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let path = "/api/auth/passkey/viewer-key";
-    let response = panel
-        .send(session(&viewer), Method::DELETE, path, None)
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(status, StatusCode::OK);
     Ok(())
 }
 

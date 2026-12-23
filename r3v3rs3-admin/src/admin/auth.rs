@@ -1,9 +1,12 @@
 use super::openapi::ErrorResponses;
 use super::{AppError, AppState};
-use crate::accounts::Caller;
+use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
 use crate::proxy::http::client_ip::ProxiedClient;
 use crate::security::login_attempts::LoginAttemptKey;
+use crate::server::rpc::accounts::{
+    DeletePasskey, Reauthenticate, ReauthenticateOutcome, Reauthenticated, RegisterPasskey,
+};
 use crate::server::rpc::auth::VerifyAccount;
 use crate::sessions::{self, SessionBackend, SessionRecord, SessionScope};
 use axum::{
@@ -20,9 +23,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use r3v3rs3_api::{
     audit::AuditAction,
     auth::{
-        ApiTokenCreated, ApiTokenInfo, CreateApiTokenRequest, LoginMethod, LoginRequest,
-        LoginResponse, PasskeyChallenge, PasskeyCredential, PasskeyRegisterRequest, Role,
-        SessionInfo, TokenScope, validate_username,
+        AccountUpdate, ApiTokenCreated, ApiTokenInfo, CreateApiTokenRequest, LoginMethod,
+        LoginRequest, LoginResponse, PasskeyChallenge, PasskeyCredential, PasskeyRegisterRequest,
+        Reauthentication, Role, SessionInfo, TokenScope, validate_username,
     },
     client_ip::canonical_client_ip,
     error::{Error, ErrorMessage},
@@ -61,6 +64,12 @@ async fn verify_totp_preconditions(
     let Some(record) = verify_login_session(state, token, username).await else {
         return Err(Error::InvalidLoginCredentials);
     };
+    ensure_totp_allowed(state, username).await?;
+    Ok(record)
+}
+
+/// Refuses an account that sent too many wrong TOTP codes, from any address.
+async fn ensure_totp_allowed(state: &AppState, username: &str) -> Result<(), Error> {
     let mut data = state.data.lock().await;
     let reset = data.config.admin.login_attempts_reset;
     if data
@@ -69,7 +78,7 @@ async fn verify_totp_preconditions(
     {
         return Err(Error::TooManyLoginAttempts);
     }
-    Ok(record)
+    Ok(())
 }
 
 async fn verify_pre_login_conditions(
@@ -360,6 +369,68 @@ async fn record_login_failure(state: &AppState, key: LoginAttemptKey) {
     );
 }
 
+/// Checks the password and the TOTP code of the account of the caller before a change of its
+/// sign-in methods, so a stolen session or token alone cannot make itself permanent. The failures
+/// count with the failures of the sign-in, because the check would otherwise let the holder of a
+/// session guess the password without a limit.
+pub(crate) async fn reauthenticate(
+    state: &AppState,
+    caller: &Caller,
+    confirmation: Reauthentication,
+) -> Result<Reauthenticated, Error> {
+    if confirmation.current_password.is_none() {
+        return Err(Error::InvalidLoginCredentials);
+    }
+    let client = caller.client.ok_or(Error::Unauthorized)?;
+    let key = (canonical_client_ip(client), caller.username.clone());
+    ensure_totp_allowed(state, &key.1).await?;
+    ensure_login_allowed(state, &key).await?;
+    let outcome = match state.call(caller, Reauthenticate { confirmation }).await {
+        Ok(outcome) => *outcome,
+        Err(err) => {
+            release_login_attempt(state, &key).await;
+            return Err(err);
+        }
+    };
+    match outcome {
+        ReauthenticateOutcome::Confirmed(proof) => {
+            let mut data = state.data.lock().await;
+            data.login_attempts.clear(&key);
+            data.ban_tracker.clear(&key.0);
+            data.totp_attempts.clear_account(&key.1);
+            return Ok(proof);
+        }
+        ReauthenticateOutcome::WrongPassword => {}
+        ReauthenticateOutcome::WrongTotpCode => record_wrong_totp_code(state, &key.1).await,
+    }
+    record_login_failure(state, key).await;
+    Err(Error::InvalidLoginCredentials)
+}
+
+/// Counts a wrong TOTP code of a signed-in account.
+async fn record_wrong_totp_code(state: &AppState, username: &str) {
+    let mut data = state.data.lock().await;
+    let max = data.config.admin.max_login_attempts;
+    let reset = data.config.admin.login_attempts_reset;
+    data.totp_attempts
+        .record_account_failure(username, max, reset, Instant::now());
+}
+
+/// The proof that an account update needs. Only a change of the own password needs one.
+pub(crate) async fn reauthenticate_update(
+    state: &AppState,
+    caller: &Caller,
+    username: &str,
+    update: &mut AccountUpdate,
+) -> Result<Option<Reauthenticated>, Error> {
+    caller.authorize(Permission::Admin)?;
+    if caller.username != username || update.password.is_none() {
+        return Ok(None);
+    }
+    let confirmation = std::mem::take(&mut update.confirmation);
+    reauthenticate(state, caller, confirmation).await.map(Some)
+}
+
 async fn verify_login_session(
     state: &AppState,
     token: &str,
@@ -515,7 +586,8 @@ pub async fn get_passkey_challenge(
     Ok(Json(PasskeyChallenge { challenge, rp_id }))
 }
 
-/// Registers a new WebAuthn passkey for the current account.
+/// Registers a new WebAuthn passkey for the current account. The request needs the current
+/// password, and the TOTP code when TOTP is on.
 #[utoipa::path(
     post,
     path = "/passkey/register",
@@ -524,9 +596,10 @@ pub async fn get_passkey_challenge(
     request_body = PasskeyRegisterRequest,
     responses(
         (status = 200, description = "The passkey is registered."),
-        (status = 400, description = "The passkey details are invalid.", body = ErrorMessage),
+        (status = 400, description = "The passkey details, the current password or the TOTP code are invalid.", body = ErrorMessage),
         (status = 401, description = "Unauthorized.", body = ErrorMessage),
-        (status = 403, description = "The request signed in with a token, not with a session.", body = ErrorMessage)
+        (status = 403, description = "The request signed in with a token, not with a session.", body = ErrorMessage),
+        (status = 429, description = "Too many wrong passwords or TOTP codes.", body = ErrorMessage)
     )
 )]
 pub async fn register_passkey(
@@ -544,6 +617,7 @@ pub async fn register_passkey(
     let Some(client_data) = &request.client_data_json else {
         return Err(Error::InvalidPasskey.into());
     };
+    let reauthenticated = reauthenticate(&state, &caller, request.confirmation).await?;
     if !verify_and_consume_challenge(&state, &headers, client_data, "webauthn.create").await {
         return Err(Error::InvalidPasskey.into());
     }
@@ -556,47 +630,47 @@ pub async fn register_passkey(
         created_at: crate::clock::unix_secs(),
     };
 
-    state
-        .call(
-            &caller,
-            crate::server::rpc::accounts::RegisterPasskey {
-                username: caller.username.clone(),
-                credential,
-            },
-        )
-        .await?;
+    let method = RegisterPasskey {
+        reauthenticated,
+        credential,
+    };
+    state.call(&caller, method).await?;
 
     Ok(Json(()))
 }
 
-/// Deletes a registered WebAuthn passkey of the current account.
+/// Deletes a registered WebAuthn passkey of the current account, and ends the sessions, the API
+/// tokens and the MCP connections of the account. The request needs the current password, and the
+/// TOTP code when TOTP is on. It is a POST request, because the body of a DELETE request has no
+/// defined meaning (RFC 9110 9.3.5).
 #[utoipa::path(
-    delete,
-    path = "/passkey/{id}",
+    post,
+    path = "/passkey/{id}/delete",
     tag = "auth",
     operation_id = "delete_passkey",
     params(("id" = String, Path, description = "Credential ID.")),
+    request_body = Reauthentication,
     responses(
         (status = 200, description = "The passkey is deleted."),
+        (status = 400, description = "The current password or the TOTP code is invalid.", body = ErrorMessage),
         (status = 401, description = "Unauthorized.", body = ErrorMessage),
         (status = 403, description = "The request signed in with a token, not with a session.", body = ErrorMessage),
-        (status = 404, description = "Passkey not found.", body = ErrorMessage)
+        (status = 404, description = "Passkey not found.", body = ErrorMessage),
+        (status = 429, description = "Too many wrong passwords or TOTP codes.", body = ErrorMessage)
     )
 )]
 pub async fn delete_passkey(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
+    Path(credential_id): Path<String>,
+    Json(confirmation): Json<Reauthentication>,
 ) -> Result<Json<()>, AppError> {
-    state
-        .call(
-            &caller,
-            crate::server::rpc::accounts::DeletePasskey {
-                username: caller.username.clone(),
-                credential_id: id,
-            },
-        )
-        .await?;
+    let reauthenticated = reauthenticate(&state, &caller, confirmation).await?;
+    let method = DeletePasskey {
+        reauthenticated,
+        credential_id,
+    };
+    state.call(&caller, method).await?;
     Ok(Json(()))
 }
 

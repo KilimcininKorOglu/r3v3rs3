@@ -361,7 +361,9 @@ async fn check_session_ends_with_the_proxy(
                 role: Role::Viewer,
                 proxies: proxy("other")?,
                 password: None,
+                confirmation: Default::default(),
             },
+            reauthenticated: None,
         },
     )
     .await??;

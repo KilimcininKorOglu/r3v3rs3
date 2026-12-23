@@ -706,6 +706,10 @@ pub struct UpdateAccountParams {
     pub password: Option<String>,
     /// Optional list of proxy IDs the account is restricted to.
     pub proxies: Option<Vec<String>>,
+    /// The current password of your own account. Required when you change your own password.
+    pub current_password: Option<String>,
+    /// The TOTP code of your own account. Required with `current_password` when TOTP is on.
+    pub totp_code: Option<String>,
 }
 
 /// The arguments of `delete_account`.
@@ -7451,7 +7455,7 @@ impl McpServer {
 
     /// Update an existing user account. Needs the edit scope.
     #[tool(
-        description = "Change an account (`username`): `role` (`admin`, `editor` or `viewer`) is required, `password` sets a new password (omitted or empty keeps it), `proxies` replaces the proxy list (omitted removes the limit; not allowed for an admin). A change of the role, the proxy list or the password ends the sessions of the account and disables its existing API and MCP tokens. You cannot take the admin role from your own account, and at least one admin must remain. Needs a token with the edit scope and an admin account."
+        description = "Change an account (`username`): `role` (`admin`, `editor` or `viewer`) is required, `password` sets a new password (omitted or empty keeps it), `proxies` replaces the proxy list (omitted removes the limit; not allowed for an admin). A change of the role, the proxy list or the password ends the sessions of the account and disables its existing API and MCP tokens. A new password for your own account needs `current_password`, and `totp_code` when TOTP is on; ask the user for both and never guess them. You cannot take the admin role from your own account, and at least one admin must remain. Needs a token with the edit scope and an admin account."
     )]
     async fn update_account(
         &self,
@@ -7462,19 +7466,25 @@ impl McpServer {
         require_edit(&parts)?;
         let role = parse_choice("role", &params.role)?;
         let proxies = params.proxies.as_ref().map(parse_values).transpose()?;
-        let password = match params.password {
-            Some(p) if !p.is_empty() => Some(p),
-            _ => None,
-        };
-        let update = r3v3rs3_api::auth::AccountUpdate {
+        let mut update = r3v3rs3_api::auth::AccountUpdate {
             role,
             proxies,
-            password,
+            password: params.password.filter(|password| !password.is_empty()),
+            confirmation: r3v3rs3_api::auth::Reauthentication {
+                current_password: params.current_password,
+                totp_code: params.totp_code,
+            },
         };
+        let username = params.username;
+        let reauthenticated =
+            super::auth::reauthenticate_update(&self.state, &caller, &username, &mut update)
+                .await
+                .map_err(any_error)?;
         let method = UpdateAccount {
             actor: caller.username.clone(),
-            username: params.username,
+            username,
             update,
+            reauthenticated,
         };
         self.state.call(&caller, method).await.map_err(any_error)?;
         json_result(json!({ "updated": true }))

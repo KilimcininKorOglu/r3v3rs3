@@ -45,6 +45,8 @@ Her panel hesabının bir rolü vardır. Editör ve izleyici hesaplarının bir 
 - En az bir admin hesabı kalır. Son admin'i kaldıran değişiklik `400 last_admin` alır.
 - Bir hesap kendini silemez ve kendi rolünü değiştiremez. Yönetim API'si `400 cannot_change_own_account` döndürür.
 - Rol, proxy listesi veya parola değişince değişiklikten önce açılan oturumlar sona erer. Bu kural yönetim paneli oturumlarına ve proxy'lerin Panel Oturumu girişlerine uygulanır.
+- Kendi parolasını değiştiren hesap mevcut parolayı, TOTP açıksa TOTP kodunu da gönderir. Passkey ekleyen veya silen hesap için de aynı kural geçerlidir. Yanlış değer `400 invalid_login_credentials` alır ve başarısız giriş sayılır. Bu yüzden tekrarlanan yanlış değerler `429 too_many_login_attempts` alır.
+- Bir TOTP kodu yalnız bir kez çalışır. Az önce giriş yaptıysanız sonraki kodu bekleyin. Bu süre en fazla 30 saniyedir.
 - Silinen hesabın oturumları sona erer.
 
 Kullanıcı hesapları, parola hash'leri, geçiş anahtarları (passkey) ve API token'ları birleşik SQLite veritabanında (`r3v3rs3.db`) güvenli bir şekilde saklanır. Mevcut bir `accounts.toml` dosyası varsa başlangıçta otomatik olarak SQLite'a aktarılır ve migrasyonu yapılır.
@@ -82,15 +84,17 @@ $ curl -b cookies.txt -X PUT -H 'Content-Type: application/json' \
     http://localhost:46492/api/accounts/alice
 ```
 
-`proxies` alanı olmayan güncelleme proxy listesini kaldırır. `password` alanı olmayan güncelleme parolayı korur.
+`proxies` alanı olmayan güncelleme proxy listesini kaldırır. `password` alanı olmayan güncelleme parolayı korur. Kendi hesabınızın yeni parolası için `current_password`, TOTP açıksa `totp_code` alanı da gerekir.
 
-| Yanıt                       | Neden                                     |
-|-----------------------------|-------------------------------------------|
-| `400 password_too_short`    | Parola 8 karakterden kısadır.             |
-| `400 invalid_username`      | Kullanıcı adı kurallara uymuyor.          |
-| `400 invalid_account_scope` | Admin hesabına proxy listesi verilmiştir. |
-| `409 account_exists`        | Bu kullanıcı adına sahip bir hesap var.   |
-| `404 account_not_found`     | Bu kullanıcı adına sahip hesap yok.       |
+| Yanıt                           | Neden                                                                                         |
+|---------------------------------|-----------------------------------------------------------------------------------------------|
+| `400 password_too_short`        | Parola 8 karakterden kısadır.                                                                 |
+| `400 invalid_username`          | Kullanıcı adı kurallara uymuyor.                                                              |
+| `400 invalid_account_scope`     | Admin hesabına proxy listesi verilmiştir.                                                     |
+| `400 invalid_login_credentials` | Kendi parolanızı değiştiriyorsunuz ve `current_password` veya `totp_code` eksik ya da yanlış. |
+| `429 too_many_login_attempts`   | `current_password` veya `totp_code` çok fazla kez yanlış gönderildi.                          |
+| `409 account_exists`            | Bu kullanıcı adına sahip bir hesap var.                                                       |
+| `404 account_not_found`         | Bu kullanıcı adına sahip hesap yok.                                                           |
 
 `GET /api/session`, giriş yapmış hesabın kullanıcı adını, rolünü ve proxy listesini döndürür.
 
@@ -105,6 +109,8 @@ r3v3rs3, parola ve TOTP kimlik doğrulamasının yanında donanım güvenlik ana
 3. Açıklayıcı bir etiket girin (örneğin "MacBook Touch ID" veya "YubiKey 5C") ve tarayıcının biyometrik/güvenlik anahtarı onayını verin.
 4. r3v3rs3, genel anahtarı kaydeder ve replay saldırılarına karşı monotonik sayaç takibi başlatır.
 
+Passkey eklemeden veya silmeden önce hesabınızın formunda **Mevcut parola** alanını doldurun. TOTP açıksa **TOTP Kodu** alanını da doldurun. Yeni bir passkey oturumlarınızı, API token'larınızı ve MCP bağlantılarınızı kapatmaz. Silinen passkey başka birinin elinde olabilir. Bu yüzden bir passkey silinince hepsi kapanır ve panel yeniden giriş yapmanızı ister.
+
 Passkey'i yalnız giriş yapılmış oturum ekler veya siler. API token'ı ve OAuth access token'ı, `edit` yetkisi olsa bile `403 forbidden` alır, çünkü passkey, token silindikten sonra da geçerli kalır.
 
 > [!NOTE]
@@ -116,12 +122,12 @@ Giriş ekranında **Passkey ile giriş yap** butonuna tıklayın. Destekleyen ta
 
 ### API Endpoint'leri
 
-| Endpoint                      | Yöntem   | İşlem                                                                                          |
-|-------------------------------|----------|------------------------------------------------------------------------------------------------|
-| `/api/auth/passkey/challenge` | `GET`    | Kimlik doğrulama veya kayıt için tek kullanımlık rastgele challenge üretir.                    |
-| `/api/auth/passkey/register`  | `POST`   | Giriş yapmış kullanıcı için yeni üretilen passkey kaydını tamamlar.                            |
-| `/api/auth/passkey/{id}`      | `DELETE` | Credential ID ile kayıtlı bir passkey'i siler.                                                 |
-| `/api/auth/login`             | `POST`   | İmzalanmış WebAuthn kanıtı ve istemci verisi ile `LoginMethod::Passkey` üzerinden oturum açar. |
+| Endpoint                        | Yöntem | İşlem                                                                                                                            |
+|---------------------------------|--------|----------------------------------------------------------------------------------------------------------------------------------|
+| `/api/auth/passkey/challenge`   | `GET`  | Kimlik doğrulama veya kayıt için tek kullanımlık rastgele challenge üretir.                                                      |
+| `/api/auth/passkey/register`    | `POST` | Giriş yapmış kullanıcı için yeni üretilen passkey kaydını tamamlar. Gövdede `current_password`, TOTP açıksa `totp_code` gerekir. |
+| `/api/auth/passkey/{id}/delete` | `POST` | Credential ID ile kayıtlı bir passkey'i siler. Gövdede `current_password`, TOTP açıksa `totp_code` gerekir.                      |
+| `/api/auth/login`               | `POST` | İmzalanmış WebAuthn kanıtı ve istemci verisi ile `LoginMethod::Passkey` üzerinden oturum açar.                                   |
 
 ## API Token'ları
 

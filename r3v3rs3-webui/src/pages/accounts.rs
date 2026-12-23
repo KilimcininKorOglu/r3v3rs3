@@ -19,7 +19,7 @@ use r3v3rs3_api::{
     auth::{
         AccountCreated, AccountInfo, AccountUpdate, ApiTokenCreated, ApiTokenInfo,
         CreateApiTokenRequest, MIN_PASSWORD_LENGTH, NewAccount, PasskeyInfo,
-        PasskeyRegisterRequest, Role, TokenScope,
+        PasskeyRegisterRequest, Reauthentication, Role, TokenScope,
     },
     error::Error,
     i18n::Locale,
@@ -109,6 +109,10 @@ struct Form {
     username: String,
     /// The password of a new account, or a new password. Empty keeps the password.
     password: String,
+    /// The current password and the TOTP code of the own account. They confirm a new password and
+    /// a passkey change.
+    current_password: String,
+    totp_code: String,
     role: Role,
     /// Whether the account sees only the selected proxies.
     restrict: bool,
@@ -123,14 +127,19 @@ impl Form {
         Self {
             editing: Some(info.username.clone()),
             username: info.username.clone(),
-            password: String::new(),
             role: info.role,
             restrict: info.proxies.is_some(),
             proxies: info.proxies.clone().unwrap_or_default(),
             totp: info.totp,
             passkeys: info.passkeys.clone(),
             tokens: info.tokens.clone(),
+            ..Default::default()
         }
+    }
+
+    /// Whether the form sets a new password for the account that is signed in.
+    fn changes_own_password(&self, own: &str) -> bool {
+        self.editing.as_deref() == Some(own) && !self.password.is_empty()
     }
 }
 
@@ -152,6 +161,7 @@ pub fn accounts() -> Html {
     let accounts = use_state(|| Option::<Vec<AccountInfo>>::None);
     let (form, open) = use_form_modal::<Form>();
     let notice = use_state(|| Option::<Notice<Option<String>>>::None);
+    let sign_out = use_sign_out();
 
     let accounts_cloned = accounts.clone();
     use_effect_with((), move |_| {
@@ -205,10 +215,22 @@ pub fn accounts() -> Html {
             { list_card(locale, accounts.is_some(), "accounts.empty", &COLUMNS, &rows) }
             { add_button(locale, open_on_click(&form, &open, Form::default())) }
             if *open {
-                { form_view(locale, (&form, &open), &notice, &proxies.entries, &own, &accounts) }
+                { form_view(locale, (&form, &open), &notice, &proxies.entries, (&own, &sign_out), &accounts) }
             }
         </>
     }
+}
+
+/// Returns a callback that leaves for the sign-in page. A new password and a deleted passkey end
+/// every session of the account, also the one of this page.
+#[hook]
+fn use_sign_out() -> Callback<()> {
+    let navigator = use_navigator();
+    Callback::from(move |()| {
+        if let Some(navigator) = &navigator {
+            navigator.push(&Route::Logout);
+        }
+    })
 }
 
 /// Copies the passkeys of the edited account into the form after the list reloads, so a passkey
@@ -247,13 +269,18 @@ fn submit(
     locale: Locale,
     (form, open): FormState<Form>,
     notice: &AccountNotice,
+    (own, sign_out): (&str, &Callback<()>),
     accounts: &AccountList,
 ) -> Callback<SubmitEvent> {
-    let saved = then_close(reload_callback(locale, accounts, PATH), open);
+    let saved = if form.changes_own_password(own) {
+        sign_out.clone()
+    } else {
+        then_close(reload_callback(locale, accounts, PATH), open)
+    };
     let done = save_result(form, notice, saved);
-    let form = form.clone();
+    let (form, own) = (form.clone(), own.to_string());
     submit_callback(
-        move || parse_form(locale, &form).ok(),
+        move || parse_form(locale, &form, &own).ok(),
         move |change| save(locale, change),
         done,
     )
@@ -308,6 +335,7 @@ fn account_fields(
     own_account: bool,
     proxies: &[ProxyEntry],
     accounts: &AccountList,
+    sign_out: &Callback<()>,
 ) -> Html {
     let editing = form.editing.is_some();
     let password_label = if editing {
@@ -324,6 +352,9 @@ fn account_fields(
             if editing {
                 <p class={HINT_CLASS}>{locale.t("accounts.new_password_hint")}</p>
             }
+            if own_account {
+                { confirmation_fields(locale, form) }
+            }
             <label class={LABEL_CLASS}>{locale.t("accounts.role")}</label>
             { role_select(locale, form, own_account) }
             <p class={HINT_CLASS}>{locale.t("accounts.role_hint")}</p>
@@ -334,8 +365,24 @@ fn account_fields(
                 { checkbox(form, locale.t("accounts.totp_enable"), |f| &mut f.totp) }
             }
             if editing {
-                { passkey_list_view(locale, form, own_account, accounts) }
+                { passkey_list_view(locale, form, own_account, accounts, sign_out) }
                 { token_list_view(locale, form, own_account, accounts) }
+            }
+        </>
+    }
+}
+
+/// The current password and the TOTP code, which confirm a new password and a passkey change.
+fn confirmation_fields(locale: Locale, form: &UseStateHandle<Form>) -> Html {
+    html! {
+        <>
+            <label class={LABEL_CLASS}>{locale.t("accounts.current_password")}</label>
+            <input type="password" autocomplete="current-password" value={form.current_password.clone()} oninput={text_input(form, |f| &mut f.current_password)} class={INPUT_CLASS} />
+            <p class={HINT_CLASS}>{locale.t("accounts.current_password_hint")}</p>
+            if form.totp {
+                <label class={LABEL_CLASS}>{locale.t("login.totp")}</label>
+                <input type="text" inputmode="numeric" autocomplete="one-time-code" value={form.totp_code.clone()} oninput={text_input(form, |f| &mut f.totp_code)} class={INPUT_CLASS} />
+                <p class={HINT_CLASS}>{locale.t("accounts.totp_code_hint")}</p>
             }
         </>
     }
@@ -346,10 +393,10 @@ fn form_view(
     (form, open): FormState<Form>,
     notice: &AccountNotice,
     proxies: &[ProxyEntry],
-    own: &str,
+    (own, sign_out): (&str, &Callback<()>),
     accounts: &AccountList,
 ) -> Html {
-    let parsed = parse_form(locale, form);
+    let parsed = parse_form(locale, form, own);
     let editing = form.editing.clone();
     let title = match &editing {
         Some(username) => locale.tf("accounts.edit_title", &[("username", username)]),
@@ -357,7 +404,7 @@ fn form_view(
     };
     let touched = editing.is_some() || !form.username.is_empty() || !form.password.is_empty();
     let own_account = editing.as_deref() == Some(own);
-    let fields = account_fields(locale, form, own_account, proxies, accounts);
+    let fields = account_fields(locale, form, own_account, proxies, accounts, sign_out);
     let card = FormCard {
         title,
         notice: failed_view(notice),
@@ -367,7 +414,7 @@ fn form_view(
         save_label: "accounts.save",
         can_save: parsed.is_ok(),
     };
-    let onsubmit = submit(locale, (form, open), notice, accounts);
+    let onsubmit = submit(locale, (form, open), notice, (own, sign_out), accounts);
     form_modal(locale, card, onsubmit, close_callback(form, open))
 }
 
@@ -444,8 +491,9 @@ fn proxy_checkbox(form: &UseStateHandle<Form>, entry: &ProxyEntry) -> Html {
     checkbox_view(proxy_name(entry), checked, onchange)
 }
 
-/// Checks the form. The error is a message in the selected language.
-fn parse_form(locale: Locale, form: &Form) -> Result<Change, String> {
+/// Checks the form. The error is a message in the selected language. `own` is the account that is
+/// signed in.
+fn parse_form(locale: Locale, form: &Form, own: &str) -> Result<Change, String> {
     let password = form.password.as_str();
     let too_short = || {
         locale.error_message(&Error::PasswordTooShort {
@@ -468,15 +516,42 @@ fn parse_form(locale: Locale, form: &Form) -> Result<Change, String> {
             totp: form.totp,
         })),
         Some(_) if !password.is_empty() && short => Err(too_short()),
-        Some(username) => Ok(Change::Update {
-            username: username.clone(),
-            update: AccountUpdate {
-                role: form.role,
-                proxies,
-                password: (!password.is_empty()).then(|| password.to_string()),
-            },
-        }),
+        Some(username) => {
+            update_confirmation(locale, form, own).map(|confirmation| Change::Update {
+                username: username.clone(),
+                update: AccountUpdate {
+                    role: form.role,
+                    proxies,
+                    password: Some(form.password.clone()).filter(|new| !new.is_empty()),
+                    confirmation,
+                },
+            })
+        }
     }
+}
+
+/// The confirmation of an update. Only a new password of the own account needs one.
+fn update_confirmation(locale: Locale, form: &Form, own: &str) -> Result<Reauthentication, String> {
+    if form.changes_own_password(own) {
+        confirmation(locale, form)
+    } else {
+        Ok(Reauthentication::default())
+    }
+}
+
+/// The current password and the TOTP code of the form. The error names the empty field.
+fn confirmation(locale: Locale, form: &Form) -> Result<Reauthentication, String> {
+    let code = form.totp_code.trim();
+    if form.current_password.is_empty() {
+        return Err(locale.t("accounts.current_password_required").to_string());
+    }
+    if form.totp && code.is_empty() {
+        return Err(locale.t("login.totp_required").to_string());
+    }
+    Ok(Reauthentication {
+        current_password: Some(form.current_password.clone()),
+        totp_code: form.totp.then(|| code.to_string()),
+    })
 }
 
 /// The entry of `ROLES` that matches. No match is the role with the fewest rights.
@@ -560,6 +635,7 @@ fn passkey_list_view(
     form: &UseStateHandle<Form>,
     own_account: bool,
     accounts: &AccountList,
+    sign_out: &Callback<()>,
 ) -> Html {
     let form_for_add = form.clone();
     let accounts_for_add = accounts.clone();
@@ -586,7 +662,7 @@ fn passkey_list_view(
                 <p class={HINT_CLASS}>{locale.t("accounts.no_passkeys")}</p>
             } else {
                 <div class="space-y-2 mt-2">
-                    { for form.passkeys.iter().map(|pk| passkey_item(locale, pk, own_account, accounts)) }
+                    { for form.passkeys.iter().map(|pk| passkey_item(locale, pk, form, own_account, sign_out)) }
                 </div>
             }
         </div>
@@ -596,16 +672,15 @@ fn passkey_list_view(
 fn passkey_item(
     locale: Locale,
     pk: &PasskeyInfo,
+    form: &UseStateHandle<Form>,
     own_account: bool,
-    accounts: &AccountList,
+    sign_out: &Callback<()>,
 ) -> Html {
-    let id = pk.id.clone();
-    let accounts = accounts.clone();
+    let (id, form, sign_out) = (pk.id.clone(), form.clone(), sign_out.clone());
     let on_delete = Callback::from(move |_| {
-        let id = id.clone();
-        let accounts = accounts.clone();
+        let (id, form, sign_out) = (id.clone(), form.clone(), sign_out.clone());
         spawn_local(async move {
-            delete_passkey_action(locale, id, accounts).await;
+            delete_passkey_action(locale, id, form, sign_out).await;
         });
     });
 
@@ -735,7 +810,28 @@ async fn register_passkey_request(
     send_json(locale, Request::post(&path), req).await
 }
 
+/// The confirmation of a passkey change. An empty field shows its message and returns `None`.
+async fn passkey_confirmation(locale: Locale, form: &Form) -> Option<Reauthentication> {
+    match confirmation(locale, form) {
+        Ok(confirmation) => Some(confirmation),
+        Err(message) => {
+            crate::dialog::message(locale, &message, crate::dialog::Icon::Error).await;
+            None
+        }
+    }
+}
+
+/// Empties the TOTP code after a request that sent it, because the server takes a code only once.
+fn clear_totp_code(form: &UseStateHandle<Form>) {
+    let mut updated = (**form).clone();
+    updated.totp_code.clear();
+    form.set(updated);
+}
+
 async fn add_passkey_flow(locale: Locale, form: UseStateHandle<Form>, accounts: AccountList) {
+    let Some(confirmation) = passkey_confirmation(locale, &form).await else {
+        return;
+    };
     let prompt_msg = locale.t("accounts.passkey_name_prompt");
     let Some(name) = crate::dialog::prompt(locale, prompt_msg, "MacBook Touch ID").await else {
         return;
@@ -794,21 +890,36 @@ async fn add_passkey_flow(locale: Locale, form: UseStateHandle<Form>, accounts: 
             .to_string(),
         public_key: val["public_key"].as_str().unwrap_or_default().to_string(),
         client_data_json: val["client_data_json"].as_str().map(str::to_string),
+        confirmation,
     };
 
-    match register_passkey_request(locale, &req).await {
+    let registered = register_passkey_request(locale, &req).await;
+    clear_totp_code(&form);
+    match registered {
         Ok(()) => load(locale, accounts, PATH),
         Err(msg) => crate::dialog::message(locale, &msg, crate::dialog::Icon::Error).await,
     }
 }
 
-async fn delete_passkey_action(locale: Locale, id: String, accounts: AccountList) {
+async fn delete_passkey_action(
+    locale: Locale,
+    id: String,
+    form: UseStateHandle<Form>,
+    sign_out: Callback<()>,
+) {
+    let Some(confirmation) = passkey_confirmation(locale, &form).await else {
+        return;
+    };
     if !crate::dialog::confirm(locale, locale.t("accounts.delete_passkey_confirm")).await {
         return;
     }
-    match super::resource_page::delete(locale, &format!("/auth/passkey/{id}")).await {
-        Ok(()) => load(locale, accounts, PATH),
-        Err(msg) => crate::dialog::message(locale, &msg, crate::dialog::Icon::Error).await,
+    let url = format!("{API_ENDPOINT}/auth/passkey/{id}/delete");
+    match send_json(locale, Request::post(&url), &confirmation).await {
+        Ok(()) => sign_out.emit(()),
+        Err(msg) => {
+            clear_totp_code(&form);
+            crate::dialog::message(locale, &msg, crate::dialog::Icon::Error).await;
+        }
     }
 }
 
@@ -897,7 +1008,7 @@ mod tests {
             totp: true,
             ..Default::default()
         };
-        let Ok(Change::Add(account)) = parse_form(Locale::En, &form) else {
+        let Ok(Change::Add(account)) = parse_form(Locale::En, &form, "root") else {
             panic!("the form is not valid");
         };
         assert_eq!(
@@ -910,7 +1021,9 @@ mod tests {
             ..form.clone()
         };
         assert_eq!(
-            parse_form(Locale::En, &without_name).err().as_deref(),
+            parse_form(Locale::En, &without_name, "root")
+                .err()
+                .as_deref(),
             Some(Locale::En.t("accounts.username_required"))
         );
         let short = Form {
@@ -918,7 +1031,7 @@ mod tests {
             ..form
         };
         assert_eq!(
-            parse_form(Locale::En, &short).err(),
+            parse_form(Locale::En, &short, "root").err(),
             Some(Locale::En.error_message(&Error::PasswordTooShort {
                 min: MIN_PASSWORD_LENGTH
             }))
@@ -940,7 +1053,7 @@ mod tests {
             proxies: BTreeSet::from([web()]),
             ..Form::edit(&info)
         };
-        let Ok(Change::Update { username, update }) = parse_form(Locale::En, &form) else {
+        let Ok(Change::Update { username, update }) = parse_form(Locale::En, &form, "root") else {
             panic!("the form is not valid");
         };
         assert_eq!(username, "admin");
@@ -951,12 +1064,57 @@ mod tests {
             password: "new-password".into(),
             ..form
         };
-        let Ok(Change::Update { update, .. }) = parse_form(Locale::En, &viewer) else {
+        let Ok(Change::Update { update, .. }) = parse_form(Locale::En, &viewer, "root") else {
             panic!("the form is not valid");
         };
         assert_eq!(
             to_value(&update).unwrap(),
             json!({"role": "viewer", "proxies": ["web"], "password": "new-password"})
+        );
+    }
+
+    /// Source: OWASP ASVS 5.0 7.5.1 (a full re-authentication before a change of the
+    /// authentication factors). The server refuses a new own password without these values, so the
+    /// form asks for them before it sends the change.
+    #[test]
+    fn a_new_own_password_needs_the_current_one_and_the_totp_code() {
+        let form = Form {
+            editing: Some("admin".into()),
+            username: "admin".into(),
+            password: "new-password".into(),
+            role: Role::Admin,
+            totp: true,
+            ..Default::default()
+        };
+        let error = |form: &Form| parse_form(Locale::En, form, "admin").err();
+        assert_eq!(
+            error(&form).as_deref(),
+            Some(Locale::En.t("accounts.current_password_required"))
+        );
+        let without_code = Form {
+            current_password: "old-password".into(),
+            totp_code: " ".into(),
+            ..form
+        };
+        assert_eq!(
+            error(&without_code).as_deref(),
+            Some(Locale::En.t("login.totp_required"))
+        );
+        let confirmed = Form {
+            totp_code: " 123456 ".into(),
+            ..without_code
+        };
+        let Ok(Change::Update { update, .. }) = parse_form(Locale::En, &confirmed, "admin") else {
+            panic!("the form is not valid");
+        };
+        assert_eq!(
+            to_value(&update).unwrap(),
+            json!({
+                "role": "admin",
+                "password": "new-password",
+                "current_password": "old-password",
+                "totp_code": "123456",
+            })
         );
     }
 

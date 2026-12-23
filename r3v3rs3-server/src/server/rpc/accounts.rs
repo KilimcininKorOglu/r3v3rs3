@@ -1,7 +1,7 @@
 //! The panel accounts. Only an admin reads or changes them.
 
 use super::RpcMethod;
-use crate::accounts::Permission;
+use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
 use crate::clock::unix_ms;
 use crate::config::account::new_account;
@@ -9,7 +9,8 @@ use crate::server::state::ServerState;
 use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::auth::{
     Account, AccountCreated, AccountInfo, AccountUpdate, ApiToken, ApiTokenCreated, ApiTokenInfo,
-    MIN_PASSWORD_LENGTH, NewAccount, PasskeyCredential, PasskeyInfo, Role, TokenScope,
+    LoginMethod, LoginRequest, LoginResponse, MIN_PASSWORD_LENGTH, NewAccount, PasskeyCredential,
+    PasskeyInfo, Reauthentication, Role, TokenScope,
 };
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::id::ShortId;
@@ -116,11 +117,110 @@ async fn hash_optional_password(password: Option<String>) -> Result<Option<Strin
     }
 }
 
+/// The proof that the caller knows the password, and the TOTP code when TOTP is on, of its own
+/// account. Only `Reauthenticate` creates it, so a method that takes it cannot run without the
+/// check.
+pub struct Reauthenticated {
+    username: String,
+}
+
+pub enum ReauthenticateOutcome {
+    Confirmed(Reauthenticated),
+    WrongPassword,
+    WrongTotpCode,
+}
+
+/// Checks the password and the TOTP code of the account that sends the request. The caller of
+/// this method counts the failures.
+pub struct Reauthenticate {
+    pub confirmation: Reauthentication,
+}
+
+impl RpcMethod for Reauthenticate {
+    type Output = ReauthenticateOutcome;
+    const PERMISSION: Permission = Permission::Read;
+
+    async fn call_with_caller(
+        self,
+        state: &mut ServerState,
+        caller: &Caller,
+    ) -> Result<Self::Output, Error> {
+        let Reauthentication {
+            current_password,
+            totp_code,
+        } = self.confirmation;
+        let username = caller.username.clone();
+        let password = LoginMethod::Password {
+            password: current_password.unwrap_or_default(),
+        };
+        match verify_method(state, &username, password).await? {
+            Some(LoginResponse::Success) => {
+                return Ok(ReauthenticateOutcome::Confirmed(Reauthenticated {
+                    username,
+                }));
+            }
+            Some(LoginResponse::TotpRequired) => {}
+            None => return Ok(ReauthenticateOutcome::WrongPassword),
+        }
+        let totp = LoginMethod::Totp {
+            token: totp_code.unwrap_or_default(),
+        };
+        match verify_method(state, &username, totp).await? {
+            Some(LoginResponse::Success) => Ok(ReauthenticateOutcome::Confirmed(Reauthenticated {
+                username,
+            })),
+            _ => Ok(ReauthenticateOutcome::WrongTotpCode),
+        }
+    }
+}
+
+/// The answer of the storage to one sign-in method, or `None` when the password or the code is
+/// wrong.
+async fn verify_method(
+    state: &ServerState,
+    username: &str,
+    method: LoginMethod,
+) -> Result<Option<LoginResponse>, Error> {
+    let request = LoginRequest {
+        username: username.to_string(),
+        method,
+        insecure: false,
+    };
+    match state.storage.verify_account(request).await {
+        Ok(response) => Ok(Some(response)),
+        Err(Error::InvalidLoginCredentials) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 pub struct UpdateAccount {
     /// The account that sends the change.
     pub actor: String,
     pub username: String,
     pub update: AccountUpdate,
+    /// Needed when the account changes its own password.
+    pub reauthenticated: Option<Reauthenticated>,
+}
+
+impl UpdateAccount {
+    /// An account keeps its own role, and changes its own password only with the proof that it
+    /// knows the current one.
+    fn check_own_update(&self) -> Result<(), Error> {
+        if self.actor != self.username {
+            return Ok(());
+        }
+        if !self.update.role.is_admin() {
+            return Err(Error::CannotChangeOwnAccount);
+        }
+        let proven = self
+            .reauthenticated
+            .as_ref()
+            .is_some_and(|proof| proof.username == self.actor);
+        if self.update.password.is_some() && !proven {
+            return Err(Error::InvalidLoginCredentials);
+        }
+        Ok(())
+    }
 }
 
 impl RpcMethod for UpdateAccount {
@@ -129,14 +229,13 @@ impl RpcMethod for UpdateAccount {
     const PERMISSION: Permission = Permission::Admin;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
+        self.check_own_update()?;
         let AccountUpdate {
             role,
             proxies,
             password,
+            confirmation: _,
         } = self.update;
-        if self.actor == self.username && !role.is_admin() {
-            return Err(Error::CannotChangeOwnAccount);
-        }
         validate_scope(state, role, proxies.as_ref())?;
         let password = hash_optional_password(password).await?;
         let is_admin = role.is_admin();
@@ -214,8 +313,10 @@ impl RpcMethod for DeleteAccount {
     }
 }
 
+/// Adds a passkey to the account of the proof. The sessions and the tokens of the account stay
+/// valid, because the proof already keeps a stolen session from adding one.
 pub struct RegisterPasskey {
-    pub username: String,
+    pub reauthenticated: Reauthenticated,
     pub credential: PasskeyCredential,
 }
 
@@ -225,7 +326,7 @@ impl RpcMethod for RegisterPasskey {
     const PERMISSION: Permission = Permission::Read;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
-        let username = self.username;
+        let username = self.reauthenticated.username;
         let credential = self.credential;
         state
             .edit_accounts(move |accounts| {
@@ -246,14 +347,16 @@ impl RpcMethod for RegisterPasskey {
     fn audit(&self) -> Option<AuditRecord> {
         Some(account_record(
             AuditAction::RegisterPasskey,
-            &self.username,
+            &self.reauthenticated.username,
             self.credential.name.clone(),
         ))
     }
 }
 
+/// Deletes a passkey of the account of the proof. Another person may hold the deleted passkey, so
+/// the sessions and the tokens that started before the deletion end.
 pub struct DeletePasskey {
-    pub username: String,
+    pub reauthenticated: Reauthenticated,
     pub credential_id: String,
 }
 
@@ -263,7 +366,7 @@ impl RpcMethod for DeletePasskey {
     const PERMISSION: Permission = Permission::Read;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
-        let username = self.username;
+        let username = self.reauthenticated.username;
         let credential_id = self.credential_id;
         state
             .edit_accounts(move |accounts| {
@@ -278,6 +381,7 @@ impl RpcMethod for DeletePasskey {
                 if account.passkeys.len() == prev_len {
                     return Err(Error::IdNotFound { id: credential_id });
                 }
+                account.credentials_changed_at = unix_ms();
                 Ok(true)
             })
             .await?;
@@ -287,7 +391,7 @@ impl RpcMethod for DeletePasskey {
     fn audit(&self) -> Option<AuditRecord> {
         Some(account_record(
             AuditAction::DeletePasskey,
-            &self.username,
+            &self.reauthenticated.username,
             self.credential_id.clone(),
         ))
     }

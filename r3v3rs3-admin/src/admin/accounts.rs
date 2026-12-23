@@ -1,3 +1,4 @@
+use super::auth::reauthenticate_update;
 use super::openapi::{ErrorResponses, NotFoundResponse};
 use super::{AppError, AppState};
 use crate::accounts::Caller;
@@ -46,7 +47,8 @@ pub async fn add(
 }
 
 /// Changes the role, the proxy list or the password of an account. A new password ends the
-/// sessions of the account.
+/// sessions of the account. A change of the own password needs the current password in
+/// `current_password`, and the TOTP code in `totp_code` when TOTP is on.
 #[utoipa::path(
     put,
     path = "/{username}",
@@ -60,12 +62,14 @@ pub async fn put(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Path(username): Path<String>,
-    Json(update): Json<AccountUpdate>,
+    Json(mut update): Json<AccountUpdate>,
 ) -> Result<Json<Box<()>>, AppError> {
+    let reauthenticated = reauthenticate_update(&state, &caller, &username, &mut update).await?;
     let method = UpdateAccount {
         actor: caller.username.clone(),
         username,
         update,
+        reauthenticated,
     };
     Ok(Json(state.call(&caller, method).await?))
 }

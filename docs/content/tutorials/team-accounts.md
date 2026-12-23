@@ -169,6 +169,17 @@ $ curl -s -b cookies.txt -X DELETE http://localhost:46492/api/accounts/admin
 
 An update without `proxies` removes the proxy list, and an update without `password` keeps the password.
 
+A new password for your own account needs the current one, so a person who takes over your open session cannot lock you out. Send it as `current_password`, and add `totp_code` when TOTP is on for your account. The password of another account needs no confirmation:
+
+```bash
+$ curl -s -b cookies.txt -X PUT http://localhost:46492/api/accounts/admin \
+    -H 'Content-Type: application/json' \
+    -d '{"role":"admin","password":"a new password","current_password":"the old password"}'
+null
+```
+
+After this change you sign in again, and your API tokens and MCP connections stop working.
+
 ## Step 7: Read Who Changed What
 
 Every change and every sign-in is recorded. Only an admin can read it:

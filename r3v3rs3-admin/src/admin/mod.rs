@@ -552,7 +552,7 @@ async fn inject_error_request_id(
 /// read token of any account has the role of a viewer here.
 const VIEWER_WRITE_ROUTES: [&str; 9] = [
     "/api/auth/passkey/register",
-    "/api/auth/passkey/{id}",
+    "/api/auth/passkey/{id}/delete",
     "/api/auth/tokens",
     "/api/auth/tokens/{id}",
     "/api/proxies/dry-run",

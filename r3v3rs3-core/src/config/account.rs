@@ -168,9 +168,21 @@ fn verify_totp(name: &str, account: &mut Account, token: &str) -> Result<LoginRe
 /// no TOTP secret.
 #[cfg(any(test, feature = "test-util"))]
 pub fn current_totp_code(account: &Account) -> Option<String> {
+    Some(test_totp(account)?.generate_current().to_string())
+}
+
+/// The TOTP code of the next time step. The account accepts it early, so a test that used the
+/// current code does not wait for another one.
+#[cfg(any(test, feature = "test-util"))]
+pub fn next_totp_code(account: &Account) -> Option<String> {
+    let totp = test_totp(account)?;
+    Some(totp.generate(totp.next_step_current()).to_string())
+}
+
+#[cfg(any(test, feature = "test-util"))]
+fn test_totp(account: &Account) -> Option<Totp> {
     let secret = Secret::try_from_base32(account.totp.as_ref()?).ok()?;
-    let totp = Builder::new().with_secret(secret).build_noncompliant();
-    Some(totp.generate_current().to_string())
+    Some(Builder::new().with_secret(secret).build_noncompliant())
 }
 
 pub fn decode_base64_or_hex(input: &str) -> Option<Vec<u8>> {

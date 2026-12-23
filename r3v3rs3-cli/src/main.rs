@@ -1433,6 +1433,12 @@ pub enum AccountCommand {
         /// New role: admin, editor, or viewer.
         #[arg(short, long)]
         role: Option<String>,
+        /// Your current password. Required when you change the password of your own account.
+        #[arg(long)]
+        current_password: Option<String>,
+        /// The TOTP code of your own account. Required with --current-password when TOTP is on.
+        #[arg(long)]
+        totp_code: Option<String>,
         /// Inline JSON/YAML payload, file path, or '-' for stdin.
         payload: Option<String>,
     },
@@ -2869,8 +2875,17 @@ async fn run_account(api: &api_client::ApiClient, cmd: AccountCommand) -> anyhow
             username,
             password,
             role,
+            current_password,
+            totp_code,
             payload,
-        } => api.update_account(&username, password, role, payload).await,
+        } => {
+            let confirmation = r3v3rs3_api::auth::Reauthentication {
+                current_password,
+                totp_code,
+            };
+            api.update_account(&username, password, role, confirmation, payload)
+                .await
+        }
         AccountCommand::Delete { username } => api.delete_account(&username).await,
     }
 }

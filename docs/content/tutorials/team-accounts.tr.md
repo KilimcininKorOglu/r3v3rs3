@@ -169,6 +169,17 @@ $ curl -s -b cookies.txt -X DELETE http://localhost:46492/api/accounts/admin
 
 `proxies` alanı olmayan bir güncelleme proxy listesini siler, `password` alanı olmayan bir güncelleme parolayı korur.
 
+Kendi hesabınızın parolasını değiştirmek için mevcut parolanız gerekir. Böylece açık oturumunuzu ele geçiren biri sizi hesabınızın dışında bırakamaz. Mevcut parolayı `current_password` alanıyla gönderin. Hesabınızda TOTP açıksa `totp_code` alanını da ekleyin. Başka bir hesabın parolası için bu doğrulama gerekmez:
+
+```bash
+$ curl -s -b cookies.txt -X PUT http://localhost:46492/api/accounts/admin \
+    -H 'Content-Type: application/json' \
+    -d '{"role":"admin","password":"yeni parola","current_password":"eski parola"}'
+null
+```
+
+Bu değişiklikten sonra yeniden giriş yaparsınız. API token'larınız ve MCP bağlantılarınız geçersiz olur.
+
 ## Adım 7: Kimin neyi değiştirdiğini okuyun
 
 Her değişiklik ve her giriş kaydedilir. Kaydı yalnız admin okur:
