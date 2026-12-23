@@ -599,7 +599,7 @@ fn proxy_name(entry: &ProxyEntry) -> String {
     }
 }
 
-/// Percent-encodes a username for a path segment.
+/// Percent-encodes a value for a path segment.
 fn path_segment(value: &str) -> String {
     value
         .bytes()
@@ -901,6 +901,11 @@ async fn add_passkey_flow(locale: Locale, form: UseStateHandle<Form>, accounts: 
     }
 }
 
+/// The browser gives a passkey a base64 id, which can hold `/`, `+` and `=`.
+fn passkey_deletion_url(id: &str) -> String {
+    format!("{API_ENDPOINT}/auth/passkey/{}/delete", path_segment(id))
+}
+
 async fn delete_passkey_action(
     locale: Locale,
     id: String,
@@ -913,7 +918,7 @@ async fn delete_passkey_action(
     if !crate::dialog::confirm(locale, locale.t("accounts.delete_passkey_confirm")).await {
         return;
     }
-    let url = format!("{API_ENDPOINT}/auth/passkey/{id}/delete");
+    let url = passkey_deletion_url(&id);
     match send_json(locale, Request::post(&url), &confirmation).await {
         Ok(()) => sign_out.emit(()),
         Err(msg) => {
@@ -1115,6 +1120,16 @@ mod tests {
                 "current_password": "old-password",
                 "totp_code": "123456",
             })
+        );
+    }
+
+    /// Source: RFC 3986 3.3 and 2.1. A `/` ends a path segment, so an id that holds one goes into
+    /// the path as `%2F`. Without it the request names another path and the passkey stays.
+    #[test]
+    fn the_deletion_of_a_passkey_names_its_whole_id() {
+        assert_eq!(
+            passkey_deletion_url("rk/Gq+T="),
+            format!("{API_ENDPOINT}/auth/passkey/rk%2FGq%2BT%3D/delete")
         );
     }
 
