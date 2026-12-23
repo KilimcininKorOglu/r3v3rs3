@@ -34,6 +34,8 @@ pub struct FakeState {
     pub missing_image: Option<String>,
     /// A started container exits at once with code 1.
     pub crash: bool,
+    /// Every start of a container fails with this error.
+    pub start_error: Option<String>,
     /// When true, hook containers fail or exit with code 1.
     pub hook_fail: bool,
     /// The port of 127.0.0.1 that a started container publishes.
@@ -474,6 +476,9 @@ impl ContainerRuntime for FakeRuntime {
 
     async fn start_container(&self, name: &ContainerName) -> anyhow::Result<()> {
         let mut state = self.check()?;
+        if let Some(error) = &state.start_error {
+            bail!("failed to start {name}: {error}");
+        }
         let crash = state.crash;
         let hook_fail = state.hook_fail;
         let Some(info) = state.containers.get_mut(name.as_str()) else {

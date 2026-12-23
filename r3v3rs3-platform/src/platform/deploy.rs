@@ -716,6 +716,8 @@ impl Platform {
         result.map(|()| name)
     }
 
+    /// Starts the new container on the targets in turn. A failure on one of them removes the new
+    /// container from every target that it reached.
     async fn deploy_targets(
         &self,
         job: &Job,
@@ -723,17 +725,25 @@ impl Platform {
         digest: &str,
         targets: &[ShortId],
     ) -> anyhow::Result<()> {
-        let mut started = Vec::new();
-        for &target in targets {
-            let backend = self.backend(target);
-            self.ensure_target_image(&*backend.runtime, job).await?;
-            if let Err(err) = self.run_container(&backend, job, name, digest).await {
-                self.cleanup_failed_targets(name, &started).await;
+        for (index, &target) in targets.iter().enumerate() {
+            if let Err(err) = self.deploy_target(job, name, digest, target).await {
+                self.cleanup_failed_targets(name, &targets[..=index]).await;
                 return Err(err);
             }
-            started.push(target);
         }
         Ok(())
+    }
+
+    async fn deploy_target(
+        &self,
+        job: &Job,
+        name: &ContainerName,
+        digest: &str,
+        target: ShortId,
+    ) -> anyhow::Result<()> {
+        let backend = self.backend(target);
+        self.ensure_target_image(&*backend.runtime, job).await?;
+        self.run_container(&backend, job, name, digest).await
     }
 
     async fn ensure_target_image(
@@ -922,14 +932,8 @@ impl Platform {
             .await?;
         runtime.create_container(&spec).await?;
         runtime.start_container(name).await?;
-        let mut healthy = self.wait_healthy(runtime, name, &job.spec).await;
-        if healthy.is_ok() {
-            healthy = self.prepare_database(backend, job, name).await;
-        }
-        if healthy.is_err() {
-            let _ = runtime.remove_container(name).await;
-        }
-        healthy
+        self.wait_healthy(runtime, name, &job.spec).await?;
+        self.prepare_database(backend, job, name).await
     }
 
     /// The step of a database engine between the health check of a new container and its
@@ -3389,6 +3393,35 @@ mod tests {
         setup.platform.shutdown(Duration::from_secs(10)).await;
         assert_eq!(setup.platform.active_job_count(), 0);
         assert_eq!(setup.runtime.names(), [container_of(&setup, &second)]);
+        Ok(())
+    }
+
+    /// A failed deployment changes nothing: when one target cannot start the app, the new
+    /// containers of the other targets go away too, because no request reaches them and with a
+    /// host port they would keep the port of the old container.
+    #[tokio::test]
+    async fn a_failed_target_leaves_no_new_container_on_the_others() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let first = deploy(&setup).await?;
+        let mut wider = setup.app.clone();
+        wider.spec.targets = vec![setup.app.target, "off-line".parse()?];
+        setup.platform.store.update_app(&wider).await?;
+        let failed = deploy(&setup).await?;
+        assert_eq!(failed.status, DeploymentStatus::Failed);
+        assert_eq!(setup.runtime.names(), [container_of(&setup, &first)]);
+        Ok(())
+    }
+
+    /// A container that Docker creates but cannot start, for example because its host port is
+    /// taken, goes away with its failed deployment.
+    #[tokio::test]
+    async fn a_container_that_cannot_start_goes_away() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        setup.runtime.state().start_error = Some("port is already allocated".into());
+        let failed = deploy(&setup).await?;
+        let message = failed.message.context("message")?;
+        assert!(message.contains("port is already allocated"), "{message}");
+        assert!(setup.runtime.names().is_empty());
         Ok(())
     }
 
