@@ -159,7 +159,13 @@ impl DatabaseLayer {
     }
 
     pub async fn cleanup(&self, retention: Duration) -> anyhow::Result<()> {
-        let timestamp = OffsetDateTime::now_utc() - retention;
+        let oldest = time::Duration::try_from(retention)
+            .ok()
+            .and_then(|retention| OffsetDateTime::now_utc().checked_sub(retention));
+        // A retention that is longer than the calendar keeps every entry.
+        let Some(timestamp) = oldest else {
+            return Ok(());
+        };
         sqlx::query("DELETE FROM system_log WHERE timestamp < ?")
             .bind(timestamp)
             .execute(&self.pool)
@@ -380,6 +386,38 @@ mod tests {
         assert!(names.contains(&"system_log_resource_timestamp_idx".to_string()));
         assert!(names.contains(&"system_log_timestamp_idx".to_string()));
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The retention is a setting. One that is longer than the calendar keeps every entry, and the
+    /// cleanup must not end with a panic, because it then never runs again.
+    #[tokio::test]
+    async fn a_retention_longer_than_the_calendar_keeps_every_entry() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("r3-log-keep-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let layer = super::DatabaseLayer::new(&dir.join("log.db"), super::LevelFilter::OFF).await?;
+        let written = time::OffsetDateTime::now_utc() - Duration::from_secs(3600);
+        let text = String::new;
+        super::insert_system_log(&layer.pool, written, 3, text(), text(), text()).await?;
+
+        let kept = tokio::spawn({
+            let layer = layer.clone();
+            async move { layer.cleanup(Duration::MAX).await }
+        });
+        assert!(matches!(kept.await, Ok(Ok(()))), "the cleanup failed");
+        assert_eq!(count_logs(&layer).await?, 1);
+        layer.cleanup(Duration::from_secs(60)).await?;
+        assert_eq!(count_logs(&layer).await?, 0);
+        layer.pool.close().await;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    async fn count_logs(layer: &super::DatabaseLayer) -> anyhow::Result<i64> {
+        let (count,) = sqlx::query_as("SELECT COUNT(*) FROM system_log")
+            .fetch_one(&layer.pool)
+            .await?;
+        Ok(count)
     }
 
     #[test]
