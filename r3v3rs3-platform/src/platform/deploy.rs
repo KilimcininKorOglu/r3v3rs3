@@ -484,9 +484,8 @@ impl Platform {
         self.store
             .fail_deployment(id, DeploymentStatus::Cancelled, &message, now)
             .await?;
-        if !self.cancel_running_job(id) {
-            self.busy_apps().remove(&entry.app);
-        }
+        // The job releases the app itself. Without a job, whoever holds the app is another job.
+        self.cancel_running_job(id);
         self.deployment(id).await
     }
 
@@ -3422,6 +3421,25 @@ mod tests {
         let message = failed.message.context("message")?;
         assert!(message.contains("port is already allocated"), "{message}");
         assert!(setup.runtime.names().is_empty());
+        Ok(())
+    }
+
+    /// One app runs one pipeline at a time. A cancelled deployment without a running job gives
+    /// no right to the app while another job, such as a restore, holds it.
+    #[tokio::test]
+    async fn a_cancel_keeps_the_lock_of_another_job() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let lock = setup.platform.lock_app(&setup.app)?;
+        let (app, manual) = (&setup.app, DeploymentTrigger::Manual);
+        let orphan = NewDeployment::new(app, manual, "alice", &app.spec, &[])?;
+        let orphan = setup.platform.insert_pending(orphan).await?;
+        assert_eq!(orphan.status, DeploymentStatus::Queued);
+        let cancelled = setup.platform.cancel_deployment(orphan.id, "bob").await?;
+        assert_eq!(cancelled.status, DeploymentStatus::Cancelled);
+        let other = setup.platform.lock_app(&setup.app);
+        assert!(matches!(other, Err(Error::AppBusy { .. })));
+        drop(lock);
+        assert!(setup.platform.lock_app(&setup.app).is_ok());
         Ok(())
     }
 
