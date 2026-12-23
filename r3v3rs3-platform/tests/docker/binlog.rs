@@ -105,31 +105,39 @@ async fn sql_on(platform: &Arc<Platform>, id: ShortId, query: &str) -> anyhow::R
 
 /// A running database with six rows committed about 1.2 seconds apart after its first archive
 /// call. An account that exists at the base backup is dropped after it: the fresh server of a
-/// recovery has no such account, so a replayed `DROP USER` would stop the replay. The target
-/// lies one second after row 3, a full second away from rows 3 and 4 after the rounding of the
-/// decoder.
+/// recovery has no such account, so a replayed `DROP USER` would stop the replay. The result
+/// holds the time of each commit, see `commit_row`.
 async fn six_rows(
     platform: &Arc<Platform>,
     name: &str,
     engine: &str,
     image: &str,
-) -> anyhow::Result<(AppEntry, u64)> {
+) -> anyhow::Result<(AppEntry, Vec<u64>)> {
     let db = running_db(platform, name, engine, image).await?;
     let setup = "CREATE DATABASE app; \
-CREATE TABLE app.t (i int primary key, at datetime(3) DEFAULT now(3)); \
+CREATE TABLE app.t (i int primary key); \
 CREATE USER 'old'@'%' IDENTIFIED BY 'x0123456789'";
     sql_on(platform, db.id, setup).await?;
     // The first archive call takes the base backup that the recovery starts from.
     platform.archive_wal(db.id).await?;
     sql_on(platform, db.id, "DROP USER 'old'@'%'").await?;
     let insert = "INSERT INTO app.t (i) SELECT coalesce(max(i), 0) + 1 FROM app.t";
+    let mut commits = Vec::new();
     for _ in 1..=6 {
-        sql_on(platform, db.id, insert).await?;
+        commits.push(commit_row(platform, db.id, insert).await?);
         tokio::time::sleep(Duration::from_millis(1200)).await;
     }
-    let third = "SELECT ROUND(UNIX_TIMESTAMP(at) * 1000) FROM app.t WHERE i = 3";
-    let third: u64 = sql_on(platform, db.id, third).await?.parse()?;
-    Ok((db, third + 1000))
+    Ok((db, commits))
+}
+
+/// Runs `insert` and returns the clock of the server right after its commit in Unix
+/// milliseconds. A target one second later holds the row and no row that starts 1.2 seconds
+/// later: the decoder stops at the full second and compares it with the second of the commit
+/// event. A `DEFAULT now(3)` column is no commit time, because it holds the start of the
+/// statement and the commit can fall into the next second.
+async fn commit_row(platform: &Arc<Platform>, id: ShortId, insert: &str) -> anyhow::Result<u64> {
+    let query = format!("{insert}; SELECT ROUND(UNIX_TIMESTAMP(now(3)) * 1000)");
+    Ok(sql_on(platform, id, &query).await?.parse()?)
 }
 
 async fn recover_branch(
@@ -138,9 +146,9 @@ async fn recover_branch(
     engine: &str,
     image: &str,
 ) -> anyhow::Result<()> {
-    let (db, target_time) = six_rows(platform, name, engine, image).await?;
+    let (db, commits) = six_rows(platform, name, engine, image).await?;
     let request = PitrRestoreRequest {
-        target_time,
+        target_time: commits[2] + 1000,
         new_name: Some(format!("{name}-branch").parse()?),
         host_port: None,
     };
@@ -162,10 +170,9 @@ async fn recover_in_place(
     engine: &str,
     image: &str,
 ) -> anyhow::Result<()> {
-    let (db, target_time) = six_rows(platform, name, engine, image).await?;
-    let fifth = row_time(platform, db.id, 5).await?;
+    let (db, commits) = six_rows(platform, name, engine, image).await?;
     let request = PitrRestoreRequest {
-        target_time,
+        target_time: commits[2] + 1000,
         new_name: None,
         host_port: None,
     };
@@ -174,13 +181,12 @@ async fn recover_in_place(
     let rows = sql_on(platform, db.id, ROWS).await?;
     ensure!(rows == "1,2,3", "the database holds the rows {rows}");
     // The recovered server takes writes, and its new history can be archived again.
-    sql_on(platform, db.id, "INSERT INTO app.t (i) VALUES (7)").await?;
-    let seventh = row_time(platform, db.id, 7).await?;
+    let seventh = commit_row(platform, db.id, "INSERT INTO app.t (i) VALUES (7)").await?;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     platform.archive_wal(db.id).await?;
     // The history before the recovery stays reachable: a branch to after row 5 holds the rows
     // that the recovery discarded, and a branch to after row 7 holds the new timeline.
-    let old = branch_rows(platform, db.id, &format!("{name}-old"), fifth + 1000).await?;
+    let old = branch_rows(platform, db.id, &format!("{name}-old"), commits[4] + 1000).await?;
     ensure!(
         old == "1,2,3,4,5",
         "the branch of the old history holds {old}"
@@ -191,20 +197,6 @@ async fn recover_in_place(
         "the branch of the new history holds {new}"
     );
     Ok(())
-}
-
-/// The commit time of row `i` in Unix milliseconds.
-async fn row_time(platform: &Arc<Platform>, id: ShortId, i: u32) -> anyhow::Result<u64> {
-    let query = "SELECT i, ROUND(UNIX_TIMESTAMP(at) * 1000) FROM app.t";
-    let rows = sql_on(platform, id, query).await?;
-    let wanted = i.to_string();
-    let at = rows
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find(|(row, _)| *row == wanted)
-        .with_context(|| format!("row {i} is not in the table"))?
-        .1;
-    Ok(at.parse()?)
 }
 
 /// The rows of a new branch of `id` recovered to `target_time`.
@@ -231,12 +223,12 @@ async fn refuse_a_gap(
     engine: &str,
     image: &str,
 ) -> anyhow::Result<()> {
-    let (db, target_time) = six_rows(platform, name, engine, image).await?;
+    let (db, commits) = six_rows(platform, name, engine, image).await?;
     let lost = platform.archive_wal(db.id).await?;
     let dir = platform.wal_dir(db.id).await?;
     tokio::fs::remove_file(dir.join(format!("{}.wal.gz", lost.id))).await?;
     let request = PitrRestoreRequest {
-        target_time,
+        target_time: commits[2] + 1000,
         new_name: None,
         host_port: None,
     };
@@ -259,13 +251,13 @@ async fn roll_back_a_failed_replay(
     engine: &str,
     image: &str,
 ) -> anyhow::Result<()> {
-    let (db, target_time) = six_rows(platform, name, engine, image).await?;
+    let (db, commits) = six_rows(platform, name, engine, image).await?;
     let damaged = platform.archive_wal(db.id).await?;
     let dir = platform.wal_dir(db.id).await?;
     let broken = super::backup::gzip(b"not a binary log").await?;
     tokio::fs::write(dir.join(format!("{}.wal.gz", damaged.id)), broken).await?;
     let request = PitrRestoreRequest {
-        target_time,
+        target_time: commits[2] + 1000,
         new_name: None,
         host_port: None,
     };
