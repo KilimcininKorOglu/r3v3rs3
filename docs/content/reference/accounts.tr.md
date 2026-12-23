@@ -115,7 +115,20 @@ Passkey eklemeden veya silmeden önce hesabınızın formunda **Mevcut parola** 
 Passkey'i yalnız giriş yapılmış oturum ekler veya siler. API token'ı ve OAuth access token'ı, `edit` yetkisi olsa bile `403 forbidden` alır, çünkü passkey, token silindikten sonra da geçerli kalır.
 
 > [!NOTE]
-> WebAuthn güvenli bir kaynak (HTTPS) veya `http://localhost` gerektirir. Panele bir ters proxy alan adı veya loopback portu üzerinden erişildiğinde, Relying Party ID (`rp.id`) otomatik olarak tarayıcının mevcut alan adına veya `localhost`'a eşlenir. Web tarayıcıları doğrudan IP adresleri (örn. `127.0.0.1`) üzerinde passkey oluşturulmasına izin vermez.
+> WebAuthn, HTTPS veya `http://localhost` gerektirir. Web tarayıcıları doğrudan IP adresleri (örn. `127.0.0.1`) üzerinde passkey oluşturulmasına izin vermez.
+
+### Passkey'in Adresi
+
+Bir passkey, panelin yalnız tek bir adresinde çalışır. Şema, host ve port birebir aynı olmalıdır. Başka bir port, `https` yerine `http` veya bir alt alan adı farklı bir adrestir. Bu kural, aynı host'un başka bir portundaki sayfanın passkey'inizle panele girmesini engeller.
+
+| Genel adres (`public_url`) | Passkey nerede eklenir   | Passkey ile nerede giriş yapılır     |
+|----------------------------|--------------------------|--------------------------------------|
+| Ayarlı                     | Yalnız genel adreste     | Yalnız genel adreste                 |
+| Ayarlı değil               | Paneli açtığınız adreste | Yalnız passkey'i eklediğiniz adreste |
+
+- Panelin adresi değişince parolanızla giriş yapın, eski passkey'i silin ve yeni adreste yeni bir passkey ekleyin.
+- Genel adres ayarlı değilse 3.10.2 veya daha eski bir sürümde eklenen passkey ile giriş yapılmaz, çünkü o sürümler passkey'in adresini kaydetmiyordu. Parolanızla giriş yapın, passkey'i silin ve yeniden ekleyin. Genel adres ayarlıysa passkey o adreste çalışmaya devam eder.
+- Panelin önündeki bir reverse proxy, `Host` header'ında kendi adını gönderiyorsa **Ayarlar** sayfasındaki **Genel adres** alanına tarayıcıda açtığınız adresi yazın. Genel adres yoksa panel yeni passkey'i `400 invalid_passkey` ile reddeder.
 
 ### Passkey ile Giriş Yapma
 
@@ -128,7 +141,7 @@ Giriş ekranında **Passkey ile giriş yap** butonuna tıklayın. Destekleyen ta
 | `/api/auth/passkey/challenge`   | `GET`  | Kimlik doğrulama veya kayıt için tek kullanımlık rastgele challenge üretir.                                                      |
 | `/api/auth/passkey/register`    | `POST` | Giriş yapmış kullanıcı için yeni üretilen passkey kaydını tamamlar. Gövdede `current_password`, TOTP açıksa `totp_code` gerekir. |
 | `/api/auth/passkey/{id}/delete` | `POST` | Credential ID ile kayıtlı bir passkey'i siler. Gövdede `current_password`, TOTP açıksa `totp_code` gerekir.                      |
-| `/api/auth/login`               | `POST` | İmzalanmış WebAuthn kanıtı ve istemci verisi ile `LoginMethod::Passkey` üzerinden oturum açar.                                   |
+| `/api/login`                    | `POST` | İmzalanmış WebAuthn kanıtı ve istemci verisi ile `LoginMethod::Passkey` üzerinden oturum açar.                                   |
 
 ## API Token'ları
 

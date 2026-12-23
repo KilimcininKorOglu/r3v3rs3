@@ -8,6 +8,7 @@ use r3v3rs3_api::access_list::AccessListEntry;
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::auth::{Account, LoginRequest, Role};
 use r3v3rs3_api::error::Error;
+use r3v3rs3_api::git_connection::PublicUrl;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::port::PortEntry;
 use r3v3rs3_api::proxy::ProxyEntry;
@@ -189,6 +190,7 @@ impl crate::config::storage::Storage for MemoryStorage {
     async fn verify_account(
         &self,
         _request: LoginRequest,
+        _public_url: Option<&PublicUrl>,
     ) -> Result<r3v3rs3_api::auth::LoginResponse, Error> {
         // The master authenticates the accounts, so a worker accepts none.
         Err(Error::InvalidLoginCredentials)

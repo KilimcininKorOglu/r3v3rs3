@@ -1357,7 +1357,7 @@
   "settings.mcp_title": "MCP",
   "settings.public_url_title": "Public address",
   "settings.public_url": "Public address of r3v3rs3",
-  "settings.public_url_hint": "The Git providers send the webhook requests of the apps to this address, and the OAuth clients of the MCP endpoint see it as the issuer. Without it a connection installs no webhook.",
+  "settings.public_url_hint": "The Git providers send the webhook requests of the apps to this address, and the OAuth clients of the MCP endpoint see it as the issuer. Without it a connection installs no webhook. When it is set, passkeys work only at this address.",
   "settings.max_login_attempts": "Max Login Attempts",
   "settings.max_login_attempts_hint": "Failed logins allowed per client IP and username before the login is blocked.",
   "settings.never": "never",

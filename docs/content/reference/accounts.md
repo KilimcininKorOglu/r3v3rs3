@@ -115,7 +115,20 @@ Before you add or delete a passkey, fill in **Current password** in the form of 
 Only a signed-in session adds or deletes a passkey. An API token or an OAuth access token gets `403 forbidden`, also with the `edit` scope, because a passkey stays valid after the token is deleted.
 
 > [!NOTE]
-> WebAuthn requires a secure origin (HTTPS) or `http://localhost`. When accessing the panel through a reverse proxy domain or loopback port, the Relying Party ID (`rp.id`) is automatically matched to the browser's current domain name or `localhost`. Web browsers do not permit passkeys on raw IP addresses (such as `127.0.0.1`).
+> WebAuthn requires a secure origin (HTTPS) or `http://localhost`. Web browsers do not permit passkeys on raw IP addresses (such as `127.0.0.1`).
+
+### The Address of a Passkey
+
+A passkey works at one address of the panel only: the scheme, the host and the port must all match. Another port, `http` instead of `https`, or a subdomain is another address. This stops a page on another port of the same host from using your passkey to open the panel.
+
+| Public address (`public_url`) | Where you add a passkey                   | Where the passkey signs in             |
+|-------------------------------|-------------------------------------------|----------------------------------------|
+| Set                           | Only at the public address                | Only at the public address             |
+| Not set                       | At the address where you opened the panel | Only at the address where you added it |
+
+- When the address of the panel changes, sign in with your password, delete the old passkey and add a new one at the new address.
+- Without a public address, a passkey of release 3.10.2 or older does not sign in, because its address was not saved. Sign in with your password, delete it and add it again. With a public address it keeps working there.
+- When a reverse proxy in front of the panel sends its own name in the `Host` header, set the **Public address** on the **Settings** page to the address that you open in the browser. Without it the panel refuses a new passkey with `400 invalid_passkey`.
 
 ### Signing in with a Passkey
 
@@ -128,7 +141,7 @@ On the login screen, click **Sign in with Passkey**. Supported browsers will pro
 | `/api/auth/passkey/challenge`   | `GET`  | Obtains a single-use random challenge for WebAuthn authentication or registration.                                                         |
 | `/api/auth/passkey/register`    | `POST` | Registers a newly created passkey credential for the signed-in caller. The body needs `current_password`, and `totp_code` when TOTP is on. |
 | `/api/auth/passkey/{id}/delete` | `POST` | Deletes a registered passkey by its credential ID. The body needs `current_password`, and `totp_code` when TOTP is on.                     |
-| `/api/auth/login`               | `POST` | Authenticates using `LoginMethod::Passkey` with signed WebAuthn assertion and client data.                                                 |
+| `/api/login`                    | `POST` | Authenticates using `LoginMethod::Passkey` with signed WebAuthn assertion and client data.                                                 |
 
 ## API Tokens
 

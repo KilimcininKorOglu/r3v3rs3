@@ -11,6 +11,7 @@ use r3v3rs3_api::{
     app_proxy::AppProxySettings,
     auth::{Account, LoginRequest, LoginResponse, Role},
     error::Error,
+    git_connection::PublicUrl,
     id::ShortId,
     port::PortEntry,
     proxy::ProxyEntry,
@@ -87,7 +88,14 @@ pub trait Storage: Send + Sync + 'static {
         totp: bool,
         role: Role,
     ) -> Result<Account, Error>;
-    async fn verify_account(&self, request: LoginRequest) -> Result<LoginResponse, Error>;
+
+    /// Checks a sign-in. A passkey must come from the origin of the public address of the panel,
+    /// or from its own stored origin when no public address is set.
+    async fn verify_account(
+        &self,
+        request: LoginRequest,
+        public_url: Option<&PublicUrl>,
+    ) -> Result<LoginResponse, Error>;
 
     /// Every account by its user name.
     async fn load_accounts(&self) -> Result<HashMap<String, Account>, Error>;

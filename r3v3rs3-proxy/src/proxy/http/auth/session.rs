@@ -313,7 +313,8 @@ impl SessionService {
             insecure: false,
         };
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || runtime.block_on(storage.verify_account(request)))
+        // The sign-in page of a proxy takes no passkey, so no address of the panel is needed.
+        tokio::task::spawn_blocking(move || runtime.block_on(storage.verify_account(request, None)))
             .await
             .map_err(|err| {
                 error!(%err, "failed to verify the account");

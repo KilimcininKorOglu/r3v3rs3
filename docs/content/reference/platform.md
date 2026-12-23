@@ -634,7 +634,7 @@ A deployment and a rollback clone the repository with the current token of the c
 
 ### Webhooks of a Connection
 
-Set the **Public address** on the **Settings** page (`public_url` in `config.toml`), for example `https://deploy.example.com`. The Git provider sends the webhook requests to `<public address>/hooks/apps/{id}`, so the provider must reach that address. See [Webhooks](#webhooks) for the proxy of the `/hooks/` prefix.
+Set the **Public address** on the **Settings** page (`public_url` in `config.toml`), for example `https://deploy.example.com`. The Git provider sends the webhook requests to `<public address>/hooks/apps/{id}`, so the provider must reach that address. See [Webhooks](#webhooks) for the proxy of the `/hooks/` prefix. The passkeys of the panel work only at the public address, see [The Address of a Passkey](@/reference/accounts.md#the-address-of-a-passkey).
 
 When an app with a connection is saved, r3v3rs3 creates the webhook secret of the app if it has none, and installs a push webhook at the repository. When the repository of the app changes, when its connection is removed, or when the app is deleted, r3v3rs3 deletes the old webhook at the provider. A new webhook secret installs the webhook again, and **Turn off webhook** deletes it at the provider.
 

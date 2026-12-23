@@ -25,6 +25,7 @@ use r3v3rs3_api::{
     auth::{Account, LoginMethod, LoginRequest, LoginResponse, Role},
     discovery::DiscoveryStatus,
     error::Error,
+    git_connection::PublicUrl,
     id::ShortId,
     multiaddr::Multiaddr,
     policy::IpFilter,
@@ -446,10 +447,14 @@ impl Storage for TestStorage {
         Ok(account)
     }
 
-    async fn verify_account(&self, request: LoginRequest) -> Result<LoginResponse, Error> {
+    async fn verify_account(
+        &self,
+        request: LoginRequest,
+        public_url: Option<&PublicUrl>,
+    ) -> Result<LoginResponse, Error> {
         let mut inner = self.inner.lock().await;
         let LoginMethod::Password { password } = &request.method else {
-            let (response, _) = verify_and_update(&mut inner.accounts, request)?;
+            let (response, _) = verify_and_update(&mut inner.accounts, request, public_url)?;
             return Ok(response);
         };
         match inner.accounts.get(&request.username) {

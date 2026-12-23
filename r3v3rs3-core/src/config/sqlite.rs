@@ -21,6 +21,7 @@ use r3v3rs3_api::{
     auth::{Account, LoginRequest, LoginResponse, Role},
     cert::CertKind,
     error::Error,
+    git_connection::PublicUrl,
     id::ShortId,
     port::{Port, PortEntry},
     proxy::{Proxy, ProxyEntry},
@@ -989,10 +990,15 @@ impl Storage for SqliteStorage {
         Ok(account)
     }
 
-    async fn verify_account(&self, request: LoginRequest) -> Result<LoginResponse, Error> {
+    async fn verify_account(
+        &self,
+        request: LoginRequest,
+        public_url: Option<&PublicUrl>,
+    ) -> Result<LoginResponse, Error> {
         let mut accounts = self.load_accounts().await?;
+        let public_url = public_url.cloned();
         let (result, accounts) = tokio::task::spawn_blocking(move || {
-            let res = account::verify_and_update(&mut accounts, request);
+            let res = account::verify_and_update(&mut accounts, request, public_url.as_ref());
             (res, accounts)
         })
         .await
@@ -1397,13 +1403,7 @@ mod tests {
         assert!(prev_changed > 0);
 
         let login_res = storage
-            .verify_account(LoginRequest {
-                username: "admin".into(),
-                method: LoginMethod::Password {
-                    password: "super-secret-pass".into(),
-                },
-                insecure: false,
-            })
+            .verify_account(password_login("admin", "super-secret-pass"), None)
             .await?;
         assert!(matches!(login_res, LoginResponse::Success));
 
@@ -1414,27 +1414,25 @@ mod tests {
         assert!(updated_accounts["admin"].credentials_changed_at >= prev_changed);
 
         let old_login = storage
-            .verify_account(LoginRequest {
-                username: "admin".into(),
-                method: LoginMethod::Password {
-                    password: "super-secret-pass".into(),
-                },
-                insecure: false,
-            })
+            .verify_account(password_login("admin", "super-secret-pass"), None)
             .await;
         assert!(matches!(old_login, Err(Error::InvalidLoginCredentials)));
 
         let new_login = storage
-            .verify_account(LoginRequest {
-                username: "admin".into(),
-                method: LoginMethod::Password {
-                    password: "new-secret-pass".into(),
-                },
-                insecure: false,
-            })
+            .verify_account(password_login("admin", "new-secret-pass"), None)
             .await?;
         assert!(matches!(new_login, LoginResponse::Success));
         Ok(())
+    }
+
+    fn password_login(username: &str, password: &str) -> LoginRequest {
+        LoginRequest {
+            username: username.into(),
+            method: LoginMethod::Password {
+                password: password.into(),
+            },
+            insecure: false,
+        }
     }
 
     async fn check_dns_and_notifications(storage: &SqliteStorage) -> anyhow::Result<()> {
@@ -1498,13 +1496,7 @@ mod tests {
         let loaded_accs = storage.load_accounts().await?;
         assert!(loaded_accs.contains_key("operator"));
         let resp = storage
-            .verify_account(LoginRequest {
-                username: "operator".into(),
-                method: LoginMethod::Password {
-                    password: "admin-pass-123".into(),
-                },
-                insecure: false,
-            })
+            .verify_account(password_login("operator", "admin-pass-123"), None)
             .await?;
         assert!(matches!(resp, LoginResponse::Success));
         Ok(())

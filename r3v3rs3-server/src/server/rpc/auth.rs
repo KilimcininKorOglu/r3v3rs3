@@ -95,7 +95,11 @@ impl RpcMethod for VerifyAccount {
     /// A valid sign-in reads the accounts again, so an account that `add-user` created while the
     /// server runs gets a session.
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
-        let response = state.storage.verify_account(self.request).await?;
+        let public_url = state.config().public_url.clone();
+        let response = state
+            .storage
+            .verify_account(self.request, public_url.as_ref())
+            .await?;
         state.reload_accounts().await;
         Ok(response)
     }

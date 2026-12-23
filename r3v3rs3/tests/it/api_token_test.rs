@@ -1,3 +1,5 @@
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use r3v3rs3::{
@@ -13,8 +15,8 @@ use r3v3rs3_api::auth::{
     Account, AccountInfo, ApiTokenCreated, ApiTokenInfo, CreateApiTokenRequest, LoginMethod,
     LoginRequest, PasskeyCredential, Role, TokenScope,
 };
-use reqwest::header::{AUTHORIZATION, COOKIE, HeaderName, SET_COOKIE};
-use reqwest::{Client, Method, StatusCode};
+use reqwest::header::{AUTHORIZATION, COOKIE, HOST, HeaderName, SET_COOKIE};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use tracing_subscriber::filter::LevelFilter;
@@ -169,32 +171,87 @@ impl Panel {
         self.passkeys(admin).await
     }
 
-    /// A registration request that the server accepts: a new P-256 key and the client data of a
-    /// fresh challenge. The challenge endpoint shares the rate limit of the sign-in.
-    async fn new_passkey(&self, id: &str) -> anyhow::Result<Value> {
-        let url = format!("http://{}/api/auth/passkey/challenge", self.addr);
-        let challenge: Value = tokio::time::timeout(Duration::from_secs(20), async {
+    /// Sends the request again until the rate limit of the sign-in allows it.
+    async fn send_when_allowed(&self, request: RequestBuilder) -> anyhow::Result<Response> {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let response = self.client.get(&url).send().await?;
+                let request = request
+                    .try_clone()
+                    .ok_or_else(|| anyhow::anyhow!("the request has a stream as its body"))?;
+                let response = request.send().await?;
                 if response.status() != StatusCode::TOO_MANY_REQUESTS {
-                    return anyhow::Ok(response.error_for_status()?.json().await?);
+                    return anyhow::Ok(response);
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         })
-        .await??;
+        .await?
+    }
+
+    /// The client data that a browser writes on a page of the origin for a fresh challenge.
+    async fn client_data(&self, kind: &str, origin: &str) -> anyhow::Result<String> {
+        let url = format!("http://{}/api/auth/passkey/challenge", self.addr);
+        let response = self.send_when_allowed(self.client.get(url)).await?;
+        let challenge: Value = response.error_for_status()?.json().await?;
         let client_data = json!({
-            "type": "webauthn.create",
+            "type": kind,
             "challenge": challenge["challenge"],
-            "origin": "http://localhost",
+            "origin": origin,
         });
+        Ok(client_data.to_string())
+    }
+
+    /// A registration request that the server accepts.
+    async fn new_passkey(&self, id: &str) -> anyhow::Result<Value> {
+        Ok(self.new_passkey_at(id, "http://localhost").await?.1)
+    }
+
+    /// A new P-256 key and its registration request from a page of the origin.
+    async fn new_passkey_at(
+        &self,
+        id: &str,
+        origin: &str,
+    ) -> anyhow::Result<(EcdsaKeyPair, Value)> {
+        let client_data = self.client_data("webauthn.create", origin).await?;
         let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)?;
-        Ok(json!({
+        let request = json!({
             "name": id,
             "credential_id": id,
             "public_key": URL_SAFE_NO_PAD.encode(key.public_key().as_ref()),
-            "client_data_json": URL_SAFE_NO_PAD.encode(client_data.to_string()),
-        }))
+            "client_data_json": URL_SAFE_NO_PAD.encode(client_data),
+        });
+        Ok((key, request))
+    }
+
+    /// Signs in with the answer that the passkey gives on a page of `http://{host}`. The request
+    /// carries the same host in its `Host` header.
+    async fn passkey_sign_in(
+        &self,
+        id: &str,
+        key: &EcdsaKeyPair,
+        host: &str,
+    ) -> anyhow::Result<Response> {
+        let client_data = self
+            .client_data("webauthn.get", &format!("http://{host}"))
+            .await?;
+        // The RP ID hash of `localhost`, the user presence flag and the signature counter.
+        let mut auth_data = digest(&SHA256, b"localhost").as_ref().to_vec();
+        auth_data.extend_from_slice(&[1, 0, 0, 0, 1]);
+        let client_hash = digest(&SHA256, client_data.as_bytes());
+        let signed = [auth_data.as_slice(), client_hash.as_ref()].concat();
+        let signature = key.sign(&SystemRandom::new(), &signed)?;
+        let body = json!({
+            "username": "",
+            "method": "passkey",
+            "credential_id": id,
+            "authenticator_data": URL_SAFE_NO_PAD.encode(&auth_data),
+            "client_data_json": URL_SAFE_NO_PAD.encode(client_data),
+            "signature": URL_SAFE_NO_PAD.encode(signature.as_ref()),
+            "insecure": true,
+        });
+        let url = format!("http://{}/api/login", self.addr);
+        let request = self.client.post(url).header(HOST, host).json(&body);
+        self.send_when_allowed(request).await
     }
 
     /// Sends the deletion of a passkey with the confirmation of the caller.
@@ -259,6 +316,75 @@ async fn a_session_without_the_password_adds_no_passkey() -> anyhow::Result<()> 
         let status = panel.register(session(&cookie), &body).await?;
         assert_eq!(status, StatusCode::OK);
         assert_ne!(panel.stored(&cookie).await?, before);
+        Ok(())
+    })
+    .await
+}
+
+/// Source: WebAuthn Level 2 7.2 step 13 (the origin of the answer matches the relying party). The
+/// attack: a page on another port of the panel host asks the owner for the passkey and sends the
+/// answer to the panel. The attacker writes the `Host` header too, so the panel must not take
+/// its own address from there.
+#[tokio::test]
+async fn a_passkey_answer_from_another_port_opens_no_session() -> anyhow::Result<()> {
+    with_panel("passkey-relay", |addr| async move {
+        let cookie = admin_session_cookie(addr).await?;
+        let client = Client::new();
+        let panel = Panel { client, addr };
+        let host = format!("localhost:{}", addr.port());
+        let (key, passkey) = panel
+            .new_passkey_at("owner-key", &format!("http://{host}"))
+            .await?;
+        let body = confirmed(&passkey, "secret");
+        let status = panel.register(session(&cookie), &body).await?;
+        assert_eq!(status, StatusCode::OK);
+        let before = panel.stored(&cookie).await?;
+
+        let relayed = panel
+            .passkey_sign_in("owner-key", &key, "localhost:1")
+            .await?;
+        assert_eq!(relayed.status(), StatusCode::BAD_REQUEST);
+        assert!(relayed.headers().get(SET_COOKIE).is_none());
+        assert_eq!(panel.stored(&cookie).await?, before);
+
+        let own = panel.passkey_sign_in("owner-key", &key, &host).await?;
+        assert_eq!(own.status(), StatusCode::OK);
+        assert!(own.headers().get(SET_COOKIE).is_some());
+        Ok(())
+    })
+    .await
+}
+
+/// Source: WebAuthn Level 2 7.1 step 9 and the approved behavior of the public address: it is the
+/// one address of the panel, so a passkey is added only there.
+#[tokio::test]
+async fn a_passkey_is_added_only_at_the_public_address() -> anyhow::Result<()> {
+    let config = AppConfig {
+        public_url: Some("https://panel.example.com".parse()?),
+        ..Default::default()
+    };
+    let storage = TestStorage::builder()
+        .config(config)
+        .account("admin", "secret", Role::Admin, None)
+        .build();
+    with_storage("passkey-public-url", storage, |addr| async move {
+        let cookie = admin_session_cookie(addr).await?;
+        let client = Client::new();
+        let panel = Panel { client, addr };
+        let before = panel.stored(&cookie).await?;
+        for (origin, expected) in [
+            ("https://panel.example.com:8443", StatusCode::BAD_REQUEST),
+            ("http://panel.example.com", StatusCode::BAD_REQUEST),
+            ("https://admin.panel.example.com", StatusCode::BAD_REQUEST),
+            ("https://panel.example.com", StatusCode::OK),
+        ] {
+            let (_, passkey) = panel.new_passkey_at("owner-key", origin).await?;
+            let body = confirmed(&passkey, "secret");
+            let status = panel.register(session(&cookie), &body).await?;
+            assert_eq!(status, expected, "{origin}");
+            let unchanged = panel.stored(&cookie).await? == before;
+            assert_eq!(unchanged, expected != StatusCode::OK, "{origin}");
+        }
         Ok(())
     })
     .await
@@ -407,6 +533,7 @@ fn stored_passkey(id: &str) -> PasskeyCredential {
         public_key: String::new(),
         counter: 0,
         created_at: 0,
+        origin: None,
     }
 }
 

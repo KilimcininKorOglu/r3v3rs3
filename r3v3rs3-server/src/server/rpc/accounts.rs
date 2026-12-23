@@ -186,7 +186,8 @@ async fn verify_method(
         method,
         insecure: false,
     };
-    match state.storage.verify_account(request).await {
+    let public_url = state.config().public_url.as_ref();
+    match state.storage.verify_account(request, public_url).await {
         Ok(response) => Ok(Some(response)),
         Err(Error::InvalidLoginCredentials) => Ok(None),
         Err(err) => Err(err),

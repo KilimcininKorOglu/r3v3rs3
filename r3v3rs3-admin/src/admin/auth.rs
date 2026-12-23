@@ -2,6 +2,7 @@ use super::openapi::ErrorResponses;
 use super::{AppError, AppState};
 use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
+use crate::config::account::url_origin;
 use crate::proxy::http::client_ip::ProxiedClient;
 use crate::security::login_attempts::LoginAttemptKey;
 use crate::server::rpc::accounts::{
@@ -29,6 +30,7 @@ use r3v3rs3_api::{
     },
     client_ip::canonical_client_ip,
     error::{Error, ErrorMessage},
+    git_connection::PublicUrl,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -84,7 +86,6 @@ async fn ensure_totp_allowed(state: &AppState, username: &str) -> Result<(), Err
 async fn verify_pre_login_conditions(
     state: &AppState,
     jar: &CookieJar,
-    headers: &axum::http::HeaderMap,
     request: &LoginRequest,
     attempt_key: &LoginAttemptKey,
 ) -> Result<Option<SessionRecord>, Error> {
@@ -98,7 +99,9 @@ async fn verify_pre_login_conditions(
         ref client_data_json,
         ..
     } = request.method
-        && !verify_and_consume_challenge(state, headers, client_data_json, "webauthn.get").await
+        && verify_and_consume_challenge(state, client_data_json, "webauthn.get")
+            .await
+            .is_none()
     {
         return Err(Error::InvalidLoginCredentials);
     }
@@ -255,14 +258,14 @@ pub async fn login(
     let is_totp = matches!(request.method, LoginMethod::Totp { .. });
     let login_cookie_token = jar.get(ADMIN_SESSION_COOKIE).map(|c| c.value().to_string());
 
-    let login_record =
-        match verify_pre_login_conditions(&state, &jar, &headers, &request, &attempt_key).await {
-            Ok(rec) => rec,
-            Err(err) => {
-                record_login_failure(&state, attempt_key).await;
-                return Err(err.into());
-            }
-        };
+    let login_record = match verify_pre_login_conditions(&state, &jar, &request, &attempt_key).await
+    {
+        Ok(rec) => rec,
+        Err(err) => {
+            record_login_failure(&state, attempt_key).await;
+            return Err(err.into());
+        }
+    };
 
     let start_record = SessionRecord::new(&username);
     let is_secure = is_secure_connection(&state, &peer, &headers, proxied).await;
@@ -618,9 +621,13 @@ pub async fn register_passkey(
         return Err(Error::InvalidPasskey.into());
     };
     let reauthenticated = reauthenticate(&state, &caller, request.confirmation).await?;
-    if !verify_and_consume_challenge(&state, &headers, client_data, "webauthn.create").await {
+    let client_data = verify_and_consume_challenge(&state, client_data, "webauthn.create")
+        .await
+        .ok_or(Error::InvalidPasskey)?;
+    let Some(origin) = passkey_origin(&state, &headers, &client_data).await else {
+        warn!("refused a passkey from a page outside the panel address");
         return Err(Error::InvalidPasskey.into());
-    }
+    };
 
     let credential = PasskeyCredential {
         id: request.credential_id.trim().to_string(),
@@ -628,6 +635,7 @@ pub async fn register_passkey(
         public_key: request.public_key.trim().to_string(),
         counter: 0,
         created_at: crate::clock::unix_secs(),
+        origin: Some(origin),
     };
 
     let method = RegisterPasskey {
@@ -817,26 +825,33 @@ async fn extract_rp_id(state: &AppState, headers: &axum::http::HeaderMap) -> Str
     "localhost".to_string()
 }
 
-fn is_valid_origin(origin_str: &str, expected_rp_id: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(origin_str) else {
+/// Whether a page of the origin may add a passkey. With a public address the page is there.
+/// Without one the page has the host of the request; the port can differ, because a proxy can
+/// drop it from the `Host` header. The caller already proved the password of the account, so the
+/// headers of this request come from the owner.
+fn may_add_passkey(origin: &str, public_url: Option<&PublicUrl>, request_domain: &str) -> bool {
+    if url_origin(origin).as_deref() != Some(origin) {
         return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let origin_clean = host.trim_start_matches('[').trim_end_matches(']');
-    let rp_clean = expected_rp_id.trim_start_matches('[').trim_end_matches(']');
+    }
+    match public_url {
+        Some(address) => url_origin(address.as_str()).as_deref() == Some(origin),
+        None => url::Url::parse(origin).is_ok_and(|url| {
+            url.host_str()
+                .is_some_and(|host| sanitize_rp_domain(host).eq_ignore_ascii_case(request_domain))
+        }),
+    }
+}
 
-    if origin_clean.eq_ignore_ascii_case(rp_clean) {
-        return true;
-    }
-    if origin_clean.ends_with(&format!(".{rp_clean}")) {
-        return true;
-    }
-    let is_origin_local =
-        origin_clean == "localhost" || origin_clean == "127.0.0.1" || origin_clean == "::1";
-    let is_rp_local = rp_clean == "localhost" || rp_clean == "127.0.0.1" || rp_clean == "::1";
-    is_origin_local && is_rp_local
+/// The origin of the page that adds a passkey, when the page is a page of the panel.
+async fn passkey_origin(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    client_data: &serde_json::Value,
+) -> Option<String> {
+    let origin = client_data["origin"].as_str()?;
+    let public_url = state.data.lock().await.config.public_url.clone();
+    let request_domain = domain_from_headers(headers).unwrap_or_default();
+    may_add_passkey(origin, public_url.as_ref(), &request_domain).then(|| origin.to_string())
 }
 
 pub(crate) fn matches_origin_host(origin: &url::Url, req_host: &str) -> bool {
@@ -927,33 +942,23 @@ pub(crate) fn verify_origin(
     }
 }
 
-pub async fn verify_and_consume_challenge(
+/// The client data of a WebAuthn answer, when it has the type and an open challenge. The challenge
+/// works only once.
+async fn verify_and_consume_challenge(
     state: &AppState,
-    headers: &axum::http::HeaderMap,
     client_data_b64: &str,
     expected_type: &str,
-) -> bool {
-    let Some(bytes) = crate::config::account::decode_base64_or_hex(client_data_b64) else {
-        return false;
-    };
-    let Ok(client_data) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    if client_data.get("type").and_then(|v| v.as_str()) != Some(expected_type) {
-        return false;
+) -> Option<serde_json::Value> {
+    let bytes = crate::config::account::decode_base64_or_hex(client_data_b64)?;
+    let client_data: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if client_data["type"].as_str() != Some(expected_type) {
+        return None;
     }
-    let Some(origin) = client_data.get("origin").and_then(|v| v.as_str()) else {
-        return false;
-    };
-    let rp_id = extract_rp_id(state, headers).await;
-    if !is_valid_origin(origin, &rp_id) {
-        return false;
-    }
-    let Some(challenge) = client_data.get("challenge").and_then(|v| v.as_str()) else {
-        return false;
-    };
+    let challenge = client_data["challenge"].as_str()?;
     let mut data = state.data.lock().await;
-    data.passkey_challenges.consume(challenge, Instant::now())
+    data.passkey_challenges
+        .consume(challenge, Instant::now())
+        .then_some(client_data)
 }
 
 pub(crate) fn api_token_caller(state: &AppState, token: &str) -> Option<Caller> {
@@ -1180,18 +1185,56 @@ impl PasskeyChallenges {
 mod tests {
     use super::*;
 
+    /// Source: WebAuthn Level 2 7.1 step 9 (the origin of the registration matches the relying
+    /// party). Without a public address the page and the request have the same host; a proxy can
+    /// drop the port from the request.
     #[test]
-    fn origin_validation_rules() {
-        assert!(is_valid_origin("http://localhost:46492", "localhost"));
-        assert!(is_valid_origin("http://127.0.0.1:46492", "localhost"));
-        assert!(is_valid_origin("https://admin.example.com", "example.com"));
-        assert!(is_valid_origin("https://example.com", "example.com"));
-        assert!(!is_valid_origin("https://evil.com", "example.com"));
-        assert!(!is_valid_origin(
-            "https://attacker-example.com",
-            "example.com"
-        ));
-        assert!(!is_valid_origin("not-a-url", "example.com"));
+    fn a_passkey_is_added_on_a_page_of_the_request_host() {
+        for (origin, domain) in [
+            ("http://localhost:46492", "localhost"),
+            ("https://panel.example.com", "panel.example.com"),
+            ("https://panel.example.com:8443", "PANEL.example.com"),
+        ] {
+            assert!(may_add_passkey(origin, None, domain), "{origin}");
+        }
+        for origin in [
+            "https://admin.panel.example.com",
+            "https://example.com",
+            "https://attacker-panel.example.com",
+            "https://panel.example.com/page",
+            "https://user@panel.example.com",
+            "panel.example.com",
+            "null",
+            "",
+        ] {
+            assert!(
+                !may_add_passkey(origin, None, "panel.example.com"),
+                "{origin}"
+            );
+        }
+    }
+
+    /// Source: the approved behavior of the public address: a passkey works only there.
+    #[test]
+    fn a_passkey_is_added_only_at_the_public_address() -> anyhow::Result<()> {
+        for address in [
+            "https://panel.example.com",
+            "https://panel.example.com/r3",
+            "https://panel.example.com:443",
+        ] {
+            let address: PublicUrl = address.parse()?;
+            let allowed = |origin| may_add_passkey(origin, Some(&address), "localhost");
+            assert!(allowed("https://panel.example.com"));
+            for origin in [
+                "https://panel.example.com:8443",
+                "http://panel.example.com",
+                "https://admin.panel.example.com",
+                "http://localhost:46492",
+            ] {
+                assert!(!allowed(origin), "{origin}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1413,9 +1456,9 @@ mod tests {
 
         // 3. When host is loopback/localhost (reverse-proxied), x-forwarded-host is used
         headers.insert("host", "127.0.0.1:46492".parse().unwrap());
-        headers.insert("x-forwarded-host", "panel.keremgok.tr".parse().unwrap());
+        headers.insert("x-forwarded-host", "admin.example.com".parse().unwrap());
         let rp_id = extract_rp_id(&state, &headers).await;
-        assert_eq!(rp_id, "panel.keremgok.tr");
+        assert_eq!(rp_id, "admin.example.com");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

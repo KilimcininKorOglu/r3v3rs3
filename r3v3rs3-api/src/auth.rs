@@ -147,6 +147,10 @@ pub struct PasskeyCredential {
     pub counter: u32,
     #[serde(default)]
     pub created_at: u64,
+    /// The origin of the page that added the passkey, such as `https://panel.example.com`. A
+    /// passkey of release 3.10.2 or older has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// Public information about a registered passkey.

@@ -634,7 +634,7 @@ Deployment ve geri alma, repoyu bağlantının güncel token'ıyla clone eder. G
 
 ### Bağlantının webhook'ları
 
-**Ayarlar** sayfasında **Genel adres** alanını ayarlayın (`config.toml` içinde `public_url`), örneğin `https://deploy.example.com`. Git sağlayıcısı webhook isteklerini `<genel adres>/hooks/apps/{id}` adresine gönderir. Bu yüzden sağlayıcı o adrese ulaşabilmelidir. `/hooks/` önekinin proxy'si için [Webhook'lar](#webhook-lar) bölümüne bakın.
+**Ayarlar** sayfasında **Genel adres** alanını ayarlayın (`config.toml` içinde `public_url`), örneğin `https://deploy.example.com`. Git sağlayıcısı webhook isteklerini `<genel adres>/hooks/apps/{id}` adresine gönderir. Bu yüzden sağlayıcı o adrese ulaşabilmelidir. `/hooks/` önekinin proxy'si için [Webhook'lar](#webhook-lar) bölümüne bakın. Panelin passkey'leri yalnız genel adreste çalışır, ayrıntılar için [Passkey'in Adresi](@/reference/accounts.tr.md#passkey-in-adresi) bölümüne bakın.
 
 Bağlantısı olan bir uygulama kaydedilince r3v3rs3, uygulamanın webhook secret'ı yoksa onu oluşturur ve repoya bir push webhook'u kurar. Uygulamanın reposu değişince, bağlantısı kaldırılınca veya uygulama silinince r3v3rs3 sağlayıcıdaki eski webhook'u siler. Yeni bir webhook secret'ı webhook'u yeniden kurar. **Webhook'u kapat** webhook'u sağlayıcıda siler.
 
