@@ -2,6 +2,7 @@
 //! that start with `#` are ignored.
 
 use super::crypto::{ClusterKey, ClusterKeys, KEY_LEN, KeyId};
+use crate::config::file::{sync_dir, sync_file};
 use crate::config::{KEY_FILE, KEY_FILE_NEW, KEY_FILE_OLD};
 use anyhow::{Context as _, anyhow};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -71,7 +72,8 @@ pub fn new_key_file() -> anyhow::Result<String> {
 }
 
 /// Writes a new key to a file that only the owner can read, and returns the key id. An existing
-/// file is an error.
+/// file is an error. The key is on the disk when this returns, because the secrets that it seals
+/// do not open without it.
 pub async fn write_new_key_file(path: &Path) -> anyhow::Result<KeyId> {
     let text = new_key_file()?;
     let id = parse_key_file(&text)?.id();
@@ -83,7 +85,8 @@ pub async fn write_new_key_file(path: &Path) -> anyhow::Result<KeyId> {
         .await
         .with_context(|| format!("failed to create the key file {}", path.display()))?;
     file.write_all(text.as_bytes()).await?;
-    file.flush().await?;
+    sync_file(&mut file).await?;
+    sync_dir(path.parent().context("the key file has no directory")?).await?;
     Ok(id)
 }
 
