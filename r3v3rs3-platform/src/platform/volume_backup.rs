@@ -84,8 +84,8 @@ impl Drop for VolumeHelper {
 
 impl Platform {
     /// Directory that holds the snapshots and manifests of a volume.
-    fn volume_backup_dir(&self, app_name: &str, volume: &str) -> PathBuf {
-        self.backup_dir.join("volumes").join(app_name).join(volume)
+    fn volume_backup_dir(&self, app_id: &str, volume: &str) -> PathBuf {
+        self.backup_dir.join("volumes").join(app_id).join(volume)
     }
 
     /// Finds the volume mount in the app spec and confirms it exists.
@@ -111,7 +111,7 @@ impl Platform {
     ) -> anyhow::Result<Vec<VolumeBackupEntry>> {
         let app = self.app(id).await?;
         Self::find_volume_mount(&app, volume)?;
-        let dir = self.volume_backup_dir(app.name.as_str(), volume);
+        let dir = self.volume_backup_dir(&app.id.to_string(), volume);
         if !dir.exists() {
             return Ok(Vec::new());
         }
@@ -139,7 +139,7 @@ impl Platform {
         let _guard = self.track_job();
         let (app, _, runtime) = self.file_runtime(id).await?;
         let mount = Self::find_volume_mount(&app, volume)?;
-        let dir = self.volume_backup_dir(app.name.as_str(), volume);
+        let dir = self.volume_backup_dir(&app.id.to_string(), volume);
         tokio::fs::create_dir_all(&dir).await?;
         let scratch = Scratch::new(&dir).await?;
         let packed = scratch.path("volume.tar.gz");
@@ -216,7 +216,7 @@ impl Platform {
         let app = self.app(id).await?;
         Self::find_volume_mount(&app, volume)?;
         let path = self
-            .volume_backup_dir(app.name.as_str(), volume)
+            .volume_backup_dir(&app.id.to_string(), volume)
             .join(format!("{backup_id}.tar.gz"));
         if !path.exists() {
             bail!(Error::BackupNotFound {
@@ -261,7 +261,7 @@ impl Platform {
         validate_backup_id(backup_id)?;
         let app = self.app(id).await?;
         Self::find_volume_mount(&app, volume)?;
-        let dir = self.volume_backup_dir(app.name.as_str(), volume);
+        let dir = self.volume_backup_dir(&app.id.to_string(), volume);
         let archive = dir.join(format!("{backup_id}.tar.gz"));
         let manifest = dir.join(format!("{backup_id}.json"));
         let _ = tokio::fs::remove_file(archive).await;
@@ -300,7 +300,7 @@ impl Platform {
         let mount = writable_mount(&app, volume)?;
         let scratch = self.volume_scratch(&app, volume).await?;
         let received = scratch.path("import");
-        let mut room = DiskRoom::new(&self.volume_backup_dir(app.name.as_str(), volume))?;
+        let mut room = DiskRoom::new(&self.volume_backup_dir(&app.id.to_string(), volume))?;
         let size = receive(body, &received, &mut room).await?;
         let packed = scratch.path("volume.tar.gz");
         gzip_within(&received, &packed, &mut room).await?;
@@ -366,7 +366,7 @@ impl Platform {
 
     /// A directory for the files of one export or import, beside the snapshots of the volume.
     async fn volume_scratch(&self, app: &AppEntry, volume: &str) -> anyhow::Result<Scratch> {
-        let dir = self.volume_backup_dir(app.name.as_str(), volume);
+        let dir = self.volume_backup_dir(&app.id.to_string(), volume);
         tokio::fs::create_dir_all(&dir).await?;
         Scratch::new(&dir).await
     }

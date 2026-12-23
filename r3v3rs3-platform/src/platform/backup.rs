@@ -1647,10 +1647,11 @@ impl Platform {
             })
     }
 
-    /// The backup directory of one database, named after the app.
+    /// The backup directory of one database, named after the immutable app id so that a rename
+    /// or a new app with the same name never reaches another app's dumps or WAL timeline.
     pub(super) async fn backup_dir(&self, db_id: ShortId) -> anyhow::Result<std::path::PathBuf> {
         let app = self.app(db_id).await?;
-        Ok(self.backup_dir.join(app.name.as_str()))
+        Ok(self.backup_dir.join(app.id.to_string()))
     }
 
     /// The running container of a managed database on the local target.
@@ -3552,8 +3553,8 @@ mod tests {
         let source_wal = platform.wal_dir(source_app.id).await.unwrap();
         let target_wal = platform.wal_dir(target_app.id).await.unwrap();
         assert_ne!(source_wal, target_wal);
-        assert!(source_wal.ends_with("shop-db/wal"));
-        assert!(target_wal.ends_with("shop-clone/wal"));
+        assert!(source_wal.ends_with(format!("{}/wal", source_app.id)));
+        assert!(target_wal.ends_with(format!("{}/wal", target_app.id)));
     }
 
     /// A stopped database changes nothing and its container cannot run a dump, so its due

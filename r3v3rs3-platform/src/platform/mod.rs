@@ -178,6 +178,14 @@ impl PlatformHandle {
         match Platform::open(config, config_dir, command, Some(audit), pool).await {
             Ok(platform) => {
                 let platform = Arc::new(platform);
+                // Before the schedulers, which write into the directories of the new layout.
+                if let Err(err) = platform.migrate_backup_dirs_to_id().await {
+                    error!(
+                        err = format!("{err:#}"),
+                        "failed to name the backup directories after the app ids"
+                    );
+                    return Self::Failed;
+                }
                 // An invalid R3V3RS3_FIREWALL_ENABLED is reported by the firewall status of the
                 // server; the agent tables stay untouched then.
                 match crate::firewall_control::enabled(&config.firewall) {
@@ -725,26 +733,46 @@ impl Platform {
         if !self.store.delete_app(id).await? {
             return Err(not_found(id));
         }
-        if app.spec.database.is_some() {
-            self.retire_backup_dir(app.name.as_str()).await?;
-        }
+        self.retire_backup_dirs(app.id).await?;
         Ok(app.clone())
     }
 
-    /// Renames the backup directory of a deleted database to `<name>.deleted-<unix ms>`. The
-    /// directory is named after the app, so a new database with the same name would take the
-    /// archive of the deleted one as its own; the backups stay on the disk under the new name.
-    async fn retire_backup_dir(&self, name: &str) -> anyhow::Result<()> {
-        let dir = self.backup_dir.join(name);
-        if !tokio::fs::try_exists(&dir).await? {
+    /// Sets aside both backup directories of a deleted app, the database dumps at `<id>` and the
+    /// volume snapshots at `volumes/<id>`, as `<id>.deleted-<unix ms>`. Keyed by the immutable id
+    /// and run for every app, so a new app with the same name never reaches a deleted app's
+    /// dumps, WAL timeline or volume snapshots. The directories stay on the disk under the
+    /// retired name.
+    async fn retire_backup_dirs(&self, id: ShortId) -> anyhow::Result<()> {
+        let stamp = crate::clock::unix_ms();
+        for root in [self.backup_dir.clone(), self.backup_dir.join("volumes")] {
+            let dir = root.join(id.to_string());
+            if tokio::fs::try_exists(&dir).await? {
+                rename_backups(&dir, &root.join(format!("{id}.deleted-{stamp}"))).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the backups of an older release, which named the directories after the apps, to the
+    /// app ids. It runs once: later a directory with the name of an app can belong to another
+    /// app. An error stops the platform, and the next start finishes the move.
+    async fn migrate_backup_dirs_to_id(&self) -> anyhow::Result<()> {
+        let marker = self.backup_dir.join(BACKUP_LAYOUT_MARKER);
+        if tokio::fs::try_exists(&marker).await? {
             return Ok(());
         }
-        let retired = self
-            .backup_dir
-            .join(format!("{name}.deleted-{}", crate::clock::unix_ms()));
-        tokio::fs::rename(&dir, &retired)
-            .await
-            .with_context(|| format!("the backups of {name} could not be set aside"))
+        let mut apps = self.store.apps().await?;
+        migrate_name_dirs(&self.backup_dir.join("volumes"), &apps).await?;
+        // The directory `volumes` holds the volume backups of every app.
+        apps.retain(|app| {
+            let reserved = app.name.as_str() == "volumes";
+            if reserved && app.spec.database.is_some() {
+                warn!(app = %app.id, "the old backups of the database named volumes stay in place");
+            }
+            !reserved
+        });
+        migrate_name_dirs(&self.backup_dir, &apps).await?;
+        crate::config::file::write_atomic(&marker, "id\n").await
     }
 
     async fn cleanup_app_targets(&self, app: &AppEntry, id: ShortId) -> anyhow::Result<()> {
@@ -1786,6 +1814,74 @@ async fn migrate_old_key_file(config_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The file in the backup directory that tells that its directories are named after app ids. It
+/// stays beside the directories, because a disaster recovery bundle restores the database without
+/// the backups: a mark in the database would go while the directories already carry the ids.
+const BACKUP_LAYOUT_MARKER: &str = ".id-layout";
+
+/// The prefix of a directory on its way from the app name to the app id. An app name never starts
+/// with a dot.
+const PARKED_PREFIX: &str = ".migrating-";
+
+/// Renames the directories of `root` from app names to app ids. A name can look like the id of
+/// another app, so every directory first leaves its name and only then takes its id.
+async fn migrate_name_dirs(root: &Path, apps: &[AppEntry]) -> anyhow::Result<()> {
+    if !tokio::fs::try_exists(root).await? {
+        return Ok(());
+    }
+    for app in apps {
+        park_name_dir(root, app).await?;
+    }
+    settle_parked_dirs(root).await
+}
+
+/// Takes the name from the directory of an app and leaves a link to the id in its place. A link
+/// that is there already is the work of an interrupted run.
+async fn park_name_dir(root: &Path, app: &AppEntry) -> anyhow::Result<()> {
+    let named = root.join(app.name.as_str());
+    if !tokio::fs::try_exists(&named).await?
+        || tokio::fs::symlink_metadata(&named).await?.is_symlink()
+    {
+        return Ok(());
+    }
+    let parked = root.join(format!("{PARKED_PREFIX}{}", app.id));
+    rename_backups(&named, &parked).await?;
+    link_old_name(&named, app).await
+}
+
+/// Links the old name to the directory of the app. In an upgrade without downtime the previous
+/// process still stores log files under the name, and it removes them from the database after
+/// that. Until the directory has its id, such a write fails and the log file stays in the
+/// database. A name in the form of an app id (`new_id`) gets no link, because the link would
+/// give the backups to the app with that id.
+async fn link_old_name(named: &Path, app: &AppEntry) -> anyhow::Result<()> {
+    let name = app.name.as_str();
+    if name.len() == 7 && name.as_bytes()[3] == b'-' {
+        return Ok(());
+    }
+    tokio::fs::symlink(app.id.to_string(), named)
+        .await
+        .with_context(|| format!("cannot link {named:?} to {}", app.id))
+}
+
+/// Gives every parked directory its id, also one that an interrupted run left.
+async fn settle_parked_dirs(root: &Path) -> anyhow::Result<()> {
+    let mut entries = tokio::fs::read_dir(root).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|n| n.strip_prefix(PARKED_PREFIX)) {
+            rename_backups(&entry.path(), &root.join(id)).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn rename_backups(from: &Path, to: &Path) -> anyhow::Result<()> {
+    tokio::fs::rename(from, to)
+        .await
+        .with_context(|| format!("cannot rename the backups {from:?} to {to:?}"))
+}
+
 /// The CA of the agent link. Only a server with an agent port needs it.
 async fn agent_pki(config: &PlatformConfig, config_dir: &Path) -> anyhow::Result<Option<AgentPki>> {
     match config.agent_port {
@@ -2487,9 +2583,164 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().to_string())
             .collect::<Vec<_>>();
         assert!(
-            kept.iter().any(|name| name.starts_with("orders.deleted-")),
+            kept.iter()
+                .any(|name| name.starts_with(&format!("{}.deleted-", old.id))),
             "{kept:?}"
         );
         Ok(())
+    }
+
+    /// A rename must keep the backups of a database, and a new database that takes the free name
+    /// must not get them.
+    #[tokio::test]
+    async fn a_renamed_database_keeps_its_archive() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let (old, req) = database_with_archive(&platform, "orders").await?;
+        let mut renamed = req.clone();
+        renamed.name = "sales".parse()?;
+        platform.update_app(old.id, renamed, 2).await?;
+        let new = platform.add_app(req, 3).await?;
+
+        let kept = platform.wal_dir(old.id).await?.join("a.json");
+        assert!(tokio::fs::try_exists(&kept).await?, "{kept:?} is gone");
+        let other = platform.wal_dir(new.id).await?.join("a.json");
+        assert!(!tokio::fs::try_exists(&other).await?, "{other:?} leaked");
+        Ok(())
+    }
+
+    /// The volume backups of a deleted app without a database are set aside too, and their files
+    /// stay on the disk.
+    #[tokio::test]
+    async fn a_deleted_app_sets_its_volume_backups_aside() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let app = platform.add_app(request("shop"), 1).await?;
+        let volumes = platform.backup_dir.join("volumes");
+        write_backup(&volumes.join(app.id.to_string()), "a.tar.gz").await?;
+
+        platform.delete_app(app.id).await?;
+
+        let names = dir_names(&volumes)?;
+        let prefix = format!("{}.deleted-", app.id);
+        assert!(
+            names.len() == 1 && names[0].starts_with(&prefix),
+            "{names:?}"
+        );
+        assert!(tokio::fs::try_exists(volumes.join(&names[0]).join("a.tar.gz")).await?);
+        Ok(())
+    }
+
+    /// The backups of an older release, which named the directories after the apps, stay with
+    /// their apps, also when the names of two apps are the ids of each other.
+    #[tokio::test]
+    async fn an_update_keeps_the_backups_of_every_app() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let first = platform.add_app(request("shop"), 1).await?;
+        let second = platform.add_app(request(&first.id.to_string()), 2).await?;
+        let renamed = request(&second.id.to_string());
+        let first = platform.update_app(first.id, renamed, 3).await?;
+        write_old_backups(&platform, &first, "first").await?;
+        write_old_backups(&platform, &second, "second").await?;
+
+        platform.migrate_backup_dirs_to_id().await?;
+
+        assert_new_backups(&platform, &first, "first")?;
+        assert_new_backups(&platform, &second, "second")
+    }
+
+    fn assert_new_backups(platform: &Platform, app: &AppEntry, file: &str) -> anyhow::Result<()> {
+        for base in backup_roots(platform) {
+            assert_eq!(dir_names(&base.join(app.id.to_string()))?, [file]);
+        }
+        Ok(())
+    }
+
+    /// A server without backups must start too, and its first backup must not be taken for the
+    /// layout of an older release at the next start.
+    #[tokio::test]
+    async fn a_server_without_backups_needs_no_move() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        platform.migrate_backup_dirs_to_id().await?;
+        assert_eq!(dir_names(&platform.backup_dir)?, [BACKUP_LAYOUT_MARKER]);
+        Ok(())
+    }
+
+    /// In an upgrade without downtime the previous process still stores log files under the name
+    /// of the database and then removes them from the database, so they must reach the archive.
+    /// The same holds when the start after a crash repeats the move.
+    #[tokio::test]
+    async fn a_late_file_of_the_previous_process_reaches_the_archive() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let app = platform.add_app(request("shop"), 1).await?;
+        write_old_backups(&platform, &app, "old").await?;
+        platform.migrate_backup_dirs_to_id().await?;
+        tokio::fs::remove_file(platform.backup_dir.join(BACKUP_LAYOUT_MARKER)).await?;
+        platform.migrate_backup_dirs_to_id().await?;
+
+        write_backup(&platform.backup_dir.join("shop/wal"), "late").await?;
+
+        assert_eq!(dir_names(&platform.wal_dir(app.id).await?)?, ["late"]);
+        Ok(())
+    }
+
+    fn backup_roots(platform: &Platform) -> [PathBuf; 2] {
+        [
+            platform.backup_dir.clone(),
+            platform.backup_dir.join("volumes"),
+        ]
+    }
+
+    /// The backups of `app` in the layout of an older release.
+    async fn write_old_backups(
+        platform: &Platform,
+        app: &AppEntry,
+        file: &str,
+    ) -> anyhow::Result<()> {
+        for base in backup_roots(platform) {
+            write_backup(&base.join(app.name.as_str()), file).await?;
+        }
+        Ok(())
+    }
+
+    /// A move that stopped halfway ends at the next start.
+    #[tokio::test]
+    async fn an_interrupted_move_of_the_backups_is_finished() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let app = platform.add_app(request("shop"), 1).await?;
+        let parked = platform.backup_dir.join(format!(".migrating-{}", app.id));
+        write_backup(&parked, "a.dump.gz").await?;
+
+        platform.migrate_backup_dirs_to_id().await?;
+
+        assert_eq!(
+            dir_names(&platform.backup_dir(app.id).await?)?,
+            ["a.dump.gz"]
+        );
+        Ok(())
+    }
+
+    /// The move runs once: a later app must not get a directory that only carries its name.
+    #[tokio::test]
+    async fn a_later_app_does_not_take_an_old_directory_with_its_name() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        write_backup(&platform.backup_dir.join("shop"), "foreign").await?;
+        platform.migrate_backup_dirs_to_id().await?;
+        let app = platform.add_app(request("shop"), 1).await?;
+
+        platform.migrate_backup_dirs_to_id().await?;
+
+        let dir = platform.backup_dir(app.id).await?;
+        assert!(!tokio::fs::try_exists(&dir).await?, "{dir:?} was taken");
+        Ok(())
+    }
+
+    async fn write_backup(dir: &Path, file: &str) -> anyhow::Result<()> {
+        tokio::fs::create_dir_all(dir).await?;
+        Ok(tokio::fs::write(dir.join(file), b"x").await?)
+    }
+
+    fn dir_names(dir: &Path) -> anyhow::Result<Vec<String>> {
+        std::fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().to_string()))
+            .collect()
     }
 }

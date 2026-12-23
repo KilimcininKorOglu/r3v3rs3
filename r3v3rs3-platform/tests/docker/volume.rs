@@ -158,7 +158,7 @@ async fn restore_an_old_backup(platform: &Arc<Platform>, name: &str) -> anyhow::
     let dir = platform
         .backup_root()
         .join("volumes")
-        .join(app.name.as_str())
+        .join(app.id.to_string())
         .join(&volume);
     let old = old_archive().await?;
     tokio::fs::write(dir.join(format!("{}.tar.gz", backup.id)), old).await?;
