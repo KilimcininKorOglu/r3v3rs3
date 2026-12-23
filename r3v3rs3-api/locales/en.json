@@ -684,6 +684,7 @@
   "error.invalid_sticky_cookie_name": "Sticky cookie name must be a cookie token without spaces and separators: {name}",
   "error.invalid_subject_name": "Invalid subject name: {name}",
   "error.invalid_timeout": "Timeout must be greater than zero.",
+  "error.zero_duration": "The {name} setting must be longer than zero.",
   "error.invalid_token": "Token is missing or shorter than 16 characters: {name}",
   "error.invalid_token_name": "Invalid token name: {name}",
   "error.invalid_username": "Invalid username: {username}",

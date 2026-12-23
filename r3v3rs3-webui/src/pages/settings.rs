@@ -21,7 +21,7 @@ use r3v3rs3_api::{
     cert::CertInfo,
     cidr::{format_cidr_list, parse_cidr_list},
     discovery::{DiscoveryConfig, DockerDiscoveryConfig, Endpoint, EtcdDiscoveryConfig},
-    error::ErrorMessage,
+    error::{Error, ErrorMessage},
     error_page_theme::ErrorPageTheme,
     git_connection::PublicUrl,
     i18n::Locale,
@@ -1035,7 +1035,33 @@ fn parse_durations<T: DeserializeOwned>(
         .collect()
 }
 
+/// Builds the settings from the form, or returns the message of each field that the server refuses.
 fn parse_fields(locale: Locale, fields: &Fields) -> Result<AppConfig, HashMap<String, String>> {
+    let config = parse_config(locale, fields)?;
+    let errors = config
+        .zero_durations()
+        .into_iter()
+        .map(|name| {
+            let message = locale.error_message(&Error::ZeroDuration { name: name.into() });
+            (duration_field(name).to_string(), message)
+        })
+        .collect::<HashMap<_, _>>();
+    if errors.is_empty() {
+        Ok(config)
+    } else {
+        Err(errors)
+    }
+}
+
+/// The form field of a duration setting.
+fn duration_field(setting: &str) -> &str {
+    match setting {
+        "acme_exec.timeout" => "acme_exec_timeout",
+        _ => setting.rsplit('.').next().unwrap_or(setting),
+    }
+}
+
+fn parse_config(locale: Locale, fields: &Fields) -> Result<AppConfig, HashMap<String, String>> {
     let mut errors = HashMap::new();
     let invalid_duration = locale.t("settings.invalid_duration");
     let max_login_attempts = match fields.max_login_attempts.trim().parse::<u32>() {
@@ -1898,6 +1924,46 @@ mod tests {
             errors.get("upgrade_check_interval").map(String::as_str),
             Some(Locale::En.t("settings.invalid_duration"))
         );
+    }
+
+    /// The server refuses a zero in these settings, so the form must mark the field that holds it.
+    #[test]
+    fn a_zero_duration_is_marked_at_its_field() {
+        type Field = fn(&mut Fields) -> &mut String;
+        let cases: [(&str, &str, Field); 5] = [
+            (
+                "background_task_interval",
+                "background_task_interval",
+                |fields| &mut fields.background_task_interval,
+            ),
+            (
+                "login_attempts_reset",
+                "admin.login_attempts_reset",
+                |fields| &mut fields.login_attempts_reset,
+            ),
+            (
+                "database_log_retention",
+                "log.database_log_retention",
+                |fields| &mut fields.database_log_retention,
+            ),
+            ("audit_log_retention", "log.audit_log_retention", |fields| {
+                &mut fields.audit_log_retention
+            }),
+            ("acme_exec_timeout", "acme_exec.timeout", |fields| {
+                &mut fields.acme_exec_timeout
+            }),
+        ];
+        for (key, setting, field) in cases {
+            let mut fields = Fields::from_config(&AppConfig::default());
+            *field(&mut fields) = "0s".into();
+            let message = Locale::En.error_message(&Error::ZeroDuration {
+                name: setting.into(),
+            });
+            assert_eq!(
+                parse_fields(Locale::En, &fields),
+                Err(HashMap::from([(key.to_string(), message)]))
+            );
+        }
     }
 
     #[test]

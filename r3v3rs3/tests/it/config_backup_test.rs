@@ -18,6 +18,7 @@ use r3v3rs3_api::{
     acme::{Acme, AcmeConfig, AcmeInfo, HTTP_01},
     app::AppConfig,
     config_backup::ConfigBackup,
+    error::Error,
     policy::{AuthPolicy, BasicAuth, BasicAuthUser},
     proxy::HttpProxy,
 };
@@ -61,6 +62,35 @@ async fn export_and_import_config_backup_round_trip() -> anyhow::Result<()> {
 
     check_restored_storage(&target_storage).await;
 
+    Ok(())
+}
+
+/// A backup file comes from outside. A setting that breaks the server at zero must refuse the whole
+/// backup before the first entry of the server is replaced.
+#[tokio::test]
+async fn a_backup_with_a_zero_duration_changes_nothing() -> anyhow::Result<()> {
+    let storage = TestStorage::builder().build();
+    seed_source_storage(&storage).await?;
+    let saved = storage.load_app_config().await;
+
+    let mut backup = large_backup();
+    backup.config.log.audit_log_retention = std::time::Duration::ZERO;
+    with_server(storage.clone(), |mut channels| async move {
+        let backup = Box::new(backup);
+        let result = common::call(&mut channels, ImportConfigBackup { backup }).await?;
+        assert!(
+            matches!(&result, Err(Error::ZeroDuration { name }) if name == "log.audit_log_retention"),
+            "{result:?}"
+        );
+        Ok(())
+    })
+    .await?;
+
+    assert_eq!(storage.load_app_config().await, saved);
+    assert_eq!(storage.load_ports().await.len(), 1);
+    assert_eq!(storage.load_proxies().await.len(), 1);
+    assert_eq!(storage.load_access_lists().await.len(), 1);
+    assert_eq!(storage.load_acmes().await.len(), 1);
     Ok(())
 }
 

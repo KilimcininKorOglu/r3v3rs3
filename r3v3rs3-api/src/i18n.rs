@@ -354,6 +354,7 @@ mod tests {
             Error::InvalidPriorityUrgency { urgency: 0 },
             Error::InvalidCacheSize,
             Error::InvalidTimeout,
+            Error::ZeroDuration { name: text() },
             Error::InvalidDatagramSize,
             Error::InvalidHealthCheckPath { path: text() },
             Error::InvalidHealthCheckInterval,

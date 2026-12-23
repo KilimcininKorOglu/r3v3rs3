@@ -174,6 +174,16 @@ fn log_save_error(result: Result<(), Error>) {
     }
 }
 
+/// The settings that the storage keeps. An earlier version could save a zero that breaks the server,
+/// so the default replaces it.
+async fn load_config(storage: &dyn Storage) -> AppConfig {
+    let mut config = storage.load_app_config().await;
+    for setting in config.replace_zero_durations() {
+        error!(setting, "the saved setting is zero, using its default");
+    }
+    config
+}
+
 /// The proxies that the storage keeps, with sealed credentials. Discovered proxies are not saved,
 /// so a source in the storage comes from a manual edit and is removed.
 fn manual_proxies(mut proxies: Vec<ProxyEntry>) -> Vec<ProxyEntry> {
@@ -340,7 +350,7 @@ impl ServerState {
         br_sender: broadcast::Sender<ServerEvent>,
         listeners: Vec<crate::fdmanifest::ListenerFd>,
     ) -> Self {
-        let config = storage.load_app_config().await;
+        let config = load_config(storage.as_ref()).await;
         let audit = Arc::new(AuditLog::new(audit_store, String::new()));
         let platform = if role == ServerRole::Worker {
             PlatformHandle::Disabled
@@ -865,7 +875,7 @@ impl ServerState {
     /// `listeners` are the new sockets of the master.
     async fn apply_worker_state(&mut self, listeners: Vec<crate::fdmanifest::ListenerFd>) {
         self.adopt_listeners(listeners);
-        let app = self.storage.load_app_config().await;
+        let app = load_config(self.storage.as_ref()).await;
         let geoip_changed = self.config.geoip != app.geoip;
         let themes_changed = self.config.error_page_themes != app.error_page_themes;
         self.registries
@@ -2071,6 +2081,7 @@ impl ServerState {
     pub async fn set_config(&mut self, mut config: AppConfig) -> Result<(), Error> {
         config.keep_secrets(&self.config);
         config.keep_file_only(&self.config);
+        config.validate_durations()?;
         config.http2.validate()?;
         config.http3.validate()?;
         discovery::validate_config(&config.discovery, &self.certs)?;
@@ -2208,6 +2219,7 @@ impl ServerState {
         &mut self,
         backup: r3v3rs3_api::config_backup::ConfigBackup,
     ) -> Result<(), Error> {
+        backup.config.validate_durations()?;
         self.storage.save_ports(&backup.ports).await?;
         self.reload_ports().await;
 

@@ -684,6 +684,7 @@
   "error.invalid_sticky_cookie_name": "Sticky cookie adı boşluk ve ayırıcı karakter içermeyen bir cookie token'ı olmalıdır: {name}",
   "error.invalid_subject_name": "Geçersiz subject name: {name}",
   "error.invalid_timeout": "Timeout sıfırdan büyük olmalıdır.",
+  "error.zero_duration": "{name} ayarı sıfırdan uzun bir süre olmalıdır.",
   "error.invalid_token": "Token eksik veya 16 karakterden kısa: {name}",
   "error.invalid_token_name": "Geçersiz token adı: {name}",
   "error.invalid_username": "Geçersiz kullanıcı adı: {username}",

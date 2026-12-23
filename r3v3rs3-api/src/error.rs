@@ -411,6 +411,9 @@ pub enum Error {
     #[error("timeout must be greater than zero")]
     InvalidTimeout,
 
+    #[error("the {name} setting must be longer than zero")]
+    ZeroDuration { name: String },
+
     #[error("maximum datagram size must be between 512 and 65527 bytes")]
     InvalidDatagramSize,
 

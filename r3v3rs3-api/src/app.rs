@@ -325,6 +325,63 @@ impl AppConfig {
     pub fn keep_file_only(&mut self, current: &Self) {
         self.worker_mode.clone_from(&current.worker_mode);
     }
+
+    /// Refuses a zero in the settings that `replace_zero_durations` names.
+    pub fn validate_durations(&self) -> Result<(), Error> {
+        match self.zero_durations().first() {
+            Some(name) => Err(Error::ZeroDuration {
+                name: (*name).into(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The names of the settings that are zero but must not be.
+    pub fn zero_durations(&self) -> Vec<&'static str> {
+        self.clone().replace_zero_durations()
+    }
+
+    /// Sets the default for every zero in a setting that needs a longer time, and returns the
+    /// names of these settings. A zero interval stops the server loop, a zero retention deletes
+    /// every entry, a zero reset turns the sign-in limit off, and a zero timeout ends every exec
+    /// DNS program at its start.
+    pub fn replace_zero_durations(&mut self) -> Vec<&'static str> {
+        let settings = [
+            (
+                "background_task_interval",
+                &mut self.background_task_interval,
+                default_background_task_interval(),
+            ),
+            (
+                "admin.login_attempts_reset",
+                &mut self.admin.login_attempts_reset,
+                default_login_attempts_reset(),
+            ),
+            (
+                "log.database_log_retention",
+                &mut self.log.database_log_retention,
+                default_database_log_retention(),
+            ),
+            (
+                "log.audit_log_retention",
+                &mut self.log.audit_log_retention,
+                default_audit_log_retention(),
+            ),
+            (
+                "acme_exec.timeout",
+                &mut self.acme_exec.timeout,
+                default_acme_exec_timeout(),
+            ),
+        ];
+        let mut replaced = Vec::new();
+        for (name, value, default) in settings {
+            if value.is_zero() {
+                *value = default;
+                replaced.push(name);
+            }
+        }
+        replaced
+    }
 }
 
 fn default_background_task_interval() -> Duration {
