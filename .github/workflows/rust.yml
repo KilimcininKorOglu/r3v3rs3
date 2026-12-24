@@ -97,6 +97,25 @@ jobs:
             | jq -r 'select(.executable != null and .target.name == "it") | .executable' | tail -1)
           test -n "$bin"
           sudo sh r3v3rs3/tests/tproxy/run.sh "$bin"
+      # The ACME tests order certificates from Pebble, which validates on the address of the
+      # Docker host. They run in the second partition only, from the test binary built above.
+      - name: Run the ACME tests against Pebble
+        if: matrix.shard == 2
+        run: |
+          docker compose -f r3v3rs3/tests/pebble/docker-compose.yml up -d
+          mkdir -p target/pebble
+          docker compose -f r3v3rs3/tests/pebble/docker-compose.yml cp pebble:/test/certs/pebble.minica.pem target/pebble/pebble.minica.pem
+          PEBBLE_HOST_IP=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+          test -n "$PEBBLE_HOST_IP"
+          export PEBBLE_HOST_IP
+          SSL_CERT_FILE="$PWD/target/pebble/pebble.minica.pem" cargo nextest run --all-features --locked --no-fail-fast --run-ignored only -E 'binary(it) & test(/^acme_pebble_test::/)'
+      # The discovery tests read proxies from a real etcd and from the labels of a container of
+      # the Docker Engine. They run in the third partition only.
+      - name: Run the discovery tests against etcd and the Docker Engine
+        if: matrix.shard == 3
+        run: |
+          docker compose -f r3v3rs3/tests/discovery/docker-compose.yml up -d --wait
+          cargo nextest run --all-features --locked --no-fail-fast --run-ignored only -E 'binary(it) & test(/^discovery_e2e_test::/)'
 
   lint:
     runs-on: ubuntu-24.04
