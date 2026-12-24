@@ -1,6 +1,6 @@
 use crate::accounts::{AccountDirectory, AccountEntry, Caller};
 use crate::audit::{AuditLog, AuditRecord};
-use crate::command::ServerCommand;
+use crate::command::{SERVER_TIMEOUT, ServerCommand};
 use crate::platform::PlatformHandle;
 use crate::proxy::http::is_event_stream;
 use crate::proxy::panel;
@@ -1544,9 +1544,6 @@ pub fn content_disposition_attachment(filename: &str, default_fallback: &str) ->
     };
     format!("attachment; filename=\"{safe_name}\"")
 }
-
-/// The longest time that the admin API waits for the server loop.
-const SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct AppState {

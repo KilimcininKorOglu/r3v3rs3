@@ -11,7 +11,10 @@ use crate::{
     notify::Notification,
 };
 use r3v3rs3_api::{error::Error, id::ShortId};
-use std::{any::Any, sync::Arc};
+use std::{any::Any, sync::Arc, time::Duration};
+
+/// The longest time that a request waits for the server loop.
+pub const SERVER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An RPC method with its type erased, as the admin API sends it to the server loop.
 ///

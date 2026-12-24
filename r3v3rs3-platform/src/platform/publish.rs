@@ -7,7 +7,6 @@ use crate::agent::forward::ForwardKey;
 use crate::agent::remote::RemoteRuntime;
 use crate::command::ServerCommand;
 use crate::discovery::DiscoveredProxy;
-use anyhow::Context as _;
 use r3v3rs3_api::discovery::DiscoveryIssue;
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::firewall::HostPort;
@@ -16,11 +15,28 @@ use r3v3rs3_api::platform::{AgentLinkQuality, AppEntry, AppRequest};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
 use std::time::Duration;
+use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio::sync::oneshot;
 
 /// The time between two reads of the running containers. A restart of the Docker Engine can give
 /// a container a new published port, and the next read sends it to the server.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The longest wait for the server loop to take or to answer a command.
+const COMMAND_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    crate::command::SERVER_TIMEOUT
+};
+
+/// Whether the server still runs after a failed delivery. The next read sends the change again.
+fn is_stalled(err: &SendTimeoutError<()>) -> bool {
+    let stalled = matches!(err, SendTimeoutError::Timeout(()));
+    if stalled {
+        tracing::warn!("the server did not take the changes of the apps in time");
+    }
+    stalled
+}
 
 /// The proxies and the issues of one read.
 pub type Published = (Vec<DiscoveredProxy>, Vec<DiscoveryIssue>);
@@ -79,22 +95,33 @@ impl Platform {
             return false;
         }
         let mut sent = self.sent.lock().await;
-        let snapshot = match self.read_proxies().await {
+        let (current, snapshot) = match self.read_proxies().await {
             Ok(current) if sent.as_ref() == Some(&current) => return true,
             Ok(current) => {
-                *sent = Some(current.clone());
-                proxy::snapshot(current.0, current.1)
+                let snapshot = proxy::snapshot(current.0.clone(), current.1.clone());
+                (Some(current), snapshot)
             }
-            Err(err) => {
-                // The next successful read is sent even when it did not change.
-                *sent = None;
-                proxy::error_snapshot(format!("{err:#}"))
-            }
+            // The next successful read is sent even when it did not change.
+            Err(err) => (None, proxy::error_snapshot(format!("{err:#}"))),
         };
-        self.command
-            .send(ServerCommand::SetDiscovery { snapshot })
-            .await
-            .is_ok()
+        // The next read sends them again when the server does not take them.
+        *sent = None;
+        match self.deliver(ServerCommand::SetDiscovery { snapshot }).await {
+            Ok(()) => {
+                *sent = current;
+                true
+            }
+            Err(err) => is_stalled(&err),
+        }
+    }
+
+    /// Sends a command to the server loop, which can hang.
+    async fn deliver(&self, command: ServerCommand) -> Result<(), SendTimeoutError<()>> {
+        let sent = self.command.send_timeout(command, COMMAND_TIMEOUT).await;
+        sent.map_err(|err| match err {
+            SendTimeoutError::Timeout(_) => SendTimeoutError::Timeout(()),
+            SendTimeoutError::Closed(_) => SendTimeoutError::Closed(()),
+        })
     }
 
     /// Makes the next read send the proxies again even when they did not change. The server asks
@@ -137,12 +164,13 @@ impl Platform {
             proxy: Box::new(proxy),
             reply,
         };
-        self.command
-            .send(command)
+        self.deliver(command)
             .await
-            .ok()
-            .context("the server stopped")?;
-        let accepted = answer.await.context("the server stopped")?;
+            .map_err(|_| Error::FailedToInvokeRpc)?;
+        let accepted = tokio::time::timeout(COMMAND_TIMEOUT, answer)
+            .await
+            .map_err(|_| Error::FailedToInvokeRpc)?
+            .map_err(|_| Error::FailedToInvokeRpc)?;
         Ok(accepted.map_err(|reason| Error::InvalidContainerSpec { reason })?)
     }
 
@@ -163,11 +191,14 @@ impl Platform {
         if *sent == local {
             return true;
         }
-        sent.clone_from(&local);
-        self.command
-            .send(ServerCommand::SetAppHostPorts { ports: local })
-            .await
-            .is_ok()
+        let ports = local.clone();
+        match self.deliver(ServerCommand::SetAppHostPorts { ports }).await {
+            Ok(()) => {
+                *sent = local;
+                true
+            }
+            Err(err) => is_stalled(&err),
+        }
     }
 
     /// Whether r3v3rs3 manages the host firewalls of the agent targets.
@@ -347,6 +378,7 @@ mod tests {
     use super::super::tests::{platform_with, request};
     use super::*;
     use crate::discovery::DiscoverySnapshot;
+    use anyhow::Context as _;
     use r3v3rs3_api::container::ContainerName;
     use r3v3rs3_api::discovery::DiscoveryState;
     use r3v3rs3_api::platform::{DeploymentTrigger, PlatformConfig};
@@ -680,6 +712,53 @@ mod tests {
         let mut plain = running(agent);
         plain.spec.host_ports.clear();
         assert!(host_ports_by_target(&[plain]).is_empty());
+        Ok(())
+    }
+
+    /// Longer than a request may wait for a server loop that hangs.
+    const STALLED_LIMIT: Duration = Duration::from_secs(20);
+
+    /// The requirement: a server loop that hangs must not hold the save of an app for ever, and
+    /// a save that the server did not check must change nothing.
+    #[tokio::test]
+    async fn a_save_does_not_wait_for_ever_for_a_stalled_server() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        deploy(&setup.platform, "shop").await?;
+        let (id, before) = saved(&setup.platform).await?;
+        let mut change = before.clone();
+        change.spec.domains = vec!["new.example.com".parse()?];
+
+        let save = setup.platform.update_app(id, change, 5);
+        let refused = tokio::time::timeout(STALLED_LIMIT, save).await?;
+        let err = refused.expect_err("the save passed").downcast::<Error>()?;
+        assert!(matches!(err, Error::FailedToInvokeRpc), "{err:?}");
+        assert_eq!(saved(&setup.platform).await?.1.spec, before.spec);
+        Ok(())
+    }
+
+    /// The requirement: proxies that a hanging server loop did not take are not lost. The next
+    /// read sends them.
+    #[tokio::test]
+    async fn proxies_that_a_stalled_server_did_not_take_are_sent_again() -> anyhow::Result<()> {
+        let mut setup = setup().await?;
+        let shop = deploy(&setup.platform, "shop").await?;
+        setup.runtime.set(&shop, true, &[(80, 49153)]);
+        // The first snapshot fills the channel, because nothing reads it.
+        assert!(setup.platform.publish().await);
+
+        setup.runtime.set(&shop, true, &[(80, 49154)]);
+        let publish = setup.platform.publish();
+        assert!(tokio::time::timeout(STALLED_LIMIT, publish).await?);
+
+        assert!(take(&mut setup.commands).is_some());
+        assert!(take(&mut setup.commands).is_none());
+        assert!(setup.platform.publish().await);
+        let snapshot = take(&mut setup.commands).expect("the lost snapshot");
+        let proxy = &snapshot.proxies.as_ref().context("a failed read")?[0];
+        assert_eq!(
+            crate::discovery::first_route_servers(proxy),
+            ["http://127.0.0.1:49154/"]
+        );
         Ok(())
     }
 
