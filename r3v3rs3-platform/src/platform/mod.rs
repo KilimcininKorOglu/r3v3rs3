@@ -546,6 +546,15 @@ impl Platform {
         Ok(())
     }
 
+    /// Forgets a recorded webhook delivery, so its sender can send it again.
+    pub fn forget_delivery(&self, key: &str) {
+        let mut deliveries = match self.webhook_deliveries.lock() {
+            Ok(map) => map,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        deliveries.remove(key);
+    }
+
     pub fn running_scheduled_commands(&self) -> std::sync::MutexGuard<'_, HashSet<ShortId>> {
         match self.running_commands.lock() {
             Ok(running) => running,

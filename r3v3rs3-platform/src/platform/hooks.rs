@@ -796,6 +796,30 @@ fn preview_app_name(parent_name: &str, pr_number: u64) -> Result<AppName, Error>
     name_str.parse::<AppName>()
 }
 
+/// A recorded webhook delivery whose request is still handled. A request that fails, or that
+/// ends before its answer, drops the claim: the record goes, and the sender can send the same
+/// delivery again. Only an accepted delivery stays recorded.
+struct DeliveryClaim {
+    platform: Arc<Platform>,
+    /// `None` when the request has no delivery to record, and after `accept`.
+    key: Option<String>,
+}
+
+impl DeliveryClaim {
+    /// Keeps the record: the request was handled.
+    fn accept(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for DeliveryClaim {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.platform.forget_delivery(&key);
+        }
+    }
+}
+
 fn derive_preview_domain(parent: &AppEntry, pr_number: u64) -> Result<SubjectName, Error> {
     if let Some(template) = parent
         .spec
@@ -994,23 +1018,27 @@ impl Platform {
     /// which is all that the signature covers: the delivery id and every other header can be
     /// changed or left out by whoever sends a captured request again. A request with a token
     /// carries the secret itself and often the same body each time, so only its delivery id
-    /// stops a second delivery of the provider.
+    /// stops a second delivery of the provider. The record of the request goes again when the
+    /// returned claim is dropped without `accept`.
     fn check_delivery_deduplication(
-        &self,
+        self: &Arc<Self>,
         id: ShortId,
         signature: &Signature,
         headers: &HeaderMap,
         body: &[u8],
-    ) -> Result<(), Error> {
+    ) -> Result<DeliveryClaim, Error> {
         let key = if signature.is_token {
-            let Some(delivery_id) = extract_delivery_id(headers) else {
-                return Ok(());
-            };
-            format!("{id}:delivery:{delivery_id}")
+            extract_delivery_id(headers).map(|delivery| format!("{id}:delivery:{delivery}"))
         } else {
-            format!("{id}:body:{}", hex::encode(Sha256::digest(body)))
+            Some(format!("{id}:body:{}", hex::encode(Sha256::digest(body))))
         };
-        self.check_and_record_delivery(&key)
+        if let Some(key) = &key {
+            self.check_and_record_delivery(key)?;
+        }
+        Ok(DeliveryClaim {
+            platform: self.clone(),
+            key,
+        })
     }
 
     async fn execute_hook_action(
@@ -1039,10 +1067,11 @@ impl Platform {
     ) -> anyhow::Result<(AppEntry, Provider, HookResponse)> {
         validate_webhook_timestamp(headers)?;
         let signature = self.verify_hook_signature(id, headers, body).await?;
-        self.check_delivery_deduplication(id, &signature, headers, body)?;
+        let claim = self.check_delivery_deduplication(id, &signature, headers, body)?;
         let app = self.app(id).await?;
         let action = hook_action(&signature, &app, body)?;
         let response = self.execute_hook_action(id, &app, action).await?;
+        claim.accept();
         Ok((app, signature.provider, response))
     }
 
@@ -2005,6 +2034,48 @@ mod tests {
             (Provider::GitHub, HookOutcome::PreviewDeployed)
         );
         Ok(())
+    }
+
+    /// A Git provider sends a delivery again, with the same body and signature, when r3v3rs3
+    /// answered it with an error. The failed attempt must not make the next one a repeat: here
+    /// the first one fails on an app that holds the name of the preview, and the same delivery
+    /// deploys after the name is free. Only the accepted delivery is refused as a repeat.
+    #[tokio::test]
+    async fn a_delivery_that_failed_is_accepted_when_it_comes_again() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let (parent, secret) = setup_parent_app_with_secrets(&platform).await?;
+        let mut blocker = platform.add_app(request("main-app-pr-42"), 1).await?;
+        let body = br#"{"action":"opened","number":42,"pull_request":{"head":{"ref":"feature-pr","sha":"commit1"}}}"#;
+        let headers = github(&secret.secret, "pull_request", body);
+
+        let failed = platform.hook(parent.id, &headers, body).await;
+        assert!(failed.is_err(), "the taken name must fail the delivery");
+        assert!(platform.find_preview_app(parent.id, 42).await?.is_none());
+
+        blocker.name = "another-app".parse()?;
+        platform.store.update_app(&blocker).await?;
+        let again = platform.hook(parent.id, &headers, body).await?;
+        assert_eq!(again.2.outcome, HookOutcome::PreviewDeployed);
+
+        let repeat = platform.hook(parent.id, &headers, body).await;
+        let Err(repeat) = repeat else {
+            anyhow::bail!("an accepted delivery was accepted again");
+        };
+        assert!(matches!(
+            api_error(repeat),
+            Error::InvalidWebhookPayload { .. }
+        ));
+        // The refused repeat started no second deployment.
+        assert_eq!(preview_deployments(&platform, parent.id).await?, 1);
+        Ok(())
+    }
+
+    /// The count of the finished deployments of the preview app of pull request 42.
+    async fn preview_deployments(platform: &Platform, parent: ShortId) -> anyhow::Result<usize> {
+        let preview = platform.find_preview_app(parent, 42).await?;
+        let preview = preview.context("no preview app")?.id;
+        wait_deployments(platform, preview).await?;
+        Ok(platform.deployments(preview).await?.len())
     }
 
     #[tokio::test]
