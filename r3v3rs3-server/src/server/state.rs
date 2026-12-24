@@ -1012,6 +1012,7 @@ impl ServerState {
                 .collect(),
             app: self.config.clone(),
             challenges: self.served_challenges(),
+            panels: crate::proxy::panel::announced(),
         }
     }
 

@@ -90,7 +90,7 @@ WebUI, `/api` altındaki yönetim API'sini kullanır. r3v3rs3 bu API'nin OpenAPI
 
 İki adres de oturum ister. Önce WebUI'a giriş yapın, sonra adresleri aynı tarayıcıda açın. WebUI'ın alt bilgisindeki API linki de Swagger UI'ı açar.
 
-Bir script, `POST /api/login` ile giriş yapar ve yanıttaki `token` cookie'sini sonraki isteklerle gönderir:
+Bir script, `POST /api/login` ile giriş yapar ve yanıttaki `r3v3rs3_token` cookie'sini sonraki isteklerle gönderir. Bu cookie panele aittir: proxy, bir uygulamaya gönderdiği her istekten bu cookie'yi siler. Bu yüzden panelin host adını kullanan bir uygulama panel oturumunu alamaz. Uygulamaların kendi cookie'leri, adı `token` olan da, değişmeden geçer.
 
 ```bash
 $ curl -c cookies.txt -H 'Content-Type: application/json' \

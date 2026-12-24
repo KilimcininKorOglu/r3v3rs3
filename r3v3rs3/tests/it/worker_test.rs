@@ -92,6 +92,7 @@ fn worker_config(proxy_port: &common::TestPort, upstream_addr: &SocketAddr) -> W
         certs: Vec::new(),
         app: AppConfig::default(),
         challenges: Default::default(),
+        panels: Vec::new(),
     }
 }
 

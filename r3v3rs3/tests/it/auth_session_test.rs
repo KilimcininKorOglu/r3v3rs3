@@ -894,7 +894,8 @@ async fn app_cookies_preserved_on_proxied_requests() -> anyhow::Result<()> {
             .get(port.http_url("/api/data"))
             .header(
                 COOKIE,
-                "r3v3rs3_session=internal-session; token=user-jwt-token; user_pref=1",
+                "r3v3rs3_session=internal-session; r3v3rs3_token=panel-session; \
+                 token=user-jwt-token; user_pref=1",
             )
             .send()
             .await?;

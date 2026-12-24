@@ -25,7 +25,7 @@ $ curl -s -c cookies.txt \
 The response carries the cookie:
 
 ```
-set-cookie: token=QWZ1uBQz5A9gAnmK2b18EZ7tD7CpkJ9I; HttpOnly; SameSite=Strict
+set-cookie: r3v3rs3_token=QWZ1uBQz5A9gAnmK2b18EZ7tD7CpkJ9I; HttpOnly; SameSite=Strict
 ```
 
 The server automatically adds the `Secure` attribute on HTTPS connections and trusted reverse proxies, and leaves it off on local loopback HTTP connections.

@@ -12,6 +12,10 @@ use std::time::Duration;
 /// The shortest session lifetime. A shorter `session_expiry` uses this lifetime.
 pub const MINIMUM_SESSION_EXPIRY: Duration = Duration::from_secs(5 * 60);
 
+/// Name of the session cookie of the panel. The name is the panel's own, so the proxy removes it
+/// from every request to another upstream and leaves the cookies of the apps alone.
+pub const ADMIN_SESSION_COOKIE: &str = "r3v3rs3_token";
+
 const TOKEN_LENGTH: usize = 32;
 
 /// The lifetime of the admin and proxy sessions.

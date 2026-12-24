@@ -44,6 +44,12 @@ pub(crate) fn remove_auth_cookies(headers: &mut HeaderMap) {
     session::remove_session_cookie(headers);
 }
 
+/// Strips the session cookie of the panel, which only the panel itself may receive: an app that
+/// shares the host name of the panel could use it on the admin API.
+pub(crate) fn remove_panel_cookie(headers: &mut HeaderMap) {
+    super::cookie::remove_cookie(headers, crate::sessions::ADMIN_SESSION_COOKIE);
+}
+
 /// Authenticates the requests of a route.
 #[derive(Debug)]
 pub enum Authenticator {

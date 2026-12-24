@@ -395,6 +395,7 @@ async fn prepare(
     let (local, (inherited, inherited_webui)) =
         load_state(&config_dir, args.webui, previous).await?;
     let webui_listener = admin_serve(args, &local, inherited_webui).await?;
+    announce_panel(&webui_listener)?;
 
     let (server, channels) =
         new_server(app_info.clone(), local.clone(), &config_dir, inherited).await?;
@@ -459,6 +460,15 @@ impl AdminServe {
             _ => None,
         }
     }
+}
+
+/// Tells the proxies the address of the panel listener, so a request that a proxy sends there
+/// keeps the session cookie of the panel. The workers get the address with their configuration.
+fn announce_panel(serve: &AdminServe) -> anyhow::Result<()> {
+    if let Some(listener) = serve.listener() {
+        r3v3rs3::proxy::panel::announce(vec![listener.local_addr()?]);
+    }
+    Ok(())
 }
 
 /// The listener of the WebUI: the one that an upgrade inherited, or a fresh bind. Without the

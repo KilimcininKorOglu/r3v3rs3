@@ -44,6 +44,7 @@ pub async fn run(ipc_fd: i32, config_dir: &Path, log_dir: &Path) -> anyhow::Resu
         "worker received its configuration"
     );
 
+    crate::proxy::panel::announce(config.panels.clone());
     let certs = certs_of(&config.certs)?;
     let storage = Arc::new(MemoryStorage::new(
         config.app.clone(),
@@ -253,6 +254,7 @@ async fn apply_config(
     storage: &Arc<MemoryStorage>,
     command: &tokio::sync::mpsc::Sender<ServerCommand>,
 ) -> anyhow::Result<()> {
+    crate::proxy::panel::announce(new_config.panels);
     let certs = certs_of(&new_config.certs)?;
     storage
         .replace(
@@ -383,6 +385,7 @@ mod tests {
             certs: Vec::new(),
             app: Default::default(),
             challenges: Default::default(),
+            panels: Vec::new(),
         };
         let storage = Arc::new(MemoryStorage::new(
             Default::default(),

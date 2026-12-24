@@ -25,7 +25,7 @@ const SESSION_COOKIE: &str = super::auth::ADMIN_SESSION_COOKIE;
 #[openapi(
     info(
         title = "r3v3rs3 admin API",
-        description = "The API that the r3v3rs3 WebUI uses. Sign in with `POST /api/login`. The response sets the `token` session cookie, and every other endpoint requires it.",
+        description = "The API that the r3v3rs3 WebUI uses. Sign in with `POST /api/login`. The response sets the `r3v3rs3_token` session cookie, and every other endpoint requires it.",
         contact(name = "r3v3rs3", url = "https://github.com/KilimcininKorOglu/r3v3rs3")
     ),
     modifiers(&SessionCookie),

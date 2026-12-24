@@ -492,7 +492,8 @@ fn check_document(document: &Value) {
     assert_eq!(document["info"]["version"], env!("CARGO_PKG_VERSION"));
     let session = &document["components"]["securitySchemes"]["session"];
     assert_eq!(session["in"], "cookie");
-    assert_eq!(session["name"], "token");
+    // The name is the panel's own, so the proxy can keep it away from the apps.
+    assert_eq!(session["name"], "r3v3rs3_token");
 
     let mut references = Vec::new();
     collect_references(document, &mut references);

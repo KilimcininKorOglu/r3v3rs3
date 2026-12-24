@@ -90,7 +90,7 @@ The WebUI uses the admin API under `/api`. r3v3rs3 generates the OpenAPI documen
 
 Both addresses require a session. Sign in to the WebUI, then open them in the same browser. The API link in the WebUI footer opens the Swagger UI.
 
-A script signs in with `POST /api/login` and sends the `token` cookie of the response with the next requests:
+A script signs in with `POST /api/login` and sends the `r3v3rs3_token` cookie of the response with the next requests. The cookie belongs to the panel: a proxy removes it from every request that it sends to an app, so an app on the host name of the panel does not get the panel session. The cookies of the apps, also one named `token`, pass unchanged.
 
 ```bash
 $ curl -c cookies.txt -H 'Content-Type: application/json' \

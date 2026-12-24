@@ -177,6 +177,7 @@ impl ForwardAuthenticator {
             headers.remove(name);
         }
         super::remove_auth_cookies(&mut headers);
+        super::remove_panel_cookie(&mut headers);
         let client = ctx.client.to_string();
         let forwarded = [
             ("x-forwarded-method", req.method().as_str()),

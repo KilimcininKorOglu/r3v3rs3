@@ -99,6 +99,10 @@ pub struct WorkerConfig {
     /// sends none.
     #[serde(default)]
     pub challenges: ServedChallenges,
+    /// The addresses of the panel that the master serves. A request to one of them keeps the
+    /// session cookie of the panel. A master of an older version sends none.
+    #[serde(default)]
+    pub panels: Vec<std::net::SocketAddr>,
 }
 
 /// One certificate of a worker configuration in its stored PEM form.
@@ -187,6 +191,7 @@ mod tests {
             access_lists: Vec::new(),
             certs: Vec::new(),
             app: AppConfig::default(),
+            panels: vec![([127, 0, 0, 1], 46492).into()],
             challenges: ServedChallenges {
                 http: [("token".to_string(), "token.key".to_string())].into(),
                 tls_alpn: vec![crate::certs::alpn::TlsAlpnChallenge {

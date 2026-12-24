@@ -252,6 +252,7 @@ impl ConnectionPool {
         if let Some(panel) = req.uri().authority().and_then(crate::proxy::panel::matches) {
             return panel_send(panel, req).await;
         }
+        strip_panel_cookie(&mut req);
         let is_ws = is_websocket_upgrade_request(&req);
         let upgrading_req = if is_ws {
             let mut cloned_req = Request::builder()
@@ -315,6 +316,18 @@ impl ConnectionPool {
             }
             _ => Ok(res),
         }
+    }
+}
+
+/// Removes the session cookie of the panel from a request to an upstream that is no panel. A
+/// panel that listens on TCP (the panel of the master in the workers mode) keeps it.
+fn strip_panel_cookie<B>(req: &mut Request<B>) {
+    let to_panel = req
+        .uri()
+        .authority()
+        .is_some_and(crate::proxy::panel::listens_at);
+    if !to_panel {
+        super::auth::remove_panel_cookie(req.headers_mut());
     }
 }
 
@@ -1455,5 +1468,42 @@ mod tests {
             .body(())
             .unwrap();
         assert!(!is_websocket_upgrade_request(&post_ws));
+    }
+
+    /// The `Cookie` header that the upstream at `authority` gets from a browser that holds a
+    /// panel session and a cookie of the app.
+    fn cookies_sent_to(authority: &str) -> String {
+        let mut req = Request::get(format!("http://{authority}/"))
+            .header(
+                hyper::header::COOKIE,
+                "r3v3rs3_token=panel-session; token=app-jwt",
+            )
+            .body(())
+            .unwrap();
+        strip_panel_cookie(&mut req);
+        let cookie = req.headers().get(hyper::header::COOKIE).unwrap();
+        cookie.to_str().unwrap().to_string()
+    }
+
+    /// The attack: an app that shares the host name of the panel reads the session cookie of the
+    /// panel from its requests and uses it on the admin API. Only the panel address itself keeps
+    /// the cookie, and the `token` cookie of an app is never touched (safe proxy boundary).
+    #[test]
+    fn only_the_panel_gets_the_session_cookie_of_the_panel() {
+        let panel = "127.0.0.1:46555".parse().unwrap();
+        crate::proxy::panel::announce(vec![panel]);
+        let all = "r3v3rs3_token=panel-session; token=app-jwt";
+        assert_eq!(cookies_sent_to("127.0.0.1:46555"), all);
+        assert_eq!(cookies_sent_to("localhost:46555"), all);
+        for app in [
+            "127.0.0.1:46556",
+            "127.0.0.2:46555",
+            "app.example.com:46555",
+            "127.0.0.1",
+        ] {
+            assert_eq!(cookies_sent_to(app), "token=app-jwt", "{app}");
+        }
+        crate::proxy::panel::announce(Vec::new());
+        assert_eq!(cookies_sent_to("127.0.0.1:46555"), "token=app-jwt");
     }
 }

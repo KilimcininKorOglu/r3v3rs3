@@ -27,6 +27,33 @@ pub fn clear(addr: SocketAddr) {
     PANELS.remove_if(&addr.port(), |_, panel| panel.addr == addr);
 }
 
+/// The addresses of the panels that listen on TCP: the listener of this process, or the panel of
+/// the master when this process is a worker.
+static LISTENING: LazyLock<std::sync::RwLock<Vec<SocketAddr>>> = LazyLock::new(Default::default);
+
+/// Sets the addresses of the panels that listen on TCP.
+pub fn announce(addrs: Vec<SocketAddr>) {
+    *LISTENING
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = addrs;
+}
+
+/// The addresses that `announce` set.
+pub fn announced() -> Vec<SocketAddr> {
+    LISTENING
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Whether a TCP connection to the upstream `authority` reaches a panel that `announce` named.
+pub fn listens_at(authority: &Authority) -> bool {
+    let port = authority.port_u16();
+    announced()
+        .into_iter()
+        .any(|addr| port == Some(addr.port()) && addr_matches(addr, authority.host()))
+}
+
 /// The router of the panel at the upstream `authority`, if this process serves it.
 pub fn matches(authority: &Authority) -> Option<Router> {
     let port = authority.port_u16()?;

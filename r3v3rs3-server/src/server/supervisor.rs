@@ -644,6 +644,7 @@ mod tests {
                 http: [(token.to_string(), format!("{token}.key"))].into(),
                 tls_alpn: Vec::new(),
             },
+            panels: Vec::new(),
         }
     }
 

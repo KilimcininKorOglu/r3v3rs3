@@ -43,7 +43,7 @@ use std::{
 use tracing::warn;
 
 /// Name of the session cookie for the admin panel and admin API.
-pub const ADMIN_SESSION_COOKIE: &str = "token";
+pub const ADMIN_SESSION_COOKIE: &str = crate::sessions::ADMIN_SESSION_COOKIE;
 
 fn resolve_login_username(state: &AppState, request: &mut LoginRequest) {
     if request.username.is_empty()

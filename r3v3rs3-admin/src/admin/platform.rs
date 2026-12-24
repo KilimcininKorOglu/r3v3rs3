@@ -2770,7 +2770,7 @@ mod tests {
         // Missing Origin with Cookie (browser CSRF)
         let mut headers_no_origin_cookie = HeaderMap::new();
         headers_no_origin_cookie.insert(HOST, "localhost:46492".parse().unwrap());
-        headers_no_origin_cookie.insert(COOKIE, "token=secret".parse().unwrap());
+        headers_no_origin_cookie.insert(COOKIE, "r3v3rs3_token=secret".parse().unwrap());
         assert!(verify_websocket_origin(&headers_no_origin_cookie, None).is_err());
 
         // Missing Origin without Cookie (CLI / non-browser)
