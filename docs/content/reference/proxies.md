@@ -836,6 +836,8 @@ auth = { type = "oidc", issuer_url = "https://accounts.google.com", client_id = 
 routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:8080/" }] }]
 ```
 
+The callback (`/.r3v3rs3/auth/oidc/callback`) asks the provider to exchange the code, so its use has a limit for each client address: the exchanges that run, together with the ones the provider refused, cannot pass `max_login_attempts` of the panel settings within `login_attempts_reset`. A callback above the limit gets `429 Too Many Requests` and no request goes to the provider. A provider that does not answer or answers with a server error uses up no attempt, and a sign-in clears the count of the address. Every answer of the callback ends the state cookie of the sign-in, so a state is used once.
+
 
 ## Access Lists
 

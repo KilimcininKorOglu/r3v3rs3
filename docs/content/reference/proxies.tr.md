@@ -836,6 +836,8 @@ auth = { type = "oidc", issuer_url = "https://accounts.google.com", client_id = 
 routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:8080/" }] }]
 ```
 
+Callback adresi (`/.r3v3rs3/auth/oidc/callback`) kodu sağlayıcıda token ile değiştirir, bu yüzden her istemci adresi için bir sınırı vardır: süren değişimler ile sağlayıcının reddettiği değişimlerin toplamı, `login_attempts_reset` süresi içinde panel ayarlarındaki `max_login_attempts` değerini geçemez. Sınırı aşan callback `429 Too Many Requests` yanıtı alır ve sağlayıcıya istek gitmez. Yanıt vermeyen veya sunucu hatası dönen sağlayıcı deneme hakkı harcamaz, başarılı giriş adresin sayacını sıfırlar. Callback'in her yanıtı girişin state cookie'sini siler, yani bir state yalnız bir kez kullanılır.
+
 
 ## Erişim listeleri
 

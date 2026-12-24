@@ -343,6 +343,7 @@ async fn oidc_auth_flow_disallows_unauthorized_email() -> anyhow::Result<()> {
             .send()
             .await?;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(clears_state(&resp), "a refused account keeps the cookie");
         assert!(
             resp.text()
                 .await?
@@ -384,7 +385,21 @@ async fn token_server(
 
 /// A storage with one OIDC proxy on the port that admits alice@example.com.
 fn oidc_storage(port: &common::TestPort, auth: String, token: String) -> TestStorage {
+    let limit = r3v3rs3_api::app::AdminConfig::default().max_login_attempts;
+    limited_oidc_storage(port, auth, token, limit)
+}
+
+/// The storage of `oidc_storage` with `limit` as the sign-in limit of an address.
+fn limited_oidc_storage(
+    port: &common::TestPort,
+    auth: String,
+    token: String,
+    limit: u32,
+) -> TestStorage {
+    let mut config = r3v3rs3_api::app::AppConfig::default();
+    config.admin.max_login_attempts = limit;
     TestStorage::builder()
+        .config(config)
         .ports(vec![http_port_entry("oidc3", port)])
         .proxies(vec![http_proxy_entry(
             "oidc3",
@@ -1179,6 +1194,133 @@ async fn the_redirect_target_adds_no_attribute_to_the_state_cookie() -> anyhow::
             .await?;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(resp.headers()[LOCATION], "/a;Domain=example.com?x=1");
+        Ok(())
+    })
+    .await
+}
+
+/// Whether the response ends the state cookie of the sign-in.
+fn clears_state(resp: &reqwest::Response) -> bool {
+    resp.headers().get_all(SET_COOKIE).iter().any(|value| {
+        value
+            .to_str()
+            .is_ok_and(|s| s.starts_with("r3v3rs3_oidc_state=;") && s.contains("Max-Age=0"))
+    })
+}
+
+/// Sends a callback whose state cookie the client wrote itself, with the code `code`.
+async fn forged_callback(
+    client: &reqwest::Client,
+    port: &common::TestPort,
+    code: usize,
+) -> reqwest::Result<reqwest::Response> {
+    let callback = format!("/.r3v3rs3/auth/oidc/callback?code=guess{code}&state=forged");
+    client
+        .get(port.http_url(&callback))
+        .header(COOKIE, "r3v3rs3_oidc_state=forged:%2F")
+        .send()
+        .await
+}
+
+/// The attack: a client needs no sign-in to call the callback, because it writes the state cookie
+/// itself. Each callback with an invented code makes the server ask the provider, so the
+/// exchanges that the provider refused (RFC 6749 section 5.2, `invalid_grant` with 400) have the
+/// sign-in limit of the address. Every answer also ends the state cookie, which is for one
+/// callback (OWASP ASVS 3.5, single-use state).
+#[tokio::test]
+async fn refused_oidc_exchanges_of_an_address_have_a_limit() -> anyhow::Result<()> {
+    const LIMIT: usize = 3;
+    let port = alloc_tcp_port().await?;
+    let mut provider = mockito::Server::new_async().await;
+    let token_mock = provider
+        .mock("POST", "/oauth/token")
+        .with_status(400)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"error":"invalid_grant"}"#)
+        .expect(LIMIT)
+        .create_async()
+        .await;
+    let auth = format!("{}/oauth/authorize", provider.url());
+    let token = format!("{}/oauth/token", provider.url());
+    let storage = limited_oidc_storage(&port, auth, token, LIMIT as u32);
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let wrong_state = client
+            .get(port.http_url("/.r3v3rs3/auth/oidc/callback?code=c&state=other"))
+            .header(COOKIE, "r3v3rs3_oidc_state=forged:%2F")
+            .send()
+            .await?;
+        assert_eq!(wrong_state.status(), StatusCode::BAD_REQUEST);
+        assert!(clears_state(&wrong_state), "a wrong state keeps the cookie");
+        for code in 0..LIMIT {
+            let resp = forged_callback(&client, &port, code).await?;
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+            assert!(clears_state(&resp), "a refused code keeps the cookie");
+        }
+        let blocked = forged_callback(&client, &port, LIMIT).await?;
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            clears_state(&blocked),
+            "a blocked callback keeps the cookie"
+        );
+        assert!(!sets_session(&blocked));
+        // The blocked callback sent no request to the provider.
+        token_mock.assert_async().await;
+        Ok(())
+    })
+    .await
+}
+
+/// A token endpoint that accepts every connection and never answers. Returns its URL and the
+/// number of the connections it accepted.
+async fn silent_token_endpoint()
+-> anyhow::Result<(String, std::sync::Arc<std::sync::atomic::AtomicUsize>)> {
+    use std::sync::atomic::Ordering;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/oauth/token", listener.local_addr()?);
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = accepted.clone();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            open.push(stream);
+        }
+    });
+    Ok((url, accepted))
+}
+
+/// The attack: many callbacks at the same time, before the provider refused one of them. The
+/// exchanges that still run count for the limit of the address, so the server holds at most
+/// that many requests to the provider open for one client.
+#[tokio::test]
+async fn concurrent_oidc_exchanges_of_an_address_have_a_limit() -> anyhow::Result<()> {
+    const LIMIT: usize = 3;
+    const CALLBACKS: usize = 8;
+    let port = alloc_tcp_port().await?;
+    let (token, accepted) = silent_token_endpoint().await?;
+    let auth = token.replace("/oauth/token", "/oauth/authorize");
+    let storage = limited_oidc_storage(&port, auth, token, LIMIT as u32);
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .timeout(std::time::Duration::from_secs(2))
+            .build()?;
+        let callbacks = (0..CALLBACKS).map(|code| forged_callback(&client, &port, code));
+        let answers = futures::future::join_all(callbacks).await;
+        let blocked = answers
+            .iter()
+            .filter(|answer| {
+                answer
+                    .as_ref()
+                    .is_ok_and(|resp| resp.status() == StatusCode::TOO_MANY_REQUESTS)
+            })
+            .count();
+        let exchanges = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(exchanges, LIMIT, "requests that reached the provider");
+        assert_eq!(blocked, CALLBACKS - LIMIT, "callbacks that got 429");
         Ok(())
     })
     .await

@@ -4,7 +4,7 @@ use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
 use crate::accounts::AccountDirectory;
 use crate::config::storage::Storage;
 use crate::security::ban::SharedIpBans;
-use crate::security::login_attempts::{LoginReservation, SharedLoginAttempts};
+use crate::security::login_attempts::{LoginAttempts, LoginReservation, SharedLoginAttempts};
 use crate::sessions::{self, SessionBackend, SessionRecord, SessionScope};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -66,6 +66,48 @@ struct SessionState {
     attempts: SharedLoginAttempts,
     bans: SharedIpBans,
     rate_limits: HashMap<IpAddr, (u32, Instant)>,
+    /// The token exchanges of the OIDC callbacks that run or that the provider refused, for each
+    /// client address.
+    exchanges: LoginAttempts<IpAddr>,
+}
+
+/// A reserved token exchange of an OIDC callback. Without a result the drop gives it back, so a
+/// provider that does not answer and a client that hangs up use up no attempt.
+pub(super) struct ExchangeReservation {
+    state: Arc<Mutex<SessionState>>,
+    client: IpAddr,
+    settled: bool,
+}
+
+impl ExchangeReservation {
+    fn state(&self) -> MutexGuard<'_, SessionState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts an exchange that the provider refused.
+    pub(super) fn refused(mut self) {
+        self.settled = true;
+        let mut state = self.state();
+        let max = state.config.max_login_attempts;
+        let reset = state.config.login_attempts_reset;
+        state
+            .exchanges
+            .record_failure(self.client, max, reset, Instant::now());
+    }
+
+    /// Forgets the refused exchanges of the address after a sign-in.
+    pub(super) fn succeed(mut self) {
+        self.settled = true;
+        self.state().exchanges.clear(&self.client);
+    }
+}
+
+impl Drop for ExchangeReservation {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.state().exchanges.release(&self.client);
+        }
+    }
 }
 
 enum Verification {
@@ -135,6 +177,7 @@ impl SessionService {
             attempts: SharedLoginAttempts::default(),
             bans: SharedIpBans::default(),
             rate_limits: HashMap::new(),
+            exchanges: LoginAttempts::default(),
         }));
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let weak_state = Arc::downgrade(&state);
@@ -146,9 +189,10 @@ impl SessionService {
                         break;
                     };
                     let now = Instant::now();
-                    let state = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut state = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
                     let reset = state.config.login_attempts_reset;
                     state.attempts.prune_expired(reset, now);
+                    state.exchanges.prune_expired(reset, now);
                 }
             });
         }
@@ -167,6 +211,23 @@ impl SessionService {
     /// The failed sign-ins, which the admin API of this process counts too.
     pub fn login_attempts(&self) -> SharedLoginAttempts {
         self.state().attempts.clone()
+    }
+
+    /// Reserves a token exchange of an OIDC callback for the client address. Returns `None` while
+    /// the exchanges of the address that run, together with the ones the provider refused, reach
+    /// `max_login_attempts`, so a client cannot make the server send requests to the provider
+    /// without a limit.
+    pub(super) fn reserve_exchange(&self, client: IpAddr) -> Option<ExchangeReservation> {
+        let client = canonical_client_ip(client);
+        let mut state = self.state();
+        let max = state.config.max_login_attempts;
+        let reset = state.config.login_attempts_reset;
+        let reserved = state.exchanges.acquire(&client, max, reset, Instant::now());
+        reserved.then(|| ExchangeReservation {
+            state: self.state.clone(),
+            client,
+            settled: false,
+        })
     }
 
     /// The banned addresses, which the admin API of this process uses, lists and releases too.

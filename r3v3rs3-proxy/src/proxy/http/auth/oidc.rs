@@ -165,20 +165,51 @@ impl OidcAuthenticator {
                 "Missing or expired authentication state\n",
             );
         };
-        if !bool::from(state.as_bytes().ct_eq(expected_state.as_bytes())) {
-            return text_response(StatusCode::BAD_REQUEST, "Invalid OIDC state\n");
+        let mut response = if bool::from(state.as_bytes().ct_eq(expected_state.as_bytes())) {
+            self.sign_in_with_code(&code, &target, ctx).await
+        } else {
+            text_response(StatusCode::BAD_REQUEST, "Invalid OIDC state\n")
+        };
+        // The state is for one callback: every answer ends its cookie, also a refused one.
+        let secure = secure_attr(ctx);
+        let path = cookie_path(ctx);
+        let clear_state =
+            format!("{STATE_COOKIE_NAME}=; Path={path}; Max-Age=0; HttpOnly; SameSite=Lax{secure}");
+        if let Ok(val) = HeaderValue::from_str(&clear_state) {
+            response.headers_mut().append(SET_COOKIE, val);
         }
-        let user = match self.exchange_code_for_user(&code, ctx).await {
+        response
+    }
+
+    /// Exchanges the code of a callback with a valid state and starts the session. The client
+    /// writes the state cookie itself, so the exchanges of an address have a limit: each one is a
+    /// request of the server to the provider.
+    async fn sign_in_with_code(
+        &self,
+        code: &str,
+        target: &str,
+        ctx: &AuthContext<'_>,
+    ) -> Response<Full<Bytes>> {
+        let Some(exchange) = self.sessions.reserve_exchange(ctx.client) else {
+            return text_response(StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts\n");
+        };
+        let user = match self.exchange_code_for_user(code, ctx).await {
             Ok(user) => user,
             Err(err) => {
-                error!(%err, "OIDC token exchange failed");
+                error!(err = %err.message, "OIDC token exchange failed");
+                // A provider that did not answer refused nothing, so the drop gives the
+                // attempt back.
+                if err.refused {
+                    exchange.refused();
+                }
                 return text_response(StatusCode::BAD_GATEWAY, "OIDC authentication failed\n");
             }
         };
+        exchange.succeed();
         if !is_email_allowed(&user, &self.config.allowed_emails) {
             return forbidden_page(&user);
         }
-        self.create_session_and_redirect(ctx, &user, &target).await
+        self.create_session_and_redirect(ctx, &user, target).await
     }
 
     async fn handle_logout(
@@ -246,7 +277,7 @@ impl OidcAuthenticator {
         &self,
         code: &str,
         ctx: &AuthContext<'_>,
-    ) -> Result<String, String> {
+    ) -> Result<String, ProviderError> {
         let token_endpoint = resolve_token_endpoint(&self.config);
         let redirect_uri = callback_uri(ctx);
         let form_body = form_urlencoded::Serializer::new(String::new())
@@ -265,17 +296,19 @@ impl OidcAuthenticator {
             .body(Full::new(Bytes::from(form_body)))
             .map_err(|e| e.to_string())?;
 
-        let token_json = self.execute_request(req).await?;
+        let token_json = request_json(&self.client, req).await?;
         if let Some(id_token) = token_json.get("id_token").and_then(|v| v.as_str()) {
-            return self.verify_and_decode_id_token(id_token).await;
+            return Ok(self.verify_and_decode_id_token(id_token).await?);
         }
         if let Some(access_token) = token_json.get("access_token").and_then(|v| v.as_str()) {
-            return self.fetch_userinfo(access_token).await;
+            return Ok(self.fetch_userinfo(access_token).await?);
         }
         if let Some(user) = extract_user_from_json(&token_json) {
             return Ok(user);
         }
-        Err("No user identity found in OIDC token response".to_string())
+        Err("No user identity found in OIDC token response"
+            .to_string()
+            .into())
     }
 
     async fn fetch_userinfo(&self, access_token: &str) -> Result<String, String> {
@@ -300,7 +333,8 @@ impl OidcAuthenticator {
         &self,
         req: Request<Full<Bytes>>,
     ) -> Result<serde_json::Value, String> {
-        request_json(&self.client, req).await
+        let json = request_json(&self.client, req).await;
+        json.map_err(|err| err.message)
     }
 
     async fn create_session_and_redirect(
@@ -327,17 +361,11 @@ impl OidcAuthenticator {
             "{COOKIE_NAME}={token}; Path={path}; Max-Age={}; HttpOnly; SameSite=Lax{secure}",
             expiry.as_secs()
         );
-        let clear_state =
-            format!("{STATE_COOKIE_NAME}=; Path={path}; Max-Age=0; HttpOnly; SameSite=Lax{secure}");
-        let mut response = redirect_response(
+        redirect_response(
             StatusCode::SEE_OTHER,
             safe_redirect(target),
             Some(&session_cookie),
-        );
-        if let Ok(val) = HeaderValue::from_str(&clear_state) {
-            response.headers_mut().append(SET_COOKIE, val);
-        }
-        response
+        )
     }
 
     async fn fetch_jwks(&self) -> Result<serde_json::Value, String> {
@@ -430,16 +458,33 @@ impl OidcAuthenticator {
 /// Sends a request to the provider and returns its JSON answer. A request carries the client
 /// secret, a token or the trust in the signing keys, so it leaves only for an address that
 /// `is_safe_oidc_endpoint` allows; a proxy of an older release can still hold another one.
+/// Why a request to the provider gave no result.
+#[derive(Debug)]
+struct ProviderError {
+    message: String,
+    /// The provider answered and refused the request (a 4xx status). False for a provider that
+    /// did not answer or failed itself.
+    refused: bool,
+}
+
+impl From<String> for ProviderError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            refused: false,
+        }
+    }
+}
+
 async fn request_json(
     client: &Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     req: Request<Full<Bytes>>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, ProviderError> {
     let uri = req.uri().clone();
     if !is_safe_oidc_endpoint(&uri.to_string()) {
         let host = uri.host().unwrap_or_default();
-        return Err(format!(
-            "Request to {host} refused: the provider address is not HTTPS"
-        ));
+        let message = format!("Request to {host} refused: the provider address is not HTTPS");
+        return Err(message.into());
     }
     let resp = tokio::time::timeout(TOKEN_REQUEST_TIMEOUT, client.request(req))
         .await
@@ -454,9 +499,12 @@ async fn request_json(
         .to_bytes();
 
     if !status.is_success() {
-        return Err(format!("Server returned error status {status}"));
+        return Err(ProviderError {
+            message: format!("Server returned error status {status}"),
+            refused: status.is_client_error(),
+        });
     }
-    serde_json::from_slice(&body).map_err(|e| format!("Invalid JSON response: {e}"))
+    Ok(serde_json::from_slice(&body).map_err(|e| format!("Invalid JSON response: {e}"))?)
 }
 
 fn oidc_action(segments: &[String], method: &Method) -> Option<OidcAction> {
@@ -946,7 +994,7 @@ mod tests {
             .unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(2), request_json(&client, request));
         let error = answer.await.expect("the request was sent").unwrap_err();
-        assert!(error.contains("not HTTPS"), "{error}");
+        assert!(error.message.contains("not HTTPS"), "{error:?}");
     }
 
     #[test]
