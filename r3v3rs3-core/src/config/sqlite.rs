@@ -5,7 +5,9 @@
 //! in a single unified SQLite database (`r3v3rs3.db`).
 
 use super::storage::{AccountEdit, Storage};
-use super::{DATABASE_FILE, KEY_FILE, KEY_FILE_OLD, account, account_rows, acme_rows};
+use super::{
+    DATABASE_FILE, KEY_FILE, KEY_FILE_OLD, account, account_rows, acme_rows, config_secrets,
+};
 use crate::audit::AuditStore;
 use crate::cdn::CdnRanges;
 use crate::certs::{Cert, acme::AcmeEntry};
@@ -47,6 +49,10 @@ const SCHEMA: &[&str] = &[
         id         INTEGER PRIMARY KEY CHECK (id = 1),
         data       TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS server_config_secrets (
+        path   TEXT PRIMARY KEY,
+        sealed TEXT NOT NULL
     )",
     "CREATE TABLE IF NOT EXISTS ports (
         id          TEXT PRIMARY KEY,
@@ -167,12 +173,42 @@ impl SqliteStorage {
         };
         migrate_legacy_files(&self.dir, &self.pool, &keys).await?;
         acme_rows::seal_plain_rows(&self.pool, &keys).await?;
+        config_secrets::seal_plain_secrets(&self.pool, &keys).await?;
         if let Err(err) = acme_rows::remove_plain_text(&self.dir, &self.pool).await {
             error!(
-                "failed to remove the plain text of the sealed ACME entries, the next start tries again: {err:#}"
+                "failed to remove the plain text of the sealed secrets, the next start tries again: {err:#}"
             );
         }
         Ok(())
+    }
+
+    /// The keys for the secrets of the settings. Without them the other settings still load.
+    async fn settings_keys(&self) -> Option<ClusterKeys> {
+        self.secret_keys()
+            .await
+            .inspect_err(|err| error!("cannot read the encryption key: {err:#}"))
+            .ok()
+    }
+
+    async fn try_save_app_config(&self, config: &AppConfig) -> anyhow::Result<()> {
+        let config = serde_json::to_value(config)?;
+        let keys = self.settings_keys().await;
+        // A key rotation that runs in the meantime waits, so it seals every secret that is saved.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        config_secrets::write(&mut tx, keys.as_ref(), &config).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn try_load_app_config(&self) -> anyhow::Result<AppConfig> {
+        let keys = self.settings_keys().await;
+        let mut conn = self.pool.acquire().await?;
+        let Some(config) = config_secrets::read(&mut conn, keys.as_ref()).await? else {
+            return Ok(AppConfig::default());
+        };
+        // No secret is of a wrong type here, because every secret is a string, so the message
+        // of the parser quotes none.
+        Ok(serde_json::from_value(config)?)
     }
 
     async fn try_save_acme(&self, entry: &AcmeEntry) -> anyhow::Result<()> {
@@ -680,38 +716,17 @@ impl Storage for SqliteStorage {
     }
 
     async fn save_app_config(&self, config: &AppConfig) -> Result<(), Error> {
-        let json = serde_json::to_string(config).map_err(|_| Error::FailedToSaveConfig)?;
-        let now = crate::clock::unix_ms() as i64;
-        sqlx::query(
-            "INSERT INTO server_config (id, data, updated_at) VALUES (1, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
-        )
-        .bind(json)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|_| Error::FailedToSaveConfig)?;
-        Ok(())
+        self.try_save_app_config(config).await.map_err(|err| {
+            error!("failed to save the server settings: {err:#}");
+            Error::FailedToSaveConfig
+        })
     }
 
     async fn load_app_config(&self) -> AppConfig {
-        let row = sqlx::query("SELECT data FROM server_config WHERE id = 1")
-            .fetch_optional(&self.pool)
-            .await
-            .unwrap_or_else(|err| {
-                error!(%err, "failed to query server_config from database");
-                panic!("failed to query server_config: {err}");
-            });
-        match row {
-            Some(r) => {
-                let data: String = r.get(0);
-                serde_json::from_str(&data).unwrap_or_else(|err| {
-                    error!(%err, "corrupted server_config in database: {data}");
-                    panic!("failed to parse server_config: {err}");
-                })
-            }
-            None => AppConfig::default(),
-        }
+        self.try_load_app_config().await.unwrap_or_else(|err| {
+            error!("failed to read the server settings from the database: {err:#}");
+            panic!("failed to read the server settings: {err:#}");
+        })
     }
 
     async fn save_ports(&self, entries: &[PortEntry]) -> Result<(), Error> {

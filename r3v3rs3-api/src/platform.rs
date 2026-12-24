@@ -333,6 +333,10 @@ pub struct KeyRotationReport {
     pub resealed_dns_credentials: u32,
     #[serde(default)]
     pub resealed_acme_configs: u32,
+    /// The secrets of the server settings: the token of the notification webhook, the MaxMind
+    /// license key and the etcd password.
+    #[serde(default)]
+    pub resealed_config_secrets: u32,
 }
 
 /// A container registry credential entry for private image pulls.

@@ -40,6 +40,7 @@ struct ResealedCounts {
     webhooks: u32,
     dns_credentials: u32,
     acme_configs: u32,
+    config_secrets: u32,
 }
 
 struct AppAndGitCounts {
@@ -101,6 +102,9 @@ async fn reseal_all_tables(
         acme_configs: reseal_acme_configs(conn, keys)
             .await
             .context("acme_configs")?,
+        config_secrets: reseal_config_secrets(conn, keys)
+            .await
+            .context("server_config_secrets")?,
     })
 }
 
@@ -230,6 +234,7 @@ fn rotation_report(new_key_id: String, counts: &ResealedCounts) -> KeyRotationRe
         resealed_webhooks: counts.webhooks,
         resealed_dns_credentials: counts.dns_credentials,
         resealed_acme_configs: counts.acme_configs,
+        resealed_config_secrets: counts.config_secrets,
     }
 }
 
@@ -558,6 +563,38 @@ async fn reseal_acme_configs(
         sqlx::query("UPDATE acme_configs SET data = ? WHERE id = ?")
             .bind(resealed)
             .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Seals the secrets of the server settings again. A secret that no key opens keeps its value,
+/// because the server also runs without it.
+async fn reseal_config_secrets(
+    conn: &mut SqliteConnection,
+    keys: &ClusterKeys,
+) -> anyhow::Result<u32> {
+    if !table_exists(conn, "server_config_secrets").await? {
+        return Ok(0);
+    }
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT path, sealed FROM server_config_secrets")
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut count = 0;
+    for (path, sealed) in rows {
+        let resealed = match crate::config::config_secrets::reseal(keys, &path, &sealed) {
+            Ok(resealed) => resealed,
+            Err(err) => {
+                error!(%path, "cannot seal the secret of the server settings with the new key: {err:#}");
+                continue;
+            }
+        };
+        sqlx::query("UPDATE server_config_secrets SET sealed = ? WHERE path = ?")
+            .bind(resealed)
+            .bind(path)
             .execute(&mut *conn)
             .await?;
         count += 1;
@@ -1125,6 +1162,26 @@ mod tests {
         assert_eq!(serde_json::to_value(loaded)?, serde_json::json!([entry]));
         assert_eq!(report.resealed_acme_configs, 1);
         assert_eq!(stored, unknown);
+        Ok(())
+    }
+
+    /// The key directory keeps the current key and the one before it, so a secret of the server
+    /// settings that a rotation leaves out is lost after the second one.
+    #[tokio::test]
+    async fn the_secrets_of_the_settings_open_after_two_key_rotations() -> anyhow::Result<()> {
+        let (platform, dir) = platform().await?;
+        let storage = SqliteStorage::open(&dir.0).await?;
+        let mut config = r3v3rs3_api::app::AppConfig::default();
+        config.geoip.license_key = Some("maxmind-license-value-0001".into());
+        config.discovery.etcd.password = Some("etcd-password-value-0001".into());
+        storage.save_app_config(&config).await?;
+
+        platform.rotate_platform_key().await?;
+        let report = platform.rotate_platform_key().await?;
+
+        let restarted = SqliteStorage::open(&dir.0).await?;
+        assert_eq!(restarted.load_app_config().await, config);
+        assert_eq!(report.resealed_config_secrets, 2);
         Ok(())
     }
 }

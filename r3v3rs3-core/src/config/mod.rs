@@ -5,6 +5,7 @@ pub mod account;
 mod account_rows;
 pub mod acme_rows;
 pub mod cache_share;
+pub mod config_secrets;
 pub mod file;
 pub mod memory;
 pub mod rate_share;
