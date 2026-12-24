@@ -85,6 +85,48 @@ async fn session_auth_signs_clients_in_with_panel_accounts() -> anyhow::Result<(
     Ok(())
 }
 
+/// The attack: a client without an account opens sign-ins for a known username and hangs up before
+/// the answer. Every client behind the same address must still be able to sign in as that account.
+#[tokio::test]
+async fn a_sign_in_that_hangs_up_does_not_lock_the_account() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let upstream = mockito::Server::new_async().await;
+    let mut config = AppConfig::default();
+    config.admin.max_login_attempts = 2;
+    config.admin.login_attempts_reset = Duration::from_secs(60);
+    let storage = TestStorage::builder()
+        .config(config)
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .ports(vec![http_port_entry("hangup", &port)])
+        .proxies(vec![http_proxy_entry(
+            "hangup",
+            "hangup",
+            HttpProxy {
+                routes: vec![http_route("/", &upstream.url(), None)],
+                upgrade_insecure: false,
+                auth: AuthPolicy::Session,
+                ..Default::default()
+            },
+        )])
+        .build();
+    let accounts = storage.clone();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let login_url = port.http_url("/.r3v3rs3/auth/login");
+        for _ in 0..2 {
+            let request = client
+                .post(login_url.clone())
+                .form(&[("username", "admin"), ("password", "wrong")]);
+            accounts.hang_up_during_check(request).await?;
+        }
+        sign_in_with_redirect(&client, &login_url).await?;
+        Ok(())
+    })
+    .await
+}
+
 /// Checks that a GET request is sent to the sign-in page and that another method fails.
 async fn check_unauthenticated_requests(
     client: &reqwest::Client,

@@ -5,7 +5,7 @@ use crate::audit::AuditRecord;
 use crate::config::account::url_origin;
 use crate::origin::matches_origin_host;
 use crate::proxy::http::client_ip::ProxiedClient;
-use crate::security::login_attempts::LoginAttemptKey;
+use crate::security::login_attempts::{LoginAttemptKey, LoginReservation};
 use crate::server::rpc::accounts::{
     DeletePasskey, Reauthenticate, ReauthenticateOutcome, Reauthenticated, RegisterPasskey,
 };
@@ -137,10 +137,10 @@ async fn record_successful_login(
     state: &AppState,
     username: &str,
     peer_ip: &IpAddr,
-    attempt_key: &LoginAttemptKey,
+    attempt: LoginReservation,
 ) {
+    attempt.succeed();
     let mut data = state.data.lock().await;
-    data.login_attempts.clear(attempt_key);
     data.ban_tracker.clear(peer_ip);
     drop(data);
     let record = AuditRecord::new(AuditAction::Login);
@@ -254,7 +254,7 @@ pub async fn login(
     resolve_login_username(&state, &mut request);
     let username = request.username.clone();
     let attempt_key = (canonical_client_ip(client_ip), username.clone());
-    ensure_login_allowed(&state, &attempt_key).await?;
+    let attempt = reserve_login_attempt(&state, &attempt_key).await?;
 
     let is_totp = matches!(request.method, LoginMethod::Totp { .. });
     let login_cookie_token = jar.get(ADMIN_SESSION_COOKIE).map(|c| c.value().to_string());
@@ -263,7 +263,7 @@ pub async fn login(
     {
         Ok(rec) => rec,
         Err(err) => {
-            record_login_failure(&state, attempt_key).await;
+            record_login_failure(&state, attempt_key, attempt).await;
             return Err(err.into());
         }
     };
@@ -276,7 +276,7 @@ pub async fn login(
             if is_totp && let Some(token) = &login_cookie_token {
                 record_totp_failure(&state, token, &username).await;
             }
-            record_login_failure(&state, attempt_key).await;
+            record_login_failure(&state, attempt_key, attempt).await;
             return Err(err.into());
         }
     };
@@ -286,11 +286,11 @@ pub async fn login(
             if let Some(token) = &login_cookie_token {
                 cleanup_login_session(&state, token, &username).await;
             }
-            record_successful_login(&state, &username, &client_ip, &attempt_key).await;
+            record_successful_login(&state, &username, &client_ip, attempt).await;
             (SessionScope::Admin, login_record.unwrap_or(start_record))
         }
         _ => {
-            release_login_attempt(&state, &attempt_key).await;
+            drop(attempt);
             (SessionScope::Login, start_record)
         }
     };
@@ -319,21 +319,18 @@ pub(crate) async fn session_backend(state: &AppState) -> (Arc<dyn SessionBackend
     (data.sessions.clone(), sessions::expiry(&data.config.admin))
 }
 
-async fn ensure_login_allowed(state: &AppState, key: &LoginAttemptKey) -> Result<(), Error> {
+async fn reserve_login_attempt(
+    state: &AppState,
+    key: &LoginAttemptKey,
+) -> Result<LoginReservation, Error> {
     let mut data = state.data.lock().await;
     let now = Instant::now();
     data.ban_tracker.check_banned(&key.0, now)?;
     let reset = data.config.admin.login_attempts_reset;
     let max = data.config.admin.max_login_attempts;
-    if !data.login_attempts.acquire(key, max, reset, now) {
-        return Err(Error::TooManyLoginAttempts);
-    }
-    Ok(())
-}
-
-async fn release_login_attempt(state: &AppState, key: &LoginAttemptKey) {
-    let mut data = state.data.lock().await;
-    data.login_attempts.release(key);
+    data.login_attempts
+        .reserve(key, max, reset, now)
+        .ok_or(Error::TooManyLoginAttempts)
 }
 
 pub(crate) fn sanitize_audit_username(state: &AppState, raw: &str) -> String {
@@ -348,7 +345,9 @@ pub(crate) fn sanitize_audit_username(state: &AppState, raw: &str) -> String {
 }
 
 /// Counts a failed sign-in and records it in the audit log.
-async fn record_login_failure(state: &AppState, key: LoginAttemptKey) {
+async fn record_login_failure(state: &AppState, key: LoginAttemptKey, attempt: LoginReservation) {
+    let now = Instant::now();
+    attempt.fail(now);
     let audit_username = sanitize_audit_username(state, &key.1);
     let record = AuditRecord::new(AuditAction::LoginFailed);
     state
@@ -356,13 +355,6 @@ async fn record_login_failure(state: &AppState, key: LoginAttemptKey) {
         .await;
     let mut data = state.data.lock().await;
     let admin = data.config.admin.clone();
-    let now = Instant::now();
-    data.login_attempts.record_failure(
-        key.clone(),
-        admin.max_login_attempts,
-        admin.login_attempts_reset,
-        now,
-    );
     let ban_threshold = admin.max_login_attempts.saturating_mul(2).max(5);
     data.ban_tracker.record_failure(
         key.0,
@@ -388,18 +380,12 @@ pub(crate) async fn reauthenticate(
     let client = caller.client.ok_or(Error::Unauthorized)?;
     let key = (canonical_client_ip(client), caller.username.clone());
     ensure_totp_allowed(state, &key.1).await?;
-    ensure_login_allowed(state, &key).await?;
-    let outcome = match state.call(caller, Reauthenticate { confirmation }).await {
-        Ok(outcome) => *outcome,
-        Err(err) => {
-            release_login_attempt(state, &key).await;
-            return Err(err);
-        }
-    };
+    let attempt = reserve_login_attempt(state, &key).await?;
+    let outcome = *state.call(caller, Reauthenticate { confirmation }).await?;
     match outcome {
         ReauthenticateOutcome::Confirmed(proof) => {
+            attempt.succeed();
             let mut data = state.data.lock().await;
-            data.login_attempts.clear(&key);
             data.ban_tracker.clear(&key.0);
             data.totp_attempts.clear_account(&key.1);
             return Ok(proof);
@@ -407,7 +393,7 @@ pub(crate) async fn reauthenticate(
         ReauthenticateOutcome::WrongPassword => {}
         ReauthenticateOutcome::WrongTotpCode => record_wrong_totp_code(state, &key.1).await,
     }
-    record_login_failure(state, key).await;
+    record_login_failure(state, key, attempt).await;
     Err(Error::InvalidLoginCredentials)
 }
 

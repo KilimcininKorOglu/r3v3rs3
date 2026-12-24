@@ -6,6 +6,7 @@ use crate::clock::MAX_DURATION;
 use std::{
     collections::HashMap,
     net::IpAddr,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -134,6 +135,72 @@ impl LoginAttempts {
             *attempt = LoginAttempt::new(now);
         }
         attempt
+    }
+}
+
+/// The failed logins behind a lock that no caller holds across an await.
+#[derive(Clone, Default)]
+pub struct SharedLoginAttempts(Arc<Mutex<LoginAttempts>>);
+
+impl SharedLoginAttempts {
+    /// Reserves an attempt before the password check, or returns `None` while the key is blocked.
+    pub fn reserve(
+        &self,
+        key: &LoginAttemptKey,
+        max_attempts: u32,
+        reset: Duration,
+        now: Instant,
+    ) -> Option<LoginReservation> {
+        let acquired = self.lock().acquire(key, max_attempts, reset, now);
+        acquired.then(|| LoginReservation {
+            attempts: self.clone(),
+            key: key.clone(),
+            max_attempts,
+            reset,
+            settled: false,
+        })
+    }
+
+    pub fn prune_expired(&self, reset: Duration, now: Instant) {
+        self.lock().prune_expired(reset, now);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LoginAttempts> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A reserved login attempt. Without a result the drop gives the attempt back, so a client that
+/// hangs up during the password check does not use up the attempts of its address.
+pub struct LoginReservation {
+    attempts: SharedLoginAttempts,
+    key: LoginAttemptKey,
+    max_attempts: u32,
+    reset: Duration,
+    settled: bool,
+}
+
+impl LoginReservation {
+    /// Counts the attempt as a failed login.
+    pub fn fail(mut self, now: Instant) {
+        self.settled = true;
+        self.attempts
+            .lock()
+            .record_failure(self.key.clone(), self.max_attempts, self.reset, now);
+    }
+
+    /// Forgets the failed logins of the key.
+    pub fn succeed(mut self) {
+        self.settled = true;
+        self.attempts.lock().clear(&self.key);
+    }
+}
+
+impl Drop for LoginReservation {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.attempts.lock().release(&self.key);
+        }
     }
 }
 

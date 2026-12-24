@@ -124,6 +124,54 @@ async fn verify_login_rate_limiting(addr: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The attack: a client without an account opens a sign-in for a known username and hangs up before
+/// the answer. Every client behind the same address must still be able to sign in as that account.
+#[tokio::test]
+async fn a_sign_in_that_hangs_up_does_not_lock_the_account() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-admin-hangup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
+
+    let admin_port = alloc_tcp_port().await?;
+    let addr = admin_port.socket_addr();
+    let mut config = AppConfig::default();
+    config.admin.max_login_attempts = 1;
+    config.admin.login_attempts_reset = Duration::from_secs(60);
+    let storage = TestStorage::builder()
+        .config(config)
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .build();
+    let accounts = storage.clone();
+    let app_info = new_appinfo(&dir, &dir);
+    with_server(storage, |channels| async move {
+        tokio::spawn(start_admin(
+            app_info,
+            addr,
+            channels.command,
+            channels.callback,
+            channels.event.clone(),
+            channels.accounts.clone(),
+        ));
+        wait_for_listener(addr).await?;
+        let request = reqwest::Client::new()
+            .post(format!("http://{addr}/api/login"))
+            .json(&LoginRequest {
+                username: "admin".to_string(),
+                method: LoginMethod::Password {
+                    password: "wrong".to_string(),
+                },
+                insecure: true,
+            });
+        accounts.hang_up_during_check(request).await?;
+        assert_eq!(login(addr, "admin", "secret").await?, 200);
+        Ok(())
+    })
+    .await?;
+
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_session_cookie_covers_the_whole_panel() -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join(format!("r3v3rs3-admin-cookie-{}", std::process::id()));

@@ -43,6 +43,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::Mutex;
 use url::Url;
@@ -276,6 +277,25 @@ impl TestStorage {
 
     pub async fn set_app_proxy_settings_error(&self, error: Option<Error>) {
         self.inner.lock().await.app_proxy_settings_error = error;
+    }
+
+    /// Holds up every read and write, password checks included, until the returned guard drops.
+    async fn hold(&self) -> impl Send + use<> {
+        self.inner.clone().lock_owned().await
+    }
+
+    /// Sends a sign-in and closes its connection while the server still checks the password.
+    pub async fn hang_up_during_check(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> anyhow::Result<()> {
+        let held = self.hold().await;
+        let answer = tokio::time::timeout(Duration::from_millis(500), request.send()).await;
+        anyhow::ensure!(answer.is_err(), "the server answered during the check");
+        // The server needs a moment to see the closed connection.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(held);
+        Ok(())
     }
 }
 

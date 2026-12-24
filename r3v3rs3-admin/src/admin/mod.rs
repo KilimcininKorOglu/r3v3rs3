@@ -6,7 +6,7 @@ use crate::proxy::http::is_event_stream;
 use crate::proxy::panel;
 use crate::running::RunningWork;
 use crate::security::ban::IpBanTracker;
-use crate::security::login_attempts::{LoginAttempts, TotpAttempts};
+use crate::security::login_attempts::{SharedLoginAttempts, TotpAttempts};
 use crate::server::rpc::auth::{
     GetAdminListeners, GetAuditLog, GetPlatform, GetSessionBackend, GetSqlitePool,
 };
@@ -1613,7 +1613,7 @@ pub struct Data {
     pub config: AppConfig,
     /// The server replaces these sessions with its own sessions at the start of the admin API.
     pub sessions: Arc<dyn SessionBackend>,
-    pub login_attempts: LoginAttempts,
+    pub login_attempts: SharedLoginAttempts,
     pub totp_attempts: TotpAttempts,
     pub passkey_challenges: auth::PasskeyChallenges,
     pub ban_tracker: IpBanTracker,
@@ -1655,7 +1655,7 @@ fn spawn_login_attempts_pruner(data: Arc<Mutex<Data>>) {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             interval.tick().await;
-            let mut data = data.lock().await;
+            let data = data.lock().await;
             let reset = data.config.admin.login_attempts_reset;
             let now = std::time::Instant::now();
             data.login_attempts.prune_expired(reset, now);

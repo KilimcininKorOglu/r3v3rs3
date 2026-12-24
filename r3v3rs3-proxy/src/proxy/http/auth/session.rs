@@ -4,7 +4,7 @@ use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
 use crate::accounts::AccountDirectory;
 use crate::config::storage::Storage;
 use crate::security::ban::IpBanTracker;
-use crate::security::login_attempts::{LoginAttemptKey, LoginAttempts};
+use crate::security::login_attempts::{LoginReservation, SharedLoginAttempts};
 use crate::sessions::{self, SessionBackend, SessionRecord, SessionScope};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -63,7 +63,7 @@ pub struct SessionService {
 
 struct SessionState {
     config: AdminConfig,
-    attempts: LoginAttempts,
+    attempts: SharedLoginAttempts,
     ban_tracker: IpBanTracker,
     rate_limits: HashMap<IpAddr, (u32, Instant)>,
 }
@@ -119,7 +119,7 @@ impl SessionService {
     ) -> Self {
         let state = Arc::new(Mutex::new(SessionState {
             config,
-            attempts: LoginAttempts::default(),
+            attempts: SharedLoginAttempts::default(),
             ban_tracker: Default::default(),
             rate_limits: HashMap::new(),
         }));
@@ -133,7 +133,7 @@ impl SessionService {
                         break;
                     };
                     let now = Instant::now();
-                    let mut state = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                    let state = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
                     let reset = state.config.login_attempts_reset;
                     state.attempts.prune_expired(reset, now);
                 }
@@ -235,36 +235,30 @@ impl SessionService {
         }
     }
 
-    fn check_blocked(&self, client_ip: &IpAddr, key: &LoginAttemptKey) -> Result<(), Error> {
+    fn reserve_attempt(
+        &self,
+        client_ip: IpAddr,
+        username: &str,
+    ) -> Result<LoginReservation, Error> {
         let mut state = self.state();
         let now = Instant::now();
-        if !state.check_rate_limit(client_ip, now) {
+        if !state.check_rate_limit(&client_ip, now) {
             return Err(Error::TooManyLoginAttempts);
         }
-        state.ban_tracker.check_banned(client_ip, now)?;
+        state.ban_tracker.check_banned(&client_ip, now)?;
         let reset = state.config.login_attempts_reset;
         let max = state.config.max_login_attempts;
-        if !state.attempts.acquire(key, max, reset, now) {
-            return Err(Error::TooManyLoginAttempts);
-        }
-        Ok(())
+        state
+            .attempts
+            .reserve(&(client_ip, username.to_string()), max, reset, now)
+            .ok_or(Error::TooManyLoginAttempts)
     }
 
-    fn release_attempt(&self, key: &LoginAttemptKey) {
-        let mut state = self.state();
-        state.attempts.release(key);
-    }
-
-    fn record_failure(&self, client_ip: IpAddr, key: LoginAttemptKey) {
+    fn record_failure(&self, client_ip: IpAddr, attempt: LoginReservation) {
+        let now = Instant::now();
+        attempt.fail(now);
         let mut state = self.state();
         let config = state.config.clone();
-        let now = Instant::now();
-        state.attempts.record_failure(
-            key,
-            config.max_login_attempts,
-            config.login_attempts_reset,
-            now,
-        );
         let ban_threshold = config.max_login_attempts.saturating_mul(2).max(5);
         state.ban_tracker.record_failure(
             client_ip,
@@ -275,10 +269,9 @@ impl SessionService {
         );
     }
 
-    fn clear_failures(&self, client_ip: &IpAddr, key: &LoginAttemptKey) {
-        let mut state = self.state();
-        state.attempts.clear(key);
-        state.ban_tracker.clear(client_ip);
+    fn clear_failures(&self, client_ip: &IpAddr, attempt: LoginReservation) {
+        attempt.succeed();
+        self.state().ban_tracker.clear(client_ip);
     }
 
     /// Checks the password, and the TOTP code when the account requires one. Every request carries
@@ -452,17 +445,19 @@ impl SessionAuthenticator {
             return text_response(StatusCode::BAD_REQUEST, "Bad Request");
         };
         let client_ip = canonical_client_ip(ctx.peer);
-        let key = (client_ip, form.username.clone());
-        if let Err(err) = self.service.check_blocked(&client_ip, &key) {
-            warn!(peer = %ctx.peer, %err, "sign-in blocked");
-            return render_login_page(
-                &form,
-                ctx,
-                TOO_MANY_ATTEMPTS,
-                false,
-                StatusCode::TOO_MANY_REQUESTS,
-            );
-        }
+        let attempt = match self.service.reserve_attempt(client_ip, &form.username) {
+            Ok(attempt) => attempt,
+            Err(err) => {
+                warn!(peer = %ctx.peer, %err, "sign-in blocked");
+                return render_login_page(
+                    &form,
+                    ctx,
+                    TOO_MANY_ATTEMPTS,
+                    false,
+                    StatusCode::TOO_MANY_REQUESTS,
+                );
+            }
+        };
         let record = SessionRecord::proxy(
             ctx.host.unwrap_or_default(),
             &form.username,
@@ -476,16 +471,16 @@ impl SessionAuthenticator {
         };
         match verification {
             Verification::Success => {
-                self.service.clear_failures(&client_ip, &key);
+                self.service.clear_failures(&client_ip, attempt);
                 self.complete_login(record, &form, ctx).await
             }
             Verification::TotpRequired => {
-                self.service.release_attempt(&key);
+                drop(attempt);
                 render_login_page(&form, ctx, TOTP_REQUIRED, true, StatusCode::UNAUTHORIZED)
             }
             Verification::Failed => {
                 warn!(peer = %ctx.peer, "sign-in failed");
-                self.service.record_failure(client_ip, key);
+                self.service.record_failure(client_ip, attempt);
                 render_login_page(
                     &form,
                     ctx,
