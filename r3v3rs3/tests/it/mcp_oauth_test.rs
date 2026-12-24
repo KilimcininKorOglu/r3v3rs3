@@ -5162,3 +5162,28 @@ async fn mcp_mutation_tools_enforce_edit_scope() -> anyhow::Result<()> {
     })
     .await
 }
+
+/// Source: least privilege (OAuth 2.0 Security BCP, RFC 9700, section 2.3): a grant without the
+/// `edit` scope acts as a viewer, also when an admin approved it. The audit log, the account
+/// list and the server settings are for admins only, so a read-only client must not read them.
+#[tokio::test]
+async fn a_read_only_grant_of_an_admin_reads_no_admin_data() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-read-scope-role")?;
+    with_admin(&dir.0, |addr| async move {
+        let token = access_token_with_scope(&addr, "read").await?;
+        let client = mcp_client(addr, &token).await?;
+        for tool in ["list_audit_log", "list_accounts", "get_config"] {
+            let answer = mcp_call(&client, tool, json!({})).await;
+            let err = answer.err().map(|err| err.to_string());
+            assert!(
+                err.as_deref().is_some_and(|err| err.contains("forbidden")),
+                "{tool}: {err:?}"
+            );
+        }
+        // What a viewer reads stays open.
+        mcp_call(&client, "list_ports", json!({})).await?;
+        client.cancel().await?;
+        Ok(())
+    })
+    .await
+}

@@ -1663,6 +1663,8 @@ async fn mcp_caller(state: &AppState, token: &str) -> Option<(Caller, String)> {
         let mut record = crate::sessions::SessionRecord::new(&username);
         record.started_at = created_at;
         let caller = state.accounts.borrow().caller(&record)?;
+        // The read tools check only the role of the caller, so the scope must lower it here.
+        let caller = super::auth::apply_scope_to_caller(caller, &scope);
         return Some((caller, scope));
     }
     let caller = super::auth::api_token_caller(state, token)?;

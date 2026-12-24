@@ -1139,7 +1139,8 @@ fn has_edit_scope(scope: &str) -> bool {
     scope.split_whitespace().any(|s| s == "edit")
 }
 
-fn apply_scope_to_caller(mut caller: Caller, scope: &str) -> Caller {
+/// The caller that a token with `scope` acts as: a token without the `edit` scope is a viewer.
+pub(crate) fn apply_scope_to_caller(mut caller: Caller, scope: &str) -> Caller {
     if !has_edit_scope(scope) {
         caller.role = Role::Viewer;
     }
