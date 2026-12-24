@@ -2280,7 +2280,7 @@
   "traffic.req_headers": "İstek Başlıkları",
   "traffic.res_headers": "Yanıt Başlıkları",
   "traffic.no_headers": "Bu istek için yakalanan başlık bulunamadı.",
-  "traffic.no_body": "Yakalanan istek gövdesi yok (boş veya yakalama sınırını aşıyor).",
+  "traffic.no_body": "Yakalanan istek gövdesi yok (boş, yakalama sınırını aşıyor veya JSON ya da form verisi değil).",
   "traffic.copy_curl": "cURL Olarak Kopyala",
   "traffic.curl_copied": "cURL komutu panoya kopyalandı!",
   "traffic.replay_btn": "İsteği Canlı Tekrarla",

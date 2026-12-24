@@ -84,6 +84,7 @@ mod mirror;
 pub mod page;
 pub mod pool;
 pub(crate) mod rate_limit;
+mod redact;
 pub mod redirect;
 pub mod rewrite;
 mod rewriter;
@@ -768,99 +769,16 @@ async fn proxied_response(
     mapped.map(|res| res.map(|body| BoxBody::new(counted_body(body, line))))
 }
 
-const SENSITIVE_KEYWORDS: &[&str] = &[
-    "password",
-    "secret",
-    "token",
-    "apikey",
-    "api_key",
-    "credential",
-];
-
-/// The headers that carry credentials, by name or because the name holds a sensitive word such
-/// as `token` (`X-Upstream-Token`) or `secret`.
-fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key"
-    ) || is_sensitive_field_name(&lower)
-}
-
-fn is_sensitive_field_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    SENSITIVE_KEYWORDS.iter().any(|&k| lower.contains(k))
-}
-
-/// The query string of the URI with the value of each sensitive field replaced. Every account
-/// with Read permission reads the access log, so a token in a URL must not reach it.
-fn redact_uri(uri: &str) -> String {
-    match uri.split_once('?') {
-        Some((path, query)) => format!("{path}?{}", redact_form_data(query)),
-        None => uri.to_string(),
-    }
-}
-
-fn redact_json_value(val: &mut serde_json::Value) {
-    match val {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if is_sensitive_field_name(k) {
-                    *v = serde_json::Value::String("[REDACTED]".to_string());
-                } else {
-                    redact_json_value(v);
-                }
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                redact_json_value(item);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn redact_form_data(body: &str) -> String {
-    if !body.contains('=') {
-        return body.to_string();
-    }
-    let mut parts = Vec::new();
-    for pair in body.split('&') {
-        if let Some((k, _)) = pair.split_once('=') {
-            // The name is percent-decoded first, so `pass%77ord` counts as `password`.
-            let name = url::form_urlencoded::parse(k.as_bytes())
-                .next()
-                .map_or_else(|| k.to_string(), |(name, _)| name.into_owned());
-            if is_sensitive_field_name(&name) {
-                parts.push(format!("{k}=[REDACTED]"));
-            } else {
-                parts.push(pair.to_string());
-            }
-        } else {
-            parts.push(pair.to_string());
-        }
-    }
-    parts.join("&")
-}
-
-fn sanitize_body_preview(body: Option<String>) -> Option<String> {
-    let body = body?;
-    if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&body) {
-        redact_json_value(&mut json);
-        return serde_json::to_string(&json).ok();
-    }
-    Some(redact_form_data(&body))
-}
-
+/// The headers as the traffic log shows them. Headers such as `Referer` and `Location` hold a URI,
+/// so the secret fields of a URI are hidden in every value.
 fn extract_headers(headers: &hyper::HeaderMap) -> Vec<r3v3rs3_api::traffic::HeaderEntry> {
     headers
         .iter()
         .map(|(k, v)| {
-            let value = if is_sensitive_header_name(k.as_str()) {
-                "[REDACTED]".to_string()
+            let value = if redact::is_sensitive_header(k.as_str()) {
+                redact::REDACTED.to_string()
             } else {
-                v.to_str().unwrap_or_default().to_string()
+                redact::redact_uri(v.to_str().unwrap_or_default())
             };
             r3v3rs3_api::traffic::HeaderEntry {
                 name: k.to_string(),
@@ -954,7 +872,8 @@ async fn buffer_request_body(
     let (parts, incoming) = req.into_parts();
     let failure = match body_progress::read_whole(ByteCountBody::rx(incoming), limit).await {
         Ok(Ok(bytes)) => {
-            let preview = sanitize_body_preview(String::from_utf8(bytes.to_vec()).ok());
+            let content_type = parts.headers.get(CONTENT_TYPE);
+            let preview = redact::body_preview(content_type.and_then(|v| v.to_str().ok()), &bytes);
             return (Request::from_parts(parts, full_body(bytes)), preview, None);
         }
         // The body is malformed or ended early, so the request must not reach the upstream
@@ -1078,7 +997,7 @@ fn record_access_log<B>(
     mapped: &Result<Response<B>, anyhow::Error>,
 ) -> Option<CompletedLine> {
     let meta = AccessLogMeta {
-        uri: redact_uri(&meta.uri),
+        uri: redact::redact_uri(&meta.uri),
         ..meta
     };
     let (status, error, response_headers) = match mapped {
@@ -2680,37 +2599,6 @@ mod tests {
                 _ => {}
             }
         }
-    }
-
-    #[test]
-    fn test_sanitize_json_body_preview() {
-        let json_body = r#"{"username":"admin","password":"secret_pass_123","nested":{"token":"jwt-123","ok":true}}"#;
-        let sanitized = sanitize_body_preview(Some(json_body.to_string())).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&sanitized).unwrap();
-
-        assert_eq!(parsed["username"], "admin");
-        assert_eq!(parsed["password"], "[REDACTED]");
-        assert_eq!(parsed["nested"]["token"], "[REDACTED]");
-        assert_eq!(parsed["nested"]["ok"], true);
-    }
-
-    #[test]
-    fn test_sanitize_form_body_preview() {
-        let form_body = "username=admin&password=my_password&action=login";
-        let sanitized = sanitize_body_preview(Some(form_body.to_string())).unwrap();
-        assert_eq!(sanitized, "username=admin&password=[REDACTED]&action=login");
-    }
-
-    /// The query string reaches the access log too, and a field name can be percent-encoded.
-    #[test]
-    fn the_uri_and_an_encoded_field_name_are_redacted() {
-        assert_eq!(
-            redact_uri("/a?q=1&access_token=t&pass%77ord=p"),
-            "/a?q=1&access_token=[REDACTED]&pass%77ord=[REDACTED]"
-        );
-        assert_eq!(redact_uri("/plain"), "/plain");
-        assert!(is_sensitive_header_name("X-Upstream-Token"));
-        assert!(!is_sensitive_header_name("Accept"));
     }
 
     #[test]

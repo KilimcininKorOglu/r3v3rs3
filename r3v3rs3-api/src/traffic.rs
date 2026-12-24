@@ -46,6 +46,8 @@ pub struct AccessLogEntry {
     pub request_headers: Vec<HeaderEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub response_headers: Vec<HeaderEntry>,
+    /// A small JSON or form body, with the values of its secret fields hidden. A body of another
+    /// format is not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

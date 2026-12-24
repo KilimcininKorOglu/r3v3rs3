@@ -560,9 +560,45 @@ async fn the_live_stream_keeps_the_scope_of_the_account() -> anyhow::Result<()> 
 }
 
 /// Every value below is a secret of a client; each carries `s3cr3t`, so one search finds a leak.
-const SECRET_QUERY: &str = "/search?q=public&token=s3cr3t-query&pass%77ord=s3cr3t-encoded";
-const SECRET_JSON: &str = r#"{"user":"alice","password":"s3cr3t-json"}"#;
-const SECRET_FORM: &str = "user=alice&pass%77ord=s3cr3t-form";
+const SECRET_QUERY: &str = "/search?q=public&token=s3cr3t-query&pass%77ord=s3cr3t-encoded&session=s3cr3t-session&page=2;passwd=s3cr3t-semicolon";
+const SECRET_REFERER: &str = "https://app.example.com/cb?state=referer-kept&code=s3cr3t-referer";
+const SECRET_LOCATION: &str = "/home?code=s3cr3t-location#access_token=s3cr3t-fragment";
+
+/// Bodies with their content type. The secrets of the first two can be found by name. The others
+/// have another format, are broken or do not match their content type.
+const SECRET_BODIES: [(Option<&str>, &str); 10] = [
+    (
+        Some("application/json"),
+        r#"{"user":"alice","author":"json-kept","password":"s3cr3t-json","session":"s3cr3t-sid","otp":"s3cr3t-otp","accessKey":"s3cr3t-key"}"#,
+    ),
+    (
+        Some("application/x-www-form-urlencoded"),
+        "user=form-kept&pass%77ord=s3cr3t-form&pwd=s3cr3t-pwd",
+    ),
+    (
+        Some("application/xml"),
+        "<login><password>s3cr3t-xml</password></login>",
+    ),
+    (
+        Some("multipart/form-data; boundary=b"),
+        "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\ns3cr3t-multipart\r\n--b--\r\n",
+    ),
+    (Some("text/plain"), "password: s3cr3t-text"),
+    (Some("application/json"), r#"{"password":"s3cr3t-broken""#),
+    (
+        Some("application/x-www-form-urlencoded"),
+        r#"{"x":"1=2","otp":"s3cr3t-json-as-form"}"#,
+    ),
+    (
+        Some("application/x-www-form-urlencoded"),
+        r#"<login type="a"><otp>s3cr3t-xml-as-form</otp></login>"#,
+    ),
+    (
+        Some("application/x-www-form-urlencoded"),
+        "s3cr3t-without-a-name",
+    ),
+    (None, "s3cr3t-without-a-type"),
+];
 
 /// Sends requests whose query string, headers and bodies carry secrets through the proxy.
 async fn send_secrets(client: &Client, base: &url::Url) -> anyhow::Result<()> {
@@ -571,20 +607,17 @@ async fn send_secrets(client: &Client, base: &url::Url) -> anyhow::Result<()> {
         .header("authorization", "Bearer s3cr3t-auth")
         .header(COOKIE, "session=s3cr3t-cookie")
         .header("x-upstream-token", "s3cr3t-header")
+        .header("x-session-id", "s3cr3t-session-header")
+        .header("referer", SECRET_REFERER)
         .send()
         .await?;
-    client
-        .post(base.join("/login")?)
-        .header("content-type", "application/json")
-        .body(SECRET_JSON)
-        .send()
-        .await?;
-    client
-        .post(base.join("/form")?)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(SECRET_FORM)
-        .send()
-        .await?;
+    for (content_type, body) in SECRET_BODIES {
+        let mut request = client.post(base.join("/login")?).body(body);
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        request.send().await?;
+    }
     Ok(())
 }
 
@@ -601,17 +634,18 @@ async fn viewer_entries(client: &Client, addr: SocketAddr) -> anyhow::Result<Str
             .json()
             .await?;
         entries = serde_json::to_string(&items)?;
-        if items.len() == 3 {
+        if items.len() == SECRET_BODIES.len() + 1 {
             return Ok(entries);
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    anyhow::bail!("the access log did not get the 3 requests: {entries}")
+    anyhow::bail!("the access log did not get every request: {entries}")
 }
 
 /// Every account with Read permission reads the access log, so a secret of a client must not
-/// reach it: not in the query string, not in a header, not in a JSON or form body, also when the
-/// name of the field is percent-encoded. The other values stay readable.
+/// reach it: not in the query string, not in a header, not in a body of any format, also when the
+/// name of the field is percent-encoded or the content type is false. The other values stay
+/// readable.
 #[tokio::test]
 async fn the_access_log_hides_the_secrets_of_a_request() -> anyhow::Result<()> {
     let dir = TempDir::new("traffic-secrets")?;
@@ -620,6 +654,7 @@ async fn the_access_log_hides_the_secrets_of_a_request() -> anyhow::Result<()> {
         upstream
             .mock(method, mockito::Matcher::Any)
             .expect_at_least(0)
+            .with_header("location", SECRET_LOCATION)
             .create_async()
             .await;
     }
@@ -639,7 +674,15 @@ async fn the_access_log_hides_the_secrets_of_a_request() -> anyhow::Result<()> {
         send_secrets(&client, &port.http_url("/")).await?;
         let entries = viewer_entries(&client, addr).await?;
         assert!(!entries.contains("s3cr3t"), "{entries}");
-        for kept in ["q=public", "alice", "/search"] {
+        for kept in [
+            "/search?q=public",
+            "page=2",
+            "referer-kept",
+            "/home?code=",
+            "alice",
+            "json-kept",
+            "form-kept",
+        ] {
             assert!(entries.contains(kept), "{kept} is missing: {entries}");
         }
         Ok(())

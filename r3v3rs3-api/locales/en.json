@@ -2280,7 +2280,7 @@
   "traffic.req_headers": "Request Headers",
   "traffic.res_headers": "Response Headers",
   "traffic.no_headers": "No headers captured for this request.",
-  "traffic.no_body": "No request body captured (empty or exceeds capture limit).",
+  "traffic.no_body": "No request body captured (empty, exceeds the capture limit, or is not JSON or form data).",
   "traffic.copy_curl": "Copy as cURL",
   "traffic.curl_copied": "cURL command copied to clipboard!",
   "traffic.replay_btn": "Replay Request",

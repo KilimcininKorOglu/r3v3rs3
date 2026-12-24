@@ -5003,7 +5003,7 @@ impl McpServer {
 
     /// Read one access log entry.
     #[tool(
-        description = "Show the access log entry `id` with its request and response headers. Read-only."
+        description = "Show the access log entry `id` with its request and response headers and its request body. Only JSON and form bodies are stored, and secrets are hidden. Read-only."
     )]
     async fn get_traffic_entry(
         &self,
