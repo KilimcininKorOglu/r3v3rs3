@@ -720,30 +720,36 @@ fn push_target(signature: &Signature, app: &AppEntry, body: &[u8]) -> Result<Pus
             image_push_target(app, image, registry_push)
         }
         AppSource::Git { branch, .. } | AppSource::Compose { branch, .. } => {
-            if signature.provider == Provider::Generic {
+            // The header names are not signed, so the body decides: a push that a provider
+            // signed gets the same checks under the header of another sender.
+            if signature.provider == Provider::Generic && !is_push_body(body) {
                 return Ok(PushTarget::Deploy(None));
             }
-            let push: Push =
-                serde_json::from_slice(body).map_err(|err| Error::InvalidWebhookPayload {
-                    reason: err.to_string(),
-                })?;
-            if push.deleted || is_empty_commit(push.after.as_deref()) {
-                return Ok(PushTarget::Ignore);
-            }
-            let is_branch = push.git_ref.starts_with("refs/heads/");
-            if is_branch
-                && !app.spec.watch_paths.is_empty()
-                && !push.changes_watched(&app.spec.watch_paths)
-            {
-                return Ok(PushTarget::Ignore);
-            }
-            check_push_ref(
-                branch.as_str(),
-                app.spec.tag_trigger.as_deref(),
-                &push.git_ref,
-            )
+            git_push_target(app, branch.as_str(), body)
         }
     }
+}
+
+/// Whether a push event deploys a Git or a Compose app that follows `branch`.
+fn git_push_target(app: &AppEntry, branch: &str, body: &[u8]) -> Result<PushTarget, Error> {
+    let push: Push = serde_json::from_slice(body).map_err(|err| Error::InvalidWebhookPayload {
+        reason: err.to_string(),
+    })?;
+    if push.deleted || is_empty_commit(push.after.as_deref()) {
+        return Ok(PushTarget::Ignore);
+    }
+    let is_branch = push.git_ref.starts_with("refs/heads/");
+    if is_branch && !app.spec.watch_paths.is_empty() && !push.changes_watched(&app.spec.watch_paths)
+    {
+        return Ok(PushTarget::Ignore);
+    }
+    check_push_ref(branch, app.spec.tag_trigger.as_deref(), &push.git_ref)
+}
+
+/// Whether the body is a push event: a JSON object that names a `ref`.
+fn is_push_body(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|value| value.get("ref").is_some_and(|git_ref| git_ref.is_string()))
 }
 
 fn is_empty_commit(after: Option<&str>) -> bool {
@@ -984,12 +990,27 @@ impl Platform {
             .ok_or_else(|| Error::Unauthorized.into())
     }
 
-    fn check_delivery_deduplication(&self, id: ShortId, headers: &HeaderMap) -> Result<(), Error> {
-        if let Some(delivery_id) = extract_delivery_id(headers) {
-            let key = format!("{id}:delivery:{delivery_id}");
-            self.check_and_record_delivery(&key)?;
-        }
-        Ok(())
+    /// Refuses a request that the app accepted before. A signed request is known by its body,
+    /// which is all that the signature covers: the delivery id and every other header can be
+    /// changed or left out by whoever sends a captured request again. A request with a token
+    /// carries the secret itself and often the same body each time, so only its delivery id
+    /// stops a second delivery of the provider.
+    fn check_delivery_deduplication(
+        &self,
+        id: ShortId,
+        signature: &Signature,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(), Error> {
+        let key = if signature.is_token {
+            let Some(delivery_id) = extract_delivery_id(headers) else {
+                return Ok(());
+            };
+            format!("{id}:delivery:{delivery_id}")
+        } else {
+            format!("{id}:body:{}", hex::encode(Sha256::digest(body)))
+        };
+        self.check_and_record_delivery(&key)
     }
 
     async fn execute_hook_action(
@@ -1018,7 +1039,7 @@ impl Platform {
     ) -> anyhow::Result<(AppEntry, Provider, HookResponse)> {
         validate_webhook_timestamp(headers)?;
         let signature = self.verify_hook_signature(id, headers, body).await?;
-        self.check_delivery_deduplication(id, headers)?;
+        self.check_delivery_deduplication(id, &signature, headers, body)?;
         let app = self.app(id).await?;
         let action = hook_action(&signature, &app, body)?;
         let response = self.execute_hook_action(id, &app, action).await?;
@@ -1395,7 +1416,7 @@ mod tests {
         Ok(())
     }
 
-    /// A push to a stopped app deploys nothing, so the app stays stopped; the same push deploys
+    /// A push to a stopped app deploys nothing, so the app stays stopped; the next push deploys
     /// once the app runs again.
     #[tokio::test]
     async fn a_push_to_a_stopped_app_deploys_nothing() -> anyhow::Result<()> {
@@ -1411,8 +1432,114 @@ mod tests {
         assert!(platform.store.deployments(shop.id, 10).await?.is_empty());
 
         platform.store.set_app_stopped(shop.id, false).await?;
-        let result = platform.hook(shop.id, &headers, &body).await?;
+        let next = br#"{"ref":"refs/heads/main","after":"def"}"#;
+        let headers = github(&secret.secret, "push", next);
+        let result = platform.hook(shop.id, &headers, next).await?;
         assert_eq!(result.2.outcome, HookOutcome::Deployed);
+        Ok(())
+    }
+
+    /// The header of another sender with the signature of `body`.
+    fn generic(secret: &str, body: &[u8]) -> HeaderMap {
+        let mac = github_mac(secret, body);
+        headers(&[("x-signature-256", format!("sha256={mac}"))])
+    }
+
+    /// The attack: a captured push that a provider signed is sent again. The signature covers
+    /// only the body, so the request comes back without its delivery id, with a new one, or
+    /// under the signature header of another provider. Source: OWASP API Security, replay of a
+    /// signed message.
+    #[tokio::test]
+    async fn a_signed_request_is_accepted_once_whatever_its_headers_say() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let shop = platform.add_app(git_request("shop"), 1).await?;
+        let (_, secret) = platform.new_webhook_secret(shop.id).await?;
+        let body = push("refs/heads/main");
+        let mac = github_mac(&secret.secret, &body);
+        let mut first = github(&secret.secret, "push", &body);
+        first.insert("x-github-delivery", HeaderValue::from_static("delivery-1"));
+        let result = platform.hook(shop.id, &first, &body).await?;
+        assert_eq!(result.2.outcome, HookOutcome::Deployed);
+
+        let mut renumbered = github(&secret.secret, "push", &body);
+        renumbered.insert("x-github-delivery", HeaderValue::from_static("delivery-2"));
+        let replays = [
+            github(&secret.secret, "push", &body),
+            renumbered,
+            generic(&secret.secret, &body),
+            headers(&[
+                ("x-gitea-event", "push".to_string()),
+                ("x-gitea-signature", mac),
+            ]),
+        ];
+        for replay in replays {
+            let refused = platform.hook(shop.id, &replay, &body).await;
+            let err = api_error(refused.expect_err("the replay must fail"));
+            assert!(
+                matches!(err, Error::InvalidWebhookPayload { .. }),
+                "{replay:?}"
+            );
+        }
+        assert_eq!(platform.store.deployments(shop.id, 10).await?.len(), 1);
+        Ok(())
+    }
+
+    /// The attack: a push that GitHub signed for another branch, for a deleted branch or for an
+    /// unwatched path is sent under the header of another sender, which deployed every body.
+    /// Source: the report of this attack; the docs promise that only a push to the branch of a
+    /// Git app deploys it.
+    #[tokio::test]
+    async fn a_push_gets_the_same_checks_under_the_header_of_another_sender() -> anyhow::Result<()>
+    {
+        let (platform, _dir) = platform().await?;
+        let mut request = git_request("shop");
+        request.spec.watch_paths = vec!["turn/".to_string()];
+        let shop = platform.add_app(request, 1).await?;
+        let (_, secret) = platform.new_webhook_secret(shop.id).await?;
+        let pushes = [
+            push("refs/heads/dev"),
+            push("refs/tags/v1"),
+            br#"{"ref":"refs/heads/main","deleted":true}"#.to_vec(),
+            push_with_files(&[&["README.md"]]),
+        ];
+        for body in pushes {
+            let headers = generic(&secret.secret, &body);
+            let result = platform.hook(shop.id, &headers, &body).await?;
+            let sent = String::from_utf8_lossy(&body);
+            assert_eq!(result.2.outcome, HookOutcome::Ignored, "{sent}");
+        }
+        assert!(platform.store.deployments(shop.id, 10).await?.is_empty());
+
+        // Another sender still deploys with a body of its own, and with a push to the branch.
+        let own = br#"{"build":7}"#;
+        let result = platform
+            .hook(shop.id, &generic(&secret.secret, own), own)
+            .await?;
+        assert_eq!(outcome(&result), (Provider::Generic, HookOutcome::Deployed));
+        Ok(())
+    }
+
+    /// A sender with a token, such as a CI job, posts the same body for every build, so the
+    /// body must not mark its request as a repeat. Only the delivery id of the provider does.
+    #[tokio::test]
+    async fn a_token_request_with_the_same_body_is_no_repeat() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let shop = platform.add_app(request("shop"), 1).await?;
+        let (_, secret) = platform.new_webhook_secret(shop.id).await?;
+        let token = headers(&[("x-webhook-token", secret.secret.clone())]);
+        for _ in 0..2 {
+            let result = platform.hook(shop.id, &token, b"{}").await?;
+            let outcome = result.2.outcome;
+            let accepted = matches!(outcome, HookOutcome::Deployed | HookOutcome::Queued);
+            assert!(accepted, "{outcome:?}");
+        }
+
+        let mut delivered = token.clone();
+        delivered.insert("x-gitlab-event-uuid", HeaderValue::from_static("uuid-1"));
+        platform.hook(shop.id, &delivered, b"{}").await?;
+        let repeat = platform.hook(shop.id, &delivered, b"{}").await;
+        let err = api_error(repeat.expect_err("the second delivery must fail"));
+        assert!(matches!(err, Error::InvalidWebhookPayload { .. }));
         Ok(())
     }
 
@@ -1540,13 +1667,10 @@ mod tests {
         let (platform, _dir) = platform().await?;
         let shop = platform.add_app(request("shop"), 1).await?;
         let (_, secret) = platform.new_webhook_secret(shop.id).await?;
-        let body = b"{}";
-        let mac = github_mac(&secret.secret, body);
-        let generic = headers(&[("x-signature-256", format!("sha256={mac}"))]);
-
         let lock = platform.lock_app(&shop)?;
-        for _ in 0..2 {
-            let result = platform.hook(shop.id, &generic, body).await?;
+        for body in [br#"{"build":1}"#, br#"{"build":2}"#] {
+            let headers = generic(&secret.secret, body);
+            let result = platform.hook(shop.id, &headers, body).await?;
             assert_eq!(outcome(&result), (Provider::Generic, HookOutcome::Queued));
         }
         drop(lock);
