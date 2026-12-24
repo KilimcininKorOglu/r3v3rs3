@@ -496,18 +496,18 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Sends a request with a raw byte body and prints the JSON answer.
-    pub async fn send_bytes(
-        &self,
-        method: Method,
-        path: &str,
-        body: Vec<u8>,
-    ) -> anyhow::Result<()> {
+    /// Sends a local file as the body of a request, without reading it into memory first, and
+    /// prints the JSON answer.
+    pub async fn send_file(&self, method: Method, path: &str, file: &str) -> anyhow::Result<()> {
+        let unreadable = || format!("failed to read {file}");
+        let body = tokio::fs::File::open(file).await.with_context(unreadable)?;
+        let size = body.metadata().await.with_context(unreadable)?.len();
         let res = self
             .client
             .request(method, format!("{}{path}", self.server))
             .header("Authorization", format!("Bearer {}", self.token))
             .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", size)
             .body(body)
             .send()
             .await

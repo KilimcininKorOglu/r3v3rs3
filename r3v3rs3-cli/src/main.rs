@@ -1882,8 +1882,7 @@ async fn run_app_files(api: &api_client::ApiClient, cmd: AppFilesCommand) -> any
             api.download_to(&at(&id, "/download", &path), &target).await
         }
         AppFilesCommand::Upload { id, path, file } => {
-            let bytes = std::fs::read(&file).with_context(|| format!("failed to read {file}"))?;
-            api.send_bytes(reqwest::Method::PUT, &at(&id, "", &path), bytes)
+            api.send_file(reqwest::Method::PUT, &at(&id, "", &path), &file)
                 .await
         }
         AppFilesCommand::Delete { id, path } => api.print_delete(&at(&id, "", &path)).await,
@@ -1948,9 +1947,8 @@ async fn run_app_volume_files(
                 .await
         }
         AppVolumesCommand::ImportArchive { id, volume, file } => {
-            let bytes = std::fs::read(&file).with_context(|| format!("failed to read {file}"))?;
             let path = format!("{}/archive", base(&id, &volume));
-            api.send_bytes(reqwest::Method::POST, &path, bytes).await
+            api.send_file(reqwest::Method::POST, &path, &file).await
         }
         other => anyhow::bail!("{other:?} is not a volume archive command"),
     }
@@ -3546,17 +3544,19 @@ mod tests {
         }
     }
 
-    /// Source: a bundle can be larger than the memory, so the command must read the file while it
-    /// sends it. The last byte changes after the server got the first one, and only a command that
-    /// has not read the whole file yet sends the new value. The length must be announced, because
-    /// without it a server cannot tell a file that ends early (RFC 9112 section 8).
-    #[tokio::test]
-    async fn a_bundle_is_read_while_it_is_uploaded() -> anyhow::Result<()> {
+    /// Source: a file can be larger than the memory, so a command must read it while it sends it.
+    /// The last byte changes after the server got the first one, and only a command that has not
+    /// read the whole file yet sends the new value. The length must be announced, because without
+    /// it a server cannot tell a file that ends early (RFC 9112 section 8).
+    async fn check_streamed_upload(
+        name: &str,
+        upload: impl AsyncFnOnce(api_client::ApiClient, String) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         use std::io::{Seek, SeekFrom, Write};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         const SIZE: usize = 64 * 1024 * 1024;
-        let dir = TestDir::new("dr-upload")?;
-        let path = dir.0.join("state.r3bundle");
+        let dir = TestDir::new(name)?;
+        let path = dir.0.join("upload.bin");
         let mut file = std::fs::File::create(&path)?;
         file.set_len(SIZE as u64)?;
         let (listener, api) = local_api("http").await?;
@@ -3579,12 +3579,38 @@ mod tests {
             stream.write_all(answer.as_bytes()).await?;
             anyhow::Ok(body)
         };
-        let file = path.to_string_lossy();
-        let (body, uploaded) = tokio::join!(server, api.restore_dr_file(&file, Some("secret")));
+        let file = path.to_string_lossy().into_owned();
+        let (body, uploaded) = tokio::join!(server, upload(api, file));
         let body = body?;
         uploaded?;
         assert_eq!((body.len(), body.last()), (SIZE, Some(&b'x')));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bundle_is_read_while_it_is_uploaded() -> anyhow::Result<()> {
+        check_streamed_upload("dr-upload", async |api, file| {
+            api.restore_dr_file(&file, Some("secret")).await
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_app_file_is_read_while_it_is_uploaded() -> anyhow::Result<()> {
+        check_streamed_upload("file-upload", async |api, file| {
+            let (id, path) = ("app".to_string(), "/data/upload.bin".to_string());
+            run_app_files(&api, AppFilesCommand::Upload { id, path, file }).await
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_volume_archive_is_read_while_it_is_uploaded() -> anyhow::Result<()> {
+        check_streamed_upload("archive-upload", async |api, file| {
+            let (id, volume) = ("app".to_string(), "data".to_string());
+            run_app_volumes(&api, AppVolumesCommand::ImportArchive { id, volume, file }).await
+        })
+        .await
     }
 
     /// Serves a download of two pieces. `between` runs once the client can have the first piece,
