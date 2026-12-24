@@ -2260,13 +2260,7 @@ impl ServerState {
         restore_access_list_secrets(&mut access_lists, &self.access_lists);
         let mut proxies = backup.proxies;
         restore_proxy_secrets(&mut proxies, &self.proxies);
-        // A URL whose secrets this server does not have refuses the backup before the first change.
-        access_lists
-            .iter()
-            .try_for_each(|entry| super::credentials::ensure_policy_restored(&entry.list.auth))?;
-        proxies
-            .iter()
-            .try_for_each(|entry| super::credentials::ensure_proxy_restored(&entry.proxy))?;
+        check_backup_entries(&backup.ports, &access_lists, &proxies)?;
 
         self.storage.save_ports(&backup.ports).await?;
         self.reload_ports().await;
@@ -2492,6 +2486,23 @@ fn mask_acme_for_backup(state: &ServerState) -> Vec<r3v3rs3_api::config_backup::
             r3v3rs3_api::config_backup::AcmeBackupEntry { id: entry.id, acme }
         })
         .collect()
+}
+
+/// Checks the entries of a backup that need no other entry: the rules of each port and of each
+/// proxy, and that no URL lacks a secret that this server does not have.
+fn check_backup_entries(
+    ports: &[PortEntry],
+    access_lists: &[AccessListEntry],
+    proxies: &[ProxyEntry],
+) -> Result<(), Error> {
+    ports.iter().try_for_each(|entry| entry.port.validate())?;
+    access_lists
+        .iter()
+        .try_for_each(|entry| super::credentials::ensure_policy_restored(&entry.list.auth))?;
+    proxies.iter().try_for_each(|entry| {
+        entry.proxy.kind.validate_upstream()?;
+        super::credentials::ensure_proxy_restored(&entry.proxy)
+    })
 }
 
 fn restore_access_list_secrets(

@@ -20,7 +20,7 @@ use r3v3rs3_api::{
     config_backup::ConfigBackup,
     error::Error,
     policy::{AuthPolicy, BasicAuth, BasicAuthUser, ForwardAuth},
-    proxy::HttpProxy,
+    proxy::{CustomErrorPage, HttpProxy},
 };
 use std::sync::{Arc, Mutex};
 
@@ -125,6 +125,73 @@ async fn a_backup_with_an_invalid_setting_changes_nothing() -> anyhow::Result<()
     assert_eq!(storage.load_access_lists().await.len(), 1);
     assert_eq!(storage.load_acmes().await.len(), 1);
     Ok(())
+}
+
+/// A backup file comes from outside. A port that the server refuses when an account adds it (here
+/// a transparent HTTP port) must refuse the whole backup before the first write.
+#[tokio::test]
+async fn a_backup_with_an_invalid_port_changes_nothing() -> anyhow::Result<()> {
+    let mut backup = large_backup();
+    let mut port = port_entry("port-9", "/ip4/127.0.0.1/tcp/9091/http".parse()?);
+    port.port.opts.transparent = true;
+    backup.ports = vec![port];
+    let result = refused_backup(backup).await?;
+    assert!(
+        matches!(&result, Error::TransparentNotSupported { .. }),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+/// A backup file comes from outside. A proxy that the server refuses when an account adds it
+/// (here an error page for status 200) must refuse the whole backup before the first write.
+#[tokio::test]
+async fn a_backup_with_an_invalid_proxy_changes_nothing() -> anyhow::Result<()> {
+    let mut backup = large_backup();
+    let http = HttpProxy {
+        error_pages: vec![CustomErrorPage {
+            status: 200,
+            body: "ok".into(),
+        }],
+        ..Default::default()
+    };
+    backup.proxies = vec![http_proxy_entry("proxy-9", "port-1", http)];
+    let result = refused_backup(backup).await?;
+    assert!(
+        matches!(&result, Error::InvalidErrorPageStatus { status: 200 }),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+/// Restores `backup` on the seeded server, checks that the storage and the running server keep
+/// every entry, and returns the error of the restore.
+async fn refused_backup(backup: ConfigBackup) -> anyhow::Result<Error> {
+    let storage = TestStorage::builder().build();
+    seed_source_storage(&storage).await?;
+    let saved = storage.load_app_config().await;
+    let ports = storage.load_ports().await;
+    let proxies = storage.load_proxies().await;
+
+    let refused = Arc::new(Mutex::new(None));
+    let slot = refused.clone();
+    with_server(storage.clone(), |mut channels| async move {
+        let backup = Box::new(backup);
+        let result = common::call(&mut channels, ImportConfigBackup { backup }).await?;
+        *slot.lock().unwrap() = result.err();
+        let running = common::call(&mut channels, GetAcmeList).await??;
+        assert_eq!(running.len(), 1, "the running server lost its ACME entry");
+        Ok(())
+    })
+    .await?;
+
+    assert_eq!(storage.load_app_config().await, saved);
+    assert_eq!(storage.load_ports().await, ports);
+    assert_eq!(storage.load_proxies().await, proxies);
+    assert_eq!(storage.load_access_lists().await.len(), 1);
+    assert_eq!(storage.load_acmes().await.len(), 1);
+    let error = refused.lock().unwrap().take();
+    error.ok_or_else(|| anyhow::anyhow!("the server accepted the backup"))
 }
 
 /// The required behavior: a backup file holds no secret, so it can be stored and sent. A server that
