@@ -4,8 +4,7 @@
 
 use serde_json::Value;
 
-/// Stands in the place of a hidden value.
-pub(super) const REDACTED: &str = "[REDACTED]";
+pub(super) use r3v3rs3_api::url_secrets::REDACTED;
 
 /// A field is secret when its name holds one of these anywhere: `resetPasswordHash`.
 const SENSITIVE_PARTS: [&str; 6] = [

@@ -730,6 +730,8 @@ Doğrulama isteği, upstream istekleriyle aynı kök sertifikalara güvenir. Pro
 
 Proxy'nin ve route'un doğrulama URL'i bir cloud metadata adresi olamaz, örneğin `169.254.169.254`. Proxy listesi olan bir hesap, doğrulama URL'i sunucunun kendisini gösteren bir proxy'yi de kaydedemez. Loopback adresleri, `localhost` ve `.local` ile biten adlar sunucunun kendisi sayılır.
 
+API, panel, MCP, CLI ve yapılandırma yedeği, kayıtlı doğrulama URL'indeki secret'ları gizler. Kullanıcı adı ile parolanın ve sorgudaki her değerin yerinde `[REDACTED]` görünür, örneğin `https://[REDACTED]@auth.example.com/verify?token=[REDACTED]`. Yol görünür kalır, bu yüzden yola secret yazmayın. URL'i gizli değerlerle kaydederseniz r3v3rs3 kayıtlı secret'ları korur. Protokolü, host'u, portu veya yolu değiştirirseniz secret'ları yeniden yazın. r3v3rs3, içinde hâlâ `[REDACTED]` bulunan yeni bir adresi reddeder.
+
 ```toml
 [my-app]
 protocol = "http"

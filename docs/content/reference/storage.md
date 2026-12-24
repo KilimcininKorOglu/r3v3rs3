@@ -18,7 +18,7 @@ The settings page of the panel manages configuration options while the server ru
 
 r3v3rs3 can export its entire configuration (settings, ports, proxies, access lists, ACME configs, and storage files) to a single JSON backup file and restore it onto another server:
 
-- **Secrets masked**: Sensitive secrets such as webhook tokens, proxy and access list password hashes, and ACME provider API keys are masked or redacted in the backup file so that backups can be stored or transmitted safely.
+- **Secrets masked**: Sensitive secrets such as webhook tokens, proxy and access list password hashes, and ACME provider API keys are masked or redacted in the backup file so that backups can be stored or transmitted safely. A server keeps its own secrets when you restore a backup. If a Forward Auth URL in the backup holds `[REDACTED]` and the server does not have that URL, the server refuses the backup and changes nothing. Write the secrets into the backup file first.
 - **Accounts excluded**: User accounts are strictly excluded from the configuration backup and restore process. When restoring a backup on a server, existing admin credentials remain unchanged.
 - **Platform apps excluded**: The file holds no app of the deployment platform and none of the [proxy settings of an app](@/reference/platform.md#proxy-settings-of-an-app). A [disaster recovery snapshot](#disaster-recovery-encrypted-platform-snapshots-s3) holds both.
 

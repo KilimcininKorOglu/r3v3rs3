@@ -53,5 +53,6 @@ pub mod subject_name;
 pub mod tls;
 pub mod traffic;
 pub mod upstream;
+pub mod url_secrets;
 pub mod vhost;
 pub mod webhook;

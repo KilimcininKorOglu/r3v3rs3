@@ -552,7 +552,7 @@ fn auth_description(auth: &AuthPolicy) -> Option<String> {
         AuthPolicy::None => None,
         AuthPolicy::Basic(_) => Some("HTTP Basic Auth".to_string()),
         AuthPolicy::Bearer(_) => Some("Bearer Token".to_string()),
-        AuthPolicy::Forward(f) => Some(format!("Forward Auth ({})", f.url)),
+        AuthPolicy::Forward(f) => Some(format!("Forward Auth ({})", f.url.masked())),
         AuthPolicy::Session => Some("Panel Session".to_string()),
         AuthPolicy::Oidc(o) => Some(format!(
             "OpenID Connect ({})",
@@ -753,6 +753,36 @@ mod tests {
         let res = simulate_dry_run(req);
         assert!(res.matched);
         assert!(res.disallowed_by_ip);
+    }
+
+    /// The answer can end in a log or a screenshot, so it must not repeat the secrets of the URL.
+    #[test]
+    fn dry_run_hides_the_secrets_of_the_forward_auth_url() {
+        let proxy = HttpProxy {
+            auth: AuthPolicy::Forward(Box::new(r3v3rs3_api::policy::ForwardAuth {
+                url: "https://gate:url-password@auth.example.com/verify?token=url-token"
+                    .parse()
+                    .unwrap(),
+                response_headers: Vec::new(),
+                timeout: std::time::Duration::from_secs(5),
+            })),
+            routes: vec![Route {
+                path: "/".to_string(),
+                servers: vec![Server::new("http://backend:8080".parse().unwrap())],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let res = simulate_dry_run(ProxyDryRunRequest {
+            proxy,
+            url: "http://localhost/".to_string(),
+            method: None,
+            client_ip: None,
+        });
+        let text = serde_json::to_string(&res).unwrap();
+        assert!(text.contains("auth.example.com/verify"), "{text}");
+        assert!(!text.contains("url-password"), "{text}");
+        assert!(!text.contains("url-token"), "{text}");
     }
 
     #[test]

@@ -3,14 +3,18 @@ use r3v3rs3::{
     config::storage::Storage,
     server::{
         ServerChannels,
-        rpc::proxies::{GetProxy, GetProxyList, UpdateProxy},
+        rpc::{
+            access_lists::{GetAccessLists, UpdateAccessList},
+            proxies::{AddProxy, GetProxy, GetProxyList, UpdateProxy},
+        },
     },
 };
 use r3v3rs3_api::{
+    access_list::{AccessList, AccessListEntry},
     error::Error,
     event::ServerEvent,
     id::ShortId,
-    policy::{AuthPolicy, BasicAuth, BasicAuthUser, BearerAuth, BearerToken},
+    policy::{AuthPolicy, BasicAuth, BasicAuthUser, BearerAuth, BearerToken, ForwardAuth},
     proxy::{HttpProxy, Proxy, ProxyEntry, ProxyKind},
 };
 use sha2::{Digest, Sha256};
@@ -92,6 +96,148 @@ async fn the_admin_api_hides_the_auth_hashes_and_an_update_keeps_them() -> anyho
         check_new_user_needs_password(&mut channels, entry).await
     })
     .await
+}
+
+const AUTH_URL: &str = "https://gate:url-password@auth.example.com/verify?token=url-token";
+
+fn forward_auth(url: &str) -> AuthPolicy {
+    AuthPolicy::Forward(Box::new(ForwardAuth {
+        url: url.parse().unwrap(),
+        response_headers: Vec::new(),
+        timeout: Duration::from_secs(5),
+    }))
+}
+
+/// Fails when an answer of the API holds a secret of [`AUTH_URL`].
+fn assert_no_url_secret(answer: &impl serde::Serialize) -> anyhow::Result<()> {
+    let text = serde_json::to_string(answer)?;
+    assert!(text.contains("auth.example.com/verify"), "{text}");
+    for secret in ["url-password", "url-token"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    Ok(())
+}
+
+/// Source: OWASP API3:2023, an answer must not hold a secret that its reader does not need. Every
+/// account with Read permission reads the proxies, their events and the access lists. The user name,
+/// the password and the query of a forward auth URL can be secrets, on the proxy and on a route.
+#[tokio::test]
+async fn the_admin_api_hides_the_secrets_of_a_forward_auth_url() -> anyhow::Result<()> {
+    let mut route = http_route("/", "http://127.0.0.1:1/", None);
+    route.auth = Some(forward_auth(AUTH_URL));
+    let http_proxy = HttpProxy {
+        routes: vec![route],
+        auth: forward_auth(AUTH_URL),
+        ..Default::default()
+    };
+    let stored = http_proxy_entry("proxy1", "port", http_proxy);
+    let list = AccessListEntry {
+        id: "list1".parse()?,
+        list: AccessList {
+            name: "office".into(),
+            ip_filter: Default::default(),
+            auth: forward_auth(AUTH_URL),
+        },
+    };
+    let storage = TestStorage::builder().proxies(vec![stored.clone()]).build();
+    storage
+        .save_access_lists(std::slice::from_ref(&list))
+        .await?;
+
+    with_server(storage.clone(), |mut channels| async move {
+        let entry = check_update_keeps_the_url(&mut channels, &storage, stored).await?;
+        check_secrets_stay_at_their_address(&mut channels, &storage, entry).await?;
+        check_access_list_url(&mut channels, &storage, list).await
+    })
+    .await
+}
+
+/// Reads the proxy, sends the answer back with another host name, and checks that no answer and no
+/// event holds a secret while the saved proxy keeps them.
+async fn check_update_keeps_the_url(
+    channels: &mut ServerChannels,
+    storage: &TestStorage,
+    stored: ProxyEntry,
+) -> anyhow::Result<ProxyEntry> {
+    let mut entry = read_without_url_secret(channels, stored.id).await?;
+    http(&mut entry.proxy).vhosts = vec!["example.com".parse()?];
+    let update = UpdateProxy {
+        entry: entry.clone(),
+    };
+    let mut events = channels.event.subscribe();
+    call(channels, update).await??;
+    assert_no_url_secret(&next_published_proxies(&mut events).await?)?;
+    let mut expected = stored.proxy;
+    http(&mut expected).vhosts = vec!["example.com".parse()?];
+    assert_eq!(storage.load_proxies().await[0].proxy, expected);
+    Ok(entry)
+}
+
+async fn read_without_url_secret(
+    channels: &mut ServerChannels,
+    id: ShortId,
+) -> anyhow::Result<ProxyEntry> {
+    assert_no_url_secret(&call(channels, GetProxyList).await??)?;
+    let entry = call(channels, GetProxy { id }).await??;
+    assert_no_url_secret(&entry)?;
+    Ok(entry)
+}
+
+/// The attack: an account that may edit the proxy keeps the mark and names its own server, so that
+/// r3v3rs3 sends the stored secrets there. A new proxy must not get them either.
+async fn check_secrets_stay_at_their_address(
+    channels: &mut ServerChannels,
+    storage: &TestStorage,
+    entry: ProxyEntry,
+) -> anyhow::Result<()> {
+    let before = storage.load_proxies().await;
+    let mut moved = entry.clone();
+    http(&mut moved.proxy).auth =
+        forward_auth("https://[REDACTED]@evil.example.com/verify?token=[REDACTED]");
+    let result = call(channels, UpdateProxy { entry: moved }).await?;
+    assert!(
+        matches!(result, Err(Error::InvalidServerUrl { .. })),
+        "{result:?}"
+    );
+    let copy = AddProxy {
+        entry: entry.proxy,
+        owner: None,
+    };
+    let result = call(channels, copy).await?;
+    assert!(
+        matches!(result, Err(Error::InvalidServerUrl { .. })),
+        "{result:?}"
+    );
+    assert_eq!(storage.load_proxies().await, before);
+    Ok(())
+}
+
+/// Checks the same rules for an access list.
+async fn check_access_list_url(
+    channels: &mut ServerChannels,
+    storage: &TestStorage,
+    stored: AccessListEntry,
+) -> anyhow::Result<()> {
+    let lists = call(channels, GetAccessLists).await??;
+    assert_no_url_secret(&lists)?;
+    let mut entry = lists[0].clone();
+    entry.list.name = "head office".into();
+    let update = UpdateAccessList {
+        entry: entry.clone(),
+    };
+    call(channels, update).await??;
+    let saved = storage.load_access_lists().await;
+    assert_eq!(saved[0].list.name, "head office");
+    assert_eq!(saved[0].list.auth, stored.list.auth);
+
+    entry.list.auth = forward_auth("https://[REDACTED]@evil.example.com/");
+    let result = call(channels, UpdateAccessList { entry }).await?;
+    assert!(
+        matches!(result, Err(Error::InvalidServerUrl { .. })),
+        "{result:?}"
+    );
+    assert_eq!(storage.load_access_lists().await, saved);
+    Ok(())
 }
 
 /// Reads the proxy through the API and checks that the auth hashes are hidden and marked as set.

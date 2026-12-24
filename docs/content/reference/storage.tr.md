@@ -18,7 +18,7 @@ Panelin ayarlar sayfası sunucu çalışırken bütün ayarları yönetir ve de�
 
 r3v3rs3 tüm yapılandırmasını (ayarlar, portlar, proxy'ler, erişim listeleri, ACME yapılandırmaları ve depolama dosyaları) tek bir JSON yedek dosyasına aktarabilir ve başka bir sunucuya geri yükleyebilir:
 
-- **Gizli anahtarlar maskeli**: Webhook belirteçleri, proxy ve erişim listesi parola özetleri ve ACME sağlayıcı API anahtarları gibi hassas bilgiler yedek dosyasında maskelenir; böylece yedekler güvenle saklanabilir ve taşınabilir.
+- **Gizli anahtarlar maskeli**: Webhook belirteçleri, proxy ve erişim listesi parola özetleri ve ACME sağlayıcı API anahtarları gibi hassas bilgiler yedek dosyasında maskelenir; böylece yedekler güvenle saklanabilir ve taşınabilir. Yedeği geri yüklediğinizde sunucu kendi secret'larını korur. Yedekteki bir Forward Auth URL'inde `[REDACTED]` varsa ve bu URL sunucuda kayıtlı değilse sunucu yedeği reddeder ve hiçbir şeyi değiştirmez. Bu durumda önce secret'ları yedek dosyasına yazın.
 - **Hesaplar hariç**: Kullanıcı hesapları yapılandırma yedekleme ve geri yükleme işlemlerine kesinlikle dahil edilmez. Bir sunucuya yedek geri yüklendiğinde mevcut yönetici hesapları ve parolaları değişmeden korunur.
 - **Platform uygulamaları hariç**: Dosya, deployment platformunun uygulamalarını ve [uygulamanın proxy ayarlarını](@/reference/platform.tr.md#uygulamanin-proxy-ayarlari) içermez. İkisi de [felaket kurtarma yedeğinde](#felaket-kurtarma-sifreli-platform-yedekleri-s3) bulunur.
 

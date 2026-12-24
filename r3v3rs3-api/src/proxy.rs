@@ -19,7 +19,7 @@ use crate::upstream::{
     is_default_weight, validate_datagram_size, validate_timeout, validate_weights,
 };
 use crate::vhost::VirtualHost;
-use crate::{id::ShortId, port::UpstreamServer};
+use crate::{id::ShortId, port::UpstreamServer, url_secrets};
 use serde_default::DefaultFromSerde;
 use serde_derive::{Deserialize, Serialize};
 use std::fmt;
@@ -770,11 +770,16 @@ impl Server {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema, schemars::JsonSchema)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, schemars::JsonSchema)]
 #[schema(value_type = String)]
 #[schemars(with = "String")]
 pub struct ServerUrl(pub Url);
+
+impl serde::Serialize for ServerUrl {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
 
 /// The URL schemes whose host is a DNS SRV name. The scheme before `+srv` is the scheme of the
 /// resolved targets.
@@ -848,7 +853,9 @@ impl FromStr for ServerUrl {
                 Some(_) => url.srv_name().is_some() && url.is_valid_srv(),
                 None => url.authority().is_some(),
             })
-            .ok_or_else(|| Error::InvalidServerUrl { url: s.into() })
+            .ok_or_else(|| Error::InvalidServerUrl {
+                url: url_secrets::refused(s),
+            })
     }
 }
 
@@ -862,7 +869,7 @@ impl TryFrom<Url> for ServerUrl {
 
 impl fmt::Display for ServerUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        f.write_str(&url_secrets::shown(self.0.as_str()))
     }
 }
 

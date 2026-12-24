@@ -19,7 +19,7 @@ use r3v3rs3_api::{
     app::AppConfig,
     config_backup::ConfigBackup,
     error::Error,
-    policy::{AuthPolicy, BasicAuth, BasicAuthUser},
+    policy::{AuthPolicy, BasicAuth, BasicAuthUser, ForwardAuth},
     proxy::HttpProxy,
 };
 use std::sync::{Arc, Mutex};
@@ -91,6 +91,62 @@ async fn a_backup_with_a_zero_duration_changes_nothing() -> anyhow::Result<()> {
     assert_eq!(storage.load_proxies().await.len(), 1);
     assert_eq!(storage.load_access_lists().await.len(), 1);
     assert_eq!(storage.load_acmes().await.len(), 1);
+    Ok(())
+}
+
+/// The required behavior: a backup file holds no secret, so it can be stored and sent. A server that
+/// has the proxy keeps the secrets of its forward auth URL. A server without it must refuse the
+/// backup before the first change, because it cannot know the secrets.
+#[tokio::test]
+async fn a_backup_hides_the_secrets_of_a_forward_auth_url() -> anyhow::Result<()> {
+    let storage = TestStorage::builder().build();
+    seed_source_storage(&storage).await?;
+    let http = HttpProxy {
+        auth: AuthPolicy::Forward(Box::new(ForwardAuth {
+            url: "https://gate:url-password@auth.example.com/verify?token=url-token".parse()?,
+            response_headers: Vec::new(),
+            timeout: std::time::Duration::from_secs(5),
+        })),
+        ..Default::default()
+    };
+    let proxies = vec![http_proxy_entry("proxy-1", "port-1", http)];
+    storage.save_proxies(&proxies).await?;
+
+    let exported = Arc::new(Mutex::new(None));
+    let slot = exported.clone();
+    with_server(storage.clone(), |mut channels| async move {
+        let backup = export_backup(&mut channels).await?;
+        let text = serde_json::to_string(&backup)?;
+        assert!(text.contains("auth.example.com/verify"));
+        for secret in ["url-password", "url-token"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        *slot.lock().unwrap() = Some(backup.clone());
+        common::call(&mut channels, ImportConfigBackup { backup }).await??;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(storage.load_proxies().await, proxies);
+
+    let backup = exported.lock().unwrap().take().expect("no backup");
+    check_another_server_refuses(backup).await
+}
+
+/// Restores the backup on an empty server and checks that it is refused and changes nothing.
+async fn check_another_server_refuses(backup: Box<ConfigBackup>) -> anyhow::Result<()> {
+    let other = TestStorage::builder().build();
+    with_server(other.clone(), |mut channels| async move {
+        let result = common::call(&mut channels, ImportConfigBackup { backup }).await?;
+        assert!(
+            matches!(result, Err(Error::InvalidServerUrl { .. })),
+            "{result:?}"
+        );
+        Ok(())
+    })
+    .await?;
+    assert!(other.load_ports().await.is_empty());
+    assert!(other.load_proxies().await.is_empty());
+    assert!(other.load_access_lists().await.is_empty());
     Ok(())
 }
 

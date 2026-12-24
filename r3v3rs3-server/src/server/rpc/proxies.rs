@@ -2,7 +2,7 @@ use super::RpcMethod;
 use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
 use crate::proxy::tls::upstream_client_config;
-use crate::server::credentials::{mask_proxy, restore_secrets, seal};
+use crate::server::credentials::{ensure_proxy_restored, mask_proxy, restore_secrets, seal};
 use crate::server::proxy_list::ProxyContext;
 use crate::server::state::ServerState;
 use crate::server::vhost_overlap;
@@ -449,6 +449,7 @@ fn validate_proxy_rules(
     state: &ServerState,
 ) -> Result<(), Error> {
     validate_proxy(proxy, state)?;
+    ensure_proxy_restored(proxy)?;
     ensure_ranges_fit(proxy, state)?;
     ensure_transparent_reachable(proxy, state)?;
     ensure_access_lists(proxy, state)?;

@@ -2221,16 +2221,24 @@ impl ServerState {
         backup: r3v3rs3_api::config_backup::ConfigBackup,
     ) -> Result<(), Error> {
         backup.config.validate_durations()?;
+        let mut access_lists = backup.access_lists;
+        restore_access_list_secrets(&mut access_lists, &self.access_lists);
+        let mut proxies = backup.proxies;
+        restore_proxy_secrets(&mut proxies, &self.proxies);
+        // A URL whose secrets this server does not have refuses the backup before the first change.
+        access_lists
+            .iter()
+            .try_for_each(|entry| super::credentials::ensure_policy_restored(&entry.list.auth))?;
+        proxies
+            .iter()
+            .try_for_each(|entry| super::credentials::ensure_proxy_restored(&entry.proxy))?;
+
         self.storage.save_ports(&backup.ports).await?;
         self.reload_ports().await;
 
-        let mut access_lists = backup.access_lists;
-        restore_access_list_secrets(&mut access_lists, &self.access_lists);
         self.storage.save_access_lists(&access_lists).await?;
         self.reload_access_lists().await;
 
-        let mut proxies = backup.proxies;
-        restore_proxy_secrets(&mut proxies, &self.proxies);
         self.storage.save_proxies(&proxies).await?;
         self.reload_manual_proxies().await;
 

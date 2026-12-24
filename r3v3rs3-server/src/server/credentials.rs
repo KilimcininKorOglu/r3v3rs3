@@ -6,7 +6,8 @@ use r3v3rs3_api::{
         AuthPolicy, BasicAuth, BasicAuthUser, BearerAuth, BearerToken, ForwardAuth, OidcAuth,
         is_header_name,
     },
-    proxy::{Proxy, ProxyKind},
+    proxy::{Proxy, ProxyKind, ServerUrl},
+    url_secrets::restore_urls,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -88,18 +89,53 @@ fn policies_mut(proxy: &mut Proxy) -> Vec<(Option<&str>, &mut AuthPolicy)> {
         .collect()
 }
 
-/// Removes the password hashes and the token digests that the admin API returns, and marks the
-/// users and the tokens that have a secret.
+/// The forward auth URLs of the proxy and of its routes, in their order.
+fn forward_urls(proxy: &mut Proxy) -> Vec<&mut ServerUrl> {
+    policies_mut(proxy)
+        .into_iter()
+        .filter_map(|(_, policy)| match policy {
+            AuthPolicy::Forward(forward) => Some(&mut forward.url),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Refuses a proxy with a URL whose secrets are still masked. [`restore_secrets`] leaves the mark
+/// when no stored URL fits, and the mark must never be saved as a secret.
+pub fn ensure_proxy_restored(proxy: &Proxy) -> Result<(), Error> {
+    let ProxyKind::Http(http) = &proxy.kind else {
+        return Ok(());
+    };
+    let route_policies = http.routes.iter().filter_map(|route| route.auth.as_ref());
+    std::iter::once(&http.auth)
+        .chain(route_policies)
+        .try_for_each(ensure_policy_restored)
+}
+
+/// Refuses a policy with a URL whose secrets are still masked.
+pub fn ensure_policy_restored(policy: &AuthPolicy) -> Result<(), Error> {
+    match policy {
+        AuthPolicy::Forward(forward) if forward.url.is_masked() => Err(Error::InvalidServerUrl {
+            url: forward.url.to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Removes the password hashes, the token digests and the secrets of the URLs that the admin API
+/// returns, and marks the users and the tokens that have a secret.
 pub fn mask_proxy(proxy: &mut Proxy) {
     for (_, policy) in policies_mut(proxy) {
         mask_policy(policy);
     }
 }
 
-/// Removes the password hashes and the token digests of a policy, and marks the users and the
-/// tokens that have a secret.
+/// Removes the password hashes, the token digests and the secrets of the URL of a policy, and marks
+/// the users and the tokens that have a secret.
 pub fn mask_policy(policy: &mut AuthPolicy) {
     match policy {
+        AuthPolicy::None | AuthPolicy::Session => {}
+        AuthPolicy::Forward(forward) => forward.url = forward.url.masked(),
         AuthPolicy::Basic(basic) => basic.users.iter_mut().for_each(|user| {
             user.password_set = !user.password_hash.is_empty();
             user.password_hash.clear();
@@ -112,14 +148,19 @@ pub fn mask_policy(policy: &mut AuthPolicy) {
             oidc.client_secret_set = !oidc.client_secret.is_empty();
             oidc.client_secret.clear();
         }
-        _ => {}
     }
 }
 
-/// Gives the users and the tokens of an update without a secret the hashes of the current proxy.
-/// A user or a token matches by its name and the path of its route.
+/// Gives the users and the tokens of an update without a secret the hashes of the current proxy,
+/// and the masked URLs their secrets. A user or a token matches by its name and the path of its
+/// route.
 pub fn restore_secrets(proxy: &mut Proxy, current: &Proxy) {
     let mut current = current.clone();
+    let stored: Vec<ServerUrl> = forward_urls(&mut current)
+        .into_iter()
+        .map(|url| url.clone())
+        .collect();
+    restore_urls(forward_urls(proxy), &stored);
     let mut previous = policies_mut(&mut current);
     for (path, policy) in policies_mut(proxy) {
         let old = previous.iter_mut().find(|(other, _)| *other == path);
@@ -130,7 +171,7 @@ pub fn restore_secrets(proxy: &mut Proxy, current: &Proxy) {
 }
 
 /// Gives the users and the tokens of `policy` without a secret the hashes of the users and the
-/// tokens with the same names in `previous`.
+/// tokens with the same names in `previous`, and a masked URL its secrets.
 pub fn restore_policy(policy: &mut AuthPolicy, previous: &mut AuthPolicy) {
     match (policy, previous) {
         (AuthPolicy::Basic(basic), AuthPolicy::Basic(old)) => {
@@ -141,6 +182,9 @@ pub fn restore_policy(policy: &mut AuthPolicy, previous: &mut AuthPolicy) {
         }
         (AuthPolicy::Oidc(oidc), AuthPolicy::Oidc(old)) if oidc.client_secret.is_empty() => {
             oidc.client_secret.clone_from(&old.client_secret);
+        }
+        (AuthPolicy::Forward(forward), AuthPolicy::Forward(old)) => {
+            restore_urls(vec![&mut forward.url], std::slice::from_ref(&old.url))
         }
         _ => {}
     }
@@ -234,7 +278,7 @@ fn validate_forward_auth(forward: &ForwardAuth) -> Result<(), Error> {
     let host = forward.url.0.host_str().unwrap_or_default();
     if crate::proxy::http::auth::forward::is_cloud_metadata_host(host) {
         return Err(Error::InvalidServerUrl {
-            url: forward.url.to_string(),
+            url: forward.url.masked().to_string(),
         });
     }
     match forward
@@ -485,6 +529,25 @@ mod tests {
             seal_proxy(&mut forward(vec![], 0)),
             Err(Error::InvalidTimeout)
         ));
+    }
+
+    /// Service discovery lists the error of a refused proxy for every account.
+    #[test]
+    fn the_error_of_a_refused_forward_auth_url_holds_no_secret() {
+        let mut proxy = http_proxy(HttpProxy {
+            auth: AuthPolicy::Forward(Box::new(ForwardAuth {
+                url: "http://gate:url-password@169.254.169.254/?token=url-token"
+                    .parse()
+                    .unwrap(),
+                response_headers: Vec::new(),
+                timeout: std::time::Duration::from_secs(5),
+            })),
+            ..Default::default()
+        });
+        let error = seal_proxy(&mut proxy).unwrap_err().to_string();
+        assert!(error.contains("169.254.169.254"), "{error}");
+        assert!(!error.contains("url-password"), "{error}");
+        assert!(!error.contains("url-token"), "{error}");
     }
 
     #[test]

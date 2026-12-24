@@ -730,6 +730,8 @@ The auth request trusts the same root certificates as the upstream requests. It 
 
 The auth URL of a proxy and of a route cannot name a cloud metadata address, for example `169.254.169.254`. An account with a proxy list also cannot save a proxy whose auth URL names the server itself: a loopback address, `localhost` or a `.local` name.
 
+The API, the panel, MCP, the CLI and the configuration backup hide the secrets of a saved auth URL. They show `[REDACTED]` in the place of the user name and the password, and of each value of the query, for example `https://[REDACTED]@auth.example.com/verify?token=[REDACTED]`. The path stays readable, so do not write a secret into the path. When you save the URL with the hidden values, r3v3rs3 keeps the saved secrets. When you change the scheme, the host, the port or the path, write the secrets again: r3v3rs3 refuses a new address that still holds `[REDACTED]`.
+
 ```toml
 [my-app]
 protocol = "http"

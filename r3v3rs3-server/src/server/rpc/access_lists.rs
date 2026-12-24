@@ -1,6 +1,8 @@
 use super::RpcMethod;
 use crate::audit::AuditRecord;
-use crate::server::credentials::{mask_policy, restore_policy, seal_blocking, seal_policy};
+use crate::server::credentials::{
+    ensure_policy_restored, mask_policy, restore_policy, seal_blocking, seal_policy,
+};
 use crate::server::state::ServerState;
 use r3v3rs3_api::access_list::{AccessList, AccessListEntry};
 use r3v3rs3_api::audit::AuditAction;
@@ -104,6 +106,7 @@ async fn sealed(list: AccessList) -> Result<AccessList, Error> {
     if list.name.trim().is_empty() {
         return Err(Error::AccessListNameRequired);
     }
+    ensure_policy_restored(&list.auth)?;
     seal_blocking(list, |list| seal_policy(&mut list.auth)).await
 }
 
