@@ -504,7 +504,20 @@ async fn forward_auth_ssrf_destinations_are_restricted() -> anyhow::Result<()> {
         )
         .await;
 
-        // 3. Admin can configure forward auth on loopback
+        // 3. Another form of the same address is refused too. Sources: RFC 4291 section 2.5.5 (an
+        // IPv4 address inside an IPv6 address) and the IPv6 address of the AWS metadata service.
+        for url in [
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[fd00:ec2::254]/latest/meta-data",
+        ] {
+            assert_add_rejected(&mut channels, editor.clone(), make_forward(url)).await;
+            assert_add_rejected(&mut channels, admin.clone(), make_forward(url)).await;
+        }
+        let mapped_loopback = make_forward("http://[::ffff:127.0.0.1]:4180/auth");
+        assert_add_rejected(&mut channels, editor.clone(), mapped_loopback.clone()).await;
+        assert_update_rejected(&mut channels, editor.clone(), web_id, mapped_loopback).await;
+
+        // 4. Admin can configure forward auth on loopback
         let add_admin = AddProxy {
             entry: loopback_proxy,
             owner: None,

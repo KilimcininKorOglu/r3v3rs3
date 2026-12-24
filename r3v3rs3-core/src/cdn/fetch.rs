@@ -254,6 +254,27 @@ enum Refuse {
     Nothing,
     Metadata,
     Internal,
+    Disguised,
+}
+
+impl OutboundResolver {
+    /// The resolver for an address that an account may set but that must not lead to this server
+    /// under another name. It refuses a host name that leads to a cloud metadata service, and a
+    /// host name that leads to a loopback address without saying so ([`names_local_host`]). The
+    /// caller checks a URL that names an IP address.
+    pub fn undisguised() -> Self {
+        Self {
+            system: GaiResolver::new(),
+            refuse: Refuse::Disguised,
+        }
+    }
+}
+
+/// Whether a host name says itself that it belongs to this server or to its local network:
+/// `localhost`, a name below it, or a `.local` name.
+pub fn names_local_host(host: &str) -> bool {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local")
 }
 
 impl Service<Name> for OutboundResolver {
@@ -266,6 +287,7 @@ impl Service<Name> for OutboundResolver {
     }
 
     fn call(&mut self, name: Name) -> Self::Future {
+        let host = name.as_str().to_string();
         let lookup = self.system.call(name);
         let refuse = self.refuse;
         Box::pin(async move {
@@ -274,10 +296,26 @@ impl Service<Name> for OutboundResolver {
                 Refuse::Nothing => {}
                 Refuse::Metadata => ensure_no_metadata(&addrs)?,
                 Refuse::Internal => ensure_public(&addrs)?,
+                Refuse::Disguised => ensure_not_disguised(&host, &addrs)?,
             }
             Ok(addrs.into_iter())
         })
     }
+}
+
+fn ensure_not_disguised(host: &str, addrs: &[SocketAddr]) -> io::Result<()> {
+    ensure_no_metadata(addrs)?;
+    let this_server = |addr: &SocketAddr| {
+        let ip = addr.ip().to_canonical();
+        ip.is_loopback() || ip.is_unspecified()
+    };
+    if !names_local_host(host) && addrs.iter().any(this_server) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the host name leads to this server",
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_no_metadata(addrs: &[SocketAddr]) -> io::Result<()> {
@@ -520,6 +558,33 @@ mod tests {
             let answer = [public, address.parse()?];
             assert!(ensure_public(&answer).is_err(), "{address}");
         }
+        Ok(())
+    }
+
+    /// The attack: an account that must not reach this server writes a public host name whose DNS
+    /// record holds a loopback address, for example `127.0.0.1.nip.io`. Source: OWASP Server-Side
+    /// Request Forgery Prevention. A name that says it is local keeps its address, because the
+    /// check of the URL text decides who may write such a name.
+    #[test]
+    fn a_name_that_hides_this_server_is_refused() -> anyhow::Result<()> {
+        let public: SocketAddr = "8.8.8.8:443".parse()?;
+        assert!(ensure_not_disguised("auth.example.com", &[public]).is_ok());
+        for address in [
+            "127.0.0.1:80",
+            "[::1]:80",
+            "[::ffff:127.0.0.1]:80",
+            "0.0.0.0:80",
+        ] {
+            let answer = [public, address.parse()?];
+            let hidden = ensure_not_disguised("auth.example.com", &answer);
+            assert!(hidden.is_err(), "{address}");
+            for local in ["localhost", "Auth.LocalHost.", "auth.local"] {
+                let named = ensure_not_disguised(local, &answer);
+                assert!(named.is_ok(), "{local} {address}");
+            }
+        }
+        let metadata = [public, "169.254.169.254:80".parse()?];
+        assert!(ensure_not_disguised("localhost", &metadata).is_err());
         Ok(())
     }
 

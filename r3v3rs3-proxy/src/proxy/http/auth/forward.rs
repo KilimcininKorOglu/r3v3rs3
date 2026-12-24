@@ -1,4 +1,5 @@
 use super::{AuthContext, AuthRejection};
+use crate::cdn::fetch::OutboundResolver;
 use crate::hyper_tls::client::HttpsConnector;
 use crate::proxy::http::error::ProxyError;
 use crate::proxy::http::redact::redact_uri;
@@ -36,7 +37,7 @@ const CONNECTION_HEADERS: [HeaderName; 8] = [
     CONTENT_LENGTH,
 ];
 
-type AuthClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
+type AuthClient = Client<HttpsConnector<HttpConnector<OutboundResolver>>, Empty<Bytes>>;
 
 /// Sends a GET request to an external service for each client request. A 2xx response lets the
 /// request through. Any other response is sent to the client, so a login redirect works.
@@ -63,46 +64,34 @@ enum Verdict {
     Deny(Response<Full<Bytes>>),
 }
 
-fn parse_host_ip(host: &str) -> Option<IpAddr> {
+/// The addresses that a host of a URL reaches when it is an IP address. An IPv4 address inside an
+/// IPv6 address (`::ffff:a.b.c.d` and `::a.b.c.d`, RFC 4291 section 2.5.5) counts as that IPv4
+/// address too.
+fn host_ips(host: &str) -> Vec<IpAddr> {
     let clean = host.trim_matches(|c| c == '[' || c == ']');
-    clean.parse().ok()
-}
-
-pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 169 && b == 254
-        }
-        IpAddr::V6(v6) => {
-            let octets = v6.octets();
-            octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
-        }
-    }
+    let Ok(ip) = clean.parse::<IpAddr>() else {
+        return Vec::new();
+    };
+    let canonical = ip.to_canonical();
+    let embedded = match canonical {
+        IpAddr::V6(v6) => v6.to_ipv4().map(IpAddr::V4),
+        IpAddr::V4(_) => None,
+    };
+    std::iter::once(canonical).chain(embedded).collect()
 }
 
 pub fn is_cloud_metadata_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    let trimmed = lower.trim_end_matches('.');
-    if trimmed == "metadata.google.internal" || trimmed == "instance-data" {
-        return true;
-    }
-    if let Some(ip) = parse_host_ip(host) {
-        return is_cloud_metadata_ip(ip);
-    }
-    false
+    r3v3rs3_api::webhook::is_cloud_metadata_domain(host)
+        || host_ips(host)
+            .into_iter()
+            .any(r3v3rs3_api::webhook::is_cloud_metadata_ip)
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    let trimmed = lower.trim_end_matches('.');
-    if trimmed == "localhost" || trimmed.ends_with(".localhost") || trimmed.ends_with(".local") {
-        return true;
-    }
-    if let Some(ip) = parse_host_ip(host) {
-        return ip.is_loopback() || ip.is_unspecified();
-    }
-    false
+    crate::cdn::fetch::names_local_host(host)
+        || host_ips(host)
+            .iter()
+            .any(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
 impl ForwardAuthenticator {
@@ -138,8 +127,13 @@ impl ForwardAuthenticator {
             url,
             response_headers,
             timeout: config.timeout,
-            client: Client::builder(TokioExecutor::new())
-                .build(HttpsConnector::new(tls_client_config)),
+            // The checks of the URL read only its text. The resolver refuses a host name whose
+            // DNS answer is a cloud metadata service, or this server under a name that does not
+            // say so, at the moment the client connects.
+            client: Client::builder(TokioExecutor::new()).build(HttpsConnector::new_with_resolver(
+                tls_client_config,
+                OutboundResolver::undisguised(),
+            )),
         }
     }
 
@@ -360,6 +354,35 @@ mod tests {
         assert!(is_loopback_host("::1"));
         assert!(is_loopback_host("[::1]"));
         assert!(!is_loopback_host("auth.example.com"));
+    }
+
+    /// The attack: the address is written in another form that reaches the same host. Sources:
+    /// RFC 4291 section 2.5.5 (an IPv4 address inside an IPv6 address), the IPv6 address of the
+    /// AWS metadata service (`fd00:ec2::254`), and RFC 1034 section 3.1 (a name with a final dot).
+    #[test]
+    fn another_form_of_a_forbidden_address_is_detected() {
+        for host in [
+            "[::ffff:169.254.169.254]",
+            "::ffff:a9fe:a9fe",
+            "[::169.254.169.254]",
+            "[fd00:ec2::254]",
+            "Metadata.Google.Internal.",
+        ] {
+            assert!(is_cloud_metadata_host(host), "{host}");
+        }
+        for host in [
+            "[::ffff:127.0.0.1]",
+            "[::ffff:7f00:1]",
+            "[::127.0.0.1]",
+            "[::ffff:0.0.0.0]",
+            "LocalHost.",
+        ] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in ["[2001:db8::1]", "[::ffff:203.0.113.7]", "203.0.113.7"] {
+            assert!(!is_cloud_metadata_host(host), "{host}");
+            assert!(!is_loopback_host(host), "{host}");
+        }
     }
 
     #[test]
