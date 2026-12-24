@@ -957,6 +957,76 @@ impl Credential {
     }
 }
 
+/// How often a stream checks its sign-in again.
+const SIGN_IN_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The sign-in of a request. A stream that outlives the request checks it again, so the stream
+/// ends with the session, the token or the rights that opened it.
+#[derive(Clone)]
+pub struct SignIn {
+    /// The caller at the sign-in, without the address of the client.
+    caller: Caller,
+    proof: Proof,
+}
+
+#[derive(Clone)]
+enum Proof {
+    /// The token of an admin session.
+    Session(String),
+    /// An API token or an OAuth access token.
+    Token(String),
+}
+
+impl SignIn {
+    fn new(caller: &Caller, credential: &Credential, bearer: Option<&str>) -> Self {
+        let proof = match credential {
+            Credential::Session(token) => Proof::Session(token.clone()),
+            Credential::Token { .. } => Proof::Token(bearer.unwrap_or_default().to_string()),
+        };
+        Self {
+            caller: caller.clone(),
+            proof,
+        }
+    }
+
+    /// Whether the same credential still signs the same account in with the same rights.
+    pub(crate) async fn holds(&self, state: &AppState) -> bool {
+        let caller = match &self.proof {
+            Proof::Session(token) => session_caller(state, token).await,
+            Proof::Token(token) => token_caller(state, token).await,
+        };
+        caller.is_ok_and(|caller| caller == self.caller)
+    }
+
+    /// Returns when the sign-in no longer holds.
+    pub(crate) async fn ended(self, state: AppState) {
+        let mut interval = tokio::time::interval(SIGN_IN_CHECK_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if !self.holds(&state).await {
+                return;
+            }
+        }
+    }
+
+    /// Runs `stream` until it ends or the sign-in no longer holds.
+    pub(crate) async fn guard(self, state: AppState, stream: impl Future<Output = ()>) {
+        tokio::select! {
+            _ = stream => {}
+            _ = self.ended(state) => {}
+        }
+    }
+}
+
+/// The account of an API token or of an OAuth access token.
+async fn token_caller(state: &AppState, token: &str) -> Result<Caller, Error> {
+    match api_token_caller(state, token) {
+        Some(caller) => Ok(caller),
+        None => Ok(bearer_caller(state, token).await?.0),
+    }
+}
+
 async fn resolve_caller(
     state: &AppState,
     bearer: Option<&str>,
@@ -1044,6 +1114,7 @@ pub async fn verify(
                     return AppError::R3v3rs3(err).into_response();
                 }
             }
+            let sign_in = SignIn::new(&caller, &credential, bearer);
             let peer = request
                 .extensions()
                 .get::<ConnectInfo<SocketAddr>>()
@@ -1057,6 +1128,7 @@ pub async fn verify(
             };
             request.extensions_mut().insert(caller);
             request.extensions_mut().insert(credential);
+            request.extensions_mut().insert(sign_in);
             next.run(request).await
         }
         Err(err) => AppError::R3v3rs3(err).into_response(),

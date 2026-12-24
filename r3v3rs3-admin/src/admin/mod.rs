@@ -1307,18 +1307,14 @@ fn state_routes() -> OpenApiRouter<AppState> {
 async fn events(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Extension(credential): Extension<auth::Credential>,
+    Extension(sign_in): Extension<auth::SignIn>,
 ) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    let session_token = match credential {
-        auth::Credential::Session(token) => Some(token),
-        auth::Credential::Token { .. } => None,
-    };
-    let stream = StreamWrapper::new(&state, caller, session_token);
+    let stream = StreamWrapper::new(&state, caller, sign_in);
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 /// The server events that the account of the stream sees. The stream ends when the account
-/// changes or is removed, or when its admin session ends or expires.
+/// changes or is removed, or when the session or the token that opened it ends.
 struct StreamWrapper {
     inner: ReceiverStream<Result<Event, axum::Error>>,
     counter: Arc<AtomicUsize>,
@@ -1336,7 +1332,7 @@ fn send_broadcast_toggle(sender: Sender<ServerCommand>, enabled: bool) {
 }
 
 impl StreamWrapper {
-    fn new(state: &AppState, caller: Caller, session_token: Option<String>) -> Self {
+    fn new(state: &AppState, caller: Caller, sign_in: auth::SignIn) -> Self {
         let counter = state.event_listener_counter.clone();
         let sender = state.sender.clone();
         if counter.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -1347,7 +1343,7 @@ impl StreamWrapper {
         let state_clone = state.clone();
 
         tokio::spawn(async move {
-            run_event_stream(state_clone, caller, initial_account, session_token, tx).await;
+            run_event_stream(state_clone, caller, initial_account, sign_in, tx).await;
         });
 
         Self {
@@ -1358,27 +1354,14 @@ impl StreamWrapper {
     }
 }
 
-async fn is_session_invalid(state: &AppState, token: &str) -> bool {
-    let (backend, expiry) = auth::session_backend(state).await;
-    match backend
-        .get(crate::sessions::SessionScope::Admin, token)
-        .await
-    {
-        Ok(Some(record)) => !record.is_active(expiry),
-        _ => true,
-    }
-}
-
 async fn handle_broadcast_event(
     state: &AppState,
     caller: &Caller,
-    session_token: Option<&str>,
+    sign_in: &auth::SignIn,
     event: ServerEvent,
     tx: &mpsc::Sender<Result<Event, axum::Error>>,
 ) -> bool {
-    if let Some(token) = session_token
-        && is_session_invalid(state, token).await
-    {
+    if !sign_in.holds(state).await {
         return false;
     }
     if let Some(event) = caller.visible_event(event) {
@@ -1391,7 +1374,7 @@ async fn run_event_stream(
     state: AppState,
     caller: Caller,
     initial_account: Option<AccountEntry>,
-    session_token: Option<String>,
+    sign_in: auth::SignIn,
     tx: mpsc::Sender<Result<Event, axum::Error>>,
 ) {
     let mut broadcast = state.event.subscribe();
@@ -1402,9 +1385,7 @@ async fn run_event_stream(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Some(token) = session_token.as_deref()
-                    && is_session_invalid(&state, token).await
-                {
+                if !sign_in.holds(&state).await {
                     break;
                 }
             }
@@ -1420,7 +1401,7 @@ async fn run_event_stream(
                         if !handle_broadcast_event(
                             &state,
                             &caller,
-                            session_token.as_deref(),
+                            &sign_in,
                             event,
                             &tx,
                         )

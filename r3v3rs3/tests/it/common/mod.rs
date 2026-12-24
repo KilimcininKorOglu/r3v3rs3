@@ -669,6 +669,20 @@ pub async fn session_cookie(
     session_cookie_from(&format!("http://{addr}"), username, password).await
 }
 
+/// Whether the server ends the open response stream within `seconds`.
+pub async fn stream_ends_within(
+    stream: &mut reqwest::Response,
+    seconds: u64,
+) -> anyhow::Result<bool> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    while let Ok(chunk) = tokio::time::timeout_at(deadline, stream.chunk()).await {
+        if chunk?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Signs in to the admin API at the URL `panel` and returns the session cookie.
 pub async fn session_cookie_from(
     panel: &str,

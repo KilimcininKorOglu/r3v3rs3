@@ -844,6 +844,70 @@ async fn check_token_list(
     Ok(())
 }
 
+/// Source: a deleted token gives no access (OWASP A07, session termination). A stream that stays
+/// open after the deletion is access: it keeps sending the requests of every proxy to the holder.
+#[tokio::test]
+async fn a_deleted_token_ends_its_live_request_stream() -> anyhow::Result<()> {
+    with_panel("token-stream", |addr| async move {
+        let client = Client::new();
+        let cookie = session_cookie(addr, "admin", "secret").await?;
+        let token = create_token(&client, addr, &cookie, "stream", TokenScope::Read).await?;
+        let mut stream = client
+            .get(format!("http://{addr}/api/traffic/live"))
+            .bearer_auth(&token.token)
+            .send()
+            .await?
+            .error_for_status()?;
+        // The server checks the token every two seconds: a valid one keeps its stream.
+        assert!(
+            !common::stream_ends_within(&mut stream, 3).await?,
+            "the stream of a valid token ended"
+        );
+
+        let deleted = client
+            .delete(format!("http://{addr}/api/auth/tokens/{}", token.id))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert!(
+            common::stream_ends_within(&mut stream, 10).await?,
+            "the stream stayed open"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Source: a sign-out ends the access of the session (OWASP A07, session termination). The live
+/// request stream shows the requests of every proxy, so it must not outlive the session.
+#[tokio::test]
+async fn a_sign_out_ends_the_live_request_stream_of_the_session() -> anyhow::Result<()> {
+    with_panel("session-stream", |addr| async move {
+        let client = Client::new();
+        let cookie = session_cookie(addr, "viewer", "viewer-secret").await?;
+        let mut stream = client
+            .get(format!("http://{addr}/api/traffic/live"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let signed_out = client
+            .post(format!("http://{addr}/api/logout"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?;
+        assert!(signed_out.status().is_success(), "{}", signed_out.status());
+        assert!(
+            common::stream_ends_within(&mut stream, 10).await?,
+            "the stream stayed open"
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// Sends a GET request with the bearer token and returns the status.
 async fn get_with_token(
     client: &Client,

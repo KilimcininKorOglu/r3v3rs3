@@ -4280,6 +4280,57 @@ async fn changing_password_revokes_the_metrics_access_of_a_grant() -> anyhow::Re
     .await
 }
 
+/// Source: a revoked grant gives no access (RFC 7009). An event stream that stays open after the
+/// revocation keeps sending the events of the server to the client that lost its grant.
+#[tokio::test]
+async fn a_revoked_grant_ends_its_event_stream() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-stream-revoke")?;
+    with_admin(&dir.0, |addr| async move {
+        let (access, _) = obtain_tokens_in_flow(addr).await?;
+        let client = Client::new();
+        let cookie = session(&client, &addr).await?;
+        let mut stream = client
+            .get(format!("http://{addr}/api/events"))
+            .bearer_auth(&access)
+            .send()
+            .await?
+            .error_for_status()?;
+
+        // The server checks the grant every two seconds: a valid one keeps its stream.
+        assert!(
+            !common::stream_ends_within(&mut stream, 3).await?,
+            "the stream of a valid grant ended"
+        );
+        revoke_the_only_grant(addr, &cookie).await?;
+        assert!(
+            common::stream_ends_within(&mut stream, 10).await?,
+            "the stream stayed open"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Revokes the one grant of the server, as an admin does on the settings page.
+async fn revoke_the_only_grant(addr: SocketAddr, cookie: &str) -> anyhow::Result<()> {
+    let client = Client::new();
+    let sessions: Vec<r3v3rs3_api::app::McpSession> = client
+        .get(format!("http://{addr}/api/mcp/sessions"))
+        .header("Cookie", cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(sessions.len(), 1);
+    let revoked = client
+        .delete(format!("http://{addr}/api/mcp/sessions/{}", sessions[0].id))
+        .header("Cookie", cookie)
+        .send()
+        .await?;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    Ok(())
+}
+
 #[tokio::test]
 async fn consent_rejects_cross_origin_request() -> anyhow::Result<()> {
     let dir = TempDir::new("mcp-csrf-origin")?;

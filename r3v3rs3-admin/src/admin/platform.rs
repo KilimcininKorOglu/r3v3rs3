@@ -1005,6 +1005,7 @@ pub async fn logs_live(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Extension(caller): Extension<Caller>,
+    Extension(sign_in): Extension<super::auth::SignIn>,
     Path(id): Path<ShortId>,
     Query(query): Query<AppLogLiveQuery>,
     ws: WebSocketUpgrade,
@@ -1022,7 +1023,10 @@ pub async fn logs_live(
         .clamp(1, MAX_LOG_TAIL);
     platform.app(id).await.map_err(platform_error)?;
     let service = query.service;
-    Ok(ws.on_upgrade(move |socket| logs_live_bridge(socket, platform, id, tail, service)))
+    // The stream ends with the session, the token or the rights that opened it.
+    Ok(ws.on_upgrade(move |socket| {
+        sign_in.guard(state, logs_live_bridge(socket, platform, id, tail, service))
+    }))
 }
 
 async fn logs_live_bridge(
@@ -1394,6 +1398,7 @@ pub async fn terminal(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Extension(caller): Extension<Caller>,
+    Extension(sign_in): Extension<super::auth::SignIn>,
     Path(id): Path<ShortId>,
     Query(query): Query<TerminalQuery>,
     ws: WebSocketUpgrade,
@@ -1419,7 +1424,8 @@ pub async fn terminal(
     state
         .record_audit(&caller.username, caller.client, record)
         .await;
-    Ok(ws.on_upgrade(move |socket| terminal_bridge(socket, exec)))
+    // The shell closes with the session, the token or the rights that opened it.
+    Ok(ws.on_upgrade(move |socket| sign_in.guard(state, terminal_bridge(socket, exec))))
 }
 
 /// The size and shell configuration of the terminal that the page opens.

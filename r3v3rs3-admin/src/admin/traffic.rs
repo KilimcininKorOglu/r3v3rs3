@@ -48,7 +48,9 @@ pub async fn get(
     responses((status = 200, description = "Live access log stream.", content_type = "text/event-stream"), ErrorResponses)
 )]
 pub async fn live(
+    State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    Extension(sign_in): Extension<super::auth::SignIn>,
     Query(query): Query<AccessLogQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
     let rx = crate::proxy::access_log::subscribe();
@@ -66,6 +68,8 @@ pub async fn live(
             }
         }
     });
+    // The stream ends with the session, the token or the rights that opened it.
+    let stream = stream.take_until(Box::pin(sign_in.ended(state)));
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
