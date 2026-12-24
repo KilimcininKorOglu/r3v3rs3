@@ -1158,6 +1158,65 @@ async fn dr_backup(addr: SocketAddr, admin: &str) -> anyhow::Result<String> {
     Ok(format!("{DR_BACKUPS}/{id}/restore"))
 }
 
+async fn dr_backup_with_s3(addr: SocketAddr, admin: &str) -> anyhow::Result<(u16, Value)> {
+    let request = json!({"passphrase": DR_PASSPHRASE});
+    let (status, text) = send(addr, Method::POST, DR_BACKUPS, admin, Some(request)).await?;
+    Ok((status, serde_json::from_str(&text)?))
+}
+
+async fn save_s3_target(addr: SocketAddr, admin: &str, endpoint: &str) -> anyhow::Result<()> {
+    let mut config = get(addr, "/api/backup-config", admin).await?;
+    config["s3"] = json!({
+        "endpoint": endpoint,
+        "region": "us-east-1",
+        "prefix": "",
+        "access_key": "AKID",
+        "secret_key": "secret",
+    });
+    let path = "/api/backup-config";
+    let (status, text) = send(addr, Method::PUT, path, admin, Some(config)).await?;
+    assert_eq!(status, 200, "{text}");
+    Ok(())
+}
+
+/// The requirement: an operator who asked for a remote copy learns that there is none, because
+/// only that copy survives the loss of the server. The local backup is still good, so it stays.
+/// A server without an S3 target has nothing to copy to, which is no error.
+#[tokio::test]
+async fn a_dr_backup_reports_that_its_s3_copy_failed() -> anyhow::Result<()> {
+    let dir = TempDir::new("platform-dr-s3")?;
+    let storage = platform_storage(&dir.0).await?;
+    with_admin(&dir.0, storage, refuse_the_s3_copy).await
+}
+
+async fn refuse_the_s3_copy(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, "admin", "admin-secret").await?;
+    let (status, local) = dr_backup_with_s3(addr, &admin).await?;
+    assert_eq!(status, 200, "{local}");
+    assert_eq!(local["s3_replicated"], false);
+
+    let mut bucket = mockito::Server::new_async().await;
+    let refused = bucket
+        .mock("PUT", mockito::Matcher::Any)
+        .with_status(403)
+        .create_async()
+        .await;
+    save_s3_target(addr, &admin, &format!("{}/bucket", bucket.url())).await?;
+    let (status, error) = dr_backup_with_s3(addr, &admin).await?;
+    refused.assert_async().await;
+    assert!(status >= 500, "{status} {error}");
+    assert!(error.to_string().contains("403"), "{error}");
+
+    let listed = get(addr, DR_BACKUPS, &admin).await?;
+    let copies: Vec<_> = listed.as_array().into_iter().flatten().collect();
+    assert_eq!(copies.len(), 2, "{listed}");
+    assert!(copies.iter().all(|entry| entry["s3_replicated"] == false));
+    let path = "/api/audit?action=create_disaster_recovery_backup";
+    let audit = get(addr, path, &admin).await?;
+    assert!(audit.to_string().contains("S3 failed"), "{audit}");
+    Ok(())
+}
+
 async fn restore_with(
     addr: SocketAddr,
     cookie: &str,

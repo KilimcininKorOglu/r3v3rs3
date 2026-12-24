@@ -6,6 +6,7 @@ use crate::audit::AuditRecord;
 use crate::platform::disaster_recovery::{
     create_dr_backup, delete_dr_backup, list_dr_backups, open_dr_backup,
 };
+use crate::platform::dr_replica::replicate_dr_backup;
 use crate::platform::dr_restore::{StagedRestore, stage_backup_restore, stage_uploaded_restore};
 use crate::server::upgrade::ProcessRequest;
 use axum::body::Body;
@@ -14,6 +15,7 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use r3v3rs3_api::audit::AuditAction;
+use r3v3rs3_api::error::Error;
 use r3v3rs3_api::platform::{
     CreateDisasterRecoveryRequest, DisasterRecoveryBackupEntry, RestoreDisasterRecoveryRequest,
 };
@@ -53,25 +55,46 @@ pub async fn create(
     Json(request): Json<CreateDisasterRecoveryRequest>,
 ) -> Result<Json<DisasterRecoveryBackupEntry>, AppError> {
     caller.authorize_platform(Permission::Admin)?;
-    let platform = state.platform(&caller, Permission::Admin).await.ok();
     let config_dir = state.data.lock().await.app_info.config_path.clone();
-    let entry = create_dr_backup(
-        &config_dir,
-        request.passphrase.as_deref(),
-        request.upload_s3,
-        platform.as_deref(),
-    )
-    .await
-    .map_err(platform_error)?;
+    let mut entry = create_dr_backup(&config_dir, request.passphrase.as_deref())
+        .await
+        .map_err(platform_error)?;
+    let summary = format!("{} files, {} bytes", entry.files_count, entry.size);
+    audit_create(&state, &caller, &entry.id, summary).await;
 
+    if request.upload_s3
+        && let Err(err) = replicate(&state, &caller, &config_dir, &mut entry).await
+    {
+        let summary = "the copy to S3 failed, the local backup stays".to_string();
+        audit_create(&state, &caller, &entry.id, summary).await;
+        return Err(err);
+    }
+    Ok(Json(entry))
+}
+
+async fn audit_create(state: &AppState, caller: &Caller, id: &str, summary: String) {
     let record = AuditRecord::new(AuditAction::CreateDisasterRecoveryBackup)
-        .id(&entry.id)
-        .summary(format!("{} files, {} bytes", entry.files_count, entry.size));
+        .id(id)
+        .summary(summary);
     state
         .record_audit(&caller.username, caller.client, record)
         .await;
+}
 
-    Ok(Json(entry))
+/// Copies the backup to the S3 target. The platform holds the target, so there is none without it.
+async fn replicate(
+    state: &AppState,
+    caller: &Caller,
+    config_dir: &std::path::Path,
+    entry: &mut DisasterRecoveryBackupEntry,
+) -> Result<(), AppError> {
+    let platform = match state.platform(caller, Permission::Admin).await {
+        Err(AppError::R3v3rs3(Error::PlatformDisabled)) => return Ok(()),
+        platform => platform?,
+    };
+    replicate_dr_backup(config_dir, entry, &platform)
+        .await
+        .map_err(platform_error)
 }
 
 /// Downloads one disaster recovery backup bundle.

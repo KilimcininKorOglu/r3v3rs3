@@ -1,4 +1,4 @@
-//! Disaster recovery: encrypted bundle creation, S3 replication, and full restoration.
+//! Disaster recovery: encrypted bundle creation and full restoration.
 //!
 //! A disaster recovery bundle packages the complete platform state: server configuration,
 //! ports, proxies, access lists, ACME certificates, user accounts, platform.db (SQLite database),
@@ -472,12 +472,10 @@ pub fn dr_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(DISASTER_RECOVERY_DIR)
 }
 
-/// Creates an encrypted disaster recovery backup and optionally replicates it to S3.
+/// Creates an encrypted disaster recovery backup on this server.
 pub async fn create_dr_backup(
     config_dir: &Path,
     passphrase: Option<&str>,
-    upload_s3: bool,
-    platform: Option<&crate::platform::Platform>,
 ) -> anyhow::Result<DisasterRecoveryBackupEntry> {
     let pass = required_passphrase(passphrase)?;
     let id = dr_backup_id();
@@ -486,29 +484,20 @@ pub async fn create_dr_backup(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let dir = dr_dir(config_dir);
-    let bundle_path = dir.join(format!("{id}.r3bundle"));
+    let bundle_path = dr_dir(config_dir).join(format!("{id}.r3bundle"));
     let bundle = write_bundle(config_dir, &bundle_path, pass).await?;
 
-    let s3_replicated = if upload_s3 && let Some(p) = platform {
-        replicate_to_s3(p, &id, &bundle_path).await
-    } else {
-        false
-    };
-
     let entry = DisasterRecoveryBackupEntry {
-        id: id.clone(),
+        id,
         created_at: now,
         size: bundle.size,
         sha256: bundle.sha256,
         encrypted: true,
-        s3_replicated,
+        s3_replicated: false,
         files_count: bundle.files_count,
     };
 
-    let manifest_path = dir.join(format!("{id}.json"));
-    let manifest_json = serde_json::to_string_pretty(&entry)?;
-    if let Err(err) = super::wal::write_atomic(&manifest_path, manifest_json.as_bytes()).await {
+    if let Err(err) = write_manifest(config_dir, &entry).await {
         // Without its manifest the bundle is never listed, so it must not stay behind.
         fs::remove_file(&bundle_path)
             .with_context(|| format!("cannot remove {}", bundle_path.display()))?;
@@ -518,27 +507,14 @@ pub async fn create_dr_backup(
     Ok(entry)
 }
 
-async fn replicate_to_s3(platform: &crate::platform::Platform, id: &str, bundle: &Path) -> bool {
-    let Ok(config) = platform.backup_config().await else {
-        return false;
-    };
-    let Some(s3) = config.s3 else {
-        return false;
-    };
-    let Ok(Some(secret)) = platform.s3_secret().await else {
-        return false;
-    };
-    let s3 = r3v3rs3_api::platform::S3Config {
-        secret_key: secret,
-        ..s3
-    };
-    let Ok(http_client) = platform.http().await else {
-        return false;
-    };
-    let key = format!("disaster-recovery/{id}.r3bundle");
-    super::s3::upload_file(http_client, &s3, &key, bundle)
-        .await
-        .is_ok()
+/// Stores the entry of a backup beside its bundle, so the list shows it.
+pub(super) async fn write_manifest(
+    config_dir: &Path,
+    entry: &DisasterRecoveryBackupEntry,
+) -> anyhow::Result<()> {
+    let path = dr_dir(config_dir).join(format!("{}.json", entry.id));
+    let json = serde_json::to_string_pretty(entry)?;
+    super::wal::write_atomic(&path, json.as_bytes()).await
 }
 
 /// Lists all disaster recovery backups in `config_dir`, newest first.

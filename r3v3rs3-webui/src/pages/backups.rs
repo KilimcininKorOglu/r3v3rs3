@@ -1311,12 +1311,11 @@ async fn execute_dr_create(
 ) {
     let builder = Request::post(&format!("{API_ENDPOINT}/disaster-recovery/backups"));
     match send_json(locale, builder, &body).await {
-        Ok(()) => {
-            dialog::message(locale, locale.t("backups.taken"), Icon::Success).await;
-            load_backups.emit(());
-        }
+        Ok(()) => dialog::message(locale, locale.t("backups.taken"), Icon::Success).await,
         Err(err) => dialog::message(locale, &err, Icon::Error).await,
     }
+    // The backup also exists when only its copy to S3 failed.
+    load_backups.emit(());
 }
 
 /// Sends the file itself, so the browser reads it from the disk while it sends it. Does not load

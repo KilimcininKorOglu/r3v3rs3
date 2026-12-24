@@ -881,15 +881,16 @@ mod tests {
         std::fs::create_dir_all(dir.0.join("certs")).unwrap();
         std::fs::rename(large, dir.0.join("certs/large.pem")).unwrap();
 
-        let entry = crate::platform::disaster_recovery::create_dr_backup(
-            &dir.0,
-            Some("passphrase"),
-            true,
-            Some(&platform),
-        )
-        .await
-        .unwrap();
+        use crate::platform::{disaster_recovery, dr_replica::replicate_dr_backup};
+        let mut entry = disaster_recovery::create_dr_backup(&dir.0, Some("passphrase"))
+            .await
+            .unwrap();
+        replicate_dr_backup(&dir.0, &mut entry, &platform)
+            .await
+            .unwrap();
         assert!(entry.s3_replicated);
+        let listed = disaster_recovery::list_dr_backups(&dir.0).await.unwrap();
+        assert_eq!(listed, [entry.clone()]);
         let name = format!("disaster-recovery/{}.r3bundle", entry.id);
         let seen = seen.lock().unwrap();
         let parts: Vec<_> = seen.iter().filter(|(m, _, _)| m == "PUT").collect();

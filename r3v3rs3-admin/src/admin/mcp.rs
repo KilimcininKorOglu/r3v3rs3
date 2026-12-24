@@ -6443,7 +6443,7 @@ impl McpServer {
 
     /// Create a full system disaster recovery backup snapshot.
     #[tool(
-        description = "Pack the whole server state into one AES-256-GCM encrypted disaster recovery bundle: settings, ports, proxies, access lists, certificates, accounts, the platform database and the platform secrets key. `passphrase` encrypts it; keep it safe, because the bundle cannot be restored without it. `upload_s3` (default true) also copies the bundle to the S3 bucket of the backup settings. Returns the new bundle entry. Needs a token with the edit scope and an admin account."
+        description = "Pack the whole server state into one AES-256-GCM encrypted disaster recovery bundle: settings, ports, proxies, access lists, certificates, accounts, the platform database and the platform secrets key. `passphrase` encrypts it; keep it safe, because the bundle cannot be restored without it. `upload_s3` (default true) also copies the bundle to the S3 bucket of the backup settings; without a bucket the bundle stays local. When the copy fails, the tool returns the error and the local bundle stays in `list_disaster_recovery_backups`. Returns the new bundle entry. Needs a token with the edit scope and an admin account."
     )]
     async fn create_disaster_recovery_backup(
         &self,

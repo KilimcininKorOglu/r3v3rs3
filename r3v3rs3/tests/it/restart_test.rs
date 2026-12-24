@@ -71,7 +71,7 @@ impl Prepared {
         let dir = ServerDir::new(name, &config).await?;
         let proxy = panel_proxy("http", webui);
         dir.save_http_proxy(&panel, proxy.clone()).await?;
-        let backup = create_dr_backup(&dir.0, Some(PASSPHRASE), false, None).await?;
+        let backup = create_dr_backup(&dir.0, Some(PASSPHRASE)).await?;
         let gate = Arc::new(Gate::default());
         add_later_port(&dir, &panel, &later, proxy, gate.clone()).await?;
         Ok(Self {

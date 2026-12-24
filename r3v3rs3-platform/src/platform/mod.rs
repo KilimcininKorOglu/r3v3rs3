@@ -19,6 +19,7 @@ pub mod deploy;
 mod deploy_needed;
 pub mod disaster_recovery;
 mod dr_bundle;
+pub mod dr_replica;
 pub mod dr_restore;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
