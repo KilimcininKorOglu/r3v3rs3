@@ -3,9 +3,13 @@ use async_compression::{
     Level,
     tokio::bufread::{BrotliEncoder, GzipEncoder, ZstdEncoder},
 };
+use brotli::enc::{
+    StandardAlloc,
+    encode::{BrotliEncoderOperation, BrotliEncoderStateStruct},
+};
 use bytes::Bytes;
-use futures::TryStreamExt;
-use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
+use http_body_util::{BodyDataStream, BodyExt, StreamBody, combinators::BoxBody};
 use hyper::{
     HeaderMap, Method, Response, StatusCode,
     body::Frame,
@@ -73,9 +77,7 @@ impl ResponseCompression {
             return res;
         }
         if let Some(ref dict) = self.matched_dictionary {
-            let is_brotli = algorithm == CompressionAlgorithm::Dcb;
-            let lvl = level_to_i32(level, is_brotli);
-            res.map(|body| encode_dictionary_body(body, algorithm, dict.clone(), lvl))
+            res.map(|body| encode_dictionary_body(body, algorithm, dict, level))
         } else {
             res.map(|body| encode_body(body, algorithm, level))
         }
@@ -417,76 +419,168 @@ fn encode_body(
     BoxBody::new(StreamBody::new(frames))
 }
 
-fn compress_zstd_with_dict(
-    input: &[u8],
-    dict: &[u8],
-    level: i32,
-) -> Result<Vec<u8>, anyhow::Error> {
-    let mut compressor = zstd::bulk::Compressor::with_dictionary(level, dict)
-        .map_err(|e| anyhow::anyhow!("zstd dict init failed: {e}"))?;
-    compressor
-        .compress(input)
-        .map_err(|e| anyhow::anyhow!("zstd dict compression failed: {e}"))
-}
+type EncodedStream = Pin<Box<dyn Stream<Item = Result<Bytes, anyhow::Error>> + Send + Sync>>;
 
-fn compress_brotli_with_dict(
-    input: &[u8],
-    dict: &[u8],
-    quality: i32,
-) -> Result<Vec<u8>, anyhow::Error> {
-    let mut output = Vec::new();
-    let mut input_slice = input;
-    let mut input_buf = vec![0u8; 4096];
-    let mut output_buf = vec![0u8; 4096];
-    let params = brotli::enc::BrotliEncoderParams {
-        quality,
-        ..Default::default()
-    };
-    let alloc = brotli::enc::StandardAlloc::default();
-    let mut noop = |_context: &mut brotli::enc::interface::PredictionModeContextMap<
-        brotli::enc::interface::InputReferenceMut,
-    >,
-                    _commands: &mut [brotli::enc::interface::StaticCommand],
-                    _input_pair: brotli::enc::interface::InputPair,
-                    _alloc: &mut brotli::enc::StandardAlloc| {};
-    brotli::BrotliCompressCustomIoCustomDict(
-        &mut brotli::IoReaderWrapper(&mut input_slice),
-        &mut brotli::IoWriterWrapper(&mut output),
-        &mut input_buf[..],
-        &mut output_buf[..],
-        &params,
-        alloc,
-        &mut noop,
-        dict,
-        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Unexpected EOF"),
-    )
-    .map_err(|e| anyhow::anyhow!("brotli dict compression failed: {e:?}"))?;
-    Ok(output)
-}
-
+/// The body compressed with the dictionary, as a stream: each piece of the upstream body is
+/// compressed when it arrives, so the size of the response does not set the memory in use.
 fn encode_dictionary_body(
     body: BoxBody<Bytes, anyhow::Error>,
     algorithm: CompressionAlgorithm,
-    dict: Arc<CompressionDictionary>,
-    level: i32,
+    dict: &CompressionDictionary,
+    level: Level,
 ) -> BoxBody<Bytes, anyhow::Error> {
-    let stream = futures::stream::once(async move {
-        let collected = body.collect().await?;
-        let raw_bytes = collected.to_bytes();
-        let compressed = match algorithm {
-            CompressionAlgorithm::Dcz => {
-                compress_zstd_with_dict(&raw_bytes, dict.raw_data.as_bytes(), level)?
+    let dict = dict.raw_data.as_bytes();
+    let header = Bytes::from(dictionary_header(algorithm, dict));
+    let encoded = match algorithm {
+        CompressionAlgorithm::Dcb => brotli_dictionary_stream(body, dict, level),
+        _ => zstd_dictionary_stream(body, dict, level),
+    };
+    let frames = futures::stream::once(std::future::ready(Ok(header)))
+        .chain(encoded)
+        .map_ok(Frame::data);
+    BoxBody::new(StreamBody::new(frames))
+}
+
+fn zstd_dictionary_stream(
+    body: BoxBody<Bytes, anyhow::Error>,
+    dict: &[u8],
+    level: Level,
+) -> EncodedStream {
+    let reader = StreamReader::new(body.into_data_stream().map_err(io::Error::other));
+    match ZstdEncoder::with_dict(reader, level, dict) {
+        Ok(encoder) => Box::pin(ReaderStream::new(encoder).map_err(anyhow::Error::from)),
+        Err(err) => Box::pin(futures::stream::once(std::future::ready(Err(err.into())))),
+    }
+}
+
+fn brotli_dictionary_stream(
+    body: BoxBody<Bytes, anyhow::Error>,
+    dict: &[u8],
+    level: Level,
+) -> EncodedStream {
+    let encoder = BrotliDictionaryEncoder::new(dict, level_to_i32(level, true));
+    let state = (body.into_data_stream(), Some(encoder));
+    Box::pin(futures::stream::try_unfold(
+        state,
+        |(mut data, encoder)| async move {
+            let Some(mut encoder) = encoder else {
+                return Ok(None);
+            };
+            loop {
+                let encoded = match brotli_input(&mut data, &mut encoder).await? {
+                    BrotliInput::Held(held) => held,
+                    BrotliInput::Chunk(chunk) => encoder.process(&chunk)?,
+                    BrotliInput::End => {
+                        let rest =
+                            encoder.encode(&[], BrotliEncoderOperation::BROTLI_OPERATION_FINISH)?;
+                        return Ok(Some((rest, (data, None))));
+                    }
+                };
+                if !encoded.is_empty() {
+                    return Ok(Some((encoded, (data, Some(encoder)))));
+                }
             }
-            CompressionAlgorithm::Dcb => {
-                compress_brotli_with_dict(&raw_bytes, dict.raw_data.as_bytes(), level)?
+        },
+    ))
+}
+
+enum BrotliInput {
+    Chunk(Bytes),
+    /// The output that the encoder held while the upstream had nothing ready.
+    Held(Bytes),
+    End,
+}
+
+/// The next piece of the upstream body. The encoder collects up to a whole block before it
+/// writes, so while the upstream has nothing ready it first gives out what it holds: a slow
+/// body then reaches the client and is not kept in memory.
+async fn brotli_input(
+    data: &mut BodyDataStream<BoxBody<Bytes, anyhow::Error>>,
+    encoder: &mut BrotliDictionaryEncoder,
+) -> Result<BrotliInput, anyhow::Error> {
+    let next = match data.try_next().now_or_never() {
+        Some(ready) => ready?,
+        None if encoder.holds_input => return Ok(BrotliInput::Held(encoder.flush()?)),
+        None => data.try_next().await?,
+    };
+    Ok(next.map_or(BrotliInput::End, BrotliInput::Chunk))
+}
+
+/// A Brotli encoder that starts with a shared dictionary and takes the body piece by piece.
+struct BrotliDictionaryEncoder {
+    state: BrotliEncoderStateStruct<StandardAlloc>,
+    buffer: Vec<u8>,
+    /// The encoder took input since its last flush.
+    holds_input: bool,
+}
+
+impl BrotliDictionaryEncoder {
+    fn new(dict: &[u8], quality: i32) -> Self {
+        let mut state = BrotliEncoderStateStruct::new(StandardAlloc::default());
+        state.params.quality = quality;
+        state.set_custom_dictionary(dict.len(), dict);
+        Self {
+            state,
+            buffer: vec![0; 16 * 1024],
+            holds_input: false,
+        }
+    }
+
+    fn process(&mut self, chunk: &[u8]) -> Result<Bytes, anyhow::Error> {
+        self.holds_input = true;
+        self.encode(chunk, BrotliEncoderOperation::BROTLI_OPERATION_PROCESS)
+    }
+
+    /// Writes out everything that the encoder took in and did not write yet.
+    fn flush(&mut self) -> Result<Bytes, anyhow::Error> {
+        self.holds_input = false;
+        self.encode(&[], BrotliEncoderOperation::BROTLI_OPERATION_FLUSH)
+    }
+
+    /// Gives `input` to the encoder and returns the output that is ready. `PROCESS` can return
+    /// nothing while the encoder collects a block; `FINISH` returns the rest of the stream.
+    fn encode(
+        &mut self,
+        input: &[u8],
+        operation: BrotliEncoderOperation,
+    ) -> Result<Bytes, anyhow::Error> {
+        let finish = matches!(operation, BrotliEncoderOperation::BROTLI_OPERATION_FINISH);
+        let mut output = Vec::new();
+        let (mut available_in, mut next_in) = (input.len(), 0);
+        let mut callback = ignore_metablock;
+        loop {
+            let (mut available_out, mut next_out) = (self.buffer.len(), 0);
+            let ok = self.state.compress_stream(
+                operation,
+                &mut available_in,
+                input,
+                &mut next_in,
+                &mut available_out,
+                &mut self.buffer,
+                &mut next_out,
+                &mut None,
+                &mut callback,
+            );
+            anyhow::ensure!(ok, "brotli dictionary compression failed");
+            output.extend_from_slice(&self.buffer[..next_out]);
+            let done = if finish {
+                self.state.is_finished()
+            } else {
+                available_in == 0 && !self.state.has_more_output()
+            };
+            if done {
+                return Ok(output.into());
             }
-            _ => return Ok(Frame::data(raw_bytes)),
-        };
-        let mut framed = dictionary_header(algorithm, dict.raw_data.as_bytes());
-        framed.extend_from_slice(&compressed);
-        Ok(Frame::data(Bytes::from(framed)))
-    });
-    BoxBody::new(StreamBody::new(stream))
+        }
+    }
+}
+
+fn ignore_metablock(
+    _: &mut brotli::enc::interface::PredictionModeContextMap<brotli::InputReferenceMut>,
+    _: &mut [brotli::enc::interface::StaticCommand],
+    _: brotli::InputPair,
+    _: &mut StandardAlloc,
+) {
 }
 
 /// The fixed header of a dictionary-compressed body (RFC 9842 sections 4 and 5): the magic
@@ -700,10 +794,124 @@ mod tests {
                 sha2::Sha256::digest(dict_data.as_bytes())[..]
             );
         }
-        let mut decompressor =
-            zstd::bulk::Decompressor::with_dictionary(dict_data.as_bytes()).unwrap();
-        let decompressed = decompressor.decompress(&encoded[40..], 10 * 1024).unwrap();
+        let decompressed = decode(CompressionAlgorithm::Dcz, &encoded, dict_data.as_bytes());
         assert_eq!(String::from_utf8(decompressed).unwrap(), body);
+    }
+
+    const DICTIONARY: &str =
+        "{\"schema\":\"v1\",\"users\":[{\"id\":0,\"name\":\"\",\"mail\":\"\"}]}";
+
+    fn dictionary() -> CompressionDictionary {
+        CompressionDictionary {
+            id: r3v3rs3_api::id::ShortId::new(),
+            name: "Users Schema".to_string(),
+            match_pattern: "/api/*".to_string(),
+            path: "/.well-known/dict/users.dict".to_string(),
+            raw_data: DICTIONARY.to_string(),
+            sha256_sf: String::new(),
+        }
+    }
+
+    /// Bytes that do not repeat, so the encoder has output after little input.
+    fn noise(seed: u32, len: usize) -> Bytes {
+        let mut state = seed;
+        let next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        std::iter::repeat_with(next).take(len).collect()
+    }
+
+    /// A body that gives `chunks` and then, with `open`, never ends. It has nothing ready
+    /// before each chunk, as an upstream that sends slower than the proxy reads.
+    fn chunked(chunks: Vec<Bytes>, open: bool) -> BoxBody<Bytes, anyhow::Error> {
+        let sent = futures::stream::iter(chunks).then(|chunk| async move {
+            tokio::task::yield_now().await;
+            chunk
+        });
+        let frames = |chunk| Ok::<_, anyhow::Error>(Frame::data(chunk));
+        if open {
+            let stream = sent.chain(futures::stream::pending());
+            return BoxBody::new(StreamBody::new(stream.map(frames)));
+        }
+        BoxBody::new(StreamBody::new(sent.map(frames)))
+    }
+
+    /// Checks the header of RFC 9842 and decodes the stream after it with the dictionary.
+    fn decode(algorithm: CompressionAlgorithm, encoded: &[u8], dict: &[u8]) -> Vec<u8> {
+        use sha2::Digest;
+        let magic: &[u8] = match algorithm {
+            // RFC 9842 section 4: the Dictionary-Compressed Brotli magic number.
+            CompressionAlgorithm::Dcb => &[0xff, 0x44, 0x43, 0x42],
+            // RFC 9842 section 5: a Zstandard skippable frame of 32 bytes.
+            _ => &[0x5e, 0x2a, 0x4d, 0x18, 0x20, 0x00, 0x00, 0x00],
+        };
+        let (header, stream) = encoded.split_at(magic.len() + 32);
+        assert_eq!(&header[..magic.len()], magic);
+        assert_eq!(header[magic.len()..], sha2::Sha256::digest(dict)[..]);
+        let mut decoded = Vec::new();
+        if algorithm == CompressionAlgorithm::Dcb {
+            brotli::Decompressor::new_with_custom_dict(stream, 4096, dict.to_vec().into())
+                .read_to_end(&mut decoded)
+                .unwrap();
+        } else {
+            zstd::stream::Decoder::with_dictionary(stream, dict)
+                .unwrap()
+                .read_to_end(&mut decoded)
+                .unwrap();
+        }
+        decoded
+    }
+
+    /// RFC 9842 sections 4 and 5: the body after the header is one Brotli or Zstandard stream
+    /// that a client decodes with the dictionary. A body that arrives in many pieces must
+    /// decode to the same bytes.
+    #[tokio::test]
+    async fn a_dictionary_body_in_many_pieces_decodes_to_the_original() {
+        let dict = dictionary();
+        let chunks: Vec<Bytes> = (0..40)
+            .map(|i| match i % 2 {
+                0 => noise(i, 9000),
+                _ => Bytes::from(format!("{DICTIONARY},{{\"id\":{i}}}").repeat(50)),
+            })
+            .collect();
+        let original = chunks.concat();
+        for algorithm in [CompressionAlgorithm::Dcz, CompressionAlgorithm::Dcb] {
+            let level = default_level(algorithm);
+            let body =
+                encode_dictionary_body(chunked(chunks.clone(), false), algorithm, &dict, level);
+            let encoded = body.collect().await.unwrap().to_bytes();
+            let decoded = decode(algorithm, &encoded, DICTIONARY.as_bytes());
+            assert!(decoded == original, "{algorithm:?} decoded to another body");
+        }
+    }
+
+    /// The attack: a client that negotiates a dictionary asks for a response that never ends.
+    /// The proxy must compress what arrived and send it, not hold the body until its end.
+    #[tokio::test]
+    async fn a_dictionary_body_that_never_ends_is_sent_as_it_arrives() {
+        let dict = dictionary();
+        let chunks: Vec<Bytes> = (0..32).map(|i| noise(i, 64 * 1024)).collect();
+        for algorithm in [CompressionAlgorithm::Dcz, CompressionAlgorithm::Dcb] {
+            let level = default_level(algorithm);
+            let body =
+                encode_dictionary_body(chunked(chunks.clone(), true), algorithm, &dict, level);
+            let mut frames = body.into_data_stream();
+            let first_two = async { (frames.next().await, frames.next().await) };
+            let limit = std::time::Duration::from_secs(10);
+            let Ok((Some(Ok(header)), Some(Ok(data)))) =
+                tokio::time::timeout(limit, first_two).await
+            else {
+                panic!("{algorithm:?} sent nothing while the body was open");
+            };
+            let header_len = if algorithm == CompressionAlgorithm::Dcb {
+                36
+            } else {
+                40
+            };
+            assert_eq!(header.len(), header_len);
+            assert!(!data.is_empty());
+        }
     }
 
     #[test]
