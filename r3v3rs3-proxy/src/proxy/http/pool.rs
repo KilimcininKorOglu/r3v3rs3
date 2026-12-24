@@ -10,7 +10,7 @@ use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::Body,
-    header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderValue, UPGRADE},
+    header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderValue, TRANSFER_ENCODING, UPGRADE},
     http::uri::{Authority, Scheme},
 };
 use hyper_util::{
@@ -34,7 +34,7 @@ use url::Url;
 
 use super::affinity::{Affinity, CookieSlot};
 use super::body_limit::BodyLimit;
-use super::body_progress::{BodyProgress, read_whole};
+use super::body_progress::{BodyProgress, peek_body, read_whole};
 use super::client_ip::ProxiedClient;
 use super::mirror::Mirror;
 use super::redact::redact_uri;
@@ -673,8 +673,11 @@ impl Upstream {
             .insert(crate::proxy::connection_tracker::TrackedProxy(
                 self.proxy_id,
             ));
-        let req = self.mirror(req);
-        let result = self.send_request(req).await.map_err(|err| {
+        let result = match announce_body(req, self.request_timeout).await {
+            Ok(req) => self.send_request(self.mirror(req)).await,
+            Err(err) => Err(SendError::other(err)),
+        };
+        let result = result.map_err(|err| {
             if limit.exceeded() {
                 SendError::other(ProxyError::PayloadTooLarge)
             } else {
@@ -1076,6 +1079,25 @@ fn body_length<B: Body>(req: &Request<B>) -> Option<u64> {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok())
     })
+}
+
+/// Adds `Transfer-Encoding: chunked` to a `GET` or `HEAD` request with a body of unknown length.
+/// The HTTP/1 client drops such a body without the header, and an HTTP/2 connection drops the
+/// header.
+async fn announce_body(
+    req: Request<ProxyBody>,
+    limit: Duration,
+) -> Result<Request<ProxyBody>, ProxyError> {
+    let drops_body = [Method::GET, Method::HEAD].contains(req.method());
+    if !drops_body || body_length(&req).is_some() {
+        return Ok(req);
+    }
+    let (mut req, has_body) = peek_body(req, limit).await?;
+    if has_body {
+        let chunked = HeaderValue::from_static("chunked");
+        req.headers_mut().insert(TRANSFER_ENCODING, chunked);
+    }
+    Ok(req)
 }
 
 /// Copies the method, the URI, the version, the headers and the extensions of a request.

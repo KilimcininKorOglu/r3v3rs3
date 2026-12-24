@@ -3,8 +3,8 @@
 
 use super::error::ProxyError;
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Empty};
 use hyper::Request;
 use hyper::body::{Body, Frame, SizeHint};
 use pin_project_lite::pin_project;
@@ -117,14 +117,7 @@ where
     let mut body = std::pin::pin!(body);
     let mut data = Vec::new();
     loop {
-        let frame = if limit.is_zero() {
-            body.frame().await
-        } else {
-            tokio::time::timeout(limit, body.frame())
-                .await
-                .map_err(|_| ProxyError::RequestTimeout)?
-        };
-        match frame {
+        match next_frame(&mut body, limit).await? {
             None => return Ok(Ok(Bytes::from(data))),
             Some(Ok(frame)) => {
                 if let Ok(chunk) = frame.into_data() {
@@ -133,6 +126,89 @@ where
             }
             Some(Err(err)) => return Ok(Err(err)),
         }
+    }
+}
+
+/// Waits for the next frame of the body for at most `limit`. `Duration::ZERO` is no limit.
+async fn next_frame<B: Body + Unpin>(
+    body: &mut B,
+    limit: Duration,
+) -> Result<Option<Result<Frame<B::Data>, B::Error>>, ProxyError> {
+    if limit.is_zero() {
+        return Ok(body.frame().await);
+    }
+    tokio::time::timeout(limit, body.frame())
+        .await
+        .map_err(|_| ProxyError::RequestTimeout)
+}
+
+/// Reads the start of the request body to tell whether there is one. The headers do not tell it:
+/// an HTTP/2 or HTTP/3 request can have a body without a `Content-Length`. The returned request
+/// still has the whole body. The error is [`ProxyError::RequestTimeout`] when the client sends
+/// neither a part of the body nor its end for `limit`.
+pub async fn peek_body(
+    req: Request<ProxyBody>,
+    limit: Duration,
+) -> Result<(Request<ProxyBody>, bool), ProxyError> {
+    if req.body().is_end_stream() {
+        return Ok((req, false));
+    }
+    let (parts, mut inner) = req.into_parts();
+    let first = next_frame(&mut inner, limit).await?;
+    let has_body = first.is_some();
+    let body = if has_body {
+        BoxBody::new(PeekedBody { first, inner })
+    } else {
+        BoxBody::new(Empty::new().map_err(Into::into))
+    };
+    Ok((Request::from_parts(parts, body), has_body))
+}
+
+pin_project! {
+    /// A body whose first frame was already read. It sends that frame first.
+    struct PeekedBody {
+        first: Option<Result<Frame<Bytes>, anyhow::Error>>,
+        #[pin]
+        inner: ProxyBody,
+    }
+}
+
+impl PeekedBody {
+    fn peeked_len(&self) -> u64 {
+        match &self.first {
+            Some(Ok(frame)) => frame.data_ref().map_or(0, |data| data.len() as u64),
+            _ => 0,
+        }
+    }
+}
+
+impl Body for PeekedBody {
+    type Data = Bytes;
+    type Error = anyhow::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, anyhow::Error>>> {
+        let this = self.project();
+        match this.first.take() {
+            Some(first) => Poll::Ready(Some(first)),
+            None => this.inner.poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let (peeked, rest) = (self.peeked_len(), self.inner.size_hint());
+        let mut hint = SizeHint::new();
+        hint.set_lower(rest.lower().saturating_add(peeked));
+        if let Some(upper) = rest.upper() {
+            hint.set_upper(upper.saturating_add(peeked));
+        }
+        hint
     }
 }
 

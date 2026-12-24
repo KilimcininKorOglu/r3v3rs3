@@ -70,6 +70,47 @@ async fn request_bodies_are_limited() -> anyhow::Result<()> {
     .await
 }
 
+/// Sends a GET request whose body has no `Content-Length`, and returns the status and the response
+/// body.
+async fn get_with_stream(
+    client: &reqwest::Client,
+    port: &TestPort,
+    path: &str,
+) -> anyhow::Result<(u16, String)> {
+    let chunks = futures::stream::iter(["01234", "56789"].map(Ok::<_, std::io::Error>));
+    let body = reqwest::Body::wrap_stream(chunks);
+    let res = client.get(port.http_url(path)).body(body).send().await?;
+    Ok((res.status().as_u16(), res.text().await?))
+}
+
+/// Source: RFC 9110 section 9.3.1 lets a GET request carry content, and section 7.6 forbids an
+/// intermediary to drop it silently: a message is forwarded with its content. The body limit of
+/// the route applies to it as to every other body.
+#[tokio::test]
+async fn a_get_body_without_a_length_reaches_the_upstream_server() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let proxy = limited_proxy().await?;
+    let config = TestStorage::builder()
+        .ports(vec![http_port_entry("getbody", &port)])
+        .proxies(vec![http_proxy_entry("getbodyp", "getbody", proxy)])
+        .build();
+    with_server(config, |_| async move {
+        // reqwest sends no body with an HTTP/1.1 GET unless the header announces it.
+        let chunked = [("transfer-encoding".parse()?, "chunked".parse()?)];
+        let http1 = reqwest::Client::builder()
+            .default_headers(chunked.into_iter().collect())
+            .build()?;
+        let http2 = reqwest::Client::builder().http2_prior_knowledge().build()?;
+        for client in [&http1, &http2] {
+            let echoed = get_with_stream(client, &port, "/free").await?;
+            assert_eq!(echoed, (200, "0123456789".to_string()));
+            assert_eq!(get_with_stream(client, &port, "/small").await?.0, 413);
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Posts the body to the path and returns the status and the response body.
 async fn post(
     client: &reqwest::Client,
