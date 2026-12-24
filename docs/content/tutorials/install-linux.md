@@ -174,14 +174,23 @@ The script asks for the enrollment token interactively without echoing it, keepi
 ```ini
 [Service]
 Type=simple
+User=r3v3rs3
+Group=r3v3rs3
+SupplementaryGroups=docker
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
 Environment=R3V3RS3_AGENT_MASTER=master.example.com:9443
 Environment=R3V3RS3_AGENT_DATA_DIR=/var/lib/r3v3rs3-agent
 EnvironmentFile=-/var/lib/r3v3rs3-agent/token.env
-ExecStart=/usr/local/bin/r3-agent
+ExecStart=/usr/local/bin/r3-agent agent
 KillSignal=SIGINT
 Restart=always
 RestartSec=5
 ```
+
+The service does not run as root. It runs as the system user `r3v3rs3`, which the script creates, and it cannot load kernel modules. The capabilities let it manage the container logs of Docker, replace its own binary at an upgrade and keep the firewall table. The `docker` group still gives the agent full control of Docker, and that equals root access on the host.
+
+An agent from an earlier release runs as root until you run the script again with `--agent`. An upgrade from the **Targets** page replaces only the binary and leaves the service file as it is.
 
 The token stays in `token.env` (mode `0600`) only until the agent enrolls. The script waits up to 30 seconds for the enrollment, then deletes the file. When the enrollment fails, it prints the last 50 journal lines and stops. The **Targets** page shows the target as **Online** when the agent is connected.
 

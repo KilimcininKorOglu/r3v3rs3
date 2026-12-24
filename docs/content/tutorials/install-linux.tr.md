@@ -174,14 +174,23 @@ Script kayıt token'ını gizli (echo olmadan) ister, böylece secret süreç ar
 ```ini
 [Service]
 Type=simple
+User=r3v3rs3
+Group=r3v3rs3
+SupplementaryGroups=docker
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
 Environment=R3V3RS3_AGENT_MASTER=master.example.com:9443
 Environment=R3V3RS3_AGENT_DATA_DIR=/var/lib/r3v3rs3-agent
 EnvironmentFile=-/var/lib/r3v3rs3-agent/token.env
-ExecStart=/usr/local/bin/r3-agent
+ExecStart=/usr/local/bin/r3-agent agent
 KillSignal=SIGINT
 Restart=always
 RestartSec=5
 ```
+
+Servis root olarak çalışmaz. Script'in oluşturduğu `r3v3rs3` sistem kullanıcısıyla çalışır ve kernel modülü yükleyemez. Capability'ler agent'ın Docker container log'larını yönetmesini, güncellemede kendi binary'sini değiştirmesini ve firewall tablosunu tutmasını sağlar. Ancak `docker` grubu agent'a Docker üzerinde tam yetki verir ve bu yetki host üzerinde root erişimine eşittir.
+
+Eski bir sürümle kurulan agent, siz script'i `--agent` ile yeniden çalıştırana kadar root olarak çalışır. **Hedefler** sayfasından yapılan güncelleme yalnız binary'yi değiştirir, servis dosyasına dokunmaz.
 
 Token yalnız agent kaydolana kadar `token.env` dosyasında (mod `0600`) kalır. Script kayıt için en fazla 30 saniye bekler, sonra dosyayı siler. Kayıt başarısız olursa journal'ın son 50 satırını yazar ve durur. Agent bağlıyken **Hedefler** sayfası hedefi **Bağlı** olarak gösterir.
 

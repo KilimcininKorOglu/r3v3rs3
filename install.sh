@@ -258,6 +258,7 @@ create_admin() {
 	account_created=true
 }
 
+# Creates the user of the server and of the agent. The docker group gives it the Docker socket.
 create_service_user() {
 	if ! getent group docker >/dev/null 2>&1; then
 		groupadd -r docker 2>/dev/null || addgroup -S docker 2>/dev/null || true
@@ -270,7 +271,15 @@ create_service_user() {
 	if getent group docker >/dev/null 2>&1; then
 		usermod -aG docker r3v3rs3 2>/dev/null || addgroup r3v3rs3 docker 2>/dev/null || true
 	fi
-	chown -R r3v3rs3:r3v3rs3 "$CONFIG_DIR" "$LOG_DIR" 2>/dev/null || true
+	id -u r3v3rs3 >/dev/null 2>&1 || die "cannot create the r3v3rs3 user"
+	getent group docker >/dev/null 2>&1 || die "cannot create the docker group"
+}
+
+# Gives the data directory of the agent to its user, also after an install that ran as root. The
+# files of the Compose apps keep their owners, because running containers write there as their
+# own users.
+own_agent_data() {
+	find "$AGENT_DATA_DIR" -path "$AGENT_DATA_DIR/compose/*" -prune -o -exec chown -h r3v3rs3:r3v3rs3 {} +
 }
 
 write_unit() {
@@ -561,11 +570,20 @@ After=network-online.target docker.service
 
 [Service]
 Type=simple
+User=r3v3rs3
+Group=r3v3rs3
+SupplementaryGroups=docker
+# The DAC capabilities read and empty the container logs of Docker, which belong to root, write
+# the new binary at an upgrade and delete the files that the containers of a Compose app wrote.
+# CAP_NET_ADMIN lets the agent keep its nftables table when the master enables the firewall.
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ProtectKernelTunables=true
+ProtectKernelModules=true
 ProtectControlGroups=true
 # The automatic upgrade of the agent writes the new binary next to the running one and
 # renames it over the old one, so the directory of the binary must stay writable.
@@ -634,6 +652,7 @@ main_agent() {
 	choose_master
 	choose_token
 	install_binary "$target"
+	create_service_user
 
 	install -d -m 0700 "$AGENT_DATA_DIR"
 	if [ -n "$token" ]; then
@@ -649,6 +668,7 @@ main_agent() {
 		rm -f /etc/systemd/system/r3v3rs3-agent.service
 	fi
 
+	own_agent_data
 	write_agent_unit
 	start_agent
 
@@ -683,6 +703,7 @@ main() {
 	install -d -m 0750 "$LOG_DIR"
 	create_admin
 	create_service_user
+	chown -R r3v3rs3:r3v3rs3 "$CONFIG_DIR" "$LOG_DIR" 2>/dev/null || true
 
 	if systemctl is-active --quiet r3v3rs3 2>/dev/null; then
 		info "Stopping legacy r3v3rs3.service"
