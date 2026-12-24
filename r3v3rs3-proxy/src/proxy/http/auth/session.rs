@@ -489,6 +489,11 @@ impl SessionAuthenticator {
         B: Body<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
+        // A form that another site posts would sign the visitor in to the account of an attacker,
+        // and would use up the attempts of the visitor's address.
+        if !verify_origin(req.headers(), ctx) {
+            return cross_origin_rejected();
+        }
         let Some(form) = read_form(req.into_body()).await else {
             return text_response(StatusCode::BAD_REQUEST, "Bad Request");
         };
@@ -777,7 +782,9 @@ fn login_page(template: LoginTemplate<'_>, status: StatusCode) -> Response<Full<
         HeaderName::from_static("x-frame-options"),
         HeaderValue::from_static("DENY"),
     );
-    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // `no-referrer` would make the browser post the form with `Origin: null` (Fetch standard,
+    // "append a request Origin header"), which the sign-in refuses as a foreign page.
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     res
 }
 
@@ -994,6 +1001,46 @@ mod tests {
         }
     }
 
+    /// Source: login CSRF (OWASP CSRF cheat sheet, "Login CSRF"). A page of another site posts
+    /// the form with the account of the attacker, and the visitor then uses the site as that
+    /// account. The same post with wrong passwords would use up the attempts of the visitor.
+    #[tokio::test]
+    async fn a_sign_in_form_from_another_site_is_refused() {
+        let site = Site::new("session-csrf", 1, false).await;
+        let peer = "203.0.113.93";
+
+        // A page of another site, a sibling subdomain, and a sandboxed frame (`Origin: null`).
+        let foreign = [
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+            ("origin", "https://evil.example.com"),
+            ("origin", "null"),
+        ];
+        for from in foreign {
+            let forged = site
+                .post(peer, "username=owner&password=secret", from)
+                .await;
+            assert_eq!(forged.status(), StatusCode::FORBIDDEN, "{from:?}");
+            assert!(!forged.headers().contains_key(SET_COOKIE), "{from:?}");
+            // One failure would block the username for this address: a forged form counts none.
+            let wrong = site.post(peer, "username=owner&password=wrong", from).await;
+            assert_eq!(wrong.status(), StatusCode::FORBIDDEN, "{from:?}");
+        }
+
+        // A browser that sends no `Sec-Fetch-Site`, for example on plain HTTP, names the site in
+        // `Origin`.
+        let own = site
+            .post(
+                peer,
+                "username=owner&password=secret",
+                ("origin", "https://site.example.com"),
+            )
+            .await;
+        assert_eq!(own.status(), StatusCode::SEE_OTHER);
+        assert!(own.headers().contains_key(SET_COOKIE));
+        std::fs::remove_dir_all(&site.dir).unwrap();
+    }
+
     /// A six-digit code that the account does not accept.
     fn wrong_code(owner: &r3v3rs3_api::auth::Account) -> &'static str {
         let accepted = [
@@ -1108,9 +1155,13 @@ mod tests {
             CONTENT_SECURITY
         );
         assert_eq!(res.headers().get("x-frame-options").unwrap(), "DENY");
+        // Source: the Fetch standard ("append a request Origin header"). Under `no-referrer` the
+        // browser posts the form of this page with `Origin: null`, and the sign-in could not
+        // tell it from the form of another site. `same-origin` sends the address of the page
+        // only to the site itself.
         assert_eq!(
             res.headers().get(hyper::header::REFERRER_POLICY).unwrap(),
-            "no-referrer"
+            "same-origin"
         );
     }
 }
