@@ -6,12 +6,12 @@ use super::platform::platform_error;
 use super::{AppError, AppState};
 use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
+use crate::platform::volume_backup::OpenedFile;
 use axum::{
     Extension, Json,
-    body::Bytes,
+    body::Body,
     extract::{Path, Query, State},
-    http::header::CONTENT_DISPOSITION,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use r3v3rs3_api::{
     audit::AuditAction,
@@ -63,21 +63,31 @@ pub async fn download(
     Path(id): Path<ShortId>,
     Query(query): Query<FilePathQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let context = context(&state, &caller, id).await?;
-    check_path(&context.app, &query.path, false)?;
-    let content = context
+    let file = open(&state, &caller, id, &query).await?;
+    respond(file, &query.path).await
+}
+
+/// Opens a file inside a volume of the app, before the server stores any of it.
+pub(super) async fn open(
+    state: &AppState,
+    caller: &Caller,
+    id: ShortId,
+    query: &FilePathQuery,
+) -> Result<OpenedFile, AppError> {
+    let context = context(state, caller, id).await?;
+    let mount = check_path(&context.app, &query.path, false)?;
+    context
         .platform
-        .download_file(id, &query.path)
+        .open_file(id, mount.volume.as_str(), &query.path)
         .await
-        .map_err(platform_error)?;
-    let headers = [
-        ("content-type", "application/octet-stream".to_string()),
-        (
-            CONTENT_DISPOSITION.as_str(),
-            super::content_disposition_attachment(&query.path, "file"),
-        ),
-    ];
-    Ok((headers, content))
+        .map_err(platform_error)
+}
+
+/// The download of an opened file.
+pub(super) async fn respond(file: OpenedFile, path: &str) -> Result<Response, AppError> {
+    let file = file.store().await.map_err(platform_error)?;
+    let kind = ("application/octet-stream", "file");
+    Ok(super::backups::file_response(file, kind, path).into_response())
 }
 
 /// Writes `body` into a file inside a writable volume of the app.
@@ -95,13 +105,19 @@ pub async fn upload(
     Extension(caller): Extension<Caller>,
     Path(id): Path<ShortId>,
     Query(query): Query<FilePathQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Result<Json<()>, AppError> {
     let context = context(&state, &caller, id).await?;
-    check_path(&context.app, &query.path, true)?;
-    context
+    let mount = check_path(&context.app, &query.path, true)?;
+    // The body streams to disk; the platform bounds it while it arrives.
+    let size = context
         .platform
-        .upload_file(id, &query.path, body.to_vec())
+        .upload_file(
+            id,
+            mount.volume.as_str(),
+            &query.path,
+            body.into_data_stream(),
+        )
         .await
         .map_err(platform_error)?;
     audit(
@@ -109,7 +125,7 @@ pub async fn upload(
         &caller,
         AuditAction::UploadAppFile,
         id,
-        format!("upload {} ({} bytes)", query.path, body.len()),
+        format!("upload {} ({size} bytes)", query.path),
     )
     .await;
     Ok(Json(()))
@@ -346,7 +362,7 @@ pub async fn import_volume_archive(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Path((id, volume)): Path<(ShortId, String)>,
-    body: axum::body::Body,
+    body: Body,
 ) -> Result<Json<()>, AppError> {
     let context = context(&state, &caller, id).await?;
     // The body streams to disk; the platform bounds it while it arrives.

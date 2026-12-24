@@ -360,6 +360,90 @@ async fn a_commit_checks_out_without_its_branch() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The files of an app have no size limit of their own: a file that a container can hold goes in
+/// and comes back unchanged. The image has no shell, so nothing may run inside the container.
+#[tokio::test]
+#[ignore = "needs a Docker Engine; run with make test-runtime-docker"]
+async fn a_large_file_round_trips_through_the_volume_of_an_app() -> anyhow::Result<()> {
+    let volume = format!("r3v3rs3-files-{:08x}", rand::random::<u32>());
+    let source = json!({"type": "image", "image": IMAGE});
+    let name = volume.clone();
+    let result = with_app(source, |ctx, id| async move {
+        mount_volume(&ctx, &id, &name).await?;
+        deploy(&ctx, &id, "files").await?;
+        round_trip_large_file(&ctx, &id).await?;
+        delete_app(&ctx, &id).await
+    })
+    .await;
+    let removed = tokio::process::Command::new("docker")
+        .args(["volume", "rm", "--force", &volume])
+        .output()
+        .await?;
+    result?;
+    ensure!(removed.status.success(), "{removed:?}");
+    Ok(())
+}
+
+/// Mounts the named volume at `/data` of the app.
+async fn mount_volume(ctx: &Context, id: &str, volume: &str) -> anyhow::Result<()> {
+    let path = format!("/api/apps/{id}");
+    let mut app = call(ctx, Method::GET, &path, None).await?;
+    let mount = json!([{"volume": volume, "target": "/data", "read_only": false}]);
+    app["spec"]["volumes"] = mount;
+    let body = json!({"name": app["name"], "target": app["target"], "spec": app["spec"]});
+    call(ctx, Method::PUT, &path, Some(body)).await?;
+    Ok(())
+}
+
+/// Uploads 110 MiB, more than every older limit (a request body of 100 MiB, an upload of 16 MiB
+/// and a download of 64 MiB), and compares the download with it.
+async fn round_trip_large_file(ctx: &Context, id: &str) -> anyhow::Result<()> {
+    let mut content = vec![0u8; 110 * 1024 * 1024];
+    rand::fill(&mut content[..]);
+    let content = bytes::Bytes::from(content);
+    let files = format!("http://{}/api/apps/{id}/files", ctx.admin);
+    let query = "path=%2Fdata%2Flarge.bin";
+    let client = reqwest::Client::new();
+    let uploaded = client
+        .put(format!("{files}?{query}"))
+        .header("cookie", &ctx.cookie)
+        .body(content.clone())
+        .send()
+        .await?;
+    let status = uploaded.status();
+    ensure!(status == 200, "upload: {status} {}", uploaded.text().await?);
+    let downloaded = client
+        .get(format!("{files}/download?{query}"))
+        .header("cookie", &ctx.cookie)
+        // A compressed answer has no length, and random bytes gain nothing from it.
+        .header("accept-encoding", "identity")
+        .send()
+        .await?;
+    let status = downloaded.status();
+    ensure!(
+        status == 200,
+        "download: {status} {}",
+        downloaded.text().await?
+    );
+    let length = downloaded.content_length();
+    ensure!(length == Some(content.len() as u64), "{length:?}");
+    // No `==` in the message: it would print both files.
+    ensure!(
+        downloaded.bytes().await? == content,
+        "the downloaded file differs"
+    );
+    refuse_a_directory(ctx, id).await
+}
+
+/// A directory is no file. Its archive holds the whole tree, so the download must refuse it as a
+/// bad request and must not answer with a file that it finds inside.
+async fn refuse_a_directory(ctx: &Context, id: &str) -> anyhow::Result<()> {
+    let path = format!("/api/apps/{id}/files/download?path=%2Fdata");
+    let (status, text) = send(ctx.admin, Method::GET, &path, &ctx.cookie, None).await?;
+    ensure!(status == 400, "{status}, {} bytes", text.len());
+    Ok(())
+}
+
 /// Starts a server with the platform, adds an app with `source` and runs `check` on it. The
 /// containers and the network of the app are removed after a failed check too.
 async fn with_app<F, O>(source: Value, check: F) -> anyhow::Result<()>

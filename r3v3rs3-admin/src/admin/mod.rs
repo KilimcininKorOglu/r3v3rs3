@@ -718,8 +718,8 @@ fn auth_routes(pruners: &mut Vec<RateLimiterPruner>) -> anyhow::Result<OpenApiRo
 /// The largest webhook event. A push of many commits stays far below it.
 const MAX_HOOK_BODY: usize = 5 * 1024 * 1024;
 
-/// Maximum body limit for application file uploads (100MB).
-const MAX_APP_FILE_BODY: usize = 100 * 1024 * 1024;
+/// Maximum body limit for a certificate upload and a configuration restore (100MB).
+const MAX_CONFIG_BODY: usize = 100 * 1024 * 1024;
 
 /// Maximum body limit for volume archives (512MB).
 const MAX_ARCHIVE_BODY: usize = 512 * 1024 * 1024;
@@ -962,7 +962,7 @@ fn platform_routes() -> OpenApiRouter<AppState> {
                 .routes(routes!(platform::terminal))
                 .routes(routes!(app_files::list))
                 .routes(routes!(app_files::download))
-                .routes(routes!(app_files::upload).layer(DefaultBodyLimit::max(MAX_APP_FILE_BODY)))
+                .routes(routes!(app_files::upload))
                 .routes(routes!(app_files::delete))
                 .routes(routes!(
                     app_files::list_volume_backups,
@@ -1216,7 +1216,7 @@ fn cert_file_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(certs::list))
         .routes(routes!(certs::self_sign))
-        .routes(routes!(certs::upload).layer(DefaultBodyLimit::max(MAX_APP_FILE_BODY)))
+        .routes(routes!(certs::upload).layer(DefaultBodyLimit::max(MAX_CONFIG_BODY)))
         .routes(routes!(certs::delete_many))
         .routes(routes!(certs::check_coverage))
         .routes(routes!(certs::verify_cname))
@@ -1250,7 +1250,7 @@ fn config_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(config::get, config::put))
         .routes(routes!(config::test_notification))
         .routes(routes!(config::backup))
-        .routes(routes!(config::restore).layer(DefaultBodyLimit::max(MAX_APP_FILE_BODY)))
+        .routes(routes!(config::restore).layer(DefaultBodyLimit::max(MAX_CONFIG_BODY)))
 }
 
 /// The views of the running server: build info, CDN ranges, discovery and cluster state.

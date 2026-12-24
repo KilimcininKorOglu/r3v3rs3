@@ -5,30 +5,33 @@
 //! characters. Every call that changes an object first inspects it by name, checks that the name
 //! matches, and then uses the returned id.
 
-use super::{ContainerRuntime, PruneKeep};
+use super::{ArchiveStream, ContainerRuntime, FileContent, PruneKeep};
 use crate::kv::http::{
     ApiClient, Lines, RESPONSE_TIMEOUT, read_body, read_body_limited, read_json,
 };
 use anyhow::{Context as _, anyhow, bail};
 use bytes::Bytes;
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::header::CONTENT_TYPE;
+use futures::{StreamExt as _, TryStreamExt as _};
+use http_body_util::{BodyExt as _, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Method, Response, StatusCode};
 use r3v3rs3_api::container::{
     APP_LABEL, AppName, COMPOSE_PROJECT_LABEL, ContainerHealth, ContainerInfo, ContainerName,
     ContainerSpec, ContainerStats, ContainerSummary, ImageInfo, ImageRef, NetworkName, ProjectName,
     ResourceLimits,
 };
+use r3v3rs3_api::error::Error;
 use r3v3rs3_api::git::RelPath;
 use r3v3rs3_api::platform::{BuildKitConfig, FileEntry};
 use serde::de::DeserializeOwned;
 use serde_derive::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Read as _;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
+use tokio_util::io::ReaderStream;
 
 /// The time a pull may go without a progress line.
 const PULL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -50,10 +53,17 @@ const RAW_STREAM: &str = "application/vnd.docker.raw-stream";
 
 /// The largest directory listing that the archive endpoint may answer.
 const MAX_ARCHIVE_SIZE: usize = 128 * 1024 * 1024;
-/// The largest file that a download may return.
-const MAX_DOWNLOAD_SIZE: usize = 64 * 1024 * 1024;
-/// The largest file that an upload accepts.
+/// The largest file that an upload from memory accepts.
 const MAX_UPLOAD_SIZE: usize = 16 * 1024 * 1024;
+/// The bytes that a streamed upload reads at once.
+const STREAM_PIECE: usize = 256 * 1024;
+const TAR_BLOCK: u64 = 512;
+
+/// The header of an archive response that describes the requested path: base64 of a JSON object.
+const PATH_STAT: &str = "x-docker-container-path-stat";
+/// The type bits of `mode` in [`PATH_STAT`], which is a Go `fs.FileMode`: directory, symbolic
+/// link, device, named pipe, socket, character device and irregular. A regular file has none.
+const GO_MODE_TYPE: u32 = 1 << 31 | 1 << 27 | 1 << 26 | 1 << 25 | 1 << 24 | 1 << 21 | 1 << 19;
 
 /// The longest a command run inside a container may take. A dump or a recovery of a large
 /// database runs for hours, and a command that hangs must not hold the lock of its database
@@ -655,8 +665,13 @@ impl DockerRuntime {
         read_dir_archive(body.to_vec()).await
     }
 
-    /// The content of a file inside a container, up to `MAX_DOWNLOAD_SIZE`.
-    pub async fn download_file(&self, name: &ContainerName, path: &str) -> anyhow::Result<Vec<u8>> {
+    /// The size of the file at `path` inside a container, and the file as a tar archive in the
+    /// pieces that arrive.
+    pub async fn read_file(
+        &self,
+        name: &ContainerName,
+        path: &str,
+    ) -> anyhow::Result<(u64, ArchiveStream)> {
         let container = self.container_id(name).await?;
         let response = self
             .send(
@@ -671,8 +686,12 @@ impl DockerRuntime {
                 RESPONSE_TIMEOUT,
             )
             .await?;
-        let body = read_body_limited(response, MAX_DOWNLOAD_SIZE).await?;
-        extract_first_file(body.to_vec()).await
+        let stat = response
+            .headers()
+            .get(PATH_STAT)
+            .context("the engine did not describe the path")?;
+        let size = regular_file_size(stat.as_bytes(), path)?;
+        Ok((size, pieces_of(response, RESPONSE_TIMEOUT).boxed()))
     }
 
     /// Writes `bytes` into the file at `path` inside a container.
@@ -685,29 +704,55 @@ impl DockerRuntime {
         if bytes.len() > MAX_UPLOAD_SIZE {
             bail!("the file is larger than {MAX_UPLOAD_SIZE} bytes");
         }
+        let size = bytes.len() as u64;
+        let content = Box::new(std::io::Cursor::new(bytes));
+        self.write_file(name, path, content, size).await
+    }
+
+    /// Writes the `size` bytes of `content` into the file at `path` inside a container.
+    pub async fn write_file(
+        &self,
+        name: &ContainerName,
+        path: &str,
+        content: FileContent,
+        size: u64,
+    ) -> anyhow::Result<()> {
         let container = self.container_id(name).await?;
         let (parent, file) = split_parent(path)?;
-        let mut archive = tar::Builder::new(Vec::new());
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        archive.append_data(&mut header, file, bytes.as_slice())?;
-        let body = archive.into_inner()?;
+        let (archive, length) = file_archive(&file, content, size)?;
         let path = format!(
             "/containers/{}/archive?path={}",
             container.id,
             encode_path(&parent)
         );
+        self.put_archive(&path, archive, length, RESPONSE_TIMEOUT)
+            .await
+    }
+
+    /// Sends the `length` bytes of `archive`. It takes as long as the bytes keep moving, and
+    /// fails when the engine takes none of them for `idle`.
+    async fn put_archive(
+        &self,
+        path: &str,
+        archive: FileContent,
+        length: u64,
+        idle: Duration,
+    ) -> anyhow::Result<()> {
+        let (progress, moved) = watch::channel(());
+        let pieces = ReaderStream::with_capacity(archive, STREAM_PIECE).map_ok(move |piece| {
+            progress.send_replace(());
+            Frame::data(piece)
+        });
         let request = self
             .client
-            .builder(Method::PUT, &path)
+            .builder(Method::PUT, path)
             .header(CONTENT_TYPE, "application/x-tar")
-            .body(Full::new(Bytes::from(body)))?;
-        let response = self
-            .client
-            .send_with(request, RESPONSE_TIMEOUT, &[])
-            .await?;
+            .header(CONTENT_LENGTH, length)
+            .body(StreamBody::new(pieces))?;
+        let response = tokio::select! {
+            response = self.client.send_with(request, Duration::MAX, &[]) => response?,
+            _ = stalled(moved, idle) => bail!("the engine stopped reading the archive"),
+        };
         read_body(response).await?;
         Ok(())
     }
@@ -924,21 +969,72 @@ async fn read_dir_archive(body: Vec<u8>) -> anyhow::Result<Vec<FileEntry>> {
     .await?
 }
 
-/// The content of the first file entry of an archive.
-async fn extract_first_file(body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || {
-        let mut archive = tar::Archive::new(&body[..]);
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            if entry.header().entry_type().is_file() {
-                let mut content = Vec::new();
-                entry.read_to_end(&mut content)?;
-                return Ok(content);
-            }
+/// The size of the regular file that a [`PATH_STAT`] header describes. A directory is refused,
+/// because its archive holds the whole tree.
+fn regular_file_size(stat: &[u8], path: &str) -> anyhow::Result<u64> {
+    use base64::Engine as _;
+    #[derive(Deserialize)]
+    struct PathStat {
+        size: u64,
+        mode: u32,
+    }
+    let json = base64::engine::general_purpose::STANDARD.decode(stat)?;
+    let stat: PathStat = serde_json::from_slice(&json)?;
+    if stat.mode & GO_MODE_TYPE != 0 {
+        bail!(Error::InvalidFilePath {
+            path: path.to_string(),
+        });
+    }
+    Ok(stat.size)
+}
+
+/// The body of a response in the pieces that arrive. It ends with an error when no piece arrives
+/// for `idle`.
+fn pieces_of(
+    response: Response<Incoming>,
+    idle: Duration,
+) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send {
+    let body = Some(response.into_body().into_data_stream());
+    futures::stream::unfold(body, move |body| async move {
+        let mut body = body?;
+        match tokio::time::timeout(idle, body.next()).await {
+            Ok(None) => None,
+            Ok(Some(Ok(piece))) => Some((Ok(piece), Some(body))),
+            Ok(Some(Err(err))) => Some((Err(std::io::Error::other(err)), None)),
+            Err(err) => Some((Err(err.into()), None)),
         }
-        anyhow::bail!("the archive holds no file")
     })
-    .await?
+}
+
+/// A tar archive that holds `content` as the one file `name`, and the length of the archive.
+fn file_archive(name: &str, content: FileContent, size: u64) -> anyhow::Result<(FileContent, u64)> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(size);
+    header.set_mode(0o644);
+    let mut head = tar::Builder::new(Vec::new());
+    // The builder writes the entries of a long name and the header, and the content follows them.
+    head.append_data(&mut header, name, std::io::empty())?;
+    let head = head.get_ref().clone();
+    // A tar entry fills whole blocks, and two empty blocks end the archive.
+    let padding = size.next_multiple_of(TAR_BLOCK) - size;
+    let tail = vec![0u8; (padding + 2 * TAR_BLOCK) as usize];
+    let length = head.len() as u64 + size + tail.len() as u64;
+    let archive = std::io::Cursor::new(head)
+        .chain(content.take(size))
+        .chain(std::io::Cursor::new(tail));
+    Ok((Box::new(archive), length))
+}
+
+/// Waits until `moved` reports nothing for `idle`. A finished body gets `idle` once more, for the
+/// answer to it.
+async fn stalled(mut moved: watch::Receiver<()>, idle: Duration) {
+    loop {
+        match tokio::time::timeout(idle, moved.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return tokio::time::sleep(idle).await,
+            Err(_) => return,
+        }
+    }
 }
 
 fn registry_auth_header(auth: &r3v3rs3_api::platform::RegistryAuth) -> anyhow::Result<String> {
@@ -1305,8 +1401,22 @@ impl ContainerRuntime for DockerRuntime {
         DockerRuntime::list_dir(self, name, path).await
     }
 
-    async fn download_file(&self, name: &ContainerName, path: &str) -> anyhow::Result<Vec<u8>> {
-        DockerRuntime::download_file(self, name, path).await
+    async fn read_file(
+        &self,
+        name: &ContainerName,
+        path: &str,
+    ) -> anyhow::Result<(u64, ArchiveStream)> {
+        DockerRuntime::read_file(self, name, path).await
+    }
+
+    async fn write_file(
+        &self,
+        name: &ContainerName,
+        path: &str,
+        content: FileContent,
+        size: u64,
+    ) -> anyhow::Result<()> {
+        DockerRuntime::write_file(self, name, path, content, size).await
     }
 
     async fn upload_file(
@@ -2479,6 +2589,131 @@ mod tests {
             .unwrap()
             .into_info();
         assert_eq!(info.port_on_host(3478), None);
+    }
+
+    /// Docker Engine API, `ContainerArchive`: the header is base64 of a JSON object whose `mode`
+    /// is a Go `fs.FileMode`. The archive of a directory holds its whole tree, so a download of
+    /// one must be refused from the header, before the server stores any of it.
+    #[test]
+    fn only_a_regular_file_is_read_from_a_container() {
+        use base64::Engine as _;
+        let size = |mode: u32| {
+            let json = json!({"name": "x", "size": 13, "mode": mode, "linkTarget": ""});
+            let stat = base64::engine::general_purpose::STANDARD.encode(json.to_string());
+            regular_file_size(stat.as_bytes(), "/data/x")
+        };
+        assert_eq!(size(0o644).unwrap(), 13);
+        // Set-user-ID, set-group-ID and sticky are permissions, not a type.
+        assert_eq!(size(0o755 | 1 << 23 | 1 << 22 | 1 << 20).unwrap(), 13);
+        for kind in [31, 27, 26, 25, 24, 21, 19] {
+            let err = size(0o644 | 1 << kind).unwrap_err();
+            assert!(
+                matches!(err.downcast_ref(), Some(Error::InvalidFilePath { .. })),
+                "bit {kind}: {err}"
+            );
+        }
+        assert!(regular_file_size(b"not base64", "/data/x").is_err());
+    }
+
+    /// The octal size field of ustar ends at 8 GiB, and a file of a volume may be larger.
+    #[tokio::test]
+    async fn a_file_archive_names_a_size_above_eight_gib() {
+        let size = 9 * 1024 * 1024 * 1024;
+        let (mut archive, _) =
+            file_archive("large.bin", Box::new(tokio::io::repeat(7)), size).unwrap();
+        let mut head = [0u8; 512];
+        archive.read_exact(&mut head).await.unwrap();
+        let header = tar::Header::from_byte_slice(&head);
+        assert_eq!(header.entry_size().unwrap(), size);
+    }
+
+    /// Sends an archive of 64 MiB to an engine that waits `pause` before each MiB it reads, stops
+    /// after `reads` of them, and answers only when it has the whole archive.
+    async fn put_to_engine(reads: usize, pause: Duration, idle: Duration) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+        // Far more than the socket buffers hold, so the upload really waits for the engine.
+        const SIZE: u64 = 64 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let engine = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut piece = vec![0u8; 1024 * 1024];
+            for _ in 0..reads {
+                tokio::time::sleep(pause).await;
+                stream.read_exact(&mut piece).await?;
+            }
+            if reads as u64 * 1024 * 1024 < SIZE {
+                std::future::pending::<()>().await;
+            }
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            stream.write_all(answer).await?;
+            // The rest of the request is the head and the end of the archive.
+            tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+            anyhow::Ok(())
+        });
+        let tls = ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let endpoint = r3v3rs3_api::discovery::Endpoint::Tcp {
+            tls: false,
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let runtime = DockerRuntime::new(ApiClient::new(vec![endpoint], std::sync::Arc::new(tls)));
+        let content = Box::new(tokio::io::repeat(7));
+        let (archive, length) = file_archive("large.bin", content, SIZE)?;
+        let sent = runtime
+            .put_archive("/containers/abc/archive?path=/data", archive, length, idle)
+            .await;
+        engine.abort();
+        sent
+    }
+
+    /// A large file on a slow disk takes longer than any fixed time limit. Only an engine that
+    /// takes nothing more may end the upload.
+    #[tokio::test]
+    async fn a_slow_upload_goes_on_and_a_stalled_one_ends() {
+        let pause = Duration::from_millis(50);
+        let idle = Duration::from_millis(1500);
+        let started = std::time::Instant::now();
+        put_to_engine(64, pause, idle).await.unwrap();
+        assert!(started.elapsed() > idle, "the upload was not slow");
+
+        let stalled = put_to_engine(1, pause, idle);
+        let err = tokio::time::timeout(Duration::from_secs(20), stalled)
+            .await
+            .expect("a stalled upload must end")
+            .unwrap_err();
+        assert!(err.to_string().contains("stopped reading"), "{err}");
+    }
+
+    /// POSIX ustar: the entry fills whole blocks of 512 bytes and two empty blocks end the
+    /// archive. The length goes out as `Content-Length`, so it must be exact. A name above 100
+    /// bytes does not fit the header of its own entry.
+    #[tokio::test]
+    async fn a_file_archive_holds_the_file_and_has_the_announced_length() {
+        for (name, size) in [
+            ("empty".to_string(), 0),
+            ("block".to_string(), 512),
+            ("n".repeat(200), 1025),
+        ] {
+            let content = vec![7u8; size];
+            let reader = Box::new(std::io::Cursor::new(content.clone()));
+            let (mut archive, length) = file_archive(&name, reader, size as u64).unwrap();
+            let mut bytes = Vec::new();
+            archive.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes.len() as u64, length);
+            assert_eq!(bytes.len() % 512, 0);
+            assert!(bytes.ends_with(&[0u8; 1024]));
+            let mut archive = tar::Archive::new(&bytes[..]);
+            let mut entries = archive.entries().unwrap();
+            let mut entry = entries.next().unwrap().unwrap();
+            assert_eq!(entry.path().unwrap().to_string_lossy(), name);
+            let mut read = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut read).unwrap();
+            assert_eq!(read, content);
+        }
     }
 
     #[test]

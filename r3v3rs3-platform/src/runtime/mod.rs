@@ -15,6 +15,12 @@ use serde_derive::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+/// The pieces of an archive as they arrive.
+pub type ArchiveStream = futures::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>;
+
+/// The content of a file that is read while it is sent.
+pub type FileContent = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+
 /// The stopped containers that a prune keeps: those of stopped apps and those of apps that a job
 /// holds, because the start or the job starts them again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,13 +246,30 @@ pub trait ContainerRuntime: Send + Sync {
         anyhow::bail!("the runtime does not carry the files of a container");
     }
 
-    /// The content of a file inside the container.
-    async fn download_file(&self, name: &ContainerName, path: &str) -> anyhow::Result<Vec<u8>> {
+    /// The size of the file at `path` inside the container, and the file as a stream of a tar
+    /// archive. A path that is no regular file is refused before the stream starts.
+    async fn read_file(
+        &self,
+        name: &ContainerName,
+        path: &str,
+    ) -> anyhow::Result<(u64, ArchiveStream)> {
         let _ = (name, path);
         anyhow::bail!("the runtime does not carry the files of a container");
     }
 
-    /// Writes a file inside the container.
+    /// Writes the `size` bytes of `content` into a file inside the container, of any size.
+    async fn write_file(
+        &self,
+        name: &ContainerName,
+        path: &str,
+        content: FileContent,
+        size: u64,
+    ) -> anyhow::Result<()> {
+        let _ = (name, path, content, size);
+        anyhow::bail!("the runtime does not carry the files of a container");
+    }
+
+    /// Writes a small file inside the container.
     async fn upload_file(
         &self,
         name: &ContainerName,

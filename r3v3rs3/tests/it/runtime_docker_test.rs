@@ -675,11 +675,26 @@ const ROUND_TRIP_PATH: &str = "/data/r3v3rs3-test.txt";
 async fn file_round_trip(runtime: &DockerRuntime, names: &Names) -> anyhow::Result<()> {
     let content = b"r3v3rs3 files ok".to_vec();
     upload_and_list(runtime, names, &content).await?;
-    let downloaded = runtime
-        .download_file(&names.container, ROUND_TRIP_PATH)
-        .await?;
+    let downloaded = read_back(runtime, &names.container, ROUND_TRIP_PATH).await?;
     ensure_eq!(downloaded, content);
     remove_and_list(runtime, names).await
+}
+
+/// The content of a small file inside the container.
+async fn read_back(
+    runtime: &DockerRuntime,
+    name: &ContainerName,
+    path: &str,
+) -> anyhow::Result<Vec<u8>> {
+    use futures::TryStreamExt as _;
+    let (_, archive) = runtime.read_file(name, path).await?;
+    let pieces: Vec<bytes::Bytes> = archive.try_collect().await?;
+    let bytes = pieces.concat();
+    let mut archive = tar::Archive::new(&bytes[..]);
+    let mut entry = archive.entries()?.next().context("an empty archive")??;
+    let mut content = Vec::new();
+    std::io::Read::read_to_end(&mut entry, &mut content)?;
+    Ok(content)
 }
 
 /// Uploads the file and checks that the directory lists it as a file of its size.
@@ -960,7 +975,7 @@ async fn check_volumes_left(
         "the named volume {named} was removed with the container"
     );
     runtime.create_container(spec).await?;
-    let kept = runtime.download_file(&spec.name, "/data/kept.txt").await?;
+    let kept = read_back(runtime, &spec.name, "/data/kept.txt").await?;
     ensure_eq!(kept, b"kept".to_vec());
     Ok(())
 }

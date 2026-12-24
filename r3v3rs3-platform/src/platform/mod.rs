@@ -1409,18 +1409,6 @@ impl Platform {
         runtime.list_dir(&name, path).await
     }
 
-    /// The content of a file inside the container of the running deployment.
-    pub async fn download_file(&self, id: ShortId, path: &str) -> anyhow::Result<Vec<u8>> {
-        let (_, name, runtime) = self.file_runtime(id).await?;
-        runtime.download_file(&name, path).await
-    }
-
-    /// Writes a file inside the container of the running deployment.
-    pub async fn upload_file(&self, id: ShortId, path: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
-        let (_, name, runtime) = self.file_runtime(id).await?;
-        runtime.upload_file(&name, path, bytes).await
-    }
-
     /// Removes a file or a directory inside the container of the running deployment.
     pub async fn delete_path(&self, id: ShortId, path: &str) -> anyhow::Result<()> {
         let (_, name, runtime) = self.file_runtime(id).await?;

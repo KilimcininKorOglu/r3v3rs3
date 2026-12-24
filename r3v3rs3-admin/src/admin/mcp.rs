@@ -1202,18 +1202,20 @@ async fn response_text(response: axum::response::Response) -> Result<String, Err
 async fn small_text(response: axum::response::Response, limit: usize) -> Result<String, ErrorData> {
     let bytes = axum::body::to_bytes(response.into_body(), limit)
         .await
-        .map_err(|_| {
-            ErrorData::invalid_params(
-                format!("the content is larger than {limit} bytes; use the CLI to download it"),
-                None,
-            )
-        })?;
+        .map_err(|_| too_large(limit))?;
     String::from_utf8(bytes.to_vec()).map_err(|_| {
         ErrorData::invalid_params(
             "the content is not UTF-8 text; use the CLI to download it",
             None,
         )
     })
+}
+
+fn too_large(limit: usize) -> ErrorData {
+    ErrorData::invalid_params(
+        format!("the content is larger than {limit} bytes; use the CLI to download it"),
+        None,
+    )
 }
 
 /// An app and one of its volumes.
@@ -4574,15 +4576,15 @@ impl McpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let caller = caller_of(&parts)?;
         let (id, query) = params.query()?;
-        let response = super::app_files::download(
-            axum::extract::State(self.state.clone()),
-            axum::Extension(caller),
-            axum::extract::Path(id),
-            axum::extract::Query(query),
-        )
-        .await
-        .map_err(any_error)?;
-        let response = axum::response::IntoResponse::into_response(response);
+        let file = super::app_files::open(&self.state, &caller, id, &query)
+            .await
+            .map_err(any_error)?;
+        if file.size > MAX_TOOL_FILE as u64 {
+            return Err(too_large(MAX_TOOL_FILE));
+        }
+        let response = super::app_files::respond(file, &query.path)
+            .await
+            .map_err(any_error)?;
         let text = small_text(response, MAX_TOOL_FILE).await?;
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
@@ -4611,7 +4613,7 @@ impl McpServer {
             axum::Extension(caller),
             axum::extract::Path(id),
             axum::extract::Query(query),
-            axum::body::Bytes::from(params.content),
+            axum::body::Body::from(params.content),
         )
         .await
         .map_err(any_error)?;

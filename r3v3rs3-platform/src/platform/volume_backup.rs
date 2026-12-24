@@ -10,7 +10,7 @@ use super::Platform;
 use super::transfer::{DiskRoom, Scratch, fetch_to_file, push_file};
 use crate::clock::unix_ms;
 use crate::config::file::sync_file;
-use crate::runtime::ContainerRuntime;
+use crate::runtime::{ArchiveStream, ContainerRuntime};
 use anyhow::{Context as _, bail};
 use r3v3rs3_api::container::{
     ContainerName, ContainerSpec, ResourceLimits, RestartPolicy, VolumeMount,
@@ -306,6 +306,46 @@ impl Platform {
         Ok(size)
     }
 
+    /// Opens the file at `path` inside the volume of the running container for a download.
+    pub async fn open_file(
+        &self,
+        id: ShortId,
+        volume: &str,
+        path: &str,
+    ) -> anyhow::Result<OpenedFile> {
+        let (app, name, runtime) = self.file_runtime(id).await?;
+        let (size, content) = runtime.read_file(&name, path).await?;
+        Ok(OpenedFile {
+            size,
+            content,
+            scratch: self.volume_scratch(&app, volume).await?,
+            room: DiskRoom::new(&self.volume_backup_dir(&app.id.to_string(), volume))?,
+        })
+    }
+
+    /// Writes `body` into the file at `path` inside the volume of the running container, and
+    /// returns its size. The container gets nothing before the whole body is here.
+    pub async fn upload_file<S, E>(
+        &self,
+        id: ShortId,
+        volume: &str,
+        path: &str,
+        body: S,
+    ) -> anyhow::Result<u64>
+    where
+        S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+        E: std::fmt::Display,
+    {
+        let (app, name, runtime) = self.file_runtime(id).await?;
+        let scratch = self.volume_scratch(&app, volume).await?;
+        let mut room = DiskRoom::new(&self.volume_backup_dir(&app.id.to_string(), volume))?;
+        let received = scratch.path("file");
+        let size = receive(body, &received, &mut room).await?;
+        let content = Box::new(tokio::fs::File::open(&received).await?);
+        runtime.write_file(&name, path, content, size).await?;
+        Ok(size)
+    }
+
     /// Packs the volume of `mount` into the local file `dest`.
     async fn pack_volume(
         &self,
@@ -414,6 +454,49 @@ async fn open_sized(path: &Path) -> anyhow::Result<(tokio::fs::File, u64)> {
     Ok((file, size))
 }
 
+/// A file of a container whose content is on its way. The server holds nothing of it yet, so a
+/// caller can still refuse it for its size.
+pub struct OpenedFile {
+    pub size: u64,
+    content: ArchiveStream,
+    scratch: Scratch,
+    room: DiskRoom,
+}
+
+impl OpenedFile {
+    /// The content and its size. It goes through the disk of the server, so a file of any size
+    /// passes without being held in memory.
+    pub async fn store(mut self) -> anyhow::Result<(tokio::io::Take<tokio::fs::File>, u64)> {
+        let archive = self.scratch.path("file.tar");
+        receive(self.content, &archive, &mut self.room).await?;
+        open_archived_file(&archive).await
+    }
+}
+
+/// The first file in the local tar archive at `path`, opened at its content, and its size.
+async fn open_archived_file(
+    path: &Path,
+) -> anyhow::Result<(tokio::io::Take<tokio::fs::File>, u64)> {
+    use tokio::io::AsyncReadExt as _;
+    let path = path.to_path_buf();
+    let (file, size) = tokio::task::spawn_blocking(move || find_archived_file(&path)).await??;
+    Ok((tokio::fs::File::from_std(file).take(size), size))
+}
+
+fn find_archived_file(path: &Path) -> anyhow::Result<(std::fs::File, u64)> {
+    use std::io::{Seek as _, SeekFrom};
+    let mut archive = tar::Archive::new(std::fs::File::open(path)?);
+    for entry in archive.entries()? {
+        let entry = entry?;
+        if entry.header().entry_type().is_file() {
+            let mut file = std::fs::File::open(path)?;
+            file.seek(SeekFrom::Start(entry.raw_file_position()))?;
+            return Ok((file, entry.size()));
+        }
+    }
+    bail!("the archive holds no file")
+}
+
 /// The spec of a helper container: a name of its own, so two jobs of one app never meet.
 fn helper_spec(
     app: &AppEntry,
@@ -487,7 +570,7 @@ where
     let mut out = tokio::fs::File::create(dest).await?;
     let mut size = 0u64;
     while let Some(piece) = body.next().await {
-        let piece = piece.map_err(|err| anyhow::anyhow!("the archive upload failed: {err}"))?;
+        let piece = piece.map_err(|err| anyhow::anyhow!("the transfer failed: {err}"))?;
         room.take(piece.len() as u64)?;
         size += piece.len() as u64;
         out.write_all(&piece).await?;

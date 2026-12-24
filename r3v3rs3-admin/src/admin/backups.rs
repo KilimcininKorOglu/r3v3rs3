@@ -94,10 +94,10 @@ pub async fn download(
 /// The content type and the fallback file name of a database dump download.
 const DUMP_DOWNLOAD: (&str, &str) = ("application/octet-stream", "backup.dump.gz");
 
-/// A download of an opened backup file, sent in pieces as it is read, so a backup of any size
-/// passes without being held in memory.
+/// A download of an opened file, sent in pieces as it is read, so a file of any size passes
+/// without being held in memory.
 pub(super) fn file_response(
-    (file, size): (tokio::fs::File, u64),
+    (file, size): (impl tokio::io::AsyncRead + Send + 'static, u64),
     (content_type, fallback): (&str, &str),
     filename: &str,
 ) -> ([(&'static str, String); 3], axum::body::Body) {

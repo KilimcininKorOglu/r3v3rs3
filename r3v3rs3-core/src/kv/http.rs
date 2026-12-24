@@ -4,7 +4,7 @@
 use anyhow::{Context as _, anyhow, bail};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::client::conn::http1;
 use hyper::header::{HOST, HeaderValue, USER_AGENT};
 use hyper::http::request::Builder;
@@ -170,12 +170,16 @@ impl ApiClient {
 
     /// Sends the request and waits for the response headers up to `timeout`. A status in
     /// `allowed` is not an error.
-    pub async fn send_with(
+    pub async fn send_with<B>(
         &self,
-        mut request: Request<Full<Bytes>>,
+        mut request: Request<B>,
         timeout: Duration,
         allowed: &[StatusCode],
-    ) -> anyhow::Result<Response<Incoming>> {
+    ) -> anyhow::Result<Response<Incoming>>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let (io, endpoint) = self.connect().await?;
         add_request_headers(&mut request, endpoint)?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(io)).await?;
@@ -237,10 +241,7 @@ impl ApiClient {
 }
 
 /// Sets the `Host` header of `endpoint` and the `User-Agent` header of the release.
-fn add_request_headers(
-    request: &mut Request<Full<Bytes>>,
-    endpoint: &Endpoint,
-) -> anyhow::Result<()> {
+fn add_request_headers<B>(request: &mut Request<B>, endpoint: &Endpoint) -> anyhow::Result<()> {
     let host = HeaderValue::from_str(&host_header(endpoint))?;
     request.headers_mut().insert(HOST, host);
     let agent = HeaderValue::from_str(&crate::release::user_agent("r3v3rs3")?)?;

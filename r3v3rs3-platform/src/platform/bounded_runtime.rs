@@ -278,14 +278,6 @@ impl ContainerRuntime for BoundedRuntime {
         self.inner.list_dir(name, path).await
     }
 
-    async fn download_file(&self, name: &ContainerName, path: &str) -> anyhow::Result<Vec<u8>> {
-        let out = self.inner.download_file(name, path).await?;
-        if out.len() > self.read_limit() {
-            self.record(format!("download of {path}: {} bytes", out.len()));
-        }
-        Ok(out)
-    }
-
     async fn upload_file(
         &self,
         name: &ContainerName,
