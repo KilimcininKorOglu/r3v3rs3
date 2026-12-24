@@ -201,7 +201,7 @@ r3v3rs3, canlı Prometheus trafik ve çalışma zamanı metriklerini izleyen, an
 
 #### Admin API
 
-- `GET /api/system/anomalies`: Aktif anomalileri, son anomali geçmişini, canlı metrikleri ve mevcut kural eşiklerini döndürür.
+- `GET /api/system/anomalies`: Aktif anomalileri, son anomali geçmişini, 10 saniyede bir yapılan son değerlendirmenin metriklerini ve mevcut kural eşiklerini döndürür. Bu isteği göndermek, sunucunun yaptığı ölçümü değiştirmez.
 - `GET /api/system/anomalies/rules`: Mevcut anomali alarm eşik kurallarını döndürür.
 - `PUT /api/system/anomalies/rules`: Anomali alarm eşik kurallarını günceller.
 - `POST /api/system/anomalies/dismiss`: Aktif durumdaki tüm anomali alarmlarını temizler.

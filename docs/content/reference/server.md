@@ -201,7 +201,7 @@ r3v3rs3 includes an autonomous real-time anomaly detection engine that monitors 
 
 #### Admin API
 
-- `GET /api/system/anomalies`: Returns the current snapshot of active anomalies, recent anomaly history, live metrics, and active alert rules.
+- `GET /api/system/anomalies`: Returns the current snapshot of active anomalies, recent anomaly history, the metrics of the last 10-second evaluation, and active alert rules. A read does not change what the server measures.
 - `GET /api/system/anomalies/rules`: Returns current anomaly alert threshold rules.
 - `PUT /api/system/anomalies/rules`: Updates anomaly alert threshold rules.
 - `POST /api/system/anomalies/dismiss`: Dismisses all currently active anomaly alerts.

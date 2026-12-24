@@ -28,6 +28,8 @@ pub struct AnomalyMonitorState {
     recent_anomalies: Mutex<VecDeque<AnomalyAlert>>,
     cooldowns: Mutex<HashMap<AnomalyKind, Instant>>,
     prev_stats: Mutex<Option<(u64, u64, Instant)>>,
+    /// The metrics of the last evaluation cycle.
+    last_metrics: Mutex<RealtimeMetrics>,
 }
 
 impl AnomalyMonitorState {
@@ -49,6 +51,7 @@ impl AnomalyMonitorState {
             recent_anomalies: Mutex::new(VecDeque::new()),
             cooldowns: Mutex::new(HashMap::new()),
             prev_stats: Mutex::new(None),
+            last_metrics: Mutex::default(),
         }
     }
 
@@ -70,6 +73,31 @@ impl AnomalyMonitorState {
     pub fn dismiss_all(&self) {
         self.active_anomalies.lock().unwrap().clear();
     }
+
+    /// Measures the time since the last sample. Only the evaluation cycle calls it, because each
+    /// call starts a new time window.
+    fn sample(&self, total_reqs: u64, total_5xx: u64, now: Instant) -> RealtimeMetrics {
+        let (_, _, p99) = stats::latency_quantiles();
+        let previous = self
+            .prev_stats
+            .lock()
+            .unwrap()
+            .replace((total_reqs, total_5xx, now));
+        let (current_rps, error_rate_5xx_percent) =
+            rates_since(previous, total_reqs, total_5xx, now);
+        let metrics = RealtimeMetrics {
+            p99_latency_ms: p99 * 1000.0,
+            error_rate_5xx_percent,
+            current_rps,
+            event_loop_lag_ms: crate::system_metrics::event_loop_lag_micros() as f64 / 1000.0,
+        };
+        *self.last_metrics.lock().unwrap() = metrics;
+        metrics
+    }
+
+    fn last_metrics(&self) -> RealtimeMetrics {
+        *self.last_metrics.lock().unwrap()
+    }
 }
 
 pub fn get_or_init_state(config_dir: &Path) -> &'static AnomalyMonitorState {
@@ -90,19 +118,27 @@ pub fn ensure_anomaly_monitor_running(state: AppState, config_dir: PathBuf) {
 
 async fn run_evaluation_cycle(state: &AppState, config_dir: &Path) {
     let monitor = get_or_init_state(config_dir);
+    let statuses = stats::snapshot_http_statuses();
+    let total_reqs = statuses.iter().map(|(_, count)| count).sum();
+    let total_5xx = statuses
+        .iter()
+        .find(|(class, _)| *class == "5xx")
+        .map_or(0, |(_, count)| *count);
+    // The snapshot shows the metrics also while the alerts are off.
+    let metrics = monitor.sample(total_reqs, total_5xx, Instant::now());
+
     let rules = monitor.get_rules();
     if !rules.enabled {
         monitor.active_anomalies.lock().unwrap().clear();
         return;
     }
 
-    let now_instant = Instant::now();
-    let metrics = calculate_realtime_metrics(monitor, now_instant);
     let detected = detect_anomalies(&rules, &metrics);
 
     update_active_and_recent_anomalies(monitor, detected, state).await;
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct RealtimeMetrics {
     p99_latency_ms: f64,
     error_rate_5xx_percent: f64,
@@ -110,61 +146,27 @@ struct RealtimeMetrics {
     event_loop_lag_ms: f64,
 }
 
-fn calculate_realtime_metrics(
-    monitor: &AnomalyMonitorState,
-    now_instant: Instant,
-) -> RealtimeMetrics {
-    let (_, _, p99) = stats::latency_quantiles();
-    let p99_latency_ms = p99 * 1000.0;
-    let lag_micros = crate::system_metrics::event_loop_lag_micros();
-    let event_loop_lag_ms = lag_micros as f64 / 1000.0;
-
-    let total_5xx = stats::snapshot_http_statuses()
-        .into_iter()
-        .find(|(k, _)| *k == "5xx")
-        .map(|(_, c)| c)
-        .unwrap_or(0);
-
-    let (current_rps, error_rate_5xx_percent) = {
-        let mut prev_guard = monitor.prev_stats.lock().unwrap();
-        compute_rates_and_percentages(&mut prev_guard, total_5xx, now_instant)
-    };
-
-    RealtimeMetrics {
-        p99_latency_ms,
-        error_rate_5xx_percent,
-        current_rps,
-        event_loop_lag_ms,
-    }
-}
-
-fn compute_rates_and_percentages(
-    prev_guard: &mut Option<(u64, u64, Instant)>,
+/// The requests per second and the percentage of 5xx answers since the previous sample.
+fn rates_since(
+    previous: Option<(u64, u64, Instant)>,
+    total_reqs: u64,
     total_5xx: u64,
-    now_instant: Instant,
+    now: Instant,
 ) -> (f64, f64) {
-    let total_reqs = stats::snapshot_http_statuses()
-        .into_iter()
-        .map(|(_, c)| c)
-        .sum::<u64>();
+    let Some((prev_reqs, prev_5xx, prev_time)) = previous else {
+        return (0.0, 0.0);
+    };
+    let elapsed = now.duration_since(prev_time).as_secs_f64().max(0.1);
+    let delta_reqs = total_reqs.saturating_sub(prev_reqs);
+    let delta_5xx = total_5xx.saturating_sub(prev_5xx);
 
-    if let Some((prev_reqs, prev_5xx, prev_time)) = *prev_guard {
-        *prev_guard = Some((total_reqs, total_5xx, now_instant));
-        let elapsed = now_instant.duration_since(prev_time).as_secs_f64().max(0.1);
-        let delta_reqs = total_reqs.saturating_sub(prev_reqs);
-        let delta_5xx = total_5xx.saturating_sub(prev_5xx);
-
-        let rps = delta_reqs as f64 / elapsed;
-        let err_pct = if delta_reqs >= 5 {
-            (delta_5xx as f64 / delta_reqs as f64) * 100.0
-        } else {
-            0.0
-        };
-        (rps, err_pct)
+    let rps = delta_reqs as f64 / elapsed;
+    let err_pct = if delta_reqs >= 5 {
+        (delta_5xx as f64 / delta_reqs as f64) * 100.0
     } else {
-        *prev_guard = Some((total_reqs, total_5xx, now_instant));
-        (0.0, 0.0)
-    }
+        0.0
+    };
+    (rps, err_pct)
 }
 
 fn detect_anomalies(rules: &AnomalyAlertRules, m: &RealtimeMetrics) -> Vec<AnomalyAlert> {
@@ -368,7 +370,7 @@ pub async fn get_snapshot(
     };
     let monitor = get_or_init_state(&config_dir);
     let rules = monitor.get_rules();
-    let metrics = calculate_realtime_metrics(monitor, Instant::now());
+    let metrics = monitor.last_metrics();
     let active = monitor.active_anomalies.lock().unwrap().clone();
     let recent = monitor
         .recent_anomalies
@@ -481,5 +483,32 @@ pub struct StatusCodeJson;
 impl axum::response::IntoResponse for StatusCodeJson {
     fn into_response(self) -> axum::response::Response {
         axum::http::StatusCode::OK.into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Source: GET is a safe method (RFC 9110 section 9.2.1), so a reader of the snapshot must not
+    /// change what the monitor measures. 300 requests with 30 errors in 10 seconds are 30 requests
+    /// per second and 10 percent.
+    #[test]
+    fn a_reader_does_not_change_the_measured_window() {
+        let monitor = AnomalyMonitorState::new(std::env::temp_dir().join("r3-anomaly-window"));
+        let start = Instant::now();
+        let window = Duration::from_secs(10);
+        monitor.sample(0, 0, start);
+        let first = monitor.sample(100, 0, start + window);
+        assert_eq!(first.current_rps, 10.0);
+
+        for _ in 0..3 {
+            assert_eq!(monitor.last_metrics(), first);
+        }
+
+        let second = monitor.sample(400, 30, start + 2 * window);
+        assert_eq!(second.current_rps, 30.0);
+        assert_eq!(second.error_rate_5xx_percent, 10.0);
+        assert_eq!(monitor.last_metrics(), second);
     }
 }
