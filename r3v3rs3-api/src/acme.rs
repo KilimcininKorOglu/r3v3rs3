@@ -657,7 +657,12 @@ impl DnsProvider {
         }
     }
 
+    /// Fills the empty secrets from the stored settings. A new address gets no stored secret,
+    /// because the account that names the address would then read the secret there.
     pub fn restore_secrets(&mut self, previous: &Self) {
+        if self.custom_addresses() != previous.custom_addresses() {
+            return;
+        }
         match (self, previous) {
             (Self::Token(provider), Self::Token(old)) => provider.restore_secrets(old),
             (Self::Keyed(provider), Self::Keyed(old)) => provider.restore_secrets(old),
@@ -1053,6 +1058,27 @@ mod test {
             request.validate(),
             Err(Error::AcmeWebhookUrlInvalid { url }) if url == "http://dns-hook.example.com/acme"
         ));
+    }
+
+    /// The attack: an account that cannot read the stored token changes the address of the provider
+    /// to its own server and leaves the token empty, so the server sends the stored token there.
+    #[test]
+    fn a_stored_secret_does_not_follow_a_new_address() -> Result<(), serde_json::Error> {
+        let provider = |url: &str, token: &str| {
+            serde_json::from_value::<DnsProvider>(serde_json::json!({
+                "provider": "webhook", "url": url, "token": token,
+            }))
+        };
+        let stored = provider("https://dns.example.com/hook", "stored-token")?;
+
+        let mut same = provider("https://dns.example.com/hook", "")?;
+        same.restore_secrets(&stored);
+        assert_eq!(same, stored);
+
+        let mut moved = provider("https://attacker.example.net/hook", "")?;
+        moved.restore_secrets(&stored);
+        assert_eq!(moved, provider("https://attacker.example.net/hook", "")?);
+        Ok(())
     }
 
     #[test]
