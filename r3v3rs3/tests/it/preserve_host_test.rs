@@ -1,10 +1,15 @@
 use axum_server::tls_rustls::RustlsConfig;
 use r3v3rs3::certs::Cert;
-use r3v3rs3_api::proxy::HttpProxy;
+use r3v3rs3_api::mirror::Mirror;
+use r3v3rs3_api::proxy::{HttpProxy, Route, Server};
+use r3v3rs3_api::upstream::HealthCheck;
 use reqwest::StatusCode;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use url::Url;
 
 use crate::common;
 use common::{
@@ -156,23 +161,29 @@ fn tls_config(cert: &Cert, alpn: &[&[u8]]) -> anyhow::Result<RustlsConfig> {
     Ok(RustlsConfig::from_config(Arc::new(config)))
 }
 
-/// Serves `echo_app(name)` over TLS on a new port with the ALPN protocols.
-async fn serve_tls(cert: &Cert, name: &'static str, alpn: &[&[u8]]) -> anyhow::Result<TestPort> {
+/// Serves the app over TLS on a new port with the ALPN protocols.
+async fn serve_tls(cert: &Cert, app: axum::Router, alpn: &[&[u8]]) -> anyhow::Result<TestPort> {
     let port = alloc_tcp_port().await?;
     tokio::spawn(
         axum_server::bind_rustls(port.socket_addr(), tls_config(cert, alpn)?)
-            .serve(echo_app(name).into_make_service()),
+            .serve(app.into_make_service()),
     );
     Ok(port)
+}
+
+/// A new CA and a certificate for `localhost` that it signed.
+fn localhost_cert() -> anyhow::Result<(Arc<Cert>, Arc<Cert>)> {
+    let root = Arc::new(Cert::new_ca()?);
+    let cert = Arc::new(Cert::new_self_signed(&["localhost".parse()?], &root)?);
+    Ok((root, cert))
 }
 
 #[tokio::test]
 async fn a_tls_upstream_receives_the_client_host_over_http2_and_http1() -> anyhow::Result<()> {
     let port = alloc_tcp_port().await?;
-    let root = Arc::new(Cert::new_ca()?);
-    let cert = Arc::new(Cert::new_self_signed(&["localhost".parse()?], &root)?);
-    let h2 = serve_tls(&cert, "h2", &[b"h2", b"http/1.1"]).await?;
-    let http1 = serve_tls(&cert, "http1", &[b"http/1.1"]).await?;
+    let (root, cert) = localhost_cert()?;
+    let h2 = serve_tls(&cert, echo_app("h2"), &[b"h2", b"http/1.1"]).await?;
+    let http1 = serve_tls(&cert, echo_app("http1"), &[b"http/1.1"]).await?;
 
     let routes = [
         ("/h2", h2.https_url("/").to_string()),
@@ -203,6 +214,105 @@ async fn a_tls_upstream_receives_the_client_host_over_http2_and_http1() -> anyho
             answer(&port, "/http1").await?,
             format!(r#"http1 HTTP/1.1 None Some("{CLIENT_HOST}")"#)
         );
+        Ok(())
+    })
+    .await
+}
+
+/// The requests that the servers received: the HTTP version, the path, and every name that the
+/// request gives the server in its URI authority and its `Host` header.
+type Received = Arc<Mutex<BTreeSet<String>>>;
+
+/// An upstream app that adds each request to `received`.
+fn recording_app(received: Received) -> axum::Router {
+    axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let authority = req.uri().authority().map(ToString::to_string);
+        let host = req
+            .headers()
+            .get(reqwest::header::HOST)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+        let names: BTreeSet<String> = authority.into_iter().chain(host).collect();
+        let line = format!("{:?} {} {names:?}", req.version(), req.uri().path());
+        received.lock().unwrap().insert(line);
+        async { "ok" }
+    })
+}
+
+/// The URL with a user name and a password.
+fn with_userinfo(mut url: Url) -> String {
+    url.set_username("user").unwrap();
+    url.set_password(Some("s3cr3t")).unwrap();
+    url.to_string()
+}
+
+/// A route whose server and mirror server are `upstream`, with userinfo in both URLs.
+fn userinfo_route(path: &str, upstream: &TestPort) -> anyhow::Result<Route> {
+    let copy = with_userinfo(upstream.https_url("/copy"));
+    Ok(Route {
+        mirror: Some(Mirror {
+            servers: vec![Server::new(copy.parse()?)],
+            percent: 100,
+            max_body_size: 8,
+        }),
+        ..http_route(path, &with_userinfo(upstream.https_url("/app")), None)
+    })
+}
+
+/// A proxy with a health check and one route per upstream server, with userinfo in every URL.
+fn userinfo_proxy(h2: &TestPort, http1: &TestPort) -> anyhow::Result<HttpProxy> {
+    Ok(HttpProxy {
+        vhosts: vec![CLIENT_HOST.parse()?],
+        routes: vec![userinfo_route("/h2", h2)?, userinfo_route("/http1", http1)?],
+        health_check: HealthCheck {
+            interval: Duration::from_millis(200),
+            path: "/health".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// The proxied request, the mirror copy and the health check of each upstream server, which name
+/// the server only by its host and port.
+fn requests_without_userinfo(h2: &TestPort, http1: &TestPort) -> BTreeSet<String> {
+    let mut requests = BTreeSet::new();
+    for (version, upstream) in [("HTTP/2.0", h2), ("HTTP/1.1", http1)] {
+        let name = format!("localhost:{}", upstream.socket_addr().port());
+        for path in ["/app", "/copy", "/health"] {
+            requests.insert(format!("{version} {path} {{{name:?}}}"));
+        }
+    }
+    requests
+}
+
+/// RFC 9110 section 7.2: `Host` is the host and the port of the target URI. RFC 9113 section
+/// 8.3.1: `:authority` must not include the userinfo of an http or https URI. The rule holds for a
+/// proxied request, its mirror copy and the active health check.
+#[tokio::test]
+async fn no_request_to_an_upstream_names_the_userinfo_of_its_url() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let (root, cert) = localhost_cert()?;
+    let received = Received::default();
+    let h2 = serve_tls(&cert, recording_app(received.clone()), &[b"h2"]).await?;
+    let http1 = serve_tls(&cert, recording_app(received.clone()), &[b"http/1.1"]).await?;
+    let expected = requests_without_userinfo(&h2, &http1);
+    let proxy = userinfo_proxy(&h2, &http1)?;
+    let config = TestStorage::builder()
+        .ports(vec![http_port_entry("http", &port)])
+        .proxies(vec![http_proxy_entry("hst-user", "http", proxy)])
+        .certs(
+            [(root.id, root.clone()), (cert.id, cert.clone())]
+                .into_iter()
+                .collect(),
+        )
+        .build();
+
+    with_server(config, |_| async move {
+        answer(&port, "/h2").await?;
+        answer(&port, "/http1").await?;
+        let all_arrived = || async { Ok(received.lock().unwrap().len() >= expected.len()) };
+        common::wait_until(all_arrived, "a server did not receive every request").await?;
+        assert_eq!(*received.lock().unwrap(), expected);
         Ok(())
     })
     .await

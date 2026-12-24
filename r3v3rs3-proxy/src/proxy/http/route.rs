@@ -6,12 +6,12 @@ use super::concurrency_limit::ConcurrencyLimiter;
 use super::filter::{FilterResult, MatchRank, RequestFilter};
 use super::header_rules::CompiledHeaderRules;
 use super::mirror::Mirror;
-use super::pool::{ConnectionPool, Upstream, UpstreamClients};
+use super::pool::{ConnectionPool, Upstream, UpstreamClients, request_uri};
 use super::rate_limit::ClientRateLimiter;
 use super::rewrite::Rewrite;
 use crate::proxy::ProxyRegistries;
 use crate::proxy::health::{self, GroupKey, GroupRegistry, Probe};
-use hyper::{Request, Uri};
+use hyper::Request;
 use r3v3rs3_api::redirect::RedirectRule;
 use r3v3rs3_api::{
     compression::Compression,
@@ -23,7 +23,7 @@ use r3v3rs3_api::{
         CircuitBreaker, HealthCheck, LoadBalancing, RetryPolicy, StickyCookie, UpstreamTimeouts,
     },
 };
-use std::{str::FromStr, sync::Arc};
+use std::sync::Arc;
 use tracing::warn;
 use url::{Host, Url};
 
@@ -395,7 +395,7 @@ fn http_probe(servers: &[Server], health_check: &HealthCheck, pool: &Arc<Connect
         .iter()
         .map(|server| {
             let url = server.url.0.join(&health_check.path).ok()?;
-            Uri::from_str(url.as_str()).ok()
+            request_uri(url).ok()
         })
         .collect();
     Probe::Http {

@@ -915,8 +915,17 @@ pub fn upstream_url(server: &Url, segments: &[String], query: Option<&str>) -> U
 /// a valid URI, for example one longer than the URI limit, fails with
 /// [`ProxyError::UpstreamUriInvalid`].
 fn upstream_uri(server: &Url, segments: &[String], query: Option<&str>) -> Result<Uri, ProxyError> {
-    Uri::from_str(upstream_url(server, segments, query).as_str())
-        .map_err(|_| ProxyError::UpstreamUriInvalid)
+    request_uri(upstream_url(server, segments, query))
+}
+
+/// The URI of a request to `url` without the user name and the password. The authority of the URI
+/// becomes the `Host` header (RFC 9110 section 7.2) or the `:authority` of HTTP/2 (RFC 9113 section
+/// 8.3.1), and neither of them carries userinfo.
+pub(super) fn request_uri(mut url: Url) -> Result<Uri, ProxyError> {
+    if url.set_username("").is_err() || url.set_password(None).is_err() {
+        return Err(ProxyError::UpstreamUriInvalid);
+    }
+    Uri::from_str(url.as_str()).map_err(|_| ProxyError::UpstreamUriInvalid)
 }
 
 /// A `.` or `..` segment, also percent-encoded. The URL parser resolves these segments, so they
