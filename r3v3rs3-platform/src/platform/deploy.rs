@@ -615,7 +615,20 @@ impl Platform {
         }
     }
 
+    /// Cancels the job of a deployment whose cancellation was stored before the job had its
+    /// token: such a cancellation found no job to stop.
+    async fn cancel_if_stored(&self, job: &Job) {
+        match self.store.deployment(job.deployment).await {
+            Ok(Some(entry)) if entry.status == DeploymentStatus::Cancelled => job.cancel.cancel(),
+            Ok(_) => {}
+            Err(err) => {
+                error!(deployment = %job.deployment, "failed to read the deployment: {err:#}");
+            }
+        }
+    }
+
     async fn run_pipeline(&self, job: &Job) {
+        self.cancel_if_stored(job).await;
         info!(app = %job.app, deployment = %job.deployment, "deployment started");
         let started = NotificationEvent::DeploymentStarted;
         let notice = self.notify_deployment(started, job.notice(), None);
@@ -4147,14 +4160,76 @@ mod tests {
         Ok(())
     }
 
+    /// A deployment that serves cannot be cancelled: the refusal names the reason and the
+    /// deployment keeps running.
     #[tokio::test]
     async fn cancelling_completed_deployment_returns_not_active() -> anyhow::Result<()> {
         let setup = setup().await?;
         let dep = deploy(&setup).await?;
         assert_eq!(dep.status, DeploymentStatus::Running);
-        let err = setup.platform.cancel_deployment(dep.id, "admin").await;
-        assert!(err.is_err());
+        let Err(err) = setup.platform.cancel_deployment(dep.id, "admin").await else {
+            anyhow::bail!("a serving deployment was cancelled");
+        };
+        let err = crate::platform::tests::api_error(err);
+        assert!(matches!(err, Error::DeploymentNotActive { .. }));
+        let stored = setup.platform.deployment(dep.id).await?;
+        assert_eq!(stored.status, DeploymentStatus::Running);
         Ok(())
+    }
+
+    /// A cancellation can arrive after the deployment is stored and before its job has the
+    /// token that a cancellation fires. The answer says cancelled, so the job must pull no
+    /// image, stop no old container and create no new one when it starts.
+    #[tokio::test]
+    async fn a_deployment_cancelled_before_its_job_starts_creates_no_container()
+    -> anyhow::Result<()> {
+        let setup = cancelled_before_its_job(request("shop")).await?;
+        let created = setup.runtime.state().specs.len();
+        let pulled = setup.runtime.state().images.len();
+        assert_eq!((created, pulled), (0, 0), "containers and images");
+        Ok(())
+    }
+
+    /// The same cancellation for the two app kinds that work before their first container: a
+    /// Git app must fetch no source and build no image, and a Compose app must run no command.
+    #[tokio::test]
+    async fn a_deployment_cancelled_before_its_job_starts_builds_nothing() -> anyhow::Result<()> {
+        let git = cancelled_before_its_job(git_request()?).await?;
+        let fetched = git.fetcher.state().fetched.len();
+        let built = git.runtime.state().builds.len();
+        assert_eq!(
+            (fetched, built),
+            (0, 0),
+            "fetches and builds of the Git app"
+        );
+
+        let stack = cancelled_before_its_job(compose_request()?).await?;
+        let fetched = stack.fetcher.state().fetched.len();
+        let calls = stack.compose.state().calls.clone();
+        assert_eq!((fetched, calls), (0, Vec::new()), "the Compose app");
+        Ok(())
+    }
+
+    /// Stores a deployment of the app, cancels it while it has no job, then runs its job to
+    /// the end. The stored cancellation must stay as it is.
+    async fn cancelled_before_its_job(app: AppRequest) -> anyhow::Result<Setup> {
+        let setup = setup_with(app).await?;
+        let app = &setup.app;
+        let new = NewDeployment::new(app, DeploymentTrigger::Manual, "alice", &app.spec, &[])?;
+        setup.platform.store.insert_deployment(&new).await?;
+        let cancelled = setup.platform.cancel_deployment(new.id, "lead").await?;
+        assert_eq!(cancelled.status, DeploymentStatus::Cancelled);
+
+        let entry = setup.platform.deployment(new.id).await?;
+        let job = setup
+            .platform
+            .build_approval_job(&entry, app, app.spec.clone(), Vec::new())?;
+        setup.platform.run_pipeline(&job).await;
+
+        let stored = setup.platform.deployment(new.id).await?;
+        assert_eq!(stored.status, DeploymentStatus::Cancelled);
+        assert_eq!(stored.message.as_deref(), Some("Cancelled by lead"));
+        Ok(setup)
     }
 
     #[tokio::test]
