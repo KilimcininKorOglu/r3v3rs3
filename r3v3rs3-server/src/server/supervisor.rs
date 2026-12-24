@@ -880,6 +880,7 @@ mod tests {
             pid: 1,
             uptime_secs: 0,
             open_connections: 0,
+            counters: Default::default(),
         };
         let answer = WorkerEvent::Status(Box::new(status));
         check_replacement(Some(answer), config("small"), 40).await;

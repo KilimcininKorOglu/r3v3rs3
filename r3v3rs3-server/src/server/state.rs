@@ -17,6 +17,7 @@ use crate::certs::challenges::ServedChallenges;
 use crate::clock::unix_ms;
 use crate::config::storage::Storage;
 use crate::discovery::{DiscoveredProxy, DiscoverySnapshot};
+use crate::ipc::WorkerStatus;
 use crate::ipc::{ListenerMeta, QuarantineChange, WorkerCommand, WorkerSnapshot};
 use crate::kv::http::ApiClient;
 use crate::log::DatabaseLayer;
@@ -27,6 +28,7 @@ use crate::proxy::tls::upstream_client_config;
 use crate::running::RunningWork;
 use crate::security::{ban::SharedIpBans, login_attempts::SharedLoginAttempts};
 use crate::sessions::{self, SessionBackend};
+use crate::worker_stats;
 use crate::{
     command::ServerCommand,
     proxy::{PortContext, PortContextKind, ProxyRegistries},
@@ -607,16 +609,34 @@ impl ServerState {
                 let _ = reply.send(self.worker_snapshot()).await;
             }
             ServerCommand::SetWorkerStatus { pid, status } => {
-                self.worker_status = Some(WorkerEntry {
-                    id: pid.to_string(),
-                    status: status.map(|status| WorkerStatusEntry {
-                        pid: status.pid,
-                        uptime_secs: status.uptime_secs,
-                        open_connections: status.open_connections,
-                    }),
-                });
+                self.set_worker_status(pid, status);
             }
             other => self.handle_status_command(other).await,
+        }
+    }
+
+    /// Keeps what the worker reports. Its counters go into the metrics of this process, and the
+    /// counters of the worker that it replaced stay there.
+    fn set_worker_status(&mut self, pid: u32, status: Option<WorkerStatus>) {
+        let entry = WorkerEntry {
+            id: pid.to_string(),
+            status: status.map(|status| {
+                let totals = status.counters.totals.clone();
+                worker_stats::report(pid, status.counters);
+                WorkerStatusEntry {
+                    pid: status.pid,
+                    uptime_secs: status.uptime_secs,
+                    open_connections: status.open_connections,
+                    counters: totals,
+                }
+            }),
+        };
+        let previous = self.worker_status.replace(entry);
+        let ended = previous
+            .and_then(|entry| entry.id.parse().ok())
+            .filter(|previous| *previous != pid);
+        if let Some(ended) = ended {
+            worker_stats::end(ended);
         }
     }
 

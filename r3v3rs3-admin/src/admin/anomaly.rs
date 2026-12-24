@@ -82,16 +82,23 @@ impl AnomalyMonitorState {
     }
 
     /// Measures the time since the last sample. Only the evaluation cycle calls it, because each
-    /// call starts a new time window.
-    fn sample(&self, total_reqs: u64, total_5xx: u64, now: Instant) -> RealtimeMetrics {
+    /// call starts a new time window. `counted_at` is the time up to which the totals count. A
+    /// worker reports its totals less often than a cycle runs, so the rates stay when no newer
+    /// totals came.
+    fn sample(&self, total_reqs: u64, total_5xx: u64, counted_at: Instant) -> RealtimeMetrics {
         let (_, _, p99) = stats::latency_quantiles();
         let previous = self
             .prev_stats
             .lock()
             .unwrap()
-            .replace((total_reqs, total_5xx, now));
+            .replace((total_reqs, total_5xx, counted_at));
         let (current_rps, error_rate_5xx_percent) =
-            rates_since(previous, total_reqs, total_5xx, now);
+            if previous.is_some_and(|(_, _, previous)| previous == counted_at) {
+                let last = self.last_metrics();
+                (last.current_rps, last.error_rate_5xx_percent)
+            } else {
+                rates_since(previous, total_reqs, total_5xx, counted_at)
+            };
         let metrics = RealtimeMetrics {
             p99_latency_ms: p99 * 1000.0,
             error_rate_5xx_percent,
@@ -125,6 +132,7 @@ pub fn ensure_anomaly_monitor_running(state: AppState, config_dir: PathBuf) {
 
 async fn run_evaluation_cycle(state: &AppState, config_dir: &Path) {
     let monitor = get_or_init_state(config_dir);
+    let counted_at = stats::counted_at();
     let statuses = stats::snapshot_http_statuses();
     let total_reqs = statuses.iter().map(|(_, count)| count).sum();
     let total_5xx = statuses
@@ -132,7 +140,7 @@ async fn run_evaluation_cycle(state: &AppState, config_dir: &Path) {
         .find(|(class, _)| *class == "5xx")
         .map_or(0, |(_, count)| *count);
     // The snapshot shows the metrics also while the alerts are off.
-    let metrics = monitor.sample(total_reqs, total_5xx, Instant::now());
+    let metrics = monitor.sample(total_reqs, total_5xx, counted_at);
 
     let rules = monitor.get_rules();
     if !rules.enabled {
@@ -517,6 +525,22 @@ mod tests {
         assert_eq!(second.current_rps, 30.0);
         assert_eq!(second.error_rate_5xx_percent, 10.0);
         assert_eq!(monitor.last_metrics(), second);
+    }
+
+    /// Requirement: the monitor measures the traffic that a worker serves. The worker reports every
+    /// 15 seconds and a cycle runs every 10 seconds, so 150 requests with 15 errors between two
+    /// reports are 10 requests per second and 10 percent, also in the cycle without a new report.
+    #[test]
+    fn a_cycle_without_a_new_worker_report_keeps_the_rates() {
+        let monitor = AnomalyMonitorState::new(std::env::temp_dir().join("r3-anomaly-worker"));
+        let first_report = Instant::now();
+        let second_report = first_report + Duration::from_secs(15);
+        monitor.sample(0, 0, first_report);
+        for _ in 0..2 {
+            let metrics = monitor.sample(150, 15, second_report);
+            assert_eq!(metrics.current_rps, 10.0);
+            assert_eq!(metrics.error_rate_5xx_percent, 10.0);
+        }
     }
 
     /// The requirement: rules that do not reach the disk are lost at the next start, so the save

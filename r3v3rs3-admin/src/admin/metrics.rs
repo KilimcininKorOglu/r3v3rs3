@@ -13,31 +13,32 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 
-/// The exported metrics with their Prometheus HELP and TYPE lines.
+/// The exported metrics with their Prometheus HELP and TYPE lines. They count the traffic of the
+/// whole server, also what a worker process serves.
 const METRICS: [(&str, &str, &str); 9] = [
     (
         "r3v3rs3_h3_requests_total",
-        "The proxied HTTP/3 requests on the QUIC ports of this process.",
+        "The proxied HTTP/3 requests on the QUIC ports of this server.",
         "counter",
     ),
     (
         "r3v3rs3_rx_bytes_total",
-        "The total bytes received from clients by this process.",
+        "The total bytes received from clients by this server.",
         "counter",
     ),
     (
         "r3v3rs3_tx_bytes_total",
-        "The total bytes transmitted to clients by this process.",
+        "The total bytes transmitted to clients by this server.",
         "counter",
     ),
     (
         "r3v3rs3_cache_hits_total",
-        "The requests that a stored cache response of this process answered.",
+        "The requests that a stored cache response of this server answered.",
         "counter",
     ),
     (
         "r3v3rs3_cache_misses_total",
-        "The cached requests of this process that went to the upstream server.",
+        "The cached requests of this server that went to the upstream server.",
         "counter",
     ),
     (
@@ -47,17 +48,17 @@ const METRICS: [(&str, &str, &str); 9] = [
     ),
     (
         "r3v3rs3_open_connections",
-        "The client connection tasks that still run in this process.",
+        "The client connection tasks that still run in this server.",
         "gauge",
     ),
     (
         "r3v3rs3_tls_handshakes_total",
-        "The completed TLS handshakes of this process.",
+        "The completed TLS handshakes of this server.",
         "counter",
     ),
     (
         "r3v3rs3_tls_handshake_errors_total",
-        "The failed TLS handshakes of this process.",
+        "The failed TLS handshakes of this server.",
         "counter",
     ),
 ];
@@ -176,7 +177,7 @@ fn format_http_request_metrics(
     out: &mut String,
     visible: &Option<std::collections::BTreeSet<String>>,
 ) {
-    out.push_str("# HELP r3v3rs3_http_requests_total The proxied HTTP requests on the TCP and TLS ports of this process.\n");
+    out.push_str("# HELP r3v3rs3_http_requests_total The proxied HTTP requests on the TCP and TLS ports of this server.\n");
     out.push_str("# TYPE r3v3rs3_http_requests_total counter\n");
     let items = visible_rows(stats::snapshot_http_requests(), visible);
     if items.is_empty() {
@@ -196,7 +197,7 @@ fn format_upstream_error_total_metrics(
     out: &mut String,
     visible: &Option<std::collections::BTreeSet<String>>,
 ) {
-    out.push_str("# HELP r3v3rs3_upstream_errors_total The requests that this process answered without a successful upstream response.\n");
+    out.push_str("# HELP r3v3rs3_upstream_errors_total The requests that this server answered without a successful upstream response.\n");
     out.push_str("# TYPE r3v3rs3_upstream_errors_total counter\n");
     let items = visible_rows(stats::snapshot_upstream_error_totals(), visible);
     if items.is_empty() {

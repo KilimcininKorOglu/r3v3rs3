@@ -512,6 +512,9 @@ pub struct WorkerStatusEntry {
     /// Seconds since the worker process started.
     pub uptime_secs: u64,
     pub open_connections: u64,
+    /// What the worker counted since its start, by the name of the metric.
+    #[serde(default)]
+    pub counters: std::collections::BTreeMap<String, u64>,
 }
 
 /// The workers of this master and what each one reports. A worker that missed its

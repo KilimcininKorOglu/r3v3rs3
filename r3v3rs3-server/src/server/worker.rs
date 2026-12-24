@@ -225,6 +225,7 @@ fn status(started_at: std::time::Instant) -> WorkerStatus {
         pid: std::process::id(),
         uptime_secs: started_at.elapsed().as_secs(),
         open_connections: crate::stats::open_connections() as u64,
+        counters: crate::stats::process_counters(),
     }
 }
 

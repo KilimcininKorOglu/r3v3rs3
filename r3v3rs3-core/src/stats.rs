@@ -1,10 +1,12 @@
-//! The process-wide proxy counters that the admin metrics endpoint exports. The counters count
-//! one process: with worker mode, the worker serves the ports and keeps its own counters.
+//! The proxy counters that the admin metrics endpoint exports. Each process counts what it serves.
+//! With worker mode the worker serves the ports, and the `snapshot` and quantile functions of the
+//! master add the counters that the worker reported last ([`crate::worker_stats`]).
 
+use crate::worker_stats::{self, Durations, OPEN_CONNECTIONS_METRIC, ProcessCounters, RouteCounts};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The number of the client connection tasks that are still running. The graceful drain waits
 /// for this count to reach zero.
@@ -26,7 +28,7 @@ impl Drop for ConnectionLease {
     }
 }
 
-/// The number of the client connections whose tasks still run.
+/// The number of the client connections of this process whose tasks still run.
 pub fn open_connections() -> usize {
     OPEN_CONNECTIONS.load(Ordering::Relaxed)
 }
@@ -101,7 +103,9 @@ static ROUTE_COUNTERS: Mutex<BTreeMap<RouteKey, Arc<RouteCounters>>> = Mutex::ne
 
 fn get_or_create_route(proxy: Option<&str>, route: Option<&str>) -> Arc<RouteCounters> {
     let key = RouteKey::new(proxy, route);
-    let mut map = ROUTE_COUNTERS.lock().unwrap();
+    let mut map = ROUTE_COUNTERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     map.entry(key).or_default().clone()
 }
 
@@ -164,10 +168,7 @@ pub fn count_resource_request(resource_id: &str) {
 
 /// The served requests per resource id, sorted by the id.
 pub fn snapshot_resources() -> Vec<(String, u64)> {
-    RESOURCE_REQUESTS
-        .lock()
-        .map(|map| map.iter().map(|(id, count)| (id.clone(), *count)).collect())
-        .unwrap_or_default()
+    all_counters().resources.into_iter().collect()
 }
 
 /// Counts one served HTTP/3 request on a QUIC port.
@@ -207,6 +208,10 @@ pub fn count_upstream_error(proxy: Option<&str>, route: Option<&str>) {
 
 /// The upstream errors partitioned by kind.
 pub fn snapshot_upstream_errors() -> Vec<(&'static str, u64)> {
+    plus(upstream_errors(), &worker_stats::total().upstream_errors)
+}
+
+fn upstream_errors() -> Vec<(&'static str, u64)> {
     vec![
         ("timeout", UPSTREAM_ERROR_TIMEOUT.load(Ordering::Relaxed)),
         ("connect", UPSTREAM_ERROR_CONNECT.load(Ordering::Relaxed)),
@@ -221,30 +226,24 @@ pub fn snapshot_upstream_errors() -> Vec<(&'static str, u64)> {
 
 /// The HTTP requests partitioned by proxy and route.
 pub fn snapshot_http_requests() -> Vec<(String, String, u64)> {
-    let map = ROUTE_COUNTERS.lock().unwrap();
-    map.iter()
-        .map(|(k, v)| {
-            (
-                k.proxy.clone(),
-                k.route.clone(),
-                v.requests.load(Ordering::Relaxed),
-            )
-        })
-        .collect()
+    route_values(|counts| counts.requests)
 }
 
 /// The upstream error totals partitioned by proxy and route.
 pub fn snapshot_upstream_error_totals() -> Vec<(String, String, u64)> {
-    let map = ROUTE_COUNTERS.lock().unwrap();
-    map.iter()
-        .map(|(k, v)| {
-            (
-                k.proxy.clone(),
-                k.route.clone(),
-                v.upstream_errors.load(Ordering::Relaxed),
-            )
-        })
-        .collect()
+    route_values(|counts| counts.upstream_errors)
+}
+
+/// One value of each route, with the proxy and the path of the route.
+fn route_values<T>(value: impl Fn(&RouteCounts) -> T) -> Vec<(String, String, T)> {
+    let mut values = Vec::new();
+    for (proxy, routes) in all_counters().routes {
+        for (route, counts) in routes {
+            let value = value(&counts);
+            values.push((proxy.clone(), route, value));
+        }
+    }
+    values
 }
 
 /// Records the observed duration of a served HTTP request.
@@ -281,53 +280,17 @@ pub type LabeledLatencyHistogram = (String, String, LatencyHistogramSnapshot);
 
 /// The latency histogram buckets and summary: `(buckets, +Inf count, sum seconds, count)`.
 pub fn snapshot_latency_histogram() -> LatencyHistogramSnapshot {
-    let count = DURATION_COUNT.load(Ordering::Relaxed);
-    let sum = DURATION_SUM_MICROS.load(Ordering::Relaxed) as f64 / 1_000_000.0;
-    let buckets = HISTOGRAM_BUCKETS
-        .iter()
-        .enumerate()
-        .map(|(i, &le)| (le, BUCKETS[i].load(Ordering::Relaxed)))
-        .collect();
-    (buckets, count, sum, count)
+    histogram(&HISTOGRAM_BUCKETS, &all_counters().requests)
 }
 
 /// The latency histograms partitioned by proxy and route.
 pub fn snapshot_labeled_latency_histograms() -> Vec<LabeledLatencyHistogram> {
-    let map = ROUTE_COUNTERS.lock().unwrap();
-    map.iter()
-        .map(|(k, v)| {
-            let count = v.duration_count.load(Ordering::Relaxed);
-            let sum = v.duration_sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
-            let buckets = HISTOGRAM_BUCKETS
-                .iter()
-                .enumerate()
-                .map(|(i, &le)| (le, v.buckets[i].load(Ordering::Relaxed)))
-                .collect();
-            (
-                k.proxy.clone(),
-                k.route.clone(),
-                (buckets, count, sum, count),
-            )
-        })
-        .collect()
+    route_values(|counts| histogram(&HISTOGRAM_BUCKETS, &counts.durations))
 }
 
 /// Returns the estimated p50, p95, and p99 latencies in seconds from the recent samples reservoir.
 pub fn latency_quantiles() -> (f64, f64, f64) {
-    let total = DURATION_COUNT.load(Ordering::Relaxed);
-    if total == 0 {
-        return (0.0, 0.0, 0.0);
-    }
-    let count = (total as usize).min(SAMPLES_LEN);
-    let mut vals: Vec<u32> = SAMPLES[..count]
-        .iter()
-        .map(|s| s.load(Ordering::Relaxed))
-        .collect();
-    vals.sort_unstable();
-    let p50 = quantile_at(&vals, 50);
-    let p95 = quantile_at(&vals, 95);
-    let p99 = quantile_at(&vals, 99);
-    (p50, p95, p99)
+    quantiles(all_counters().requests.samples)
 }
 
 fn quantile_at(vals: &[u32], percentile: usize) -> f64 {
@@ -376,6 +339,10 @@ pub fn record_http_response(status: u16) {
 
 /// Snapshot of HTTP responses partitioned by status class (2xx, 3xx, 4xx, 5xx).
 pub fn snapshot_http_statuses() -> Vec<(&'static str, u64)> {
+    plus(http_statuses(), &worker_stats::total().http_statuses)
+}
+
+fn http_statuses() -> Vec<(&'static str, u64)> {
     vec![
         ("2xx", COUNTERS.http_status_2xx.load(Ordering::Relaxed)),
         ("3xx", COUNTERS.http_status_3xx.load(Ordering::Relaxed)),
@@ -411,36 +378,149 @@ pub fn record_tls_handshake(duration: Duration) {
 
 /// The TLS handshake latency histogram buckets and summary: `(buckets, +Inf count, sum seconds, count)`.
 pub fn snapshot_tls_handshake_histogram() -> (Vec<(f64, u64)>, u64, f64, u64) {
-    let count = TLS_DURATION_COUNT.load(Ordering::Relaxed);
-    let sum = TLS_DURATION_SUM_MICROS.load(Ordering::Relaxed) as f64 / 1_000_000.0;
-    let buckets = TLS_HISTOGRAM_BUCKETS
-        .iter()
-        .enumerate()
-        .map(|(i, &le)| (le, TLS_BUCKETS[i].load(Ordering::Relaxed)))
-        .collect();
-    (buckets, count, sum, count)
+    histogram(&TLS_HISTOGRAM_BUCKETS, &all_counters().tls_handshakes)
 }
 
 /// Returns the estimated p50, p95, and p99 TLS handshake latencies in seconds.
 pub fn tls_latency_quantiles() -> (f64, f64, f64) {
-    let total = TLS_DURATION_COUNT.load(Ordering::Relaxed);
-    if total == 0 {
-        return (0.0, 0.0, 0.0);
-    }
-    let count = (total as usize).min(SAMPLES_LEN);
-    let mut vals: Vec<u32> = TLS_SAMPLES[..count]
-        .iter()
-        .map(|s| s.load(Ordering::Relaxed))
-        .collect();
-    vals.sort_unstable();
-    let p50 = quantile_at(&vals, 50);
-    let p95 = quantile_at(&vals, 95);
-    let p99 = quantile_at(&vals, 99);
-    (p50, p95, p99)
+    quantiles(all_counters().tls_handshakes.samples)
 }
 
 /// The counters as `name -> value` pairs, in the export order.
 pub fn snapshot() -> Vec<(&'static str, u64)> {
+    plus(totals(), &worker_stats::total().totals)
+}
+
+/// Adds the counts that the workers report under the same names.
+fn plus(
+    mut own: Vec<(&'static str, u64)>,
+    workers: &BTreeMap<String, u64>,
+) -> Vec<(&'static str, u64)> {
+    for (name, count) in &mut own {
+        *count += workers.get(*name).copied().unwrap_or_default();
+    }
+    own
+}
+
+/// The counters of this process alone, which a worker reports to its master.
+pub fn process_counters() -> ProcessCounters {
+    let by_name = |counts: Vec<(&'static str, u64)>| {
+        counts
+            .into_iter()
+            .map(|(name, count)| (name.to_string(), count))
+            .collect()
+    };
+    ProcessCounters {
+        totals: by_name(totals()),
+        upstream_errors: by_name(upstream_errors()),
+        http_statuses: by_name(http_statuses()),
+        resources: resource_requests(),
+        routes: route_counts(),
+        requests: request_durations(),
+        tls_handshakes: tls_durations(),
+    }
+}
+
+/// The counters of this process and of its workers.
+fn all_counters() -> ProcessCounters {
+    let mut all = process_counters();
+    all.add(&worker_stats::total());
+    all
+}
+
+/// The time up to which the counters count: now, or the last report of a worker.
+pub fn counted_at() -> Instant {
+    worker_stats::reported_at().unwrap_or_else(Instant::now)
+}
+
+fn resource_requests() -> BTreeMap<String, u64> {
+    RESOURCE_REQUESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn route_counts() -> BTreeMap<String, BTreeMap<String, RouteCounts>> {
+    let map = ROUTE_COUNTERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut routes: BTreeMap<String, BTreeMap<String, RouteCounts>> = BTreeMap::new();
+    for (key, counters) in map.iter() {
+        let counts = RouteCounts {
+            requests: counters.requests.load(Ordering::Relaxed),
+            upstream_errors: counters.upstream_errors.load(Ordering::Relaxed),
+            durations: durations(
+                &counters.buckets,
+                &counters.duration_sum_micros,
+                &counters.duration_count,
+                &[],
+            ),
+        };
+        routes
+            .entry(key.proxy.clone())
+            .or_default()
+            .insert(key.route.clone(), counts);
+    }
+    routes
+}
+
+fn request_durations() -> Durations {
+    durations(&BUCKETS, &DURATION_SUM_MICROS, &DURATION_COUNT, &SAMPLES)
+}
+
+fn tls_durations() -> Durations {
+    durations(
+        &TLS_BUCKETS,
+        &TLS_DURATION_SUM_MICROS,
+        &TLS_DURATION_COUNT,
+        &TLS_SAMPLES,
+    )
+}
+
+fn durations(
+    buckets: &[AtomicU64],
+    sum_micros: &AtomicU64,
+    count: &AtomicU64,
+    samples: &[AtomicU32],
+) -> Durations {
+    let count = count.load(Ordering::Relaxed);
+    let sampled = usize::try_from(count).map_or(samples.len(), |count| count.min(samples.len()));
+    Durations {
+        buckets: buckets
+            .iter()
+            .map(|bucket| bucket.load(Ordering::Relaxed))
+            .collect(),
+        sum_micros: sum_micros.load(Ordering::Relaxed),
+        count,
+        samples: samples[..sampled]
+            .iter()
+            .map(|sample| sample.load(Ordering::Relaxed))
+            .collect(),
+    }
+}
+
+/// The histogram for the export, with the upper limit of each bucket.
+fn histogram(limits: &[f64], durations: &Durations) -> LatencyHistogramSnapshot {
+    let buckets = limits
+        .iter()
+        .copied()
+        .zip(durations.buckets.iter().copied())
+        .collect();
+    let sum = durations.sum_micros as f64 / 1_000_000.0;
+    (buckets, durations.count, sum, durations.count)
+}
+
+/// The estimated p50, p95 and p99 of the samples in seconds.
+fn quantiles(mut samples: Vec<u32>) -> (f64, f64, f64) {
+    samples.sort_unstable();
+    (
+        quantile_at(&samples, 50),
+        quantile_at(&samples, 95),
+        quantile_at(&samples, 99),
+    )
+}
+
+fn totals() -> Vec<(&'static str, u64)> {
     let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
     vec![
         ("r3v3rs3_http_requests_total", load(&COUNTERS.http_requests)),
@@ -457,7 +537,7 @@ pub fn snapshot() -> Vec<(&'static str, u64)> {
             "r3v3rs3_cache_bypasses_total",
             load(&COUNTERS.cache_bypasses),
         ),
-        ("r3v3rs3_open_connections", open_connections() as u64),
+        (OPEN_CONNECTIONS_METRIC, open_connections() as u64),
         (
             "r3v3rs3_tls_handshakes_total",
             load(&COUNTERS.tls_handshakes),

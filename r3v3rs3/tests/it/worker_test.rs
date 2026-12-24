@@ -1066,6 +1066,73 @@ async fn check_worker_logs(log_dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The requests of the proxy that the metrics of the master count, and its durations.
+fn counted(proxy: &str) -> (u64, u64) {
+    let requests = r3v3rs3::stats::snapshot_http_requests();
+    let durations = r3v3rs3::stats::snapshot_labeled_latency_histograms();
+    (
+        requests
+            .iter()
+            .filter(|(id, _, _)| id == proxy)
+            .map(|(_, _, count)| count)
+            .sum(),
+        durations
+            .iter()
+            .filter(|(id, _, _)| id == proxy)
+            .map(|(_, _, (_, _, _, count))| count)
+            .sum(),
+    )
+}
+
+/// Waits until the metrics of the master count the requests of the proxy. The worker reports its
+/// counters every 15 seconds.
+async fn wait_for_count(proxy: &str, requests: u64) -> anyhow::Result<()> {
+    for _ in 0..400 {
+        if counted(proxy) == (requests, requests) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("the master counts {:?} requests", counted(proxy))
+}
+
+/// Requirement: the metrics show the traffic that the server serves, also when a worker process
+/// serves it, and a counter does not go back when the worker restarts.
+#[tokio::test]
+async fn the_metrics_of_the_master_count_the_requests_of_the_worker() -> anyhow::Result<()> {
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = http_proxy_with(Default::default()).await?;
+    let storage = common::TestStorage::builder()
+        .ports(vec![common::http_port_entry("test", &proxy_port)])
+        .proxies(vec![common::http_proxy_entry("wstats", "test", proxy)])
+        .build();
+    let mut master = supervise("wstats", proxy_port, storage).await?;
+    let checked = check_worker_counters(&mut master).await;
+    master.stop().await?;
+    checked
+}
+
+async fn check_worker_counters(master: &mut Supervised) -> anyhow::Result<()> {
+    use r3v3rs3::server::rpc::workers::GetWorkers;
+
+    let url = master.url()?;
+    for _ in 0..3 {
+        assert!(served(&url, "198.51.100.85").await, "the worker is down");
+    }
+    wait_for_count("wstats", 3).await?;
+    let report = common::call(&mut master.channels, GetWorkers).await??;
+    let status = report.workers[0].status.as_ref().unwrap();
+    assert_eq!(status.counters["r3v3rs3_http_requests_total"], 3);
+
+    let pid = worker_pid(&mut master.channels).await?;
+    signal_worker(pid, libc::SIGKILL)?;
+    assert!(
+        served(&url, "198.51.100.85").await,
+        "no worker came after the first"
+    );
+    wait_for_count("wstats", 4).await
+}
+
 /// The admin status holds what the supervisor reports: the live state of a worker and, after
 /// a missed heartbeat answer, the same worker as unreachable.
 #[tokio::test]
@@ -1092,6 +1159,7 @@ async fn the_admin_status_reports_the_workers_of_the_master() -> anyhow::Result<
                 pid,
                 uptime_secs: 5,
                 open_connections: 3,
+                counters: Default::default(),
             }),
         })
         .await?;

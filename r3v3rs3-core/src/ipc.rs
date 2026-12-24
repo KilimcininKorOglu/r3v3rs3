@@ -6,6 +6,7 @@
 
 use crate::certs::challenges::ServedChallenges;
 use crate::fdmanifest::ListenerFd;
+use crate::worker_stats::ProcessCounters;
 use r3v3rs3_api::access_list::AccessListEntry;
 use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::event::ServerEvent;
@@ -143,6 +144,9 @@ pub struct WorkerStatus {
     /// Seconds since the worker process started.
     pub uptime_secs: u64,
     pub open_connections: u64,
+    /// What the worker counted since its start. A worker of an older version sends none.
+    #[serde(default)]
+    pub counters: ProcessCounters,
 }
 
 /// Writes one JSON frame.

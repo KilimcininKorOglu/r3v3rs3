@@ -131,7 +131,7 @@ Akış önceliklendirmesi doğrudan WebUI üzerinden yönetilebilir:
 
 ## Metrics
 
-`GET /api/metrics` çalışan sürecin sayaçlarını Prometheus text formatında (`text/plain; version=0.0.4`) döndürür:
+`GET /api/metrics` çalışan sunucunun sayaçlarını Prometheus text formatında (`text/plain; version=0.0.4`) döndürür:
 
 - `r3v3rs3_http_requests_total`, `r3v3rs3_h3_requests_total`: TCP/TLS ve QUIC üzerinde proxy'lenen istekler, proxy ID (`proxy="..."`) ve route (`route="..."`) etiketleriyle.
 - `r3v3rs3_rx_bytes_total`, `r3v3rs3_tx_bytes_total`: tüm aktarım kodlamalarında istemcilerden alınan ve istemcilere iletilen toplam payload akış baytları.
@@ -151,7 +151,7 @@ Akış önceliklendirmesi doğrudan WebUI üzerinden yönetilebilir:
 
 `Accept: application/json` başlığı gönderildiğinde sistem öz izleme (self-monitoring) metrikleri JSON formatında döner.
 
-İsteği bir admin session cookie'si veya geçerli bir MCP / API Bearer token'ı yetkilendirir. Bir Prometheus job'ı `bearer_token` ile scrape ederken WebUI cookie'sini kullanmaya devam edebilir. Proxy listesi olan bir hesap, `proxy` etiketli serileri (`r3v3rs3_http_requests_total`, `r3v3rs3_upstream_errors_total`, `r3v3rs3_http_request_duration_seconds`) yalnız kendi proxy'leri için alır. `proxy` etiketi olmayan seriler sürecin toplamı olarak kalır. Sayaçlar tek süreci sayar: worker modunda portları worker sunar ve kendi sayaçlarını tutar, worker durumu ayrıca `GET /api/workers` üzerinden raporlanır.
+İsteği bir admin session cookie'si veya geçerli bir MCP / API Bearer token'ı yetkilendirir. Bir Prometheus job'ı `bearer_token` ile scrape ederken WebUI cookie'sini kullanmaya devam edebilir. Proxy listesi olan bir hesap, `proxy` etiketli serileri (`r3v3rs3_http_requests_total`, `r3v3rs3_upstream_errors_total`, `r3v3rs3_http_request_duration_seconds`) yalnız kendi proxy'leri için alır. `proxy` etiketi olmayan seriler sunucunun toplamı olarak kalır. Worker modunda portları worker sunar ve sayaçlarını 15 saniyede bir master'a bildirir. Metrikler master'ın ve worker'ın sayaçlarını birlikte verir. Worker yeniden başlayınca sayaçlar sıfırlanmaz. Worker kapanırsa son bildiriminden sonra yanıtladığı istekler sayılmaz. `GET /api/workers` yalnız çalışan worker'ın etiketsiz sayaçlarını, başladığı andan itibaren gösterir.
 
 ### Grafana Panosu
 

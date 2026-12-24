@@ -131,7 +131,7 @@ Stream prioritization can be managed directly from the WebUI:
 
 ## Metrics
 
-`GET /api/metrics` returns the counters of the running process in the Prometheus text format (`text/plain; version=0.0.4`):
+`GET /api/metrics` returns the counters of the running server in the Prometheus text format (`text/plain; version=0.0.4`):
 
 - `r3v3rs3_http_requests_total`, `r3v3rs3_h3_requests_total`: the proxied requests across TCP/TLS and QUIC, labeled by proxy ID (`proxy="..."`) and route (`route="..."`).
 - `r3v3rs3_rx_bytes_total`, `r3v3rs3_tx_bytes_total`: total network throughput in payload stream bytes received and transmitted to clients across all transfer encodings.
@@ -151,7 +151,7 @@ Stream prioritization can be managed directly from the WebUI:
 
 Sending `Accept: application/json` returns the system self-monitoring metrics as a JSON object.
 
-An admin session cookie or a valid MCP / API Bearer token authorizes the request, so a Prometheus job can scrape it with `bearer_token` while the WebUI uses its cookie. An account with a proxy list gets the series with a `proxy` label (`r3v3rs3_http_requests_total`, `r3v3rs3_upstream_errors_total`, `r3v3rs3_http_request_duration_seconds`) only for its own proxies; the series without a `proxy` label stay the totals of the process. The counters count one process: with worker mode, the worker serves the ports and keeps its own counters, which `GET /api/workers` reports separately.
+An admin session cookie or a valid MCP / API Bearer token authorizes the request, so a Prometheus job can scrape it with `bearer_token` while the WebUI uses its cookie. An account with a proxy list gets the series with a `proxy` label (`r3v3rs3_http_requests_total`, `r3v3rs3_upstream_errors_total`, `r3v3rs3_http_request_duration_seconds`) only for its own proxies; the series without a `proxy` label stay the totals of the server. With worker mode, the worker serves the ports and reports its counters to the master every 15 seconds. The metrics hold the counters of the master and the worker together, and a restart of the worker does not reset them. The requests that a worker served after its last report are lost when it ends. `GET /api/workers` shows the counters without a label of the running worker alone, since its start.
 
 ### Grafana Dashboard
 
