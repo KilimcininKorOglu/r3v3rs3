@@ -150,8 +150,10 @@ fn is_cloud_metadata(ip: std::net::IpAddr) -> bool {
             a == 169 && b == 254
         }
         std::net::IpAddr::V6(v6) => {
-            let octets = v6.octets();
-            octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
+            // The metadata service of AWS answers on this address, which is not link-local.
+            const AWS: std::net::Ipv6Addr =
+                std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+            v6 == AWS || v6.is_unicast_link_local()
         }
     }
 }
@@ -532,6 +534,22 @@ mod tests {
             url::Url::parse("http://metadata.google.internal/computeMetadata/v1").unwrap();
         assert!(validate_replay_target(&meta_domain, false).is_err());
         assert!(validate_replay_target(&meta_domain, true).is_err());
+    }
+
+    /// Source: the EC2 user guide names `fd00:ec2::254` as the IPv6 address of the instance
+    /// metadata service. It is a unique local address (RFC 4193), so `allow_internal` opens its
+    /// neighbours but never the service, which hands out the credentials of the server.
+    #[test]
+    fn the_ipv6_metadata_address_is_always_forbidden() {
+        for allow_internal in [false, true] {
+            let metadata = url::Url::parse("http://[fd00:ec2::254]/latest/meta-data").unwrap();
+            assert!(
+                validate_replay_target(&metadata, allow_internal).is_err(),
+                "allow_internal: {allow_internal}"
+            );
+        }
+        let neighbour = url::Url::parse("http://[fd00:ec2::1]/").unwrap();
+        assert!(validate_replay_target(&neighbour, true).is_ok());
     }
 
     #[test]
