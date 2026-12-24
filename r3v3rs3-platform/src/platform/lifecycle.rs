@@ -173,6 +173,11 @@ impl Platform {
         let Ok(_lock) = self.lock_app(&app) else {
             return Ok(());
         };
+        // A start that ended before the lock was taken cleared the mark: its container stays.
+        let stopped = self.store.app(deployment.app).await?;
+        if !stopped.is_some_and(|app| app.stopped) {
+            return Ok(());
+        }
         self.stop_running_containers(deployment).await
     }
 
@@ -446,6 +451,30 @@ mod tests {
             .store
             .finish_deployment(id, next.id, 4)
             .await?;
+        assert!(!setup.platform.app(id).await?.stopped);
+        Ok(())
+    }
+
+    /// Source: a start that answered with success must hold. The refresh reads the stopped apps
+    /// first and stops them later, so a start between the two must not lose its container.
+    #[tokio::test]
+    async fn a_start_after_the_read_of_the_stopped_apps_keeps_its_container() -> anyhow::Result<()>
+    {
+        let setup = setup().await?;
+        let (id, name) = deployed(&setup.platform, None).await?;
+        setup.runtime.set(&name, true, &[(80, 40001)]);
+        setup.platform.stop_app(id).await?;
+        let read = setup.platform.store.running_deployments().await?;
+        assert!(read[0].stopped);
+
+        setup.platform.start_app(id).await?;
+        assert!(running(&setup.runtime, &name));
+        setup.platform.keep_down(&read[0]).await?;
+
+        assert!(
+            running(&setup.runtime, &name),
+            "the started app was stopped"
+        );
         assert!(!setup.platform.app(id).await?.stopped);
         Ok(())
     }
