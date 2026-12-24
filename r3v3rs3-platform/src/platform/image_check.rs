@@ -1,8 +1,9 @@
 //! Checks Docker/OCI registries for new tags and updated digests of app images.
 
-use crate::cdn::fetch::{HttpClient, REQUEST_TIMEOUT, build_client};
+use crate::cdn::fetch::{HttpClient, REQUEST_TIMEOUT, build_client, build_public_client};
 use crate::clock::unix_ms;
 use crate::platform::Platform;
+use anyhow::Context as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -79,15 +80,55 @@ fn parse_auth_challenge(header_val: &str) -> Option<(String, Option<String>, Opt
     realm.map(|r| (r, service, scope))
 }
 
-fn build_token_url(realm: &str, service: Option<&str>, scope: Option<&str>) -> String {
-    let mut url = format!("{realm}?");
-    if let Some(service) = service {
-        url.push_str(&format!("service={service}&"));
+/// The clients of one registry check.
+struct Registry {
+    host: String,
+    client: HttpClient,
+    /// Sends the token request to a host other than the registry.
+    public: HttpClient,
+}
+
+impl Registry {
+    fn token_client(&self, endpoint: &TokenEndpoint) -> &HttpClient {
+        if endpoint.on_registry {
+            &self.client
+        } else {
+            &self.public
+        }
     }
-    if let Some(scope) = scope {
-        url.push_str(&format!("scope={scope}&"));
+}
+
+/// The token endpoint that a registry names in its challenge.
+#[derive(Debug)]
+struct TokenEndpoint {
+    url: url::Url,
+    on_registry: bool,
+}
+
+/// Checks the token endpoint of a challenge and adds `service` and `scope` as query values. The
+/// registry sets the three values, so they are input from outside: the endpoint is HTTPS, and a
+/// host other than the registry itself is a public one.
+fn token_endpoint(
+    registry: &str,
+    realm: &str,
+    service: Option<&str>,
+    scope: Option<&str>,
+) -> anyhow::Result<TokenEndpoint> {
+    let mut url = url::Url::parse(realm).context("the token realm of the registry is no URL")?;
+    let registry = url::Url::parse(&format!("https://{registry}"))?;
+    let host = url.host().context("the token realm has no host")?;
+    let on_registry = registry.host() == Some(host.clone());
+    let internal = !on_registry && r3v3rs3_api::webhook::is_restricted_host(&host);
+    if url.scheme() != "https" || internal || r3v3rs3_api::webhook::is_cloud_metadata_host(&host) {
+        anyhow::bail!("the registry names a token realm that is not allowed: {realm}");
     }
-    url
+    url.set_fragment(None);
+    for (name, value) in [("service", service), ("scope", scope)] {
+        if let Some(value) = value {
+            url.query_pairs_mut().append_pair(name, value);
+        }
+    }
+    Ok(TokenEndpoint { url, on_registry })
 }
 
 async fn execute_request(
@@ -127,14 +168,15 @@ fn build_http_request(
 }
 
 async fn get_bearer_token(
-    client: &HttpClient,
+    registry: &Registry,
     realm: &str,
     service: Option<&str>,
     scope: Option<&str>,
 ) -> anyhow::Result<String> {
-    let url = build_token_url(realm, service, scope);
+    let endpoint = token_endpoint(&registry.host, realm, service, scope)?;
+    let client = registry.token_client(&endpoint);
     let req = Request::builder()
-        .uri(url)
+        .uri(endpoint.url.as_str())
         .header(USER_AGENT, crate::release::user_agent("r3v3rs3")?)
         .body(Full::new(Bytes::new()))?;
     let (status, _, body) = execute_request(client, req).await?;
@@ -151,11 +193,12 @@ async fn get_bearer_token(
 }
 
 async fn fetch_with_auth(
-    client: &HttpClient,
+    registry: &Registry,
     url: &str,
     method: Method,
     accept: Option<&str>,
 ) -> anyhow::Result<(hyper::StatusCode, hyper::HeaderMap, Bytes)> {
+    let client = &registry.client;
     let req = build_http_request(url, method.clone(), accept, None)?;
     let (status, headers, body) = execute_request(client, req).await?;
     if status != hyper::StatusCode::UNAUTHORIZED {
@@ -168,20 +211,19 @@ async fn fetch_with_auth(
     let Some((realm, service, scope)) = parse_auth_challenge(auth_str) else {
         return Ok((status, headers, body));
     };
-    let token = get_bearer_token(client, &realm, service.as_deref(), scope.as_deref()).await?;
+    let token = get_bearer_token(registry, &realm, service.as_deref(), scope.as_deref()).await?;
     let req = build_http_request(url, method, accept, Some(&token))?;
     execute_request(client, req).await
 }
 
 async fn fetch_manifest_digest(
-    client: &HttpClient,
-    host: &str,
+    registry: &Registry,
     repo: &str,
     tag: &str,
 ) -> anyhow::Result<String> {
-    let url = format!("https://{host}/v2/{repo}/manifests/{tag}");
+    let url = format!("https://{}/v2/{repo}/manifests/{tag}", registry.host);
     let (status, headers, body) =
-        fetch_with_auth(client, &url, Method::GET, Some(MANIFEST_ACCEPTS)).await?;
+        fetch_with_auth(registry, &url, Method::GET, Some(MANIFEST_ACCEPTS)).await?;
     if !status.is_success() {
         anyhow::bail!("registry returned {status} for manifest {repo}:{tag}");
     }
@@ -200,9 +242,9 @@ struct TagsResponse {
     tags: Vec<String>,
 }
 
-async fn fetch_tags(client: &HttpClient, host: &str, repo: &str) -> anyhow::Result<Vec<String>> {
-    let url = format!("https://{host}/v2/{repo}/tags/list");
-    let (status, _, body) = fetch_with_auth(client, &url, Method::GET, None).await?;
+async fn fetch_tags(registry: &Registry, repo: &str) -> anyhow::Result<Vec<String>> {
+    let url = format!("https://{}/v2/{repo}/tags/list", registry.host);
+    let (status, _, body) = fetch_with_auth(registry, &url, Method::GET, None).await?;
     if !status.is_success() {
         anyhow::bail!("registry returned {status} for tags of {repo}");
     }
@@ -283,14 +325,16 @@ pub async fn check_image_update(
         });
     }
 
-    let client = build_client().await?;
-    let tags = fetch_tags(&client, &host, &repo).await.unwrap_or_default();
+    let registry = Registry {
+        host,
+        client: build_client().await?,
+        public: build_public_client().await?,
+    };
+    let tags = fetch_tags(&registry, &repo).await.unwrap_or_default();
     let newer_tag = find_newer_tag(&tag, &tags);
 
     if let Some(newer) = newer_tag {
-        let latest_digest = fetch_manifest_digest(&client, &host, &repo, &newer)
-            .await
-            .ok();
+        let latest_digest = fetch_manifest_digest(&registry, &repo, &newer).await.ok();
         return Ok(ImageUpdateStatus {
             update_available: true,
             current_tag: Some(tag),
@@ -301,7 +345,7 @@ pub async fn check_image_update(
         });
     }
 
-    let remote_digest = fetch_manifest_digest(&client, &host, &repo, &tag).await?;
+    let remote_digest = fetch_manifest_digest(&registry, &repo, &tag).await?;
     let update_available = match running_digest {
         Some(deployed) => hash_of_digest(deployed) != remote_digest,
         None => false,
@@ -438,6 +482,65 @@ pub fn spawn_checker(platform: &Arc<Platform>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The attack: a registry that an account names answers with a challenge whose realm leads
+    /// into the network of the server. Source: OWASP Server-Side Request Forgery Prevention.
+    #[test]
+    fn a_token_realm_is_https_and_never_inside_the_network_of_the_server() {
+        for realm in [
+            "http://auth.example.com/token",
+            "https://127.0.0.1/token",
+            "https://10.0.0.5:8443/token",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::ffff:127.0.0.1]/token",
+            "https://localhost/token",
+            "https://metadata.google.internal/token",
+            "file:///etc/passwd",
+            "no url",
+        ] {
+            let endpoint = token_endpoint("registry.example.com", realm, None, None);
+            assert!(endpoint.is_err(), "{realm}");
+        }
+        // A registry on the metadata address is none, also when it names itself.
+        assert!(
+            token_endpoint("169.254.169.254", "https://169.254.169.254/t", None, None).is_err()
+        );
+    }
+
+    /// A private registry issues its own tokens, and a public one names a public token service.
+    #[test]
+    fn the_registry_or_a_public_host_issues_the_token() -> anyhow::Result<()> {
+        let own = token_endpoint("10.0.0.5:5000", "https://10.0.0.5:5001/token", None, None)?;
+        assert!(own.on_registry);
+        let other = token_endpoint(
+            "registry.example.com",
+            "https://auth.example.com/token",
+            None,
+            None,
+        )?;
+        assert!(
+            !other.on_registry,
+            "the client that refuses internal addresses sends it"
+        );
+        assert_eq!(other.url.as_str(), "https://auth.example.com/token");
+        Ok(())
+    }
+
+    /// The attack: a challenge value that holds `&` or `#` adds a parameter to the token request.
+    /// Source: RFC 3986 section 2.2, a reserved character inside a value is percent-encoded.
+    #[test]
+    fn a_challenge_value_adds_no_parameter_to_the_token_request() -> anyhow::Result<()> {
+        let service = "registry&account=admin";
+        let scope = "repository:a/b:pull#x=1 y";
+        let realm = "https://auth.example.com/token#old";
+        let endpoint = token_endpoint("registry.example.com", realm, Some(service), Some(scope))?;
+        let pairs: Vec<(String, String)> = endpoint.url.query_pairs().into_owned().collect();
+        let expected =
+            [("service", service), ("scope", scope)].map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(pairs, expected);
+        assert_eq!(endpoint.url.fragment(), None);
+        Ok(())
+    }
 
     #[test]
     fn parse_image_target_handles_various_formats() {

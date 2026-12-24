@@ -126,7 +126,7 @@ Paylaşılan bir değişken grubunda veya bir proje ortamında değişen değer 
 ### Image Güncellemeleri
 
 Image kaynağı kullanan uygulamalar için r3v3rs3, arka planda container registry'sini (Docker Hub, GitHub Container Registry vb.) periyodik olarak kontrol eder:
-- **Registry Tag ve Digest Denetimi**: Mevcut tag için yeni manifest digest'larını veya semver olarak daha yeni sürüm tag'lerini kontrol eder.
+- **Registry Tag ve Digest Denetimi**: Mevcut tag için yeni manifest digest'larını veya semver olarak daha yeni sürüm tag'lerini kontrol eder. Registry token istediğinde r3v3rs3 token'ı yalnız bir HTTPS adresinden ister. Bu adres registry'den başka bir host'taysa host'un internete açık olması gerekir.
 - **Güncelleme Bildirimleri**: Bir güncelleme bulunduğunda, uygulama listesinde **Güncelleme mevcut** etiketi gösterilir. Uygulama detay sayfasında ise mevcut ve en son sürümleri içeren bir uyarı paneli ve **Güncellemeyi deploy et** butonu yer alır.
 - **Otomatik Deploy**: **Güncellemede otomatik deploy** seçeneği açık olduğunda, r3v3rs3 yeni tag çıktığında uygulama tanımını günceller ve deployment'ı otomatik olarak başlatır.
 - **Manuel Denetim**: WebUI üzerindeki **Güncellemeleri denetle** butonu veya `POST /api/apps/{id}/check_update` API çağrısı ile anında kontrol yapılabilir.

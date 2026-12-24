@@ -18,7 +18,11 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use ipnet::IpNet;
-use r3v3rs3_api::{cdn::CdnProvider, cidr::parse_cidr, webhook::is_cloud_metadata_ip};
+use r3v3rs3_api::{
+    cdn::CdnProvider,
+    cidr::parse_cidr,
+    webhook::{is_cloud_metadata_ip, is_restricted_ip},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -241,7 +245,15 @@ fn google_cloud_ranges() -> anyhow::Result<Vec<IpNet>> {
 #[derive(Clone)]
 pub struct OutboundResolver {
     system: GaiResolver,
-    refuse_metadata: bool,
+    refuse: Refuse,
+}
+
+/// The addresses that a client does not connect to.
+#[derive(Clone, Copy)]
+enum Refuse {
+    Nothing,
+    Metadata,
+    Internal,
 }
 
 impl Service<Name> for OutboundResolver {
@@ -255,11 +267,13 @@ impl Service<Name> for OutboundResolver {
 
     fn call(&mut self, name: Name) -> Self::Future {
         let lookup = self.system.call(name);
-        let refuse_metadata = self.refuse_metadata;
+        let refuse = self.refuse;
         Box::pin(async move {
             let addrs: Vec<_> = lookup.await?.collect();
-            if refuse_metadata {
-                ensure_no_metadata(&addrs)?;
+            match refuse {
+                Refuse::Nothing => {}
+                Refuse::Metadata => ensure_no_metadata(&addrs)?,
+                Refuse::Internal => ensure_public(&addrs)?,
             }
             Ok(addrs.into_iter())
         })
@@ -276,18 +290,35 @@ fn ensure_no_metadata(addrs: &[SocketAddr]) -> io::Result<()> {
     Ok(())
 }
 
+fn ensure_public(addrs: &[SocketAddr]) -> io::Result<()> {
+    if addrs.iter().any(|addr| is_restricted_ip(addr.ip())) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the host name leads into the network of the server",
+        ));
+    }
+    Ok(())
+}
+
 /// Builds an HTTPS client that trusts the native root certificates.
 pub async fn build_client() -> anyhow::Result<HttpClient> {
-    client_with(false).await
+    client_with(Refuse::Nothing).await
+}
+
+/// The client of [`build_client`] for an address that another server names. It connects to no
+/// host name that leads to an address that is not public. The caller checks a URL that names an
+/// IP address.
+pub async fn build_public_client() -> anyhow::Result<HttpClient> {
+    client_with(Refuse::Internal).await
 }
 
 /// The client of [`build_client`] for an address that an account set. It connects to no host name
 /// that leads to a cloud metadata service. The caller checks a URL that names an IP address.
 pub async fn build_guarded_client() -> anyhow::Result<HttpClient> {
-    client_with(true).await
+    client_with(Refuse::Metadata).await
 }
 
-async fn client_with(refuse_metadata: bool) -> anyhow::Result<HttpClient> {
+async fn client_with(refuse: Refuse) -> anyhow::Result<HttpClient> {
     let native = tokio::task::spawn_blocking(rustls_native_certs::load_native_certs).await?;
     for err in native.errors {
         warn!(%err, "failed to load a native root certificate");
@@ -306,7 +337,7 @@ async fn client_with(refuse_metadata: bool) -> anyhow::Result<HttpClient> {
         .with_no_client_auth();
     let resolver = OutboundResolver {
         system: GaiResolver::new(),
-        refuse_metadata,
+        refuse,
     };
     let connector = HttpsConnector::new_with_resolver(Arc::new(config), resolver);
     Ok(Client::builder(TokioExecutor::new()).build(connector))
@@ -470,6 +501,24 @@ mod tests {
         for address in ["169.254.169.254:443", "[::ffff:169.254.169.254]:443"] {
             let answer = [public, address.parse()?];
             assert!(ensure_no_metadata(&answer).is_err(), "{address}");
+        }
+        Ok(())
+    }
+
+    /// The attack: a public host name whose DNS record holds an address inside the network of
+    /// the server. Source: OWASP Server-Side Request Forgery Prevention.
+    #[test]
+    fn a_name_that_leads_into_the_network_of_the_server_is_refused() -> anyhow::Result<()> {
+        let public: SocketAddr = "8.8.8.8:443".parse()?;
+        assert!(ensure_public(&[public]).is_ok());
+        for address in [
+            "127.0.0.1:443",
+            "10.0.0.7:443",
+            "[::1]:443",
+            "[::ffff:192.168.1.1]:443",
+        ] {
+            let answer = [public, address.parse()?];
+            assert!(ensure_public(&answer).is_err(), "{address}");
         }
         Ok(())
     }

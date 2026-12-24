@@ -126,7 +126,7 @@ A new value in a shared variable group or in a project environment does not set 
 ### Image Updates
 
 For apps with an image source, r3v3rs3 periodically inspects the container registry (Docker Hub, GHCR, etc.) in the background:
-- **Registry Tag & Digest Checking**: Checks for newer semver tags matching the image suffix or new manifest digests for the current tag.
+- **Registry Tag & Digest Checking**: Checks for newer semver tags matching the image suffix or new manifest digests for the current tag. When the registry asks for a token, r3v3rs3 requests it only from an HTTPS address, and from a host other than the registry only when that host is public.
 - **Update Notifications**: If an update is found, an **Update available** badge appears on the app in the apps list. The app view page displays an update alert banner with current and latest versions and a **Deploy update** button.
 - **Auto-Deploy**: When **Auto-deploy on update** is enabled, r3v3rs3 updates the app specification to the newer tag and triggers a deployment automatically.
 - **Manual Checks**: An immediate update check can be triggered via the **Check for updates** button in the WebUI or `POST /api/apps/{id}/check_update`.
