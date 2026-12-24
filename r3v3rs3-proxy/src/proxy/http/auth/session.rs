@@ -4,7 +4,9 @@ use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
 use crate::accounts::AccountDirectory;
 use crate::config::storage::Storage;
 use crate::security::ban::SharedIpBans;
-use crate::security::login_attempts::{LoginAttempts, LoginReservation, SharedLoginAttempts};
+use crate::security::login_attempts::{
+    LoginAttempts, LoginReservation, SharedLoginAttempts, TotpReservation,
+};
 use crate::sessions::{self, SessionBackend, SessionRecord, SessionScope};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -368,9 +370,11 @@ impl SessionService {
     /// count over all addresses, together with the ones of the admin sign-in, so a client with
     /// the password gets no new guesses from another address.
     async fn verify_totp(&self, form: &LoginForm) -> Verification {
-        if self.totp_blocked(&form.username) {
+        // Reserved before the check, so codes that arrive together cannot pass the limit of the
+        // account. Without a result the drop gives the check back.
+        let Some(reserved) = self.reserve_totp(&form.username) else {
             return Verification::Blocked;
-        }
+        };
         let totp = LoginMethod::Totp {
             token: form.totp.clone(),
         };
@@ -379,30 +383,24 @@ impl SessionService {
             Ok(LoginResponse::TotpRequired) => Verification::Failed,
             Err(err) => err.into(),
         };
-        self.count_totp(&form.username, &verification);
+        match verification {
+            Verification::Success => reserved.succeed(),
+            Verification::Failed => {
+                reserved.fail(Instant::now());
+            }
+            _ => {}
+        }
         verification
     }
 
-    fn totp_blocked(&self, username: &str) -> bool {
-        let state = self.state();
-        let reset = state.config.login_attempts_reset;
-        state
-            .attempts
-            .totp(|totp| totp.is_account_blocked(username, reset, Instant::now()))
-    }
-
-    /// Counts a wrong code of the account, and forgets its wrong codes after a right one.
-    fn count_totp(&self, username: &str, verification: &Verification) {
+    /// Reserves the check of a TOTP code of the account, or `None` when it has no code left.
+    fn reserve_totp(&self, username: &str) -> Option<TotpReservation> {
         let state = self.state();
         let max = state.config.max_login_attempts;
         let reset = state.config.login_attempts_reset;
-        state.attempts.totp(|totp| match verification {
-            Verification::Success => totp.clear_account(username),
-            Verification::Failed => {
-                totp.record_account_failure(username, max, reset, Instant::now())
-            }
-            _ => {}
-        });
+        state
+            .attempts
+            .reserve_totp(None, username, max, reset, Instant::now())
     }
 
     /// Verifies the credential on a blocking thread, bounded by PASSWORD_HASH_SEMAPHORE.
@@ -1148,6 +1146,36 @@ mod tests {
         let blocked = site.post("203.0.113.107", &right, OWN_PAGE).await;
         assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(!blocked.headers().contains_key(SET_COOKIE));
+        std::fs::remove_dir_all(&site.dir).unwrap();
+    }
+
+    /// The attack of the test above, with the guesses sent at the same time: each one reads the
+    /// count of the account before the check of another one raised it. The limit of the account
+    /// (`max_login_attempts`) holds for the codes whose check runs too, so only that many codes
+    /// are checked (RFC 6238 section 5.2: the verifier limits the attempts).
+    #[tokio::test]
+    async fn totp_codes_sent_together_cannot_pass_the_limit_of_the_account() {
+        const LIMIT: usize = 3;
+        let site = Site::new("session-totp-race", LIMIT as u32, true).await;
+        let wrong = wrong_code(&site.owner);
+        let guess = format!("username=owner&password=secret&totp={wrong}");
+        // More guesses than password checks that run at once, so the first guesses reach the
+        // check of the code while the other ones still wait for their password check.
+        let parallel = super::super::PASSWORD_HASH_SEMAPHORE.available_permits();
+        let guesses = (parallel + LIMIT + 1).min(26);
+        let posts = (1..=guesses).map(|address| {
+            let (site, guess) = (&site, &guess);
+            async move {
+                let peer = format!("203.0.113.{address}");
+                site.post(&peer, guess, OWN_PAGE).await.status()
+            }
+        });
+        let answers = futures::future::join_all(posts).await;
+
+        let with = |status| answers.iter().filter(|answer| **answer == status).count();
+        assert_eq!(with(StatusCode::UNAUTHORIZED), LIMIT, "checked codes");
+        assert_eq!(with(StatusCode::TOO_MANY_REQUESTS), guesses - LIMIT);
+        assert!(site.totp_blocked(), "the wrong codes block the account");
         std::fs::remove_dir_all(&site.dir).unwrap();
     }
 
