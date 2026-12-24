@@ -7,6 +7,7 @@ use super::frame::{read_frame, read_payload, write_frame};
 use super::link::LinkStream;
 use super::protocol::{AgentOutput, AgentReply, AgentRequest};
 use crate::build::MAX_CONTEXT_BYTES;
+use crate::build::compose::ComposeRun;
 use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, bail};
 use r3v3rs3_api::container::{APP_LABEL, ContainerInfo, ContainerName, ContainerSpec, ImageRef};
@@ -18,6 +19,9 @@ use tracing::debug;
 
 /// The prefix of the networks and the Compose projects of the platform.
 pub const RESOURCE_PREFIX: &str = "r3v3rs3-";
+
+/// The prefix of the containers that run the pre-deploy command of a deployment.
+pub const HOOK_PREFIX: &str = "r3v3rs3-hook-";
 
 /// The prefix of the repositories of the images that the platform builds.
 pub const BUILD_REPOSITORY_PREFIX: &str = "r3v3rs3/";
@@ -127,6 +131,19 @@ impl Executor {
                     .map(done)
             }
             AgentRequest::ComposeUp(request) => self.compose.up(&request).await,
+            AgentRequest::ComposeRun {
+                request,
+                service,
+                container,
+                command,
+            } => {
+                let one_off = ComposeRun {
+                    service: &service,
+                    container: &container,
+                    command: &command,
+                };
+                self.compose.run(&request, &one_off).await
+            }
             AgentRequest::ComposeDown { project } => self.compose.down(&project).await,
             AgentRequest::ComposeStop { project } => self.compose.stop(&project).await,
             AgentRequest::ComposeStart { project } => self.compose.start(&project).await,

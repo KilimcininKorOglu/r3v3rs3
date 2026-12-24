@@ -5,7 +5,7 @@
 use super::process::run;
 use super::{remove_dir, remove_other_dirs};
 use anyhow::bail;
-use r3v3rs3_api::container::{EnvVar, ProjectName};
+use r3v3rs3_api::container::{ContainerName, EnvVar, ProjectName, ServiceName};
 use serde_derive::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,15 @@ pub struct ComposeProject<'a> {
     pub files: &'a [PathBuf],
     /// The variables that the files interpolate.
     pub env: &'a [EnvVar],
+}
+
+/// A command that runs once in a new container of a service.
+pub struct ComposeRun<'a> {
+    pub service: &'a ServiceName,
+    /// The name of the container, by which the caller removes one that a stopped command left.
+    pub container: &'a ContainerName,
+    /// The command line that `/bin/sh -c` runs in the container.
+    pub command: &'a str,
 }
 
 /// The part of the resolved Compose model that the platform reads.
@@ -65,6 +74,15 @@ pub trait ComposeRunner: Send + Sync {
     /// Builds the images and starts the services. A service whose configuration changed is
     /// recreated.
     async fn up(&self, project: &ComposeProject<'_>) -> anyhow::Result<()>;
+
+    /// Builds the image of a service and runs a command in a new container of it, which goes
+    /// when the command ends. The services that it depends on are not started. A command that
+    /// does not exit with 0 is an error.
+    async fn run(
+        &self,
+        project: &ComposeProject<'_>,
+        one_off: &ComposeRun<'_>,
+    ) -> anyhow::Result<()>;
 
     /// Stops and removes the containers and the networks of the project. Named volumes and
     /// images stay; without the Compose file, `down` does not know the built images.
@@ -180,6 +198,17 @@ impl ComposeRunner for DockerCompose {
         Ok(())
     }
 
+    async fn run(
+        &self,
+        project: &ComposeProject<'_>,
+        one_off: &ComposeRun<'_>,
+    ) -> anyhow::Result<()> {
+        let mut command = self.project_command(project)?;
+        command.args(one_off_args(one_off));
+        run(command, UP_TIMEOUT).await?;
+        Ok(())
+    }
+
     async fn down(&self, name: &ProjectName) -> anyhow::Result<()> {
         // Without a Compose file, `down` finds the containers by the project name.
         let mut command = self.command(name, Path::new("/"));
@@ -202,6 +231,26 @@ impl ComposeRunner for DockerCompose {
         run(command, TIMEOUT).await?;
         Ok(())
     }
+}
+
+/// The arguments of `docker compose run` for a one-off command. `--name` replaces the container
+/// name of the service, and `run` publishes no port of the service, so the container takes
+/// nothing from the running one. `-T` runs it without a terminal.
+fn one_off_args<'a>(one_off: &'a ComposeRun<'_>) -> [&'a str; 12] {
+    [
+        "run",
+        "--rm",
+        "--no-deps",
+        "--build",
+        "--quiet-pull",
+        "-T",
+        "--name",
+        one_off.container.as_str(),
+        one_off.service.as_str(),
+        "/bin/sh",
+        "-c",
+        one_off.command,
+    ]
 }
 
 #[cfg(test)]

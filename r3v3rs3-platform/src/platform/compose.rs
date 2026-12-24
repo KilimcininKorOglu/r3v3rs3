@@ -6,7 +6,7 @@ use super::build::remove_dir;
 use super::deploy::{DEPLOYMENT_LABEL, SHARED_NETWORK, until_cancelled};
 use super::{Backend, Platform};
 use crate::agent::executor::RESOURCE_PREFIX;
-use crate::build::compose::{ComposeModel, ComposePort, ComposeProject, ComposeRunner};
+use crate::build::compose::{ComposeModel, ComposePort, ComposeProject, ComposeRun, ComposeRunner};
 use crate::build::{Revision, read_text};
 use crate::config::file::write_atomic;
 use crate::runtime::ContainerRuntime;
@@ -107,6 +107,26 @@ impl Platform {
         let dir = self.compose_checkout(job.app, job.deployment);
         let name = project_name(job.app)?;
         job.runner.up(&project(&name, &dir, files, job.env)).await
+    }
+
+    /// Runs a command in a new container of the traffic service, from the checkout of the
+    /// deployment. The container gets the variables of the deployment.
+    pub(super) async fn compose_run(
+        &self,
+        job: &ComposeJob<'_>,
+        files: &[PathBuf],
+        container: &ContainerName,
+        command: &str,
+    ) -> anyhow::Result<()> {
+        let dir = self.compose_checkout(job.app, job.deployment);
+        let name = project_name(job.app)?;
+        let one_off = ComposeRun {
+            service: &job.source.service,
+            container,
+            command,
+        };
+        let project = project(&name, &dir, files, job.env);
+        job.runner.run(&project, &one_off).await
     }
 
     fn compose_checkout(&self, app: ShortId, deployment: ShortId) -> PathBuf {

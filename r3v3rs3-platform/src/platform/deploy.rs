@@ -9,7 +9,7 @@ use super::compose::{ComposeBuild, ComposeJob, SourceRevision, project_name};
 use super::notices::DeploymentRef;
 use super::store::{NewDeployment, StoredEnv};
 use super::{Backend, Platform, is_local, not_found, proxy};
-use crate::agent::executor::RESOURCE_PREFIX;
+use crate::agent::executor::{HOOK_PREFIX, RESOURCE_PREFIX};
 use crate::build::{GitCredential, Revision, read_text, real_file, remove_dir};
 use crate::clock::unix_ms;
 use crate::notify::NotificationEvent;
@@ -26,7 +26,7 @@ use r3v3rs3_api::platform::{
     AppEntry, AppSource, AppSpec, DeploymentEntry, DeploymentStatus, DeploymentTrigger,
 };
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -143,6 +143,17 @@ pub(super) async fn until_cancelled<T>(
 ) -> anyhow::Result<T> {
     let result = cancel.run_until_cancelled(step).await;
     result.unwrap_or_else(|| Err(anyhow!(CANCELLED)))
+}
+
+/// The pre-deploy command of an app, when it has one.
+fn pre_deploy_command(spec: &AppSpec) -> Option<&str> {
+    let command = spec.lifecycle_hooks.as_ref()?.pre_deploy.as_deref()?;
+    Some(command).filter(|command| !command.trim().is_empty())
+}
+
+/// The name of the container that runs the pre-deploy command of a deployment.
+fn hook_container(job: &Job) -> anyhow::Result<ContainerName> {
+    Ok(format!("{HOOK_PREFIX}{}-{}", job.app, job.deployment).parse()?)
 }
 
 /// The app of a deployment as the user of a database.
@@ -831,7 +842,15 @@ impl Platform {
             .set_status(job.deployment, DeploymentStatus::Deploying)
             .await?;
         job.ensure_active()?;
+        // The command runs once for a deployment, on its first target.
+        let first = changes.reached.is_empty();
         changes.reached.push(target);
+        if first {
+            self.run_compose_hook(job, target, compose, &files).await?;
+        }
+        // The command of an agent ran to its end. A cancel in that time must not start the
+        // new services.
+        job.ensure_active()?;
         let up = self.compose_up(compose, &files);
         if is_local(target) {
             return until_cancelled(&job.cancel, up).await;
@@ -839,6 +858,41 @@ impl Platform {
         // An agent runs the command to its end, also when nobody waits for the answer. The
         // previous services can start only after it.
         up.await
+    }
+
+    /// Runs the pre-deploy command of a Compose app in a new container of its traffic service,
+    /// before the services of the deployment start. The services of the previous deployment
+    /// run on, so a failed command leaves them as they are.
+    async fn run_compose_hook(
+        &self,
+        job: &Job,
+        target: ShortId,
+        compose: &ComposeJob<'_>,
+        files: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        let Some(command) = pre_deploy_command(&job.spec) else {
+            return Ok(());
+        };
+        info!(app = %job.app, deployment = %job.deployment, command = %command, "running pre-deploy hook");
+        let hook = hook_container(job)?;
+        let backend = self.backend(target);
+        // A container that an interrupted run left has the name that this run needs.
+        backend.runtime.remove_container(&hook).await?;
+        let run = async {
+            let run = self.compose_run(compose, files, &hook, command);
+            run.await.context("pre-deploy hook failed")
+        };
+        // An agent runs the command to its end, also when nobody waits for the answer.
+        let result = if is_local(target) {
+            until_cancelled(&job.cancel, run).await
+        } else {
+            run.await
+        };
+        // A stopped `docker` process leaves its container running.
+        if let Err(err) = backend.runtime.remove_container(&hook).await {
+            error!(container = %hook, "failed to remove the hook container: {err:#}");
+        }
+        result
     }
 
     async fn previous_compose(&self, app: ShortId) -> Option<PreviousCompose> {
@@ -1477,17 +1531,13 @@ impl Platform {
     }
 
     async fn run_pre_deploy_hook(&self, job: &Job, digest: &str) -> anyhow::Result<()> {
-        let Some(hooks) = &job.spec.lifecycle_hooks else {
-            return Ok(());
-        };
-        let Some(cmd) = hooks.pre_deploy.as_deref().filter(|c| !c.trim().is_empty()) else {
+        let Some(cmd) = pre_deploy_command(&job.spec) else {
             return Ok(());
         };
         info!(app = %job.app, deployment = %job.deployment, command = %cmd, "running pre-deploy hook");
         let backend = self.backend(job.app_target);
         let runtime = &*backend.runtime;
-        let hook_name: ContainerName =
-            format!("r3v3rs3-hook-{}-{}", job.app, job.deployment).parse()?;
+        let hook_name = hook_container(job)?;
         let app_label = app_label(job.app)?;
         let network = ensure_shared_network(runtime).await?;
         let mut spec = self
@@ -2429,6 +2479,96 @@ mod tests {
         deleted?;
         let app_dir = setup.platform.compose_dir.join(setup.app.id.to_string());
         assert!(!app_dir.exists());
+        Ok(())
+    }
+
+    /// Saves `command` as the pre-deploy command of the app of `setup`.
+    async fn set_pre_deploy(setup: &Setup, command: &str) -> anyhow::Result<()> {
+        let mut spec = setup.app.spec.clone();
+        spec.lifecycle_hooks = Some(r3v3rs3_api::platform::DeploymentLifecycleHooks {
+            pre_deploy: Some(command.into()),
+            post_deploy: None,
+        });
+        let request = AppRequest {
+            name: setup.app.name.clone(),
+            target: setup.app.target,
+            spec,
+        };
+        setup.platform.update_app(setup.app.id, request, 3).await?;
+        Ok(())
+    }
+
+    /// The pre-deploy command of an app runs before its new version starts. For a Compose app
+    /// that is before `up`, in a one-off container of the traffic service that has the name of
+    /// the hook container of the deployment.
+    #[tokio::test]
+    async fn a_compose_deployment_runs_its_pre_deploy_command_before_the_services()
+    -> anyhow::Result<()> {
+        let setup = setup_with(compose_request()?).await?;
+        set_pre_deploy(&setup, "bin/migrate --force").await?;
+        let entry = deploy(&setup).await?;
+        assert_eq!(entry.status, DeploymentStatus::Running, "{entry:?}");
+        let project = project(&setup);
+        let calls = ["config", "run", "up"].map(|call| format!("{call} {project}"));
+        let compose = setup.compose.state();
+        assert_eq!(compose.calls, calls);
+        let hook = format!("r3v3rs3-hook-{}-{}", setup.app.id, entry.id);
+        assert_eq!(compose.runs, [format!("web {hook} bin/migrate --force")]);
+        Ok(())
+    }
+
+    /// A pre-deploy command that fails stops the deployment: the new services never start and
+    /// the services of the previous deployment keep running.
+    #[tokio::test]
+    async fn a_failed_pre_deploy_command_keeps_the_previous_compose_services() -> anyhow::Result<()>
+    {
+        let setup = setup_with(compose_request()?).await?;
+        let first = deploy(&setup).await?;
+        assert_eq!(first.status, DeploymentStatus::Running, "{first:?}");
+
+        set_pre_deploy(&setup, "bin/migrate --force").await?;
+        setup.compose.state().run_error = Some("exit status 3".into());
+        let second = deploy(&setup).await?;
+        assert_eq!(second.status, DeploymentStatus::Failed, "{second:?}");
+        let message = second.message.clone().unwrap_or_default();
+        assert!(message.contains("pre-deploy hook"), "{message}");
+        let names = setup.runtime.names();
+        assert!(names.contains(&container_of(&setup, &first)), "{names:?}");
+        assert!(!names.contains(&container_of(&setup, &second)), "{names:?}");
+        Ok(())
+    }
+
+    /// A web server of busybox that answers the health check, with a shell for the command.
+    const HOOK_COMPOSE_FILE: &str = "services:\n  web:\n    image: mirror.gcr.io/library/busybox:1.38.0\n    command: [\"sh\", \"-c\", \"mkdir -p /www && echo ok > /www/health && exec httpd -f -p 8080 -h /www\"]\n";
+
+    /// `docker compose run` must give the command the variables of the deployment and report
+    /// its exit code: a command that fails stops the deployment before a service starts and
+    /// leaves no container, and one that passes lets the deployment serve.
+    #[tokio::test]
+    #[ignore = "needs a Docker Engine; run with make test-runtime-docker"]
+    async fn a_compose_pre_deploy_command_runs_on_the_docker_engine() -> anyhow::Result<()> {
+        let setup = docker_setup_with(HOOK_COMPOSE_FILE, 8080).await?;
+        let result = pre_deploy_on_docker(&setup).await;
+        let deleted = setup.platform.delete_app(setup.app.id).await;
+        result?;
+        deleted?;
+        Ok(())
+    }
+
+    async fn pre_deploy_on_docker(setup: &Setup) -> anyhow::Result<()> {
+        set_pre_deploy(setup, "test \"$MODE\" = green").await?;
+        let blue = deploy_mode(setup, "blue").await?;
+        anyhow::ensure!(blue.status == DeploymentStatus::Failed, "{blue:?}");
+        let message = blue.message.clone().unwrap_or_default();
+        anyhow::ensure!(message.contains("pre-deploy hook"), "{message}");
+        let docker = &setup.platform.local;
+        let hook: ContainerName = format!("r3v3rs3-hook-{}-{}", setup.app.id, blue.id).parse()?;
+        let web: ContainerName = container_of(setup, &blue).parse()?;
+        anyhow::ensure!(docker.inspect_container(&hook).await?.is_none(), "hook");
+        anyhow::ensure!(docker.inspect_container(&web).await?.is_none(), "web");
+
+        let green = deploy_mode(setup, "green").await?;
+        anyhow::ensure!(green.status == DeploymentStatus::Running, "{green:?}");
         Ok(())
     }
 

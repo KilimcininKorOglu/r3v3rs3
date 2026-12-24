@@ -1,7 +1,7 @@
 //! A container runtime, a source fetcher and a Compose runner in memory for the unit tests of the
 //! platform.
 
-use crate::build::compose::{ComposeModel, ComposePort, ComposeProject, ComposeRunner};
+use crate::build::compose::{ComposeModel, ComposePort, ComposeProject, ComposeRun, ComposeRunner};
 use crate::build::{GitCredential, Revision, SourceFetcher};
 use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, bail};
@@ -187,6 +187,12 @@ pub struct ComposeState {
     /// The next `up` waits this long between the removal of the old containers and the start of
     /// the new one.
     pub up_delay: Option<Duration>,
+    /// Every `run` fails with this error.
+    pub run_error: Option<String>,
+    /// The next `run` takes this long.
+    pub run_delay: Option<Duration>,
+    /// The one-off commands in their order, as `<service> <container> <command>`.
+    pub runs: Vec<String>,
     /// The commands in their order, as `<command> <project>`.
     pub calls: Vec<String>,
     /// The variables of the last command.
@@ -294,6 +300,30 @@ impl ComposeRunner for FakeCompose {
         let mut info = container(&name, labels, !state.crash, &published);
         info.exit_code = i64::from(state.crash);
         state.containers.insert(name.to_string(), info);
+        Ok(())
+    }
+
+    /// Records the command. It starts no container, like a one-off container that is gone.
+    async fn run(
+        &self,
+        project: &ComposeProject<'_>,
+        one_off: &ComposeRun<'_>,
+    ) -> anyhow::Result<()> {
+        self.record("run", project);
+        let (delay, error) = {
+            let mut state = self.state();
+            let (service, container) = (one_off.service, one_off.container);
+            state
+                .runs
+                .push(format!("{service} {container} {}", one_off.command));
+            (state.run_delay.take(), state.run_error.clone())
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        if let Some(error) = error {
+            bail!("docker failed with exit status: 1: {error}");
+        }
         Ok(())
     }
 

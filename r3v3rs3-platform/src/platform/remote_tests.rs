@@ -366,6 +366,83 @@ async fn a_compose_app_on_an_agent_runs_from_its_files_there() -> anyhow::Result
     Ok(())
 }
 
+/// The pre-deploy command of a Compose app on an agent target runs on the agent, where the
+/// services run, before `up`. An app without the command sends no such request, so it deploys
+/// on an agent that does not know the request (the test above).
+#[tokio::test]
+async fn a_compose_app_on_an_agent_runs_its_pre_deploy_command_there() -> anyhow::Result<()> {
+    let setup = setup_with(compose_request_with_hook()?).await?;
+    let entry = deploy(&setup).await?;
+    assert_eq!(entry.status, DeploymentStatus::Running, "{entry:?}");
+    let project = format!("r3v3rs3-{}", setup.app.id);
+    let calls = ["config", "run", "up"].map(|call| format!("{call} {project}"));
+    let compose = setup.agent.compose.state();
+    assert_eq!(compose.calls, calls);
+    let hook = format!("r3v3rs3-hook-{}-{}", setup.app.id, entry.id);
+    assert_eq!(compose.runs, [format!("web {hook} bin/migrate --force")]);
+    Ok(())
+}
+
+/// The Compose app of `compose_request` with a pre-deploy command.
+fn compose_request_with_hook() -> anyhow::Result<AppRequest> {
+    let mut stack = compose_request()?;
+    stack.spec.lifecycle_hooks = Some(r3v3rs3_api::platform::DeploymentLifecycleHooks {
+        pre_deploy: Some("bin/migrate --force".into()),
+        post_deploy: None,
+    });
+    Ok(stack)
+}
+
+/// A pre-deploy command such as a migration must run once for a deployment, not once for each
+/// target: the app with two targets runs it on its first target only.
+#[tokio::test]
+async fn a_compose_pre_deploy_command_runs_only_on_the_first_target() -> anyhow::Result<()> {
+    let setup = setup_with(compose_request_with_hook()?).await?;
+    let (west, _) = deploy_on_two_targets(&setup).await?;
+    let project = format!("r3v3rs3-{}", setup.app.id);
+    let first = ["config", "run", "up"].map(|call| format!("{call} {project}"));
+    assert_eq!(setup.agent.compose.state().calls, first);
+    let other = ["config", "up"].map(|call| format!("{call} {project}"));
+    assert_eq!(west.compose.state().calls, other);
+    Ok(())
+}
+
+/// An agent runs the pre-deploy command to its end. A deployment that was cancelled in that
+/// time must not start its services after it: the only `up` calls are the one of the first
+/// deployment and the one that starts the services of that deployment again.
+#[tokio::test]
+async fn a_cancel_during_the_pre_deploy_command_on_an_agent_starts_no_new_services()
+-> anyhow::Result<()> {
+    let setup = setup_with(compose_request_with_hook()?).await?;
+    let first = deploy(&setup).await?;
+    assert_eq!(first.status, DeploymentStatus::Running, "{first:?}");
+    let delay = Duration::from_millis(500);
+    setup.agent.compose.state().run_delay = Some(delay);
+    let (app, manual) = (setup.app.id, DeploymentTrigger::Manual);
+    let second = setup.platform.deploy(app, "alice", manual).await?;
+    for _ in 0..500 {
+        if setup.agent.compose.state().runs.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(setup.agent.compose.state().runs.len(), 2);
+    setup.platform.cancel_deployment(second.id, "bob").await?;
+    for _ in 0..500 {
+        if !setup.platform.busy_apps().contains(&app) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!setup.platform.busy_apps().contains(&app));
+    let calls = setup.agent.compose.state().calls.clone();
+    let ups = calls.iter().filter(|call| call.starts_with("up ")).count();
+    assert_eq!(ups, 2, "{calls:?}");
+    let container = format!("r3v3rs3-{app}-{}", first.id);
+    assert_eq!(setup.agent.runtime.names(), [container]);
+    Ok(())
+}
+
 /// An agent runs a request to its end, also when the server does not wait for the answer. The
 /// previous services must start after the cancelled `up` ended, or that `up` replaces them again.
 #[tokio::test]

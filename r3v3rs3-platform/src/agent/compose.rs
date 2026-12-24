@@ -3,11 +3,11 @@
 //! directory to the agent, and [`AgentCompose`] unpacks it at the same relative path in the
 //! Compose directory of the agent and runs `docker compose` there.
 
-use super::executor::RESOURCE_PREFIX;
+use super::executor::{HOOK_PREFIX, RESOURCE_PREFIX};
 use super::link::Link;
 use super::protocol::{AgentOutput, AgentRequest, ComposeRequest};
 use super::registry::AgentRegistry;
-use crate::build::compose::{ComposeModel, ComposeProject, ComposeRunner};
+use crate::build::compose::{ComposeModel, ComposeProject, ComposeRun, ComposeRunner};
 use crate::build::{directory_archive, remove_other_dirs};
 use anyhow::{Context as _, anyhow, bail};
 use r3v3rs3_api::container::ProjectName;
@@ -52,7 +52,8 @@ impl AgentCompose {
         Ok(AgentOutput::ComposeModel { model })
     }
 
-    pub async fn up(&self, request: &ComposeRequest) -> anyhow::Result<AgentOutput> {
+    /// The directory that `config` unpacked for the deployment of a request.
+    async fn unpacked_dir(&self, request: &ComposeRequest) -> anyhow::Result<PathBuf> {
         check_project(&request.project)?;
         let dir = self.deployment_dir(request);
         if !tokio::fs::try_exists(&dir).await? {
@@ -61,8 +62,33 @@ impl AgentCompose {
                 request.deployment
             );
         }
+        Ok(dir)
+    }
+
+    pub async fn up(&self, request: &ComposeRequest) -> anyhow::Result<AgentOutput> {
+        let dir = self.unpacked_dir(request).await?;
         let files = files_in(&dir, &request.files);
         self.runner.up(&project(request, &dir, &files)).await?;
+        Ok(AgentOutput::Done)
+    }
+
+    /// Runs a pre-deploy command in a new container of a service. The container must have the
+    /// name of a hook container, so the command cannot take the name of another container.
+    pub async fn run(
+        &self,
+        request: &ComposeRequest,
+        one_off: &ComposeRun<'_>,
+    ) -> anyhow::Result<AgentOutput> {
+        if !one_off.container.as_str().starts_with(HOOK_PREFIX) {
+            bail!(
+                "{} is not a hook container of the platform",
+                one_off.container
+            );
+        }
+        let dir = self.unpacked_dir(request).await?;
+        let files = files_in(&dir, &request.files);
+        let project = project(request, &dir, &files);
+        self.runner.run(&project, one_off).await?;
         Ok(AgentOutput::Done)
     }
 
@@ -227,6 +253,20 @@ impl ComposeRunner for RemoteCompose {
             .await
     }
 
+    async fn run(
+        &self,
+        project: &ComposeProject<'_>,
+        one_off: &ComposeRun<'_>,
+    ) -> anyhow::Result<()> {
+        let request = AgentRequest::ComposeRun {
+            request: self.request(project)?,
+            service: one_off.service.clone(),
+            container: one_off.container.clone(),
+            command: one_off.command.to_owned(),
+        };
+        self.call(&request).await
+    }
+
     async fn down(&self, name: &ProjectName) -> anyhow::Result<()> {
         let project = name.clone();
         self.call(&AgentRequest::ComposeDown { project }).await
@@ -308,6 +348,64 @@ mod tests {
         assert!(!running(&runtime), "the stopped container still runs");
         agent.start(&own).await?;
         assert!(running(&runtime), "the started container does not run");
+        Ok(())
+    }
+
+    /// A directory that is removed when the test ends.
+    struct Unpacked(PathBuf);
+
+    impl Drop for Unpacked {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A request of the platform project `r3v3rs3-bcd-fgh` whose deployment directory exists
+    /// on the agent.
+    fn unpacked_request(agent: &AgentCompose) -> anyhow::Result<ComposeRequest> {
+        let request = ComposeRequest {
+            project: "r3v3rs3-bcd-fgh".parse()?,
+            app: "bcd-fgh".parse()?,
+            deployment: "jkl-mnp".parse()?,
+            files: vec!["compose.yaml".parse()?],
+            env: Vec::new(),
+        };
+        std::fs::create_dir_all(agent.deployment_dir(&request))?;
+        Ok(request)
+    }
+
+    /// The master names the container of a pre-deploy command. The agent must run the command
+    /// only under the name of a hook container and only in a project of the platform: with the
+    /// name of a serving container the command would replace that container, and another
+    /// project is another stack of the agent host.
+    #[tokio::test]
+    async fn the_agent_runs_a_command_only_in_a_hook_container_of_a_platform_project()
+    -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "r3v3rs3-test-agent-run-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let unpacked = Unpacked(dir.clone());
+        let compose = Arc::new(FakeCompose::new(Arc::new(FakeRuntime::default())));
+        let agent = AgentCompose::new(compose.clone(), dir);
+        let mut request = unpacked_request(&agent)?;
+        let service = "web".parse()?;
+        let serving = "r3v3rs3-bcd-fgh-jkl-mnp".parse()?;
+        let hook = "r3v3rs3-hook-bcd-fgh-jkl-mnp".parse()?;
+        let run = |container| ComposeRun {
+            service: &service,
+            container,
+            command: "bin/migrate",
+        };
+        assert!(agent.run(&request, &run(&serving)).await.is_err());
+        request.project = "billing".parse()?;
+        assert!(agent.run(&request, &run(&hook)).await.is_err());
+        assert!(compose.state().calls.is_empty());
+
+        request.project = "r3v3rs3-bcd-fgh".parse()?;
+        agent.run(&request, &run(&hook)).await?;
+        assert_eq!(compose.state().calls, ["run r3v3rs3-bcd-fgh"]);
+        drop(unpacked);
         Ok(())
     }
 }

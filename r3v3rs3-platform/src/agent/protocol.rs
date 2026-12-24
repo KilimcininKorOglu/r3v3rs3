@@ -1,10 +1,11 @@
 //! The messages of the agent link. The set is closed: the agent never receives a program name,
-//! a shell string or raw arguments, and every operand is a type that validates itself.
+//! a shell string or raw arguments for its host, and every operand is a type that validates
+//! itself. A command of an app runs only inside a container of that app.
 
 use crate::build::compose::ComposeModel;
 use r3v3rs3_api::container::{
     AppName, ContainerInfo, ContainerName, ContainerSpec, ContainerSummary, EnvVar, ImageInfo,
-    ImageRef, NetworkName, ProjectName,
+    ImageRef, NetworkName, ProjectName, ServiceName,
 };
 use r3v3rs3_api::git::RelPath;
 use r3v3rs3_api::id::ShortId;
@@ -155,6 +156,15 @@ pub enum AgentRequest {
     ComposeConfig(ComposeRequest),
     /// Starts the services from the directory that `ComposeConfig` unpacked.
     ComposeUp(ComposeRequest),
+    /// Runs the pre-deploy command of an app in a new container of a service, from the
+    /// directory that `ComposeConfig` unpacked. The command runs in that container only, like
+    /// the command of a `ContainerSpec`.
+    ComposeRun {
+        request: ComposeRequest,
+        service: ServiceName,
+        container: ContainerName,
+        command: String,
+    },
     ComposeDown {
         project: ProjectName,
     },
