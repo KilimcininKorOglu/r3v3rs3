@@ -1814,6 +1814,24 @@ mod tests {
         Ok(())
     }
 
+    /// The requirement: anyone can call the readiness probe, so it tells only that the server is
+    /// not ready. The name of the failed part and its error are for the server log.
+    #[tokio::test]
+    async fn the_readiness_probe_hides_why_the_server_is_not_ready() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        let (sender, commands) = mpsc::channel(1);
+        drop(commands);
+        let (state, dir) = state_with(sender).await?;
+        let answer = health::readyz(State(state)).await;
+        std::fs::remove_dir_all(&dir)?;
+        let (status, Json(body)) = answer.err().context("the server is ready")?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let expected =
+            serde_json::json!({"status": "not_ready", "message": "The server is not ready."});
+        assert_eq!(serde_json::to_value(body)?, expected);
+        Ok(())
+    }
+
     /// The requirement: a request whose command the server took but did not answer before it
     /// stopped gets an error.
     #[tokio::test]

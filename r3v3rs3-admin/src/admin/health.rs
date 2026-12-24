@@ -3,6 +3,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
+use tracing::error;
 use utoipa::ToSchema;
 
 /// Status payload returned by orchestrator liveness and readiness probe endpoints.
@@ -31,6 +32,7 @@ pub async fn healthz() -> Json<ProbeResponse> {
 }
 
 /// Readiness probe endpoint. Checks if the server loop and database are ready to handle requests.
+/// Anyone can call it, so the reason of a failure goes to the server log only.
 #[utoipa::path(
     get,
     path = "/readyz",
@@ -45,11 +47,12 @@ pub async fn readyz(
     State(state): State<AppState>,
 ) -> Result<Json<ProbeResponse>, (StatusCode, Json<ProbeResponse>)> {
     check_readiness(&state).await.map(Json).map_err(|err| {
+        error!("the server is not ready: {err}");
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ProbeResponse {
                 status: "not_ready".to_string(),
-                message: Some(err),
+                message: Some("The server is not ready.".to_string()),
             }),
         )
     })
