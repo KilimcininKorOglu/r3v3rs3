@@ -4564,6 +4564,76 @@ mod tests {
         Ok(())
     }
 
+    /// A platform with the app `shop`, which takes pull request previews.
+    async fn setup_with_previews() -> anyhow::Result<Setup> {
+        let mut shop = request("shop");
+        shop.spec.preview = Some(r3v3rs3_api::platform::PreviewConfig {
+            enabled: true,
+            domain_template: None,
+        });
+        setup_with(shop).await
+    }
+
+    /// The preview of pull request `number` of the app of the setup, as its webhook stores it.
+    async fn add_preview(setup: &Setup, number: u64) -> anyhow::Result<AppEntry> {
+        let mut preview = request(&format!("shop-pr-{number}"));
+        preview.spec.health_check_path = Some("/healthz".into());
+        preview.spec.preview_of = Some(r3v3rs3_api::platform::PreviewParent {
+            parent_id: setup.app.id,
+            pr_number: number,
+        });
+        setup.platform.add_app(preview, 2).await
+    }
+
+    async fn app_ids(setup: &Setup) -> anyhow::Result<Vec<ShortId>> {
+        let apps = setup.platform.apps().await?;
+        Ok(apps.iter().map(|app| app.id).collect())
+    }
+
+    /// Only the webhook of an app removes its previews (the "Automated Lifecycle" of a preview),
+    /// and that webhook is gone with the app. So the deletion of an app must take its previews
+    /// and their containers with it, and must leave the other apps.
+    #[tokio::test]
+    async fn deleting_an_app_deletes_its_previews() -> anyhow::Result<()> {
+        let setup = setup_with_previews().await?;
+        deploy(&setup).await?;
+        let preview = add_preview(&setup, 7).await?;
+        let manual = DeploymentTrigger::Manual;
+        let entry = setup.platform.deploy(preview.id, "alice", manual).await?;
+        let entry = settled(&setup.platform, &[preview.id], entry.id).await?;
+        assert_eq!(entry.status, DeploymentStatus::Running);
+        let blog = setup.platform.add_app(request("blog"), 3).await?;
+        assert_eq!(setup.runtime.names().len(), 2);
+
+        setup.platform.delete_app(setup.app.id).await?;
+        assert_eq!(app_ids(&setup).await?, [blog.id]);
+        assert!(setup.runtime.names().is_empty());
+        Ok(())
+    }
+
+    /// A deletion that cannot remove every preview must change nothing: a preview that a job
+    /// holds keeps its parent and the other previews.
+    #[tokio::test]
+    async fn a_busy_preview_keeps_its_parent() -> anyhow::Result<()> {
+        let setup = setup_with_previews().await?;
+        let free = add_preview(&setup, 7).await?;
+        let held = add_preview(&setup, 8).await?;
+        let lock = setup.platform.lock_app(&held)?;
+        let refused = setup.platform.delete_app(setup.app.id).await;
+        let err = crate::platform::tests::api_error(refused.unwrap_err());
+        assert!(matches!(err, Error::AppBusy { .. }), "{err:?}");
+        let mut expected = vec![setup.app.id, free.id, held.id];
+        expected.sort();
+        let mut stored = app_ids(&setup).await?;
+        stored.sort();
+        assert_eq!(stored, expected);
+
+        drop(lock);
+        setup.platform.delete_app(setup.app.id).await?;
+        assert!(app_ids(&setup).await?.is_empty());
+        Ok(())
+    }
+
     /// `deploy_needed` and `running_rollback` of the app. The app itself and the list of the apps
     /// must agree, because the panel, MCP and the command line client read both.
     async fn deploy_state(platform: &Platform, id: ShortId) -> anyhow::Result<(bool, bool)> {

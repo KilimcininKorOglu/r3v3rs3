@@ -721,24 +721,64 @@ impl Platform {
     }
 
     /// Deletes an app with its containers, its network, its environment and its deployments.
-    /// A database that another app uses cannot be deleted.
+    /// Its pull request previews go with it, because only the webhook of the app removes a
+    /// preview. A database that another app uses cannot be deleted.
     pub async fn delete_app(self: &Arc<Self>, id: ShortId) -> anyhow::Result<AppEntry> {
         let app = self.app(id).await?;
         self.ensure_database_free(&app).await?;
         let lock = self.lock_app(&app)?;
-        match self.perform_delete_app(&app, id).await {
+        let deleted = self.delete_with_previews(&app).await;
+        drop(lock);
+        // A failure can follow the deletion of a preview, so the routes follow in every case.
+        self.publish().await;
+        match deleted {
             Ok(deleted) => {
                 self.forget_queued_hook(id);
-                drop(lock);
-                self.publish().await;
                 Ok(deleted)
             }
             Err(err) => {
-                drop(lock);
                 self.clone().run_queued_hook(id).await;
                 Err(err)
             }
         }
+    }
+
+    /// Deletes the previews of an app, then the app.
+    async fn delete_with_previews(&self, app: &AppEntry) -> anyhow::Result<AppEntry> {
+        self.delete_previews_of(app.id).await?;
+        let deleted = self.perform_delete_app(app, app.id).await?;
+        // A webhook of the app can add a preview until the app is gone. The app is deleted by
+        // now, so a preview that cannot go with it is only named in the log.
+        if let Err(err) = self.delete_previews_of(app.id).await {
+            error!(app = %app.id, "failed to delete a preview that came during the deletion of its app: {err:#}");
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes every preview of an app. A preview that a job holds refuses the deletion before
+    /// another preview goes.
+    async fn delete_previews_of(&self, parent: ShortId) -> anyhow::Result<()> {
+        let mut previews = self.store.apps().await?;
+        previews.retain(|app| {
+            let preview = app.spec.preview_of.as_ref();
+            preview.is_some_and(|preview| preview.parent_id == parent)
+        });
+        if let Some(held) = self.held_app(&previews) {
+            return Err(Error::AppBusy { name: held }.into());
+        }
+        for preview in &previews {
+            let _lock = self.lock_app(preview)?;
+            self.perform_delete_app(preview, preview.id).await?;
+            self.forget_queued_hook(preview.id);
+        }
+        Ok(())
+    }
+
+    /// The name of the first app of `apps` that a job holds.
+    fn held_app(&self, apps: &[AppEntry]) -> Option<String> {
+        let busy = self.busy_apps();
+        let held = apps.iter().find(|app| busy.contains(&app.id))?;
+        Some(held.name.to_string())
     }
 
     async fn perform_delete_app(&self, app: &AppEntry, id: ShortId) -> anyhow::Result<AppEntry> {
