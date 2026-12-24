@@ -15,7 +15,7 @@ use r3v3rs3_api::{
 };
 use reqwest::{
     StatusCode,
-    header::{COOKIE, HOST, LOCATION, SET_COOKIE},
+    header::{COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE},
     redirect::Policy,
 };
 use std::{
@@ -616,6 +616,72 @@ async fn a_session_route_refuses_a_websocket_of_another_origin() -> anyhow::Resu
         let login_url = port.http_url("/.r3v3rs3/auth/login");
         let session = sign_in_with_redirect(&client, &login_url).await?;
         check_websocket_origins(&port, &session, &handshakes).await
+    })
+    .await
+}
+
+/// Source: RFC 6454 4 (the port is a part of the origin) and the attack: a form on a page of
+/// another origin posts to the sign-out address. The browser applies the `Set-Cookie` of the
+/// answer even when it left the session cookie out of the request, so a refused sign-out sets no
+/// cookie and keeps the session.
+#[tokio::test]
+async fn session_logout_accepts_only_the_origin_of_the_site() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let mut upstream = mockito::Server::new_async().await;
+    let _page = upstream.mock("GET", "/private").create_async().await;
+    let storage = TestStorage::builder()
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .ports(vec![http_port_entry("logout", &port)])
+        .proxies(vec![http_proxy_entry(
+            "logout",
+            "logout",
+            HttpProxy {
+                routes: vec![http_route("/", &upstream.url(), None)],
+                upgrade_insecure: false,
+                auth: AuthPolicy::Session,
+                ..Default::default()
+            },
+        )])
+        .build();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let login_url = port.http_url("/.r3v3rs3/auth/login");
+        let session = sign_in_with_redirect(&client, &login_url).await?;
+
+        let own = port.http_url("").origin().ascii_serialization();
+        let refused = (StatusCode::FORBIDDEN, false, StatusCode::OK);
+        let accepted = (StatusCode::SEE_OTHER, true, StatusCode::FOUND);
+        // Fetch 3.2: the form of a `no-referrer` page sends `Origin: null`, also to its own site.
+        // There only `Sec-Fetch-Site`, which no page can write, tells the two sites apart.
+        for (origin, fetch_site, (logout, clears_cookie, page)) in [
+            ("http://localhost:1", None, refused),
+            ("http://evil.example.com", None, refused),
+            ("null", None, refused),
+            ("null", Some("cross-site"), refused),
+            (own.as_str(), None, accepted),
+            ("null", Some("same-origin"), accepted),
+        ] {
+            let mut req = client
+                .post(port.http_url("/.r3v3rs3/auth/logout"))
+                .header(COOKIE, &session)
+                .header(ORIGIN, origin);
+            if let Some(site) = fetch_site {
+                req = req.header("sec-fetch-site", site);
+            }
+            let resp = req.send().await?;
+            assert_eq!(resp.status(), logout, "{origin} {fetch_site:?}");
+            let has_cookie = resp.headers().contains_key(SET_COOKIE);
+            assert_eq!(has_cookie, clears_cookie, "{origin}");
+            let resp = client
+                .get(port.http_url("/private"))
+                .header(COOKIE, &session)
+                .send()
+                .await?;
+            assert_eq!(resp.status(), page, "the session after {origin}");
+        }
+        Ok(())
     })
     .await
 }

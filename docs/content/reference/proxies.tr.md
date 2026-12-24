@@ -761,6 +761,8 @@ Bu kimlik doğrulamayı kullanan her route, kendi yolunun altında şu endpoint'
 | `.r3v3rs3/auth/login`  | `POST` | Kullanıcı adını, parolayı ve TOTP kodunu kontrol eder, ardından oturum cookie'sini ayarlar. |
 | `.r3v3rs3/auth/logout` | `POST` | Oturumu sonlandırır ve oturum cookie'sini siler.                                            |
 
+Ziyaretçinin oturumunu yalnız protokolü, host'u ve portu aynı olan bir sayfa kapatabilir. Başka bir sayfadan gelen çıkış isteği `403 Forbidden` yanıtı alır ve oturum açık kalır. Bu, aynı alan adının başka bir alt alan adındaki sayfa için de geçerlidir. Düz HTTP'de `Referrer-Policy: no-referrer` header'ı olan bir sayfa ziyaretçinin oturumunu kapatamaz, çünkü tarayıcı bu durumda isteğin hangi siteden geldiğini bildirmez. `strict` güvenlik header'ı profili bu header'ı gönderir. HTTPS siteleri etkilenmez.
+
 TOTP kodu yalnız TOTP'si açık hesaplarda istenir. `r3v3rs3_session` cookie'si `HttpOnly` ve `SameSite=Lax` özelliklerini taşır; HTTPS ve HTTP/3 bağlantılarında `Secure` özelliği de eklenir. Cookie'nin `Domain` özelliği yoktur ve r3v3rs3 bir oturumu yalnız istemcinin giriş yaptığı host'ta kabul eder. r3v3rs3, isteği upstream sunucuya göndermeden önce oturum cookie'sini siler.
 
 Yalnız proxy'yi görebilen hesaplar giriş yapar. Proxy listesi olan bir hesap yalnız listesindeki proxy'leri görür. r3v3rs3 hesabı her istekte kontrol eder. Hesap silinirse, hesap değişirse veya proxy hesabın listesinden çıkarılırsa oturum sona erer. r3v3rs3 oturumun hesabını kaydetmeye başlamadan önce açılan oturumlar geçersizdir. Bu durumda istemci yeniden giriş yapar.

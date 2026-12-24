@@ -1,6 +1,6 @@
 use super::super::cookie::{cookie_values, remove_cookie};
 use super::super::page::PagePreferences;
-use super::{AuthContext, AuthRejection};
+use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
 use crate::accounts::AccountDirectory;
 use crate::config::storage::Storage;
 use crate::security::ban::IpBanTracker;
@@ -498,6 +498,9 @@ impl SessionAuthenticator {
     }
 
     async fn logout(&self, headers: &HeaderMap, ctx: &AuthContext<'_>) -> Response<Full<Bytes>> {
+        if !verify_origin(headers, ctx) {
+            return cross_origin_rejected();
+        }
         let host = ctx.host.unwrap_or_default();
         let binding = session_binding(self.proxy);
         // End only the session this authenticator started, so a logout of one nested route keeps
