@@ -115,8 +115,39 @@ impl CtMonitorConfig {
         if let Some(ref template) = self.ct_api_url {
             validate_ct_api_url(template)?;
         }
-        Ok(())
+        self.monitored_domains
+            .iter()
+            .try_for_each(|domain| ensure_dns_name(domain))
     }
+}
+
+/// Whether a domain of the CT monitor is a DNS name. An IP address, a name with a port or a path,
+/// and an empty value are none. The first label may be the wildcard `*` or `%` of a CT log query.
+pub fn is_dns_name(domain: &str) -> bool {
+    let name = domain.trim();
+    let name = name
+        .strip_prefix("*.")
+        .or_else(|| name.strip_prefix("%."))
+        .unwrap_or(name);
+    match url::Host::parse(name) {
+        Ok(url::Host::Domain(name)) => name.split('.').all(is_dns_label),
+        _ => false,
+    }
+}
+
+/// Whether a label holds only letters, digits and hyphens (RFC 1123 section 2.1).
+fn is_dns_label(label: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    !label.is_empty() && label.len() <= 63 && label.chars().all(allowed)
+}
+
+fn ensure_dns_name(domain: &str) -> Result<(), Error> {
+    if is_dns_name(domain) {
+        return Ok(());
+    }
+    Err(Error::InvalidCtConfig {
+        reason: "a monitored domain must be a DNS name".to_string(),
+    })
 }
 
 /// Validates a custom Certificate Transparency API URL template.
@@ -141,11 +172,13 @@ pub fn validate_ct_api_url(template: &str) -> Result<(), Error> {
     validate_public_https_target(&parsed)
 }
 
-/// The address of the CT log query for one domain. The domain is a value of the settings, so it
-/// is encoded as one value and cannot add a parameter or a path. The address that results is
-/// checked again, because a template such as `https://{domain}/` turns the domain into the host.
+/// The address of the CT log query for one domain. The domain is a value of the settings or of a
+/// check request, so it must be a DNS name, and it is encoded as one value that cannot add a
+/// parameter or a path. The address that results is checked again, because a template such as
+/// `https://{domain}/` turns the domain into the host.
 pub fn ct_query_url(template: &str, domain: &str) -> Result<url::Url, Error> {
     validate_ct_api_url(template)?;
+    ensure_dns_name(domain)?;
     let encoded: String = url::form_urlencoded::byte_serialize(domain.as_bytes()).collect();
     let address = template.trim().replace("{domain}", &encoded);
     let parsed = url::Url::parse(&address).map_err(|err| Error::InvalidCtConfig {
@@ -490,17 +523,52 @@ mod tests {
         let plain = ct_query_url(template, "example.com").unwrap();
         assert_eq!(plain.as_str(), "https://crt.sh/?q=example.com&output=json");
 
-        let hostile = "example.com&output=html#x/../y";
-        let url = ct_query_url(template, hostile).unwrap();
-        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-        let expected = [("q", hostile), ("output", "json")].map(|(k, v)| (k.into(), v.into()));
+        // The wildcard of a CT log query is one encoded value of the query.
+        let wildcard = ct_query_url(template, "%.example.com").unwrap();
+        let pairs: Vec<(String, String)> = wildcard.query_pairs().into_owned().collect();
+        let expected =
+            [("q", "%.example.com"), ("output", "json")].map(|(k, v)| (k.into(), v.into()));
         assert_eq!(pairs, expected);
-        assert_eq!(url.fragment(), None);
-        assert_eq!(url.path(), "/");
 
         for internal in ["10.0.0.1", "127.0.0.1", "169.254.169.254", "localhost"] {
             let refused = ct_query_url("https://{domain}/?output=json", internal);
             assert!(refused.is_err(), "{internal}");
+        }
+    }
+
+    /// The attack: the domain of a check request or of the settings is no DNS name but an address
+    /// with a port, a path or a second parameter, which a template can turn into the host or the
+    /// query of the request. Source: OWASP Server-Side Request Forgery Prevention (validate the
+    /// input as the type it must have) and RFC 1123 section 2.1 for the form of a host name.
+    #[test]
+    fn a_ct_domain_must_be_a_dns_name() {
+        let template = "https://crt.sh/?q={domain}&output=json";
+        let config = |domain: &str| CtMonitorConfig {
+            monitored_domains: vec![domain.to_string()],
+            ..Default::default()
+        };
+        for name in ["example.com", "*.example.com", "xn--bcher-kva.example"] {
+            assert!(ct_query_url(template, name).is_ok(), "{name}");
+            assert!(config(name).validate().is_ok(), "{name}");
+        }
+        for hostile in [
+            "127.0.0.1",
+            "127.0.0.1:8443",
+            "0x7f.1",
+            "%31%32%37.0.0.1",
+            "[::1]",
+            "example.com:8443",
+            "example.com/path",
+            "example.com&output=html#x/../y",
+            "example.com&output=html",
+            "example.com;x",
+            "exa_mple.com",
+            "example..com",
+            "a b.example",
+            "",
+        ] {
+            assert!(ct_query_url(template, hostile).is_err(), "{hostile}");
+            assert!(config(hostile).validate().is_err(), "{hostile}");
         }
     }
 

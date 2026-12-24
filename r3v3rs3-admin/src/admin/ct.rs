@@ -480,7 +480,8 @@ async fn discover_active_domains(state: &AppState, set: &mut HashSet<String>) {
 
 fn add_domain_if_valid(set: &mut HashSet<String>, domain: &str) {
     let clean = domain.trim().trim_start_matches("*.").to_string();
-    if !clean.is_empty() && clean.contains('.') && !clean.contains(':') {
+    // A certificate can name an IP address, which no CT log query takes.
+    if clean.contains('.') && r3v3rs3_api::ct::is_dns_name(&clean) {
         set.insert(clean);
     }
 }

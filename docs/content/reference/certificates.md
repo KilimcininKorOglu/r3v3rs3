@@ -254,6 +254,7 @@ r3v3rs3 includes a background Certificate Transparency log monitor that inspects
 The monitor runs on a configurable schedule (default: every 6 hours) and automatically discovers domains from active server certificates and ACME configurations, or monitors custom domains configured by the administrator:
 
 - **Auto-Discovery**: Identifies root domains and SANs from all loaded certificates and ACME orders.
+- **Monitored Domains**: Every domain that you add, and the domain of a single check, must be a DNS name such as `example.com` or `*.example.com`. The settings refuse an IP address and a name with a port or a path. A check of such a value sends no query, and auto-discovery skips the IP addresses of a certificate.
 - **Allowed Certificate Authorities**: Predefined trusted public CAs (Let's Encrypt, Google Trust Services, DigiCert, Sectigo, ZeroSSL, Cloudflare) or customized trusted issuer lists.
 - **Rogue Detection**: Any certificate discovered in public CT logs issued by an unrecognized or unauthorized CA is immediately flagged as rogue (`is_rogue: true`) with status `investigating`.
 - **Alerting & Webhooks**: Triggers the `cert.rogue_detected` webhook event with complete certificate metadata (issuer, serial number, common name, SANs, logged timestamp).

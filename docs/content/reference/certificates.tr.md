@@ -254,6 +254,7 @@ r3v3rs3, alan adlarınız için genel Sertifika Şeffaflığı (Certificate Tran
 İzleme motoru yapılandırılabilir bir zamanlamayla (varsayılan: 6 saatte bir) çalışır ve aktif sunucu sertifikaları ile ACME konfigürasyonlarından alan adlarını otomatik olarak keşfeder veya yönetici tarafından belirlenen özel alan adlarını izler:
 
 - **Otomatik Keşif**: Yüklenen tüm sertifikalardan ve ACME taleplerinden kök alan adlarını ve SAN değerlerini otomatik olarak toplar.
+- **İzlenen Alan Adları**: Eklediğiniz her alan adı ve tek bir kontrolün alan adı, `example.com` veya `*.example.com` gibi bir DNS adı olmalıdır. Ayarlar bir IP adresini ve port ya da yol içeren bir adı reddeder. Böyle bir değer için kontrol sorgu göndermez. Otomatik keşif, sertifikalardaki IP adreslerini atlar.
 - **İzin Verilen Sertifika Otoriteleri**: Önceden tanımlanmış güvenilir genel CA sağlayıcıları (Let's Encrypt, Google Trust Services, DigiCert, Sectigo, ZeroSSL, Cloudflare) veya özel güvenilir sağlayıcı listeleri.
 - **Sahte Sertifika Tespiti**: Genel CT günlüklerinde keşfedilen ve tanınmayan veya yetkisiz bir CA tarafından düzenlenen tüm sertifikalar anında `investigating` durumuyla sahte (`is_rogue: true`) olarak işaretlenir.
 - **Alarmlar ve Webhook Bildirimleri**: Sertifika metadata bilgileriyle (sağlayıcı, seri numarası, common name, SAN listesi, kayıt zamanı) birlikte `cert.rogue_detected` webhook olayını tetikler.
