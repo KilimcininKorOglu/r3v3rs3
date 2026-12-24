@@ -27,7 +27,7 @@ use crate::proxy::http::SessionService;
 use crate::proxy::tls::upstream_client_config;
 use crate::running::RunningWork;
 use crate::security::{ban::SharedIpBans, login_attempts::SharedLoginAttempts};
-use crate::sessions::{self, SessionBackend};
+use crate::sessions::SessionBackend;
 use crate::worker_stats;
 use crate::{
     command::ServerCommand,
@@ -757,8 +757,7 @@ impl ServerState {
         self.cleanup_audit_log().await;
         self.remove_expired_certs().await;
         self.notify_certificates().await;
-        let expiry = sessions::expiry(&self.config.admin);
-        if let Err(err) = self.session_backend.remove_expired(expiry).await {
+        if let Err(err) = self.session_backend.remove_expired().await {
             error!(%err, "failed to remove the expired sessions");
         }
         self.storage.remove_expired_shared_responses().await;

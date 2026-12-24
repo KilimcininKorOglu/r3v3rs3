@@ -76,12 +76,17 @@ impl SessionRecord {
     }
 
     pub fn is_active(&self, expiry: Duration) -> bool {
+        unix_now() < self.ends_at(expiry)
+    }
+
+    /// The end of a session that lives for `expiry`, in milliseconds since the Unix epoch.
+    fn ends_at(&self, expiry: Duration) -> u64 {
         let started = if self.started_at < 10_000_000_000 {
             self.started_at * 1000
         } else {
             self.started_at
         };
-        unix_now().saturating_sub(started) < expiry.as_millis() as u64
+        started.saturating_add(expiry.as_millis() as u64)
     }
 }
 
@@ -95,7 +100,9 @@ fn unix_now() -> u64 {
 
 #[async_trait::async_trait]
 pub trait SessionBackend: Send + Sync {
-    /// Starts a session and returns its token.
+    /// Starts a session that lives for `expiry` and returns its token. The lifetime belongs to
+    /// this session only: a sign-in step of five minutes and a session of an hour end each at
+    /// their own time.
     async fn create(
         &self,
         scope: SessionScope,
@@ -107,11 +114,17 @@ pub trait SessionBackend: Send + Sync {
 
     async fn remove(&self, scope: SessionScope, token: &str) -> Result<(), Error>;
 
-    /// Removes the sessions that are older than `expiry`.
-    async fn remove_expired(&self, expiry: Duration) -> Result<(), Error>;
+    /// Removes the sessions whose lifetime ended.
+    async fn remove_expired(&self) -> Result<(), Error>;
 }
 
-type LocalMap = HashMap<(SessionScope, String), SessionRecord>;
+/// A session and the end of its own lifetime, in milliseconds since the Unix epoch.
+struct Stored {
+    record: SessionRecord,
+    ends_at: u64,
+}
+
+type LocalMap = HashMap<(SessionScope, String), Stored>;
 
 /// The sessions of a server without a cluster, in memory.
 #[derive(Default)]
@@ -135,14 +148,21 @@ impl SessionBackend for LocalSessions {
         expiry: Duration,
     ) -> Result<String, Error> {
         let token = new_token();
+        let ends_at = record.ends_at(expiry);
+        let now = unix_now();
         let mut sessions = self.sessions();
-        sessions.retain(|_, record| record.is_active(expiry));
-        sessions.insert((scope, token.clone()), record);
+        sessions.retain(|_, stored| stored.ends_at > now);
+        sessions.insert((scope, token.clone()), Stored { record, ends_at });
         Ok(token)
     }
 
     async fn get(&self, scope: SessionScope, token: &str) -> Result<Option<SessionRecord>, Error> {
-        Ok(self.sessions().get(&(scope, token.to_string())).cloned())
+        let now = unix_now();
+        let sessions = self.sessions();
+        let stored = sessions.get(&(scope, token.to_string()));
+        Ok(stored
+            .filter(|stored| stored.ends_at > now)
+            .map(|stored| stored.record.clone()))
     }
 
     async fn remove(&self, scope: SessionScope, token: &str) -> Result<(), Error> {
@@ -150,8 +170,9 @@ impl SessionBackend for LocalSessions {
         Ok(())
     }
 
-    async fn remove_expired(&self, expiry: Duration) -> Result<(), Error> {
-        self.sessions().retain(|_, record| record.is_active(expiry));
+    async fn remove_expired(&self) -> Result<(), Error> {
+        let now = unix_now();
+        self.sessions().retain(|_, stored| stored.ends_at > now);
         Ok(())
     }
 }
@@ -182,15 +203,69 @@ mod tests {
         Ok(())
     }
 
+    const SIGN_IN_STEP: Duration = Duration::from_secs(300);
+
+    /// A record of `subject` that started `age` ago.
+    fn started_before(subject: &str, age: Duration) -> SessionRecord {
+        SessionRecord {
+            started_at: unix_now() - age.as_millis() as u64,
+            ..SessionRecord::new(subject)
+        }
+    }
+
     #[tokio::test]
     async fn expired_sessions_are_removed() -> Result<(), Error> {
         let sessions = LocalSessions::default();
         let record = SessionRecord::proxy("example.com", "admin", "session:web");
-        let token = sessions.create(SessionScope::Proxy, record, HOUR).await?;
-        sessions.remove_expired(HOUR).await?;
-        assert!(sessions.get(SessionScope::Proxy, &token).await?.is_some());
-        sessions.remove_expired(Duration::ZERO).await?;
-        assert_eq!(sessions.get(SessionScope::Proxy, &token).await?, None);
+        let live = sessions.create(SessionScope::Proxy, record, HOUR).await?;
+        let old = started_before("admin", Duration::from_secs(2 * 3600));
+        let ended = sessions.create(SessionScope::Admin, old, HOUR).await?;
+        // A session past its lifetime is gone for a reader before the cleanup runs.
+        assert_eq!(sessions.get(SessionScope::Admin, &ended).await?, None);
+        sessions.remove_expired().await?;
+        assert!(sessions.get(SessionScope::Proxy, &live).await?.is_some());
+        assert_eq!(sessions.sessions().len(), 1);
+        Ok(())
+    }
+
+    /// The attack: an account with TOTP starts the sign-in on a site, which stores a step that
+    /// lives for five minutes. That step must not end the panel and site sessions that are
+    /// older than five minutes and still inside their own lifetime of an hour.
+    #[tokio::test]
+    async fn a_short_sign_in_step_keeps_the_longer_sessions() -> Result<(), Error> {
+        let sessions = LocalSessions::default();
+        let ten_minutes = Duration::from_secs(600);
+        let admin = started_before("admin", ten_minutes);
+        let admin = sessions.create(SessionScope::Admin, admin, HOUR).await?;
+        let site = SessionRecord {
+            started_at: unix_now() - ten_minutes.as_millis() as u64,
+            ..SessionRecord::proxy("example.com", "admin", "session:web")
+        };
+        let site = sessions.create(SessionScope::Proxy, site, HOUR).await?;
+
+        let step = SessionRecord::new("admin");
+        let step = sessions.create(SessionScope::Login, step, SIGN_IN_STEP);
+        step.await?;
+
+        assert!(sessions.get(SessionScope::Admin, &admin).await?.is_some());
+        assert!(sessions.get(SessionScope::Proxy, &site).await?.is_some());
+        Ok(())
+    }
+
+    /// A sign-in step lives for five minutes. A session with a longer lifetime that starts
+    /// later must not keep the step alive.
+    #[tokio::test]
+    async fn a_sign_in_step_ends_at_its_own_time() -> Result<(), Error> {
+        let sessions = LocalSessions::default();
+        let step = started_before("admin", Duration::from_secs(360));
+        let step = sessions.create(SessionScope::Login, step, SIGN_IN_STEP);
+        let step = step.await?;
+
+        let admin = SessionRecord::new("admin");
+        sessions.create(SessionScope::Admin, admin, HOUR).await?;
+
+        assert_eq!(sessions.get(SessionScope::Login, &step).await?, None);
+        assert_eq!(sessions.sessions().len(), 1, "the ended step stayed stored");
         Ok(())
     }
 
