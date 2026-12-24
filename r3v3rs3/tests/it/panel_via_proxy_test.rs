@@ -624,6 +624,50 @@ async fn a_direct_loopback_request_cannot_forge_the_client_address() -> anyhow::
     .await
 }
 
+/// Sends a sign-in with a wrong password to the admin address itself, as the trusted proxy in
+/// front of it does for the client that `forwarded` names, and returns the status.
+async fn forwarded_login(admin: SocketAddr, forwarded: &str, n: u8) -> anyhow::Result<StatusCode> {
+    let response = Client::new()
+        .post(format!("http://{admin}/api/login"))
+        .header("x-forwarded-for", forwarded)
+        .json(
+            &json!({"username": format!("nobody-{n}"), "method": "password", "password": "wrong"}),
+        )
+        .send()
+        .await?;
+    Ok(response.status())
+}
+
+/// The attack: one client behind a trusted proxy of the panel sends sign-ins until the rate limit
+/// refuses every other client of that proxy, because the limit counted the address of the proxy.
+/// The required behavior (OWASP Authentication Cheat Sheet, rate limiting per client): the limit
+/// counts the client that the trusted proxy names, so another client keeps its own two requests,
+/// and an `X-Forwarded-For` entry that the client wrote itself opens no new limit. The requests
+/// go out together, so the limit gets no time to give a request back.
+#[tokio::test]
+async fn the_sign_in_rate_limit_counts_each_client_of_a_trusted_proxy() -> anyhow::Result<()> {
+    with_panel(loopback(), "limited", |panel| async move {
+        let admin = panel.admin;
+        let attacker = "198.51.100.1";
+        let forged = format!("203.0.113.9, {attacker}");
+        let (first, second, third, fourth, other) = tokio::join!(
+            forwarded_login(admin, attacker, 1),
+            forwarded_login(admin, attacker, 2),
+            forwarded_login(admin, attacker, 3),
+            forwarded_login(admin, &forged, 4),
+            forwarded_login(admin, "198.51.100.2", 5),
+        );
+        assert_ne!(other?, StatusCode::TOO_MANY_REQUESTS);
+        let refused = [first?, second?, third?, fourth?]
+            .iter()
+            .filter(|status| **status == StatusCode::TOO_MANY_REQUESTS)
+            .count();
+        assert_eq!(refused, 2, "the limit of one client is two requests");
+        Ok(())
+    })
+    .await
+}
+
 // The proxy serves the panel in process: the panel learns the client from the proxy itself,
 // so the production behavior needs no trusted proxy list and no forwarded header that another
 // process could forge.

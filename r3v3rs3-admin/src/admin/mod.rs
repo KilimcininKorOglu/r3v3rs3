@@ -376,10 +376,15 @@ fn spawn_rate_limiter_pruner(pruners: Vec<RateLimiterPruner>) {
 /// other endpoints under `/api` except sign-in and sign-out.
 fn admin_router(app_state: AppState) -> anyhow::Result<Router> {
     let verify = middleware::from_fn_with_state(app_state.clone(), auth::verify);
+    // Every limit counts the resolved client address. The address of the connection is the same
+    // for all clients behind a trusted proxy, and one of them could use up the limit of the rest.
+    let client_key = ResolvedClientIpKeyExtractor {
+        state: app_state.clone(),
+    };
     let register_governor = GovernorConfigBuilder::default()
         .per_second(2)
         .burst_size(5)
-        .key_extractor(Prefix64KeyExtractor)
+        .key_extractor(client_key.clone())
         .finish()
         .ok_or_else(|| anyhow::anyhow!("invalid mcp register rate limit config"))?;
     let reg_limiter = register_governor.limiter().clone();
@@ -388,7 +393,7 @@ fn admin_router(app_state: AppState) -> anyhow::Result<Router> {
     let token_governor = GovernorConfigBuilder::default()
         .per_second(5)
         .burst_size(10)
-        .key_extractor(Prefix64KeyExtractor)
+        .key_extractor(client_key.clone())
         .finish()
         .ok_or_else(|| anyhow::anyhow!("invalid mcp token rate limit config"))?;
     let tok_limiter = token_governor.limiter().clone();
@@ -406,7 +411,7 @@ fn admin_router(app_state: AppState) -> anyhow::Result<Router> {
         .routes(routes!(oauth2::token).layer(token_limit))
         .routes(routes!(oauth2::register).layer(register_limit));
     let (api, mut openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .nest("/api", auth_routes(&mut pruners)?)
+        .nest("/api", auth_routes(client_key, &mut pruners)?)
         .nest(
             "/api",
             resource_routes()
@@ -685,23 +690,14 @@ async fn no_store(mut res: Response) -> Response {
     res
 }
 
-#[derive(Clone, Default)]
-struct Prefix64KeyExtractor;
-
-impl tower_governor::key_extractor::KeyExtractor for Prefix64KeyExtractor {
-    type Key = IpAddr;
-
-    fn extract<T>(&self, req: &axum::http::Request<T>) -> Result<Self::Key, GovernorError> {
-        let ip = tower_governor::key_extractor::PeerIpKeyExtractor.extract(req)?;
-        Ok(r3v3rs3_api::client_ip::canonical_client_ip(ip))
-    }
-}
-
-fn auth_routes(pruners: &mut Vec<RateLimiterPruner>) -> anyhow::Result<OpenApiRouter<AppState>> {
+fn auth_routes(
+    client_key: ResolvedClientIpKeyExtractor,
+    pruners: &mut Vec<RateLimiterPruner>,
+) -> anyhow::Result<OpenApiRouter<AppState>> {
     let governor_conf = GovernorConfigBuilder::default()
         .per_second(4)
         .burst_size(2)
-        .key_extractor(Prefix64KeyExtractor)
+        .key_extractor(client_key)
         .finish()
         .ok_or_else(|| anyhow::anyhow!("invalid login rate limit config"))?;
     let limiter = governor_conf.limiter().clone();
