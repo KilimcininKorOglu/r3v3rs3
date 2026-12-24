@@ -1,10 +1,9 @@
 use super::super::cookie::{cookie_values, remove_cookie};
 use super::super::origin;
 use super::session::{ENDPOINT_PREFIX, safe_redirect};
-use super::{AuthContext, AuthRejection};
+use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
 use crate::cdn::fetch::HttpClient;
 use crate::hyper_tls::client::HttpsConnector;
-use crate::origin::matches_origin_host;
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use base64::Engine;
 use bytes::Bytes;
@@ -184,7 +183,7 @@ impl OidcAuthenticator {
         ctx: &AuthContext<'_>,
     ) -> Response<Full<Bytes>> {
         if !verify_origin(headers, ctx) {
-            return text_response(StatusCode::FORBIDDEN, "Cross-origin request rejected\n");
+            return cross_origin_rejected();
         }
         // End only the session this authenticator started, so a logout on one route or provider
         // keeps the sessions of the others.
@@ -856,46 +855,7 @@ fn method_not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
     res
 }
 
-fn verify_origin(headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        if site.eq_ignore_ascii_case("cross-site") || site.eq_ignore_ascii_case("same-site") {
-            return false;
-        }
-        if site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none") {
-            return true;
-        }
-    }
-    let Some(origin_val) = headers
-        .get(hyper::header::ORIGIN)
-        .or_else(|| headers.get(hyper::header::REFERER))
-        .and_then(|v| v.to_str().ok())
-    else {
-        return true;
-    };
-    url::Url::parse(origin_val).is_ok_and(|origin| is_site_origin(&origin, headers, ctx))
-}
-
-/// Whether the origin is the address of the site.
-fn is_site_origin(origin: &url::Url, headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
-    // An `https` origin can reach a plain HTTP port through a proxy that ends TLS.
-    if origin.scheme() != "https" && ctx.scheme() == "https" {
-        return false;
-    }
-    let host = ctx
-        .host
-        .or_else(|| {
-            headers
-                .get(hyper::header::HOST)
-                .and_then(|v| v.to_str().ok())
-        })
-        .unwrap_or_default();
-    match ctx.port {
-        Some(port) => matches_origin_host(origin, &format!("{host}:{port}")),
-        None => matches_origin_host(origin, host),
-    }
-}
-
-fn text_response(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
+pub(super) fn text_response(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
     let mut res = Response::new(Full::new(Bytes::from(text.to_string())));
     *res.status_mut() = status;
     res.headers_mut().insert(

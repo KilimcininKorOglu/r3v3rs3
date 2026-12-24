@@ -1,8 +1,13 @@
 use super::error::ProxyError;
 use super::page::PagePreferences;
+use crate::origin::matches_origin_host;
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::{HeaderMap, Request, Response, body::Body};
+use hyper::{
+    HeaderMap, Request, Response, StatusCode,
+    body::Body,
+    header::{HOST, HeaderValue, ORIGIN, REFERER, UPGRADE},
+};
 use once_cell::sync::Lazy;
 use r3v3rs3_api::{id::ShortId, policy::AuthPolicy, vhost::VirtualHost};
 use std::{
@@ -162,16 +167,76 @@ impl Authenticator {
             Self::Basic(basic) => Ok(basic.authorize(req.headers_mut(), ctx.client).await?),
             Self::Bearer(bearer) => Ok(bearer.authorize(req.headers_mut())?),
             Self::Forward(forward) => forward.authorize(req, ctx).await,
-            Self::Session(session) => session.authorize(req, ctx).await,
-            Self::Oidc(oidc) => oidc.authorize(req, ctx).await,
+            Self::Session(session) => {
+                check_upgrade_origin(req.headers(), ctx)?;
+                session.authorize(req, ctx).await
+            }
+            Self::Oidc(oidc) => {
+                check_upgrade_origin(req.headers(), ctx)?;
+                oidc.authorize(req, ctx).await
+            }
         }
+    }
+}
+
+/// Refuses an upgrade that a page of another origin started. The same-origin policy does not
+/// cover a WebSocket, and the browser sends a `SameSite=Lax` session cookie to every origin of
+/// the site. A browser always sends `Origin` with the handshake (RFC 6455 4.1), so a request
+/// without it comes from another kind of client.
+fn check_upgrade_origin(headers: &HeaderMap, ctx: &AuthContext<'_>) -> Result<(), AuthRejection> {
+    let foreign = headers.contains_key(UPGRADE)
+        && headers
+            .get(ORIGIN)
+            .is_some_and(|origin| !is_site_origin(origin, headers, ctx));
+    if foreign {
+        return Err(AuthRejection::Response(Box::new(cross_origin_rejected())));
+    }
+    Ok(())
+}
+
+fn cross_origin_rejected() -> Response<Full<Bytes>> {
+    oidc::text_response(StatusCode::FORBIDDEN, "Cross-origin request rejected\n")
+}
+
+/// Whether the request comes from a page of the site itself or from a client that is no browser.
+fn verify_origin(headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if site.eq_ignore_ascii_case("cross-site") || site.eq_ignore_ascii_case("same-site") {
+            return false;
+        }
+        if site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none") {
+            return true;
+        }
+    }
+    headers
+        .get(ORIGIN)
+        .or_else(|| headers.get(REFERER))
+        .is_none_or(|origin| is_site_origin(origin, headers, ctx))
+}
+
+/// Whether the origin is the address of the site.
+fn is_site_origin(origin: &HeaderValue, headers: &HeaderMap, ctx: &AuthContext<'_>) -> bool {
+    let Some(origin) = origin.to_str().ok().and_then(|v| url::Url::parse(v).ok()) else {
+        return false;
+    };
+    // An `https` origin can reach a plain HTTP port through a proxy that ends TLS.
+    if origin.scheme() != "https" && ctx.scheme() == "https" {
+        return false;
+    }
+    let host = ctx
+        .host
+        .or_else(|| headers.get(HOST).and_then(|v| v.to_str().ok()))
+        .unwrap_or_default();
+    match ctx.port {
+        Some(port) => matches_origin_host(&origin, &format!("{host}:{port}")),
+        None => matches_origin_host(&origin, host),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyper::header::{COOKIE, HeaderValue};
+    use hyper::header::COOKIE;
 
     #[test]
     fn strips_internal_session_cookie_while_preserving_app_cookies() {

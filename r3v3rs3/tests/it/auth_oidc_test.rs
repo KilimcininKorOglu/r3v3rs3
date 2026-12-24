@@ -11,6 +11,7 @@ use reqwest::{
 use std::collections::HashMap;
 
 use crate::common;
+use crate::ws_test::{check_websocket_origins, counting_ws_server};
 use common::{
     TestStorage, alloc_tcp_port, alloc_udp_port, http_port_entry, http_proxy_entry, http_route,
     pki::{Pki, tls_port},
@@ -607,6 +608,31 @@ async fn oidc_logout_accepts_only_the_origin_of_the_site() -> anyhow::Result<()>
             assert_eq!(resp.status(), page, "the session after {origin}");
         }
         Ok(())
+    })
+    .await
+}
+
+/// The sources are at `check_websocket_origins`.
+#[tokio::test]
+async fn an_oidc_route_refuses_a_websocket_of_another_origin() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let (upstream, handshakes) = counting_ws_server().await?;
+    let claims =
+        r#"{"email":"alice@example.com","sub":"s","aud":"test-client-id","exp":9999999999}"#;
+    let (_server, _mock, auth, token) = token_server(claims, "test-client-secret", 1).await;
+    let proxy = oidc_proxy(upstream.http_url("/").as_str(), auth, token, vec![]);
+    let storage = TestStorage::builder()
+        .ports(vec![http_port_entry("oidcws", &port)])
+        .proxies(vec![http_proxy_entry("oidcws", "oidcws", proxy)])
+        .build();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let base = port.http_url("");
+        let (state_val, state_token) = do_oidc_login(&client, base.as_str()).await?;
+        let session = do_oidc_callback(&client, base.as_str(), &state_val, &state_token).await?;
+        check_websocket_origins(&port, &session, &handshakes).await
     })
     .await
 }

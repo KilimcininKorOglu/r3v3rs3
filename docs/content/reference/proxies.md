@@ -1073,6 +1073,8 @@ routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:9000/" }] }]
 
 r3v3rs3 supports WebSocket (and HTTP upgrading) for HTTP and HTTPS proxies. You don't need to do anything special to enable WebSocket support.
 
+On a route with [Admin Session](#admin-session) or [OIDC](#built-in-oidc-oauth-2-0) authentication, only a page of the same site can open a WebSocket. A page of another scheme, host or port gets `403 Forbidden`, also when its host is a sibling subdomain, because the browser sends the session cookie of the visitor with the request. r3v3rs3 compares the `Origin` header, which every browser sends with a WebSocket, with the scheme, the host and the port of the request. A client without this header, such as a script with a session cookie, is not refused. When another reverse proxy stands in front of r3v3rs3, it must pass the `Host` header of the browser unchanged, port included.
+
 ## HTTP/3
 
 To enable HTTP/3 proxying, bind a QUIC port in the Ports section and select HTTP over QUIC as the protocol. HTTP/3 is only supported for incoming connections. Upstream connections use HTTP/2 or HTTP/1.1.

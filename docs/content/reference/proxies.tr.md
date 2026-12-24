@@ -1073,6 +1073,8 @@ routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:9000/" }] }]
 
 r3v3rs3, HTTP ve HTTPS proxy'lerinde WebSocket'i (ve HTTP upgrade'i) destekler. Bunun için ayrıca bir ayar yapmanız gerekmez.
 
+[Panel oturumu](#panel-oturumu) veya [OIDC](#dahili-oidc-oauth-2-0) ile korunan bir route'ta yalnızca aynı sitenin sayfası WebSocket açabilir. Protokolü, host'u veya portu farklı bir sayfa `403 Forbidden` yanıtı alır. Aynı alan adının başka bir alt alan adındaki sayfa da bu yanıtı alır, çünkü tarayıcı isteğe ziyaretçinin oturum cookie'sini ekler. Her tarayıcı WebSocket isteğinde `Origin` header'ını gönderir. r3v3rs3 bu header'ı isteğin protokolü, host'u ve portuyla karşılaştırır. Bu header'ı göndermeyen bir istemci, örneğin oturum cookie'si kullanan bir script, reddedilmez. r3v3rs3'ün önünde başka bir reverse proxy varsa bu proxy, tarayıcının `Host` header'ını portuyla birlikte değiştirmeden iletmelidir.
+
 ## HTTP/3
 
 HTTP/3 proxy'lemeyi açmak için "Portlar" bölümünde bir QUIC portu bağlayın ve protokol olarak "QUIC üzerinden HTTP (HTTP/3)" seçin. HTTP/3 yalnız gelen bağlantılarda desteklenir. Upstream bağlantılar HTTP/2 veya HTTP/1.1 kullanır.

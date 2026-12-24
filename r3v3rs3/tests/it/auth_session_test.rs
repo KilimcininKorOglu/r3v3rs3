@@ -25,6 +25,7 @@ use std::{
 use url::Url;
 
 use crate::common;
+use crate::ws_test::{check_websocket_origins, counting_ws_server};
 use common::{
     TestPort, TestStorage, alloc_tcp_port, call, http_port_entry, http_proxy_entry, http_route,
     with_server,
@@ -585,6 +586,36 @@ async fn session_cookie_scoped_to_base_path_and_stripped_on_unprotected_route() 
         mock_public.assert_async().await;
 
         Ok(())
+    })
+    .await
+}
+
+/// The sources are at `check_websocket_origins`.
+#[tokio::test]
+async fn a_session_route_refuses_a_websocket_of_another_origin() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let (upstream, handshakes) = counting_ws_server().await?;
+    let storage = TestStorage::builder()
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .ports(vec![http_port_entry("sessws", &port)])
+        .proxies(vec![http_proxy_entry(
+            "sessws",
+            "sessws",
+            HttpProxy {
+                routes: vec![http_route("/", upstream.http_url("/").as_str(), None)],
+                upgrade_insecure: false,
+                auth: AuthPolicy::Session,
+                ..Default::default()
+            },
+        )])
+        .build();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let login_url = port.http_url("/.r3v3rs3/auth/login");
+        let session = sign_in_with_redirect(&client, &login_url).await?;
+        check_websocket_origins(&port, &session, &handshakes).await
     })
     .await
 }
