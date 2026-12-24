@@ -126,7 +126,6 @@ pub struct CompressionForm {
     pub min_size: String,
     pub mime_types: String,
     pub adaptive_level: bool,
-    pub precompressed: bool,
     pub dictionaries: Vec<CompressionDictionary>,
     pub new_dict_name: String,
     pub new_dict_match: String,
@@ -142,7 +141,6 @@ impl CompressionForm {
             min_size: compression.min_size.to_string(),
             mime_types: format_mime_list(&compression.mime_types),
             adaptive_level: compression.adaptive_level,
-            precompressed: compression.precompressed,
             dictionaries: compression.dictionaries.clone(),
             new_dict_name: String::new(),
             new_dict_match: "/api/*".to_string(),
@@ -178,14 +176,6 @@ pub fn compression_view(
         Callback::from(move |event: Event| {
             let mut next = form.clone();
             next.adaptive_level = checked(&event);
-            onchange.emit(next);
-        })
-    };
-    let on_toggle_precompressed = {
-        let (form, onchange) = (form.clone(), onchange.clone());
-        Callback::from(move |event: Event| {
-            let mut next = form.clone();
-            next.precompressed = checked(&event);
             onchange.emit(next);
         })
     };
@@ -229,12 +219,6 @@ pub fn compression_view(
                     on_toggle_adaptive,
                     form.adaptive_level,
                     locale.t("http_form.adaptive_compression"),
-                    "mt-2",
-                ) }
-                { toggle(
-                    on_toggle_precompressed,
-                    form.precompressed,
-                    locale.t("http_form.precompressed"),
                     "mt-2",
                 ) }
             </div>
@@ -509,7 +493,6 @@ pub fn parse_compression(
             errors,
         ),
         adaptive_level: form.adaptive_level,
-        precompressed: form.precompressed,
         dictionaries: form.dictionaries.clone(),
     }
 }

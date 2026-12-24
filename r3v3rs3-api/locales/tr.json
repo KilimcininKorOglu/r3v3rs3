@@ -774,8 +774,6 @@
   "http_form.compression_hint": "Upstream yanıtlarını, seçili encoding'lerden birini kabul eden istemciler için sıkıştırır. İstemci birden fazla encoding'i aynı öncelikle kabul ediyorsa ilk seçilen encoding kullanılır. Zaten encode edilmiş, kısmi, minimum boyuttan küçük, medya türü listesinde olmayan veya Cache-Control: no-transform içeren yanıtlar sıkıştırılmaz. Sıkıştırmayı kapatmak için hiçbir encoding seçmeyin.",
   "http_form.adaptive_compression": "Uyarlanabilir Kalite ve MIME Seviyesi",
   "http_form.adaptive_compression_hint": "Yanıt yük boyutuna göre sıkıştırma kalitesini otomatik ayarlar ve metin/JSON için minimum boyut eşiğini dinamik olarak uyarlar.",
-  "http_form.precompressed": "Önceden Sıkıştırılmış Statik Dosyaları Sun (.br / .zst / .gz)",
-  "http_form.precompressed_hint": "Önceden sıkıştırılmış statik dosyaları sıfır CPU maliyetiyle doğrudan iletir.",
   "http_form.compression_dictionaries": "Paylaşılan Sıkıştırma Sözlükleri (RFC 9651 / RFC 9652)",
   "http_form.compression_dictionaries_hint": "Tekrarlayan JSON/HTML şablonlarında %80-95 bant genişliği tasarrufu sağlayan dcz ve dcb sözlükleri.",
   "http_form.add_dictionary": "Sözlük Ekle",

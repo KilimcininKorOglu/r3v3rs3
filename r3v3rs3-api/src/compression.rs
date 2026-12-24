@@ -34,10 +34,6 @@ pub struct Compression {
     #[serde(default = "default_adaptive_level")]
     pub adaptive_level: bool,
 
-    /// Serve pre-compressed static assets (.br, .zst, .gz) directly without CPU overhead.
-    #[serde(default = "default_precompressed")]
-    pub precompressed: bool,
-
     /// Pre-shared compression dictionaries (RFC 9651 / RFC 9652) served and used by this proxy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dictionaries: Vec<CompressionDictionary>,
@@ -46,10 +42,6 @@ pub struct Compression {
 pub const DEFAULT_MIN_SIZE: u64 = 1024;
 
 fn default_adaptive_level() -> bool {
-    true
-}
-
-fn default_precompressed() -> bool {
     true
 }
 
@@ -289,6 +281,21 @@ mod tests {
         assert_eq!(config.min_size, DEFAULT_MIN_SIZE);
         assert_eq!(config.mime_types, default_mime_types());
         assert!(Compression::default().is_disabled());
+    }
+
+    /// Requirement: a proxy saved by an older release still loads after the removal of the
+    /// `precompressed` setting, which had no effect, and the setting is not offered any more.
+    #[test]
+    fn a_saved_precompressed_setting_is_ignored() {
+        let saved = r#"{"routes":[],"compression":{"algorithms":["br"],"precompressed":false}}"#;
+        let proxy: crate::proxy::HttpProxy = serde_json::from_str(saved).unwrap();
+        assert_eq!(
+            proxy.compression.algorithms,
+            vec![CompressionAlgorithm::Brotli]
+        );
+        let written = serde_json::to_value(&proxy).unwrap();
+        assert!(written["compression"]["algorithms"].is_array());
+        assert!(written["compression"].get("precompressed").is_none());
     }
 
     #[test]

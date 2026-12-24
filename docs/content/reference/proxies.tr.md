@@ -1003,13 +1003,12 @@ Bu koşulları sağlayan yanıtlarda r3v3rs3 `Vary` header'ına `Accept-Encoding
 | `min_size`       | `1024` byte                                                                                                                                                                                                                                 | Sıkıştırmanın uygulanması için gereken minimum yanıt boyutu.                                                                |
 | `mime_types`     | `text/*`, `application/javascript`, `application/json`, `application/manifest+json`, `application/wasm`, `application/xml`, `application/xhtml+xml`, `application/rss+xml`, `application/atom+xml`, `image/svg+xml`, `font/otf`, `font/ttf` | Sıkıştırmaya uygun medya türleri. Zaten sıkıştırılmış formatlar (PNG, JPEG, WebP, AVIF, WOFF2, ZIP) otomatik filtrelenir.   |
 | `adaptive_level` | `true`                                                                                                                                                                                                                                      | Yanıt yük boyutuna göre sıkıştırma seviyesini otomatik ayarlar ve metin/JSON için minimum boyut eşiğini 256 byte'a düşürür. |
-| `precompressed`  | `true`                                                                                                                                                                                                                                      | Önceden derlenmiş statik dosyaları (`.zst`, `.br`, `.gz`) sıfır CPU maliyetiyle doğrudan sunar.                             |
 
 ```toml
 [my-app]
 protocol = "http"
 vhosts = ["app.example.com"]
-compression = { algorithms = ["br", "zstd", "gzip"], min_size = 1024, mime_types = ["text/*", "application/json"], adaptive_level = true, precompressed = true }
+compression = { algorithms = ["br", "zstd", "gzip"], min_size = 1024, mime_types = ["text/*", "application/json"], adaptive_level = true }
 routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:9000/" }] }]
 ```
 

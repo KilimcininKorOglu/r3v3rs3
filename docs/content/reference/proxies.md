@@ -1003,13 +1003,12 @@ When a response meets these conditions, r3v3rs3 adds `Accept-Encoding` to `Vary`
 | `min_size`       | `1024` bytes                                                                                                                                                                                                                                | Minimum body size required before compression is applied.                                                                                                                                                                |
 | `mime_types`     | `text/*`, `application/javascript`, `application/json`, `application/manifest+json`, `application/wasm`, `application/xml`, `application/xhtml+xml`, `application/rss+xml`, `application/atom+xml`, `image/svg+xml`, `font/otf`, `font/ttf` | Media types eligible for compression. Incompressible formats (PNG, JPEG, WebP, AVIF, WOFF2, ZIP) are automatically excluded.                                                                                             |
 | `adaptive_level` | `true`                                                                                                                                                                                                                                      | Dynamically adapts compression levels based on response payload size (small payloads use higher ratios, large/streaming payloads use fastest throughput), and lowers min-size threshold down to 256 bytes for text/JSON. |
-| `precompressed`  | `true`                                                                                                                                                                                                                                      | Negotiates and serves pre-compressed static assets (`.zst`, `.br`, `.gz`) directly with zero CPU overhead.                                                                                                               |
 
 ```toml
 [my-app]
 protocol = "http"
 vhosts = ["app.example.com"]
-compression = { algorithms = ["br", "zstd", "gzip"], min_size = 1024, mime_types = ["text/*", "application/json"], adaptive_level = true, precompressed = true }
+compression = { algorithms = ["br", "zstd", "gzip"], min_size = 1024, mime_types = ["text/*", "application/json"], adaptive_level = true }
 routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:9000/" }] }]
 ```
 
