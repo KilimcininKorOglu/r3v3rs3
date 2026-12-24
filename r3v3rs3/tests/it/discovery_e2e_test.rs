@@ -27,6 +27,9 @@ use common::{
 };
 
 const WHOAMI: &str = "r3v3rs3-e2e-whoami";
+/// The copy of the image in the mirror of this repository, so the test stays below the pull
+/// limit of Docker Hub.
+const WHOAMI_IMAGE: &str = "ghcr.io/kilimcininkoroglu/r3v3rs3/whoami:v1.10.3";
 
 /// Serves `body` on the IPv4 address and returns the port.
 async fn serve_ipv4(ip: Ipv4Addr, body: &'static str) -> anyhow::Result<u16> {
@@ -175,7 +178,7 @@ fn start_whoami() -> anyhow::Result<String> {
         "r3v3rs3.http.whoami.vhosts=docker.e2e.test",
         "--label",
         "r3v3rs3.http.whoami.port=80",
-        "traefik/whoami:v1.11",
+        WHOAMI_IMAGE,
     ])?;
     docker(&["inspect", "-f", "{{.Config.Hostname}}", WHOAMI])
 }

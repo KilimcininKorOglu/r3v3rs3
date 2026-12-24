@@ -7,6 +7,9 @@ pub const ETCD: &str = "http://127.0.0.1:8481";
 pub const ETCD_PASSWORD: &str = "e2e-etcd-password";
 
 pub async fn etcd_post(path: &str, body: Value, token: Option<&str>) -> anyhow::Result<Value> {
+    // A test that runs alone builds its first HTTP client here. An error means that another
+    // test of this binary installed the provider first.
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut request = reqwest::Client::new()
         .post(format!("{ETCD}{path}"))
         .json(&body);
