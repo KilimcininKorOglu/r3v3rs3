@@ -1620,9 +1620,12 @@ pub enum PlatformCommand {
     GetUpgradeStatus,
 }
 
+/// The client of every request. Only the connection has a time limit: many operations of the admin
+/// API answer after their work ended, and a transfer takes as long as its file needs. The TCP
+/// keepalive of reqwest ends the wait for a server that is gone.
 fn http_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(30))
         .build()
         .context("failed to build the HTTP client")
 }
@@ -3379,6 +3382,71 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    /// Accepts one connection, reads its first bytes, and then lets `silence` pass on the paused
+    /// clock before it writes `answer`. The clock stops only after the client sent something, so
+    /// the jump in time cannot end the TCP connect.
+    async fn answer_after(
+        listener: tokio::net::TcpListener,
+        silence: Duration,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = [0u8; 4096];
+        anyhow::ensure!(
+            stream.read(&mut request).await? > 0,
+            "the client sent nothing"
+        );
+        tokio::time::pause();
+        tokio::time::sleep(silence).await;
+        stream.write_all(answer.as_bytes()).await?;
+        Ok(())
+    }
+
+    /// The API client of the real commands for a local server at `scheme`.
+    async fn local_api(
+        scheme: &str,
+    ) -> anyhow::Result<(tokio::net::TcpListener, api_client::ApiClient)> {
+        // Another test may have installed the provider already.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let api = api_client::ApiClient {
+            client: http_client()?,
+            server: format!("{scheme}://{}", listener.local_addr()?),
+            token: "token".to_string(),
+        };
+        Ok((listener, api))
+    }
+
+    /// Source: `POST /api/upgrade` answers after the server downloaded and installed the release,
+    /// and the server allows more than ten minutes for that. A client that gives up earlier
+    /// reports a failure for an upgrade that goes on.
+    #[tokio::test]
+    async fn a_command_waits_for_a_server_that_works_for_minutes() -> anyhow::Result<()> {
+        let (listener, api) = local_api("http").await?;
+        let answer = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        let server = answer_after(listener, Duration::from_secs(20 * 60), answer);
+        let (served, upgraded) = tokio::join!(server, api.upgrade_server());
+        upgraded?;
+        served
+    }
+
+    /// Source: the command must end when no connection comes up. This server accepts the TCP
+    /// connection and never answers the TLS handshake.
+    #[tokio::test]
+    async fn a_command_gives_up_on_a_connection_that_never_comes_up() -> anyhow::Result<()> {
+        let (listener, api) = local_api("https").await?;
+        let hour = Duration::from_secs(60 * 60);
+        tokio::select! {
+            served = answer_after(listener, hour, "") => {
+                served?;
+                bail!("the command still waits after an hour");
+            }
+            upgraded = api.upgrade_server() => assert!(upgraded.is_err()),
+        }
+        Ok(())
     }
 
     #[test]

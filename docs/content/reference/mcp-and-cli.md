@@ -337,6 +337,8 @@ r3 <server> platform rotate-key
 
 `r3 app open-terminal` also takes commands on its standard input, for example `echo 'df -h' | r3 <server> app open-terminal <id>`. When the input ends, the client sends Ctrl-D to the shell and prints the output until the shell exits.
 
+The client gives up when it cannot connect to the server within 30 seconds. After that it waits for the answer without a time limit, because an upgrade, a backup or a large file can take many minutes. Press Ctrl-C to stop waiting; the server can still finish the work. A proxy in front of the admin API can end a long request earlier with its own timeout.
+
 ### Declarative manifests (`apply -f`)
 
 For CI/CD pipelines and automated configuration, `r3 apply -f <file>` applies a declarative YAML or JSON manifest to configure ports, proxies, and applications idempotently:

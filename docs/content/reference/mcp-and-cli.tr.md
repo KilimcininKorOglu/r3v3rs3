@@ -337,6 +337,8 @@ r3 <server> platform rotate-key
 
 `r3 app open-terminal` komutları standart girdisinden de alır, örneğin `echo 'df -h' | r3 <server> app open-terminal <id>`. Girdi bittiğinde istemci kabuğa Ctrl-D gönderir ve kabuk kapanana kadar çıktıyı yazdırır.
 
+İstemci sunucuya 30 saniye içinde bağlanamazsa hata verir. Bağlandıktan sonra yanıtı süre sınırı olmadan bekler, çünkü bir yükseltme, yedek veya büyük dosya dakikalarca sürebilir. Beklemeyi bırakmak için Ctrl-C'ye basın. Sunucu işi yine de tamamlayabilir. Yönetim API'sinin önündeki bir proxy, uzun bir isteği kendi timeout süresiyle daha erken bitirebilir.
+
 ### Deklaratif tanımlar (`apply -f`)
 
 CI/CD pipeline'ları ve betikli yönetim için `r3 apply -f <dosya>`, portları, proxy'leri ve uygulamaları tek hamlede ve idempotent biçimde tanımlamak üzere YAML veya JSON manifest uygular:
