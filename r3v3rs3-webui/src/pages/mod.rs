@@ -48,6 +48,7 @@ mod proxy_list;
 mod proxy_view;
 mod registries;
 pub mod resource_page;
+mod s3_restore;
 pub mod security;
 mod self_sign;
 pub mod settings;

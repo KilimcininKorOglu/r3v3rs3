@@ -1115,7 +1115,7 @@ Yönetim altındaki **Webhook'lar** sayfası, giden olay bildirim hedeflerini y�
   - **Geri Yükle**: Onay sonrasında aktif veritabanı verisinin yerine seçilen yedeği canlı container'a yazma.
   - **Sil**: Yerel yedek dosyasını ve manifest verisini silme.
 - **Şimdi Yedek Al Modalı**: Sistemde yapılandırılmış herhangi bir veritabanını açılır listeden seçerek anında yedekleme tetikleme.
-- **S3 Yedekleri Çekmecesi**: Uzak S3 uyumlu bulut depolamada saklanan veritabanı snapshot'larını inceleme ve geri yükleme.
+- **S3 Yedekleri Çekmecesi**: Uzak S3 uyumlu bulut depolamada saklanan veritabanı snapshot'larını inceleme ve geri yükleme. **S3'ten Geri Yükle** butonu iki hedefli bir pencere açar. **Yeni Veritabanı Olarak Geri Yükle** bir ad ve bir motor ister, yedeği yeni veritabanının ilk deployment'ı sırasında yükler. **Mevcut Veritabanına Geri Yükle** bir veritabanı seçtirir ve onayınızdan sonra verisinin üzerine yazar.
 - **Ayarlar Modalı**: Otomatik UTC günlük yedekleme saatini, saklanacak yedek limitini, uzak depolama hedeflerini (S3, SFTP, rsync), periyodik geri yükleme testini ve Dead Man's Snitch / Heartbeat ping URL'sini yapılandırma.
 
 #### 2. Platform Felaket Kurtarma (.r3bundle)

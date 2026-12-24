@@ -1115,7 +1115,7 @@ The **Backups** page (`/backups`) provides a centralized management console for 
   - **Restore**: In-place container restore replacing active database data with the selected dump after confirmation.
   - **Delete**: Deletes the local backup file and metadata.
 - **Take Backup Now Modal**: Quick one-click execution modal to trigger an immediate backup for any selected database on the system.
-- **S3 Snapshots Drawer**: Inspect and restore database snapshots stored in remote S3-compatible cloud storage.
+- **S3 Snapshots Drawer**: Inspect and restore database snapshots stored in remote S3-compatible cloud storage. **Restore from S3** opens a dialog with two targets. **Restore as New Database** asks for a name and an engine, and loads the backup during the first deployment of the new database. **Restore into Existing** asks for a database and, after a confirmation, overwrites its data.
 - **Settings Modal**: Configure automated UTC daily backup schedules, retention counts, remote storage targets (S3, SFTP, rsync), restore testing toggle, and Dead Man's Snitch / Heartbeat ping URL.
 
 #### 2. Platform Disaster Recovery (.r3bundle)

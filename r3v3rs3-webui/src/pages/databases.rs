@@ -727,7 +727,7 @@ fn add_form(props: &AddFormProps) -> Html {
     }
 }
 
-fn version_select(
+pub(super) fn version_select(
     locale: Locale,
     version: &UseStateHandle<String>,
     versions: &[String],
@@ -801,7 +801,11 @@ fn submit_callback(
     })
 }
 
-fn form_input(label: AttrValue, placeholder: AttrValue, value: &UseStateHandle<String>) -> Html {
+pub(super) fn form_input(
+    label: AttrValue,
+    placeholder: AttrValue,
+    value: &UseStateHandle<String>,
+) -> Html {
     let handle = value.clone();
     html! {
         <label class="block">

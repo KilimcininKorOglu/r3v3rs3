@@ -1,6 +1,7 @@
 //! Centralized database backups, automated schedules, and disaster recovery center.
 
 use super::resource_page::{FormCard, Notice, delete_on_click, form_modal, notice_view};
+use super::s3_restore::S3RestoreModal;
 use super::settings::{
     failure_box, fetch_json, format_network_error, post_empty, send_json, send_request,
 };
@@ -228,6 +229,7 @@ pub fn backups() -> Html {
     let show_settings = use_state(bool::default);
     let show_take = use_state(bool::default);
     let show_s3 = use_state(bool::default);
+    let s3_restore = use_state(Option::<String>::default);
     let selected_db = use_state(Option::<ShortId>::default);
     let notice = use_state(Option::<Notice<&'static str>>::default);
     let selected_drill_backup = use_state(|| None::<BackupEntry>);
@@ -271,6 +273,25 @@ pub fn backups() -> Html {
         let s = selected_drill_backup.clone();
         Callback::from(move |entry: BackupEntry| s.set(Some(entry)))
     };
+
+    let on_s3_restore = {
+        let s3_restore = s3_restore.clone();
+        Callback::from(move |key: String| s3_restore.set(Some(key)))
+    };
+    let s3_restore_modal = (*s3_restore).clone().map(|object| {
+        let on_close = {
+            let s3_restore = s3_restore.clone();
+            Callback::from(move |()| s3_restore.set(None))
+        };
+        html! {
+            <S3RestoreModal
+                {object}
+                databases={(*databases).clone()}
+                {on_close}
+                on_restored={reload_cb.clone()}
+            />
+        }
+    });
 
     let drill_modal = (*selected_drill_backup).clone().map(|entry| {
         let on_close = {
@@ -325,8 +346,10 @@ pub fn backups() -> Html {
                         { render_kpi_cards(overview.as_ref(), locale) }
 
                         if *show_s3 {
-                            { render_s3_drawer(locale, &s3_snapshots, can_edit, reload_cb.clone()) }
+                            { render_s3_drawer(locale, &s3_snapshots, can_edit, &on_s3_restore) }
                         }
+
+                        { s3_restore_modal }
 
                         { render_filter_bar(locale, &search, &engine) }
 
@@ -734,7 +757,7 @@ fn render_s3_drawer(
     locale: Locale,
     snapshots: &Result<Vec<S3BackupSnapshot>, String>,
     can_edit: bool,
-    reload: Callback<()>,
+    on_restore: &Callback<String>,
 ) -> Html {
     let snapshots = match snapshots {
         Ok(snapshots) => snapshots,
@@ -742,7 +765,7 @@ fn render_s3_drawer(
     };
     let rows = snapshots
         .iter()
-        .map(|s| render_s3_row(locale, s, can_edit, reload.clone()))
+        .map(|s| render_s3_row(locale, s, can_edit, on_restore))
         .collect::<Vec<_>>();
     let content = ListContent {
         loaded: true,
@@ -775,34 +798,15 @@ fn render_s3_row(
     locale: Locale,
     snap: &S3BackupSnapshot,
     can_edit: bool,
-    reload: Callback<()>,
+    on_restore: &Callback<String>,
 ) -> Row {
     let download_url = format!(
         "{API_ENDPOINT}/databases/s3/download?key={}",
         js_sys::encode_uri_component(&snap.key)
     );
-    let key = snap.key.clone();
     let restore_btn = can_edit.then(|| {
-        let reload = reload.clone();
-        let onclick = Callback::from(move |e: MouseEvent| {
-            e.prevent_default();
-            let key = key.clone();
-            let question = locale.tf("databases.s3_restore_question", &[("key", &key)]);
-            let reload = reload.clone();
-            dialog::confirm_then(locale, question, async move {
-                let builder = Request::post(&format!("{API_ENDPOINT}/databases/s3/restore"));
-                match send_json(locale, builder, &serde_json::json!({ "key": key })).await {
-                    Ok(()) => {
-                        dialog::message(locale, locale.t("databases.s3_restored"), Icon::Success)
-                            .await;
-                        reload.emit(());
-                    }
-                    Err(err) => {
-                        dialog::message(locale, &err, Icon::Error).await;
-                    }
-                }
-            });
-        });
+        let key = snap.key.clone();
+        let onclick = on_restore.reform(move |_: MouseEvent| key.clone());
         html! {
             <ActionIconButton
                 variant={ActionVariant::Restore}
