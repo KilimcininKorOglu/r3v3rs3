@@ -72,6 +72,8 @@ enum Verification {
     Success,
     TotpRequired,
     Failed,
+    /// The password was right, but the account sent too many wrong TOTP codes.
+    Blocked,
     /// The server could not check the credentials, so they are neither right nor wrong.
     Unavailable,
 }
@@ -296,18 +298,50 @@ impl SessionService {
         match self.verify_account(&form.username, password).await {
             Ok(LoginResponse::Success) => Verification::Success,
             Ok(LoginResponse::TotpRequired) if form.totp.is_empty() => Verification::TotpRequired,
-            Ok(LoginResponse::TotpRequired) => {
-                let totp = LoginMethod::Totp {
-                    token: form.totp.clone(),
-                };
-                match self.verify_account(&form.username, totp).await {
-                    Ok(LoginResponse::Success) => Verification::Success,
-                    Ok(LoginResponse::TotpRequired) => Verification::Failed,
-                    Err(err) => err.into(),
-                }
-            }
+            Ok(LoginResponse::TotpRequired) => self.verify_totp(form).await,
             Err(err) => err.into(),
         }
+    }
+
+    /// Checks the TOTP code of an account whose password was right. The wrong codes of an account
+    /// count over all addresses, together with the ones of the admin sign-in, so a client with
+    /// the password gets no new guesses from another address.
+    async fn verify_totp(&self, form: &LoginForm) -> Verification {
+        if self.totp_blocked(&form.username) {
+            return Verification::Blocked;
+        }
+        let totp = LoginMethod::Totp {
+            token: form.totp.clone(),
+        };
+        let verification = match self.verify_account(&form.username, totp).await {
+            Ok(LoginResponse::Success) => Verification::Success,
+            Ok(LoginResponse::TotpRequired) => Verification::Failed,
+            Err(err) => err.into(),
+        };
+        self.count_totp(&form.username, &verification);
+        verification
+    }
+
+    fn totp_blocked(&self, username: &str) -> bool {
+        let state = self.state();
+        let reset = state.config.login_attempts_reset;
+        state
+            .attempts
+            .totp(|totp| totp.is_account_blocked(username, reset, Instant::now()))
+    }
+
+    /// Counts a wrong code of the account, and forgets its wrong codes after a right one.
+    fn count_totp(&self, username: &str, verification: &Verification) {
+        let state = self.state();
+        let max = state.config.max_login_attempts;
+        let reset = state.config.login_attempts_reset;
+        state.attempts.totp(|totp| match verification {
+            Verification::Success => totp.clear_account(username),
+            Verification::Failed => {
+                totp.record_account_failure(username, max, reset, Instant::now())
+            }
+            _ => {}
+        });
     }
 
     /// Verifies the credential on a blocking thread, bounded by PASSWORD_HASH_SEMAPHORE.
@@ -485,14 +519,40 @@ impl SessionAuthenticator {
             _ if !self.service.can_open(&record, self.proxy) => Verification::Failed,
             verification => verification,
         };
+        self.finish_login(verification, attempt, record, &form, ctx)
+            .await
+    }
+
+    /// Answers a sign-in whose credentials were checked.
+    async fn finish_login(
+        &self,
+        verification: Verification,
+        attempt: LoginReservation,
+        record: SessionRecord,
+        form: &LoginForm,
+        ctx: &AuthContext<'_>,
+    ) -> Response<Full<Bytes>> {
+        let client_ip = canonical_client_ip(ctx.peer);
         match verification {
             Verification::Success => {
                 self.service.clear_failures(&client_ip, attempt);
-                self.complete_login(record, &form, ctx).await
+                self.complete_login(record, form, ctx).await
             }
             Verification::TotpRequired => {
                 drop(attempt);
-                render_login_page(&form, ctx, TOTP_REQUIRED, true, StatusCode::UNAUTHORIZED)
+                render_login_page(form, ctx, TOTP_REQUIRED, true, StatusCode::UNAUTHORIZED)
+            }
+            // The password was right, so the drop gives the attempt of the address back: the
+            // limit of the wrong codes holds the account.
+            Verification::Blocked => {
+                warn!(peer = %ctx.peer, "sign-in blocked");
+                render_login_page(
+                    form,
+                    ctx,
+                    TOO_MANY_ATTEMPTS,
+                    false,
+                    StatusCode::TOO_MANY_REQUESTS,
+                )
             }
             // The drop of the attempt gives it back: nobody guessed a password.
             Verification::Unavailable => {
@@ -503,7 +563,7 @@ impl SessionAuthenticator {
                 warn!(peer = %ctx.peer, "sign-in failed");
                 self.service.record_failure(client_ip, attempt);
                 render_login_page(
-                    &form,
+                    form,
                     ctx,
                     INVALID_CREDENTIALS,
                     false,
@@ -853,6 +913,138 @@ mod tests {
             ControlFlow::Break(response) => response,
             ControlFlow::Continue(_) => panic!("the sign-in endpoint must answer"),
         }
+    }
+
+    /// What a browser sends with the form of the sign-in page of the site itself.
+    const OWN_PAGE: (&str, &str) = ("sec-fetch-site", "same-origin");
+
+    /// A site with the account `owner` (password `secret`), whose sign-in allows `max` failures.
+    struct Site {
+        service: Arc<SessionService>,
+        page: SessionAuthenticator,
+        owner: r3v3rs3_api::auth::Account,
+        dir: std::path::PathBuf,
+    }
+
+    impl Site {
+        async fn new(name: &str, max: u32, totp: bool) -> Self {
+            let dir = std::env::temp_dir().join(format!("r3-{name}-{}", std::process::id()));
+            let storage = crate::config::sqlite::SqliteStorage::open(&dir)
+                .await
+                .unwrap();
+            let owner = storage
+                .add_account("owner", "secret", totp, r3v3rs3_api::auth::Role::Admin)
+                .await
+                .unwrap();
+            let accounts = AccountDirectory::new(&storage.load_accounts().await.unwrap());
+            let (sender, receiver) = watch::channel(Arc::new(accounts));
+            // The directory lives as long as the test process, like the one of a server.
+            std::mem::forget(sender);
+            let config = AdminConfig {
+                max_login_attempts: max,
+                ..Default::default()
+            };
+            let service = Arc::new(SessionService::new(
+                Arc::new(storage),
+                Arc::new(sessions::LocalSessions::default()),
+                receiver,
+                config,
+            ));
+            let page = SessionAuthenticator::new(service.clone(), ShortId::new());
+            Self {
+                service,
+                page,
+                owner,
+                dir,
+            }
+        }
+
+        /// Posts the form from the address `peer`, with one header that tells where the form
+        /// comes from (`Sec-Fetch-Site` or `Origin`).
+        async fn post(&self, peer: &str, form: &str, from: (&str, &str)) -> Response<Full<Bytes>> {
+            let segments = [".r3v3rs3", "auth", "login"].map(str::to_string);
+            let peer: IpAddr = peer.parse().unwrap();
+            let ctx = AuthContext {
+                client: peer,
+                peer,
+                host: Some("site.example.com"),
+                port: None,
+                proto: "https",
+                base_path: "",
+                path_segments: &segments,
+                preferences: PagePreferences::default(),
+                vhosts: &[],
+            };
+            let req = Request::post("/.r3v3rs3/auth/login")
+                .header(from.0, from.1)
+                .body(Full::new(Bytes::from(form.to_string())))
+                .unwrap();
+            match self.page.serve(req, &ctx).await {
+                ControlFlow::Break(response) => response,
+                ControlFlow::Continue(_) => panic!("the sign-in endpoint must answer"),
+            }
+        }
+
+        /// Whether the wrong TOTP codes block the account, as the panel reads it.
+        fn totp_blocked(&self) -> bool {
+            let reset = AdminConfig::default().login_attempts_reset;
+            self.service
+                .login_attempts()
+                .totp(|totp| totp.is_account_blocked("owner", reset, Instant::now()))
+        }
+    }
+
+    /// A six-digit code that the account does not accept.
+    fn wrong_code(owner: &r3v3rs3_api::auth::Account) -> &'static str {
+        let accepted = [
+            crate::config::account::current_totp_code(owner).unwrap(),
+            crate::config::account::next_totp_code(owner).unwrap(),
+        ];
+        if accepted.iter().any(|code| code == "000000") {
+            "500000"
+        } else {
+            "000000"
+        }
+    }
+
+    /// Source: the attack on the second factor. A client that holds the password guesses the
+    /// six-digit code, and takes a new address for each guess, so the limit of one address does
+    /// not stop it. The wrong codes count for the account over all addresses. A client without
+    /// the password must not get a tool to lock the owner out (OWASP authentication cheat sheet,
+    /// account lockout), so its guesses do not count here, and a right code clears the count.
+    #[tokio::test]
+    async fn wrong_totp_codes_from_many_addresses_block_the_account() {
+        let site = Site::new("session-totp", 2, true).await;
+        let wrong = wrong_code(&site.owner);
+        let guess = format!("username=owner&password=secret&totp={wrong}");
+
+        for peer in ["203.0.113.101", "203.0.113.102"] {
+            let form = format!("username=owner&password=wrong&totp={wrong}");
+            let refused = site.post(peer, &form, OWN_PAGE).await;
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{peer}");
+        }
+        assert!(!site.totp_blocked(), "a wrong password counts no code");
+
+        let first = site.post("203.0.113.103", &guess, OWN_PAGE).await;
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+        let code = crate::config::account::current_totp_code(&site.owner).unwrap();
+        let right = format!("username=owner&password=secret&totp={code}");
+        let signed_in = site.post("203.0.113.104", &right, OWN_PAGE).await;
+        assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+
+        // The sign-in cleared the first wrong code, so two more are allowed.
+        for peer in ["203.0.113.105", "203.0.113.106"] {
+            let refused = site.post(peer, &guess, OWN_PAGE).await;
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{peer}");
+        }
+        assert!(site.totp_blocked(), "the panel reads the same count");
+
+        let next = crate::config::account::next_totp_code(&site.owner).unwrap();
+        let right = format!("username=owner&password=secret&totp={next}");
+        let blocked = site.post("203.0.113.107", &right, OWN_PAGE).await;
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!blocked.headers().contains_key(SET_COOKIE));
+        std::fs::remove_dir_all(&site.dir).unwrap();
     }
 
     /// The panel lifts a ban through the shared handle. A ban that only the panel forgets keeps

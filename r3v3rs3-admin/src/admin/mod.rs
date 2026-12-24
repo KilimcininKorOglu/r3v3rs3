@@ -7,7 +7,7 @@ use crate::proxy::http::is_event_stream;
 use crate::proxy::panel;
 use crate::running::RunningWork;
 use crate::security::ban::SharedIpBans;
-use crate::security::login_attempts::{SharedLoginAttempts, TotpAttempts};
+use crate::security::login_attempts::SharedLoginAttempts;
 use crate::server::rpc::auth::{
     GetAdminListeners, GetAuditLog, GetLoginAttempts, GetPlatform, GetSessionBackend, GetSqlitePool,
 };
@@ -1638,10 +1638,9 @@ pub struct Data {
     pub config: AppConfig,
     /// The server replaces these sessions with its own sessions at the start of the admin API.
     pub sessions: Arc<dyn SessionBackend>,
-    /// The server replaces these counters with the ones of its proxies at the start of the admin
-    /// API, and removes their expired entries.
+    /// The failed sign-ins and the wrong TOTP codes. The server replaces these counters with the
+    /// ones of its proxies at the start of the admin API, and removes their expired entries.
     pub login_attempts: SharedLoginAttempts,
-    pub totp_attempts: TotpAttempts,
     pub passkey_challenges: auth::PasskeyChallenges,
     /// The server replaces these bans with the ones of its proxies at the start of the admin API.
     pub ip_bans: SharedIpBans,
@@ -1665,7 +1664,6 @@ impl Data {
             config: AppConfig::default(),
             sessions: Arc::new(LocalSessions::default()),
             login_attempts: Default::default(),
-            totp_attempts: Default::default(),
             passkey_challenges: Default::default(),
             ip_bans: Default::default(),
             log: Arc::new(LogReader::new(&log).await?),

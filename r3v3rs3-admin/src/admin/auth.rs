@@ -73,12 +73,12 @@ async fn verify_totp_preconditions(
 
 /// Refuses an account that sent too many wrong TOTP codes, from any address.
 async fn ensure_totp_allowed(state: &AppState, username: &str) -> Result<(), Error> {
-    let mut data = state.data.lock().await;
+    let data = state.data.lock().await;
     let reset = data.config.admin.login_attempts_reset;
-    if data
-        .totp_attempts
-        .is_account_blocked(username, reset, Instant::now())
-    {
+    let blocked = data
+        .login_attempts
+        .totp(|totp| totp.is_account_blocked(username, reset, Instant::now()));
+    if blocked {
         return Err(Error::TooManyLoginAttempts);
     }
     Ok(())
@@ -111,8 +111,8 @@ async fn verify_pre_login_conditions(
 
 async fn cleanup_login_session(state: &AppState, token: &str, username: &str) {
     let backend = {
-        let mut data = state.data.lock().await;
-        data.totp_attempts.clear(token, username);
+        let data = state.data.lock().await;
+        data.login_attempts.totp(|totp| totp.clear(token, username));
         data.sessions.clone()
     };
     let _ = backend.remove(SessionScope::Login, token).await;
@@ -120,12 +120,12 @@ async fn cleanup_login_session(state: &AppState, token: &str, username: &str) {
 
 async fn record_totp_failure(state: &AppState, token: &str, username: &str) {
     let (exhausted, backend) = {
-        let mut data = state.data.lock().await;
+        let data = state.data.lock().await;
         let max = data.config.admin.max_login_attempts;
         let reset = data.config.admin.login_attempts_reset;
-        let exhausted =
-            data.totp_attempts
-                .record_failure(token, username, max, reset, Instant::now());
+        let exhausted = data
+            .login_attempts
+            .totp(|totp| totp.record_failure(token, username, max, reset, Instant::now()));
         (exhausted, data.sessions.clone())
     };
     if exhausted {
@@ -392,9 +392,9 @@ pub(crate) async fn reauthenticate(
     match outcome {
         ReauthenticateOutcome::Confirmed(proof) => {
             attempt.succeed(Instant::now());
-            let mut data = state.data.lock().await;
+            let data = state.data.lock().await;
             data.ip_bans.clear(&key.0);
-            data.totp_attempts.clear_account(&key.1);
+            data.login_attempts.totp(|totp| totp.clear_account(&key.1));
             return Ok(proof);
         }
         ReauthenticateOutcome::WrongPassword => {}
@@ -406,11 +406,11 @@ pub(crate) async fn reauthenticate(
 
 /// Counts a wrong TOTP code of a signed-in account.
 async fn record_wrong_totp_code(state: &AppState, username: &str) {
-    let mut data = state.data.lock().await;
+    let data = state.data.lock().await;
     let max = data.config.admin.max_login_attempts;
     let reset = data.config.admin.login_attempts_reset;
-    data.totp_attempts
-        .record_account_failure(username, max, reset, Instant::now());
+    data.login_attempts
+        .totp(|totp| totp.record_account_failure(username, max, reset, Instant::now()));
 }
 
 /// The proof that an account update needs. Only a change of the own password needs one.

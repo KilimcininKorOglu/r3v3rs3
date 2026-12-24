@@ -234,6 +234,8 @@ struct LoginCounters {
     /// The addresses that an administrator released, with the end of their exemption from the
     /// limit of the accounts.
     released: HashMap<IpAddr, Instant>,
+    /// The wrong TOTP codes of the accounts.
+    totp: TotpAttempts,
 }
 
 impl LoginCounters {
@@ -304,6 +306,12 @@ impl SharedLoginAttempts {
         counters.pairs.prune_expired(reset, now);
         counters.accounts.prune_expired(reset, now);
         counters.released.retain(|_, until| *until > now);
+    }
+
+    /// Runs `f` on the wrong TOTP codes. The admin sign-in and the sign-in pages of the proxies
+    /// count them together, so a code that is guessed on one of them uses up the limit of both.
+    pub fn totp<T>(&self, f: impl FnOnce(&mut TotpAttempts) -> T) -> T {
+        f(&mut self.lock().totp)
     }
 
     fn lock(&self) -> MutexGuard<'_, LoginCounters> {
