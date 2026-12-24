@@ -275,11 +275,12 @@ create_service_user() {
 	getent group docker >/dev/null 2>&1 || die "cannot create the docker group"
 }
 
-# Gives the data directory of the agent to its user, also after an install that ran as root. The
+# Gives the directory to the user of the services, also after an install that ran as root. The
 # files of the Compose apps keep their owners, because running containers write there as their
-# own users.
-own_agent_data() {
-	find "$AGENT_DATA_DIR" -path "$AGENT_DATA_DIR/compose/*" -prune -o -exec chown -h r3v3rs3:r3v3rs3 {} +
+# own users. A file that already has the right owner is skipped, because the running service can
+# delete its temporary files at any moment.
+own_dir() {
+	find "$1" -ignore_readdir_race -path "$1/compose/*" -prune -o ! -user r3v3rs3 -exec chown -h r3v3rs3:r3v3rs3 {} +
 }
 
 write_unit() {
@@ -668,7 +669,7 @@ main_agent() {
 		rm -f /etc/systemd/system/r3v3rs3-agent.service
 	fi
 
-	own_agent_data
+	own_dir "$AGENT_DATA_DIR"
 	write_agent_unit
 	start_agent
 
@@ -703,7 +704,8 @@ main() {
 	install -d -m 0750 "$LOG_DIR"
 	create_admin
 	create_service_user
-	chown -R r3v3rs3:r3v3rs3 "$CONFIG_DIR" "$LOG_DIR" 2>/dev/null || true
+	own_dir "$CONFIG_DIR"
+	own_dir "$LOG_DIR"
 
 	if systemctl is-active --quiet r3v3rs3 2>/dev/null; then
 		info "Stopping legacy r3v3rs3.service"
