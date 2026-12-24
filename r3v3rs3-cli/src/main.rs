@@ -1599,10 +1599,11 @@ pub enum PlatformCommand {
     },
     /// Shows the host node resource threshold alert rules.
     GetNodeAlerts,
-    /// Updates the host node resource threshold alert rules.
+    /// Replaces the host node resource threshold alert rules: a threshold that is not given is
+    /// removed, and the alerts are on unless `--enabled false` is given.
     UpdateNodeAlerts {
-        /// Enable or disable node alerts (default: true).
-        #[arg(long, default_value = "true")]
+        /// `--enabled false` turns the node alerts off; a bare bool flag could only turn them on.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
         enabled: bool,
         /// Minimum free disk space percentage threshold (e.g. 10).
         #[arg(long)]
@@ -3374,6 +3375,26 @@ mod tests {
                 "{command:?} refused a passphrase"
             );
         }
+    }
+
+    /// Source: CLI parity with the panel and MCP, which can turn the node alerts off. A bare
+    /// `--enabled` (as older scripts write it) still turns them on.
+    #[test]
+    fn the_node_alerts_can_be_turned_off() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["r3", "http://127.0.0.1:1", "platform", "update-node-alerts"];
+            argv.extend_from_slice(extra);
+            match Args::try_parse_from(argv).map(|a| a.command) {
+                Ok(Command::Platform(PlatformCommand::UpdateNodeAlerts { enabled, .. })) => {
+                    Ok(enabled)
+                }
+                other => Err(format!("{other:?}")),
+            }
+        };
+        assert_eq!(parse(&["--enabled", "false"]), Ok(false));
+        assert_eq!(parse(&["--enabled=false"]), Ok(false));
+        assert_eq!(parse(&["--min-disk-percent", "25"]), Ok(true));
+        assert_eq!(parse(&["--enabled"]), Ok(true));
     }
 
     /// The port switches take `--enable false`, and a bare `--enable` (as the docs and older
