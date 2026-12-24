@@ -20,7 +20,7 @@ Bu rehber o kurulumu Docker Compose ile yapar ve her adımı doğrular. Birkaç 
 
 r3v3rs3 host'ta çalışır ve Docker socket'ini okur. Her container'ın etiketini okur ve istekleri container'ın o ağdaki adresine gönderir.
 
-> Docker socket'ine erişim, host üzerinde root erişimine eşittir. r3v3rs3 socket'i çalıştığı kullanıcı olarak okur; install.sh servisi root olarak çalıştırır.
+> Docker socket'ine erişim, host üzerinde root erişimine eşittir. r3v3rs3 socket'i çalıştığı kullanıcı olarak okur; `install.sh` servisi, `docker` grubunun üyesi olan `r3v3rs3` kullanıcısıyla çalıştırır.
 
 ## Adım 1: r3v3rs3'ü host'a kurun
 

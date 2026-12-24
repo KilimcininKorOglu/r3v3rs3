@@ -20,7 +20,7 @@ This guide builds that setup with Docker Compose and checks each step. It takes 
 
 r3v3rs3 runs on the host and reads the Docker socket. It reads the label of each container and sends the traffic to the address of the container on the network.
 
-> Access to the Docker socket equals root access on the host. r3v3rs3 reads the socket as the user that runs it, and the install script runs the service as root.
+> Access to the Docker socket equals root access on the host. r3v3rs3 reads the socket as the user that runs it, and the install script runs the service as the user `r3v3rs3`, a member of the `docker` group.
 
 ## Step 1: Install r3v3rs3 on the Host
 
