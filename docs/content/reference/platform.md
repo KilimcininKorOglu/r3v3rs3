@@ -767,6 +767,8 @@ The delivery includes the following HTTP headers:
 
 Receivers can verify authenticity by computing the HMAC-SHA256 of the raw request body with the configured secret and performing a constant-time comparison against the hex digest in `X-R3v3rs3-Signature`.
 
+A webhook with a signing secret is never sent without the signature. When r3v3rs3 cannot open the stored secret (for example after a lost key file), it sends no event to that webhook and writes the reason to the server log. The **Test** action of such a webhook sends no request and answers that the secret cannot be opened. Save the secret of the webhook again to repair it.
+
 ### Secret Sealing & Storage
 
 Webhook secrets are encrypted at rest with `r3v3rs3.key` (AES-256-GCM) using the platform's envelope encryption. The plaintext secret is never returned by the API or stored in audit logs. Rotating the platform master key automatically re-encrypts all configured webhook secrets.

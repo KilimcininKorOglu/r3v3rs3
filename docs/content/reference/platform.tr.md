@@ -767,6 +767,8 @@ Webhook'lar standart bir zarf formatında `Content-Type: application/json` başl
 
 Alıcılar, istek gövdesinin HMAC-SHA256 özetini yapılandırılan gizli anahtar ile hesaplayıp `X-R3v3rs3-Signature` başlığındaki hex özetiyle sabit zamanlı karşılaştırma (constant-time comparison) yaparak isteğin r3v3rs3'ten geldiğini doğrulayabilir.
 
+İmzalama anahtarı olan bir webhook hiçbir zaman imzasız gönderilmez. r3v3rs3 kayıtlı anahtarı açamazsa (örneğin anahtar dosyası kaybolduğunda) o webhook'a olay göndermez ve sebebi sunucu log'una yazar. Böyle bir webhook'un **Test** işlemi istek göndermez ve anahtarın açılamadığını bildirir. Düzeltmek için webhook'un anahtarını yeniden kaydedin.
+
 ### Gizli Anahtar Şifreleme ve Güvenlik
 
 Webhook imzalama anahtarları, platformun zarf şifrelemesi kullanılarak `r3v3rs3.key` ile disk üzerinde AES-256-GCM ile şifrelenir. Düz metin anahtar asla API'den döndürülmez veya denetim günlüklerine yazılmaz. Platform ana anahtarı döndürüldüğünde (key rotation), yapılandırılmış tüm webhook anahtarları otomatik olarak yeni anahtarla yeniden mühürlenir.

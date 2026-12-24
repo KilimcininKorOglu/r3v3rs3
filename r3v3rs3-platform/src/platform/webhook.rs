@@ -86,7 +86,7 @@ pub async fn deliver_webhook(
 
 pub async fn test_webhook_url(
     url: &str,
-    secret: Option<&str>,
+    secret: Option<&[u8]>,
     event: WebhookEvent,
 ) -> TestWebhookResponse {
     let client = match build_client().await {
@@ -122,7 +122,7 @@ pub async fn test_webhook_url(
         }),
     );
 
-    match deliver_webhook(&client, url, secret.map(|s| s.as_bytes()), &payload).await {
+    match deliver_webhook(&client, url, secret, &payload).await {
         Ok((status, elapsed)) => {
             let success = (200..300).contains(&status);
             TestWebhookResponse {
@@ -437,24 +437,19 @@ impl Platform {
 
             r3v3rs3_api::webhook::validate_webhook_url(&stored.url)?;
 
-            let secret = match self.store.webhook_secret(id).await {
-                Ok(Some(sealed)) => {
-                    let aad = webhook_aad(id);
-                    self.keys()
-                        .open(&aad, &sealed)
-                        .ok()
-                        .map(String::from_utf8)
-                        .transpose()
-                        .ok()
-                        .flatten()
+            let secret = match self.webhook_signing_secret(id).await {
+                Ok(secret) => secret,
+                Err(err) => {
+                    error!(webhook = %stored.name, "no test request sent: {err:#}");
+                    return Ok(secret_not_opened());
                 }
-                _ => None,
             };
 
             Ok(test_webhook_url(&stored.url, secret.as_deref(), event).await)
         } else if let Some(url) = request.url {
             r3v3rs3_api::webhook::validate_webhook_url(&url)?;
-            Ok(test_webhook_url(&url, request.secret.as_deref(), event).await)
+            let secret = request.secret.as_deref().map(str::as_bytes);
+            Ok(test_webhook_url(&url, secret, event).await)
         } else {
             Err(Error::InvalidWebhook {
                 reason: "either webhook_id or url is required".to_string(),
@@ -488,26 +483,123 @@ impl Platform {
 
         let summary_str = summary.into();
         let payload = build_payload(event, &summary_str, data);
-        let mut targets = Vec::new();
-
-        for wh in matching {
-            let secret = match self.store.webhook_secret(wh.id).await {
-                Ok(Some(sealed)) => {
-                    let aad = webhook_aad(wh.id);
-                    self.keys().open(&aad, &sealed).ok()
-                }
-                _ => None,
-            };
-            targets.push((wh.name, wh.url, secret));
-        }
-
+        let targets = self.delivery_targets(matching).await;
         tokio::spawn(deliver_to_all(targets, payload));
+    }
+
+    /// The name, the address and the signing secret of each webhook that gets a delivery. A
+    /// webhook whose secret cannot be opened gets none: its receiver expects a signature, so
+    /// the event must not go out unsigned.
+    async fn delivery_targets(
+        &self,
+        webhooks: Vec<StoredWebhook>,
+    ) -> Vec<(String, String, Option<Vec<u8>>)> {
+        let mut targets = Vec::new();
+        for webhook in webhooks {
+            match self.webhook_signing_secret(webhook.id).await {
+                Ok(secret) => targets.push((webhook.name, webhook.url, secret)),
+                Err(err) => {
+                    error!(webhook = %webhook.name, "the event was not delivered: {err:#}");
+                }
+            }
+        }
+        targets
+    }
+
+    /// The signing secret of a webhook, and `None` only when it has none. A stored secret that
+    /// cannot be read or opened is an error.
+    async fn webhook_signing_secret(&self, id: ShortId) -> anyhow::Result<Option<Vec<u8>>> {
+        use anyhow::Context as _;
+        let Some(sealed) = self.store.webhook_secret(id).await? else {
+            return Ok(None);
+        };
+        let secret = self
+            .keys()
+            .open(&webhook_aad(id), &sealed)
+            .context("the signing secret of the webhook cannot be opened")?;
+        Ok(Some(secret))
+    }
+}
+
+/// The answer of a test whose webhook has a signing secret that cannot be opened.
+fn secret_not_opened() -> TestWebhookResponse {
+    TestWebhookResponse {
+        success: false,
+        status_code: None,
+        message: "The signing secret of the webhook cannot be opened, so no request was sent. \
+                  Save the secret of the webhook again."
+            .to_string(),
+        elapsed_ms: 0,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+
+    /// A platform with a webhook named `signed` whose stored secret the key did not seal, as
+    /// after a lost key file, and a webhook named `plain` without a secret.
+    async fn unreadable_secret()
+    -> anyhow::Result<(Arc<Platform>, crate::platform::tests::TempDir, ShortId)> {
+        let (platform, dir) = crate::platform::tests::platform().await?;
+        let request = |name: &str, secret: Option<&str>| CreateWebhookRequest {
+            name: name.to_string(),
+            url: "https://hooks.example.invalid/r3v3rs3".to_string(),
+            secret: secret.map(str::to_string),
+            enabled: true,
+            events: vec![WebhookEvent::TestPing],
+        };
+        let signed = platform
+            .create_outbound_webhook(request("signed", Some("s3cret")))
+            .await?;
+        platform
+            .create_outbound_webhook(request("plain", None))
+            .await?;
+        let stored = platform.store.webhook(signed.id).await?;
+        let stored = stored.context("the webhook is not stored")?;
+        let broken: &[u8] = b"not sealed by the key";
+        platform
+            .store
+            .update_webhook(&stored, Some(Some(broken)))
+            .await?;
+        Ok((platform, dir, signed.id))
+    }
+
+    /// The receiver of a signed webhook checks the signature. An event for a webhook whose
+    /// secret cannot be opened must not go out without one; the other webhooks get theirs.
+    #[tokio::test]
+    async fn an_event_is_not_delivered_unsigned_after_a_lost_secret() -> anyhow::Result<()> {
+        let (platform, _dir, _signed) = unreadable_secret().await?;
+        let webhooks = platform.store.list_webhooks().await?;
+        assert_eq!(webhooks.len(), 2);
+
+        let targets = platform.delivery_targets(webhooks).await;
+        let names: Vec<_> = targets.iter().map(|(name, _, _)| name.as_str()).collect();
+        assert_eq!(names, ["plain"]);
+        Ok(())
+    }
+
+    /// The test of such a webhook must say that the secret is the problem and send nothing:
+    /// an unsigned test request would report on another request than the real deliveries.
+    #[tokio::test]
+    async fn a_test_of_a_webhook_with_a_lost_secret_sends_nothing() -> anyhow::Result<()> {
+        let (platform, _dir, signed) = unreadable_secret().await?;
+        let request = TestWebhookRequest {
+            webhook_id: Some(signed),
+            ..Default::default()
+        };
+        let answer = platform.test_outbound_webhook(request).await?;
+        assert!(!answer.success);
+        assert_eq!(answer.status_code, None);
+        assert!(
+            answer.message.contains("signing secret"),
+            "{}",
+            answer.message
+        );
+        assert_eq!(answer.elapsed_ms, 0);
+        Ok(())
+    }
 
     #[test]
     fn signature_calculation() {
