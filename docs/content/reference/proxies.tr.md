@@ -780,7 +780,7 @@ Bir oturum, kendisini oluşturan proxy'ye ve kimlik doğrulama yöntemine bağl�
 `config.toml` dosyasındaki `[admin]` ayarları bu oturumlara da uygulanır:
 
 - `session_expiry`: Oturumun geçerlilik süresi. En az 5 dakika olabilir.
-- `max_login_attempts` ve `login_attempts_reset`: Her istemci IP adresi ve kullanıcı adı için başarısız giriş limiti. Engellenen istemci, sıfırlama süresi geçene kadar `429 Too Many Requests` alır.
+- `max_login_attempts` ve `login_attempts_reset`: Her istemci IP adresi ve kullanıcı adı için başarısız giriş limiti. Engellenen istemci, sıfırlama süresi geçene kadar `429 Too Many Requests` alır. Bir hesabın bütün adreslerden gelen başarısız girişleri için de bir limit vardır. Panel ve bu giriş sayfaları bu girişleri birlikte sayar (bkz. [Başarısız girişler](@/reference/administration.tr.md#basarisiz-girisler)).
 
 Route'u yönetim adresine giden bir r3v3rs3 proxy'si isteği TCP bağlantısı açmadan, process içinde panele verir. Panel istemci adresini, HTTPS durumunu ve `Host` değerini proxy'nin çözdüğü hâliyle alır. Proxy'nin [istemci IP adresi](#istemci-ip-adresi) ayarları da buna dahildir ve hiçbir istemci bu değerleri sahte gönderemez. Bu proxy için aşağıdaki ayar gerekmez.
 

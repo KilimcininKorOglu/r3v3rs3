@@ -108,7 +108,7 @@ $ curl -s -b bob.txt -c bob.txt -X POST http://localhost:46492/api/login \
 "success"
 ```
 
-A wrong code answers 400 `invalid_login_credentials`, the same as a wrong password. `max_login_attempts` (default 10) blocks a client IP address and username pair after that many failures, and `login_attempts_reset` (default 15 minutes) unblocks it.
+A wrong code answers 400 `invalid_login_credentials`, the same as a wrong password. `max_login_attempts` (default 10) blocks a client IP address and username pair after that many failures, and `login_attempts_reset` (default 15 minutes) unblocks it. Failures from many addresses close the account for new addresses (see [Failed Sign-ins](@/reference/administration.md#failed-sign-ins)).
 
 ## Step 5: Protect an Application with the Same Accounts
 

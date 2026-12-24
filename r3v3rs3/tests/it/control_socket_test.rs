@@ -5,7 +5,11 @@ use r3v3rs3::admin::start_admin;
 use r3v3rs3::config::new_appinfo;
 use r3v3rs3::log::DatabaseLayer;
 use r3v3rs3::server::rpc::quarantine::QuarantineIp;
-use std::net::IpAddr;
+use r3v3rs3_api::app::AppConfig;
+use reqwest::StatusCode;
+use serde_json::json;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,6 +20,9 @@ use crate::common;
 use common::{TestStorage, alloc_tcp_port, call, with_server};
 
 const BLOCKED: &str = "203.0.113.90";
+
+/// The time after which the request rate limit of the sign-in allows one more request.
+const GOVERNOR_REPLENISH: Duration = Duration::from_millis(4500);
 
 /// A short directory: the path of a Unix socket has a limit of about 100 bytes.
 fn short_dir() -> PathBuf {
@@ -64,6 +71,31 @@ async fn check_unblock(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Signs in to the panel from the loopback address and returns the status.
+async fn login(addr: SocketAddr, password: &str) -> anyhow::Result<StatusCode> {
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/api/login"))
+        .json(&json!({"username": "admin", "method": "password", "password": password}))
+        .send()
+        .await?;
+    Ok(response.status())
+}
+
+/// An owner who is locked out by failed sign-ins gets back in with `unblock` on the server.
+async fn check_unblock_after_failed_sign_ins(dir: &Path, addr: SocketAddr) -> anyhow::Result<()> {
+    assert_eq!(login(addr, "wrong").await?, StatusCode::BAD_REQUEST);
+    let blocked = login(addr, "secret").await?;
+    assert_eq!(blocked, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        request_unblock(dir, addr.ip()).await?,
+        "quarantine=false login_ban=true"
+    );
+    // The request rate limit of the sign-in is separate from the failed sign-ins.
+    tokio::time::sleep(GOVERNOR_REPLENISH).await;
+    assert_eq!(login(addr, "secret").await?, StatusCode::OK);
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_control_socket_releases_a_quarantined_address() -> anyhow::Result<()> {
     let dir = short_dir();
@@ -72,7 +104,13 @@ async fn the_control_socket_releases_a_quarantined_address() -> anyhow::Result<(
     let addr = alloc_tcp_port().await?.socket_addr();
     let app_info = new_appinfo(&dir, &dir);
     let socket_dir = dir.clone();
-    with_server(TestStorage::builder().build(), |mut channels| async move {
+    let mut config = AppConfig::default();
+    config.admin.max_login_attempts = 1;
+    let storage = TestStorage::builder()
+        .config(config)
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .build();
+    with_server(storage, |mut channels| async move {
         let quarantine = QuarantineIp {
             ip: BLOCKED.parse()?,
             reason: "manual".into(),
@@ -87,7 +125,8 @@ async fn the_control_socket_releases_a_quarantined_address() -> anyhow::Result<(
             channels.event.clone(),
             channels.accounts.clone(),
         ));
-        check_unblock(&socket_dir).await
+        check_unblock(&socket_dir).await?;
+        check_unblock_after_failed_sign_ins(&socket_dir, addr).await
     })
     .await?;
     std::fs::remove_dir_all(&dir)?;

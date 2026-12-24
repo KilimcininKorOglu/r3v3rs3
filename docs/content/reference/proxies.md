@@ -780,7 +780,7 @@ A session is bound to the proxy that created it and to its authentication method
 The `[admin]` settings in `config.toml` apply to these sessions too:
 
 - `session_expiry`: The lifetime of a session. The minimum is 5 minutes.
-- `max_login_attempts` and `login_attempts_reset`: The limit of failed sign-ins for each client IP address and username. A blocked client receives `429 Too Many Requests` until the reset time passes.
+- `max_login_attempts` and `login_attempts_reset`: The limit of failed sign-ins for each client IP address and username. A blocked client receives `429 Too Many Requests` until the reset time passes. The failures of an account over all addresses have a limit too, and the panel and these sign-in pages count them together (see [Failed Sign-ins](@/reference/administration.md#failed-sign-ins)).
 
 A proxy of r3v3rs3 whose route points at the admin address hands the request to the panel in process, without a TCP connection. The panel then gets the client address, the HTTPS state and the `Host` that the proxy resolved, including the [client IP](#client-ip) settings of the proxy, and no client can forge them. This proxy needs no setting below.
 

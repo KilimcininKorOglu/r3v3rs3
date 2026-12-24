@@ -108,7 +108,7 @@ $ ssh -L 46492:127.0.0.1:46492 kullanici@sunucunuz
 | Yol                        | İçerik                                                                                                                 |
 |----------------------------|------------------------------------------------------------------------------------------------------------------------|
 | `/usr/local/bin/r3-server` | Sunucu binary'si.                                                                                                      |
-| `/usr/local/bin/r3-agent`  | Agent binary'si (`r3-server` sembolik linki).                                                                         |
+| `/usr/local/bin/r3-agent`  | Agent binary'si (`r3-server` sembolik linki).                                                                          |
 | `/usr/local/bin/r3`        | CLI istemci binary'si.                                                                                                 |
 | `/etc/r3v3rs3`             | `r3v3rs3.db` (birleşik veritabanı), `r3v3rs3.key` (ana şifreleme anahtarı) ve `certs/`. Dizinin modu `0700` değeridir. |
 | `/var/log/r3v3rs3`         | Denetim kaydını tutan `log.db`. Dizinin modu `0750` değeridir.                                                         |
@@ -129,7 +129,7 @@ $ sudo /usr/local/bin/r3-server unblock 203.0.113.9 --config-dir /etc/r3v3rs3
 - Tam yolu yazın: RHEL, Rocky ve AlmaLinux'ta sudo'nun `secure_path` değeri `/usr/local/bin` dizinini içermez.
 
 - Komut çalışan sunucuyla `control.sock` üzerinden konuşur. Panel oturumu veya API token'ı gerekmez, çünkü komutu kimin kullanabileceğine dosya izinleri karar verir.
-- Çıktı, adresi hangi engelin tuttuğunu gösterir. İki alanda da `false` değeri adresin engelli olmadığı anlamına gelir.
+- Çıktı, adresi hangi engelin tuttuğunu gösterir. `login_ban` alanı [başarısız girişlerin](@/reference/administration.tr.md#basarisiz-girisler) engellerini de kapsar: adres, yeni adreslere kapanmış bir hesaba da giriş yapabilir. İki alanda da `false` değeri adresin engelli olmadığı anlamına gelir.
 - Denetim kaydı serbest bırakmayı `local-control` hesap adıyla kaydeder.
 - `--config-dir` verilmezse komut `R3V3RS3_CONFIG_DIR` değişkenini veya mevcut kullanıcının varsayılan dizinini okur. Bu dizin `/etc/r3v3rs3` değildir.
 - Socket'i admin API açar. Bu yüzden `--no-webui` ile çalışan bir sunucunun socket'i yoktur.

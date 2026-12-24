@@ -121,7 +121,7 @@ async fn unblock(state: &AppState, ip: IpAddr) -> Result<(bool, bool), r3v3rs3_a
         client: None,
     };
     let quarantine = *state.call(&caller, UnquarantineIp { ip }).await?;
-    let login_ban = state.data.lock().await.ban_tracker.unban(&ip);
+    let login_ban = super::ban::release_address(state, ip).await;
     if login_ban {
         let record = AuditRecord::new(AuditAction::UnbanIp).id(ip.to_string());
         state.record_audit(ACTOR, None, record).await;

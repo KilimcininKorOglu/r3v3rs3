@@ -1623,7 +1623,7 @@ impl McpServer {
 
     /// Unban a client IP address.
     #[tool(
-        description = "Lift the sign-in ban of one client address (`ip`, IPv4 or IPv6), so it can sign in to the panel again at once. It does not release a quarantine; use `unquarantine_ip` for that. Needs a token with the edit scope and an admin account."
+        description = "Lift the sign-in ban of one client address (`ip`, IPv4 or IPv6) and the blocks of its failed sign-ins, so it can sign in to the panel again at once, also to an account that wrong passwords from many addresses closed. It does not release a quarantine; use `unquarantine_ip` for that. Needs a token with the edit scope and an admin account."
     )]
     async fn unban_ip(
         &self,

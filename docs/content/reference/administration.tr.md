@@ -26,6 +26,17 @@ WebUI'daki "Ayarlar" bölümünden, veritabanında (`r3v3rs3.db`) saklanan ve b�
 
 Süreleri `30s`, `15m`, `1h` veya `7days` gibi okunabilir bir biçimde yazın. Şu ayarlar sıfırdan uzun bir süre olmalıdır: Giriş Denemesi Sıfırlama Süresi, Arka Plan Görevi Aralığı, Veritabanı Log Saklama Süresi, Denetim Kaydı Saklama Süresi ve [exec DNS provider'ının](@/reference/certificates.tr.md) Program Timeout ayarı. Sunucu bu ayarlarda `0s` değerini 400 durum koduyla reddeder. Önceki bir sürüm sıfır kaydettiyse sunucu açılışta log'a bir hata yazar ve varsayılan değeri kullanır.
 
+### Başarısız girişler
+
+Parola denemelerini iki limit durdurur. İki engel de Giriş Denemesi Sıfırlama Süresi dolunca kalkar.
+
+- Bir istemci IP adresi, bir kullanıcı adı için Maksimum Giriş Denemesi kadar hata yapabilir.
+- Bütün adresler birlikte, bir kullanıcı adı için bu sayının 10 katı kadar hata yapabilir. Varsayılan ayarda bu sayı 100'dür. Ardından hesap yeni adreslere kapanır ve bu adresler doğru parolayla da `429` alır. Hesaba daha önce giriş yapmış bir adres girmeye devam eder. Bu yüzden saldırgan, hesabın sahibini dışarıda bırakamaz. Hesap sahibinin girişi bu sayacı sıfırlamaz.
+
+Panel ve Session kimlik doğrulaması kullanan proxy'lerin giriş sayfaları hataları birlikte sayar. `worker_mode = "workers"` ayarında ikisi ayrı process'lerde çalışır ve her process kendi sayacını tutar. Sunucu sayaçları ve tanınan adresleri bellekte tutar. Sunucu yeniden başlayınca bunlar silinir.
+
+Saldırı sürerken yeni bir adresin girebilmesi için adresin engelini kaldırın (`r3 <server> security unban-ip <ip>`, MCP aracı `unban_ip`) veya adresi sunucuda serbest bırakın (bkz. [Engellenen bir adresi serbest bırakma](@/tutorials/install-linux.tr.md#engellenen-bir-adresi-serbest-birakma)). Workers modunda bu işlem yalnız paneli etkiler.
+
 
 ## WebUI
 

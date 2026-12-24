@@ -1,6 +1,6 @@
-//! Login throttling: failed password logins per client IP and username, and failed TOTP codes
-//! per session and account. The admin sign-in and the session authentication of proxies share
-//! these counters.
+//! Login throttling: failed logins per client IP and username and per username over all
+//! addresses, and failed TOTP codes per session and account. The admin sign-in and the session
+//! authentication of the proxies of one process share the counters of the failed logins.
 
 use crate::clock::MAX_DURATION;
 use std::{
@@ -15,6 +15,12 @@ pub type LoginAttemptKey = (IpAddr, String);
 
 pub const MAX_LOGIN_USERNAME_LEN: usize = 128;
 pub const MAX_LOGIN_ATTEMPTS_ENTRIES: usize = 10_000;
+
+/// How many times the limit of one address the failures of an account over all addresses may reach.
+pub const ACCOUNT_LIMIT_FACTOR: u32 = 10;
+
+/// Maximum number of addresses remembered for each account.
+const MAX_KNOWN_ADDRESSES: usize = 128;
 
 /// What failed logins are counted for.
 pub trait AttemptKey: Clone + Eq + Hash {
@@ -134,6 +140,21 @@ impl<K: AttemptKey> LoginAttempts<K> {
         self.entries.remove(&key.bounded());
     }
 
+    /// Forgets the failures of the matching keys. Returns whether one of the keys was blocked.
+    fn end_blocks(&mut self, matches: impl Fn(&K) -> bool, now: Instant) -> bool {
+        let mut blocked = false;
+        self.entries.retain(|key, attempt| {
+            let ends = matches(key);
+            blocked |= ends && attempt.is_blocked(now);
+            !ends
+        });
+        blocked
+    }
+
+    fn any_blocked(&self, now: Instant) -> bool {
+        self.entries.values().any(|attempt| attempt.is_blocked(now))
+    }
+
     /// Prunes expired attempt entries outside the request path.
     pub fn prune_expired(&mut self, reset: Duration, now: Instant) {
         self.entries
@@ -182,12 +203,65 @@ impl<K: AttemptKey> LoginAttempts<K> {
     }
 }
 
+/// The addresses that signed in to each account, with the time of their last sign-in.
+#[derive(Default)]
+pub struct KnownAddresses(HashMap<String, HashMap<IpAddr, Instant>>);
+
+impl KnownAddresses {
+    pub fn contains(&self, (address, account): &LoginAttemptKey) -> bool {
+        self.0
+            .get(&account.bounded())
+            .is_some_and(|addresses| addresses.contains_key(address))
+    }
+
+    pub fn remember(&mut self, (address, account): &LoginAttemptKey, now: Instant) {
+        let addresses = self.0.entry(account.bounded()).or_default();
+        if !addresses.contains_key(address) && addresses.len() >= MAX_KNOWN_ADDRESSES {
+            let oldest = addresses.iter().min_by_key(|(_, last)| **last);
+            if let Some(oldest) = oldest.map(|(address, _)| *address) {
+                addresses.remove(&oldest);
+            }
+        }
+        addresses.insert(*address, now);
+    }
+}
+
+#[derive(Default)]
+struct LoginCounters {
+    pairs: LoginAttempts,
+    accounts: LoginAttempts<String>,
+    known: KnownAddresses,
+    /// The addresses that an administrator released, with the end of their exemption from the
+    /// limit of the accounts.
+    released: HashMap<IpAddr, Instant>,
+}
+
+impl LoginCounters {
+    /// True while the key gets no attempt. The limit of the account over all addresses does not
+    /// hold for an address that signed in to it before, so guesses from elsewhere cannot lock the
+    /// owner of the account out.
+    fn refuses(&self, key: &LoginAttemptKey, max: u32, reset: Duration, now: Instant) -> bool {
+        if self.pairs.refusal(key, max, reset, now).is_some() {
+            return true;
+        }
+        let released = self.released.get(&key.0).is_some_and(|until| *until > now);
+        if released || self.known.contains(key) {
+            return false;
+        }
+        let account_max = max.saturating_mul(ACCOUNT_LIMIT_FACTOR);
+        self.accounts
+            .refusal(&key.1, account_max, reset, now)
+            .is_some()
+    }
+}
+
 /// The failed logins behind a lock that no caller holds across an await.
 #[derive(Clone, Default)]
-pub struct SharedLoginAttempts(Arc<Mutex<LoginAttempts>>);
+pub struct SharedLoginAttempts(Arc<Mutex<LoginCounters>>);
 
 impl SharedLoginAttempts {
-    /// Reserves an attempt before the password check, or returns `None` while the key is blocked.
+    /// Reserves an attempt before the password check, or returns `None` while the address or the
+    /// account is blocked.
     pub fn reserve(
         &self,
         key: &LoginAttemptKey,
@@ -195,8 +269,13 @@ impl SharedLoginAttempts {
         reset: Duration,
         now: Instant,
     ) -> Option<LoginReservation> {
-        let acquired = self.lock().acquire(key, max_attempts, reset, now);
-        acquired.then(|| LoginReservation {
+        let mut counters = self.lock();
+        if counters.refuses(key, max_attempts, reset, now) {
+            return None;
+        }
+        counters.pairs.begin(key, reset, now);
+        counters.accounts.begin(&key.1, reset, now);
+        Some(LoginReservation {
             attempts: self.clone(),
             key: key.clone(),
             max_attempts,
@@ -205,11 +284,29 @@ impl SharedLoginAttempts {
         })
     }
 
-    pub fn prune_expired(&self, reset: Duration, now: Instant) {
-        self.lock().prune_expired(reset, now);
+    /// Ends the blocks of the address, and exempts it from the limit of the accounts for the reset
+    /// time when an account is closed for new addresses. Returns whether a block held the address.
+    pub fn release_address(&self, address: IpAddr, reset: Duration, now: Instant) -> bool {
+        let mut counters = self.lock();
+        let pair_blocked = counters.pairs.end_blocks(|key| key.0 == address, now);
+        let released = counters.released.get(&address);
+        let account_blocked =
+            released.is_none_or(|until| *until <= now) && counters.accounts.any_blocked(now);
+        if account_blocked {
+            let until = now + reset.min(MAX_DURATION);
+            counters.released.insert(address, until);
+        }
+        pair_blocked || account_blocked
     }
 
-    fn lock(&self) -> MutexGuard<'_, LoginAttempts> {
+    pub fn prune_expired(&self, reset: Duration, now: Instant) {
+        let mut counters = self.lock();
+        counters.pairs.prune_expired(reset, now);
+        counters.accounts.prune_expired(reset, now);
+        counters.released.retain(|_, until| *until > now);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LoginCounters> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -228,22 +325,33 @@ impl LoginReservation {
     /// Counts the attempt as a failed login.
     pub fn fail(mut self, now: Instant) {
         self.settled = true;
-        self.attempts
-            .lock()
-            .record_failure(self.key.clone(), self.max_attempts, self.reset, now);
+        let (max, reset) = (self.max_attempts, self.reset);
+        let account_max = max.saturating_mul(ACCOUNT_LIMIT_FACTOR);
+        let mut counters = self.attempts.lock();
+        counters
+            .pairs
+            .record_failure(self.key.clone(), max, reset, now);
+        counters
+            .accounts
+            .record_failure(self.key.1.clone(), account_max, reset, now);
     }
 
-    /// Forgets the failed logins of the key.
-    pub fn succeed(mut self) {
-        self.settled = true;
-        self.attempts.lock().clear(&self.key);
+    /// Counts the attempt as a complete sign-in: forgets the failed logins of the address for the
+    /// account and remembers the address. The failures of other addresses stay, because a sign-in
+    /// of the owner would otherwise give the guessing addresses new attempts.
+    pub fn succeed(self, now: Instant) {
+        let mut counters = self.attempts.lock();
+        counters.pairs.clear(&self.key);
+        counters.known.remember(&self.key, now);
     }
 }
 
 impl Drop for LoginReservation {
     fn drop(&mut self) {
         if !self.settled {
-            self.attempts.lock().release(&self.key);
+            let mut counters = self.attempts.lock();
+            counters.pairs.release(&self.key);
+            counters.accounts.release(&self.key.1);
         }
     }
 }
@@ -256,6 +364,10 @@ impl LoginAttempt {
             window_start: now,
             blocked_until: None,
         }
+    }
+
+    fn is_blocked(&self, now: Instant) -> bool {
+        self.blocked_until.is_some_and(|until| until > now)
     }
 
     fn is_active(&self, reset: Duration, now: Instant) -> bool {

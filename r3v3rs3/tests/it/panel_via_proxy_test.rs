@@ -17,11 +17,12 @@ use r3v3rs3::{
     log::DatabaseLayer,
 };
 use r3v3rs3_api::{
-    app::{AppConfig, McpConfig},
+    app::{AdminConfig, AppConfig, McpConfig},
     auth::Role,
     client_ip::ClientIpConfig,
+    policy::AuthPolicy,
     port::{Port, PortEntry, PortOptions},
-    proxy::HttpProxy,
+    proxy::{HttpProxy, Route},
     tls::TlsTermination,
 };
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -91,6 +92,9 @@ impl Panel {
 /// the `Host` header sees what a remote client sends.
 const PANEL_HOST: &str = "panel.test";
 
+/// The path of a route of the panel host that asks for a panel account on its own sign-in page.
+const GUARDED_PATH: &str = "/guarded";
+
 /// The HTTPS port with a certificate for the panel host.
 fn https_port(https: &TestPort) -> PortEntry {
     PortEntry {
@@ -119,7 +123,13 @@ fn https_port(https: &TestPort) -> PortEntry {
 fn panel_proxy(admin: SocketAddr) -> HttpProxy {
     HttpProxy {
         vhosts: vec![PANEL_HOST.parse().unwrap()],
-        routes: vec![http_route("/", &format!("http://{admin}/"), None)],
+        routes: vec![
+            http_route("/", &format!("http://{admin}/"), None),
+            Route {
+                auth: Some(AuthPolicy::Session),
+                ..http_route(GUARDED_PATH, &format!("http://{admin}/"), None)
+            },
+        ],
         upgrade_insecure: false,
         client_ip: ClientIpConfig {
             trust_cdn: false,
@@ -140,13 +150,17 @@ where
     F: FnOnce(Panel) -> O,
     O: Future<Output = anyhow::Result<()>>,
 {
-    with_panel_listening(true, admin_trusted_proxies, username, func).await
+    let admin = AdminConfig {
+        trusted_proxies: admin_trusted_proxies,
+        ..Default::default()
+    };
+    with_panel_listening(true, admin, username, func).await
 }
 
-/// [`with_panel`], with the TCP listener of the admin API on or off.
+/// [`with_panel`], with the TCP listener of the admin API on or off and the given admin settings.
 async fn with_panel_listening<F, O>(
     listen: bool,
-    admin_trusted_proxies: Vec<IpNet>,
+    admin: AdminConfig,
     username: &str,
     func: F,
 ) -> anyhow::Result<()>
@@ -155,7 +169,7 @@ where
     O: Future<Output = anyhow::Result<()>>,
 {
     let dir = panel_dir().await?;
-    let (panel, storage) = new_panel(admin_trusted_proxies, username).await?;
+    let (panel, storage) = new_panel(admin, username).await?;
 
     let (server, channels) = Server::new(new_appinfo(&dir.0, &dir.0), storage).await;
     let event = channels.event.clone();
@@ -171,7 +185,7 @@ where
 /// Allocates the HTTPS, HTTP and admin ports, creates the root certificate, and returns the
 /// panel with its storage.
 async fn new_panel(
-    admin_trusted_proxies: Vec<IpNet>,
+    admin_config: AdminConfig,
     username: &str,
 ) -> anyhow::Result<(Panel, TestStorage)> {
     let https = alloc_tcp_port().await?;
@@ -183,7 +197,7 @@ async fn new_panel(
         plain: format!("http://{PANEL_HOST}:{}", http.socket_addr().port()),
         root: Arc::new(Cert::new_ca()?),
     };
-    let storage = panel_storage(&panel, &https, &http, admin_trusted_proxies, username)?;
+    let storage = panel_storage(&panel, &https, &http, admin_config, username)?;
     Ok((panel, storage))
 }
 
@@ -202,13 +216,14 @@ fn panel_storage(
     panel: &Panel,
     https: &TestPort,
     http: &TestPort,
-    admin_trusted_proxies: Vec<IpNet>,
+    admin: AdminConfig,
     username: &str,
 ) -> anyhow::Result<TestStorage> {
     let root = &panel.root;
     let cert = Arc::new(Cert::new_self_signed(&[PANEL_HOST.parse()?], root)?);
 
-    let mut config = AppConfig {
+    let config = AppConfig {
+        admin,
         public_url: Some(panel.public.parse()?),
         mcp: McpConfig {
             enabled: true,
@@ -216,7 +231,6 @@ fn panel_storage(
         },
         ..Default::default()
     };
-    config.admin.trusted_proxies = admin_trusted_proxies;
     let mut proxy = http_proxy_entry("panel", "https", panel_proxy(panel.admin));
     proxy.proxy.ports.push("http".parse()?);
     Ok(TestStorage::builder()
@@ -626,7 +640,8 @@ async fn a_session_works_through_the_proxy_without_a_trusted_proxy_list() -> any
 /// whole panel in process.
 #[tokio::test]
 async fn the_panel_works_without_its_tcp_listener() -> anyhow::Result<()> {
-    with_panel_listening(false, Vec::new(), "no-listener", |panel| async move {
+    let admin = AdminConfig::default();
+    with_panel_listening(false, admin, "no-listener", |panel| async move {
         assert!(
             tokio::net::TcpStream::connect(panel.admin).await.is_err(),
             "the admin address must not accept connections"
@@ -658,6 +673,151 @@ async fn a_sign_in_over_plain_http_sets_no_secure_cookie() -> anyhow::Result<()>
             !set_cookie.contains("Secure"),
             "a sign-in over plain HTTP must not set a Secure cookie: {set_cookie}"
         );
+        Ok(())
+    })
+    .await
+}
+
+// The attack of the tests below: a client with many addresses guesses the password of one account,
+// and stays below the limit of each address. The required behavior: 10 times the limit of one
+// address over all addresses closes the account for new addresses, on every sign-in page, while an
+// address that signed in before still gets in.
+
+/// The limit of one address in these tests, so an account closes after 10 failures.
+fn one_attempt() -> AdminConfig {
+    AdminConfig {
+        max_login_attempts: 1,
+        ..Default::default()
+    }
+}
+
+/// Signs in to the panel from `client` and returns the status. A refused sign-in must not set a
+/// cookie.
+async fn panel_login(
+    panel: &Panel,
+    client: &str,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<StatusCode> {
+    let response = panel
+        .browser(client)?
+        .post(panel.url("/api/login"))
+        .json(&json!({"username": username, "method": "password", "password": password}))
+        .send()
+        .await?;
+    check_cookie(&response, StatusCode::OK);
+    Ok(response.status())
+}
+
+/// Signs in on the sign-in page of the guarded route, which counts the address of the connection,
+/// and returns the status.
+async fn page_login(panel: &Panel, username: &str, password: &str) -> anyhow::Result<StatusCode> {
+    let response = panel
+        .browser("203.0.113.60")?
+        .post(panel.url(&format!("{GUARDED_PATH}/.r3v3rs3/auth/login")))
+        .form(&[("username", username), ("password", password)])
+        .send()
+        .await?;
+    check_cookie(&response, StatusCode::SEE_OTHER);
+    Ok(response.status())
+}
+
+fn check_cookie(response: &reqwest::Response, success: StatusCode) {
+    assert_eq!(
+        response.headers().contains_key(reqwest::header::SET_COOKIE),
+        response.status() == success,
+        "only a complete sign-in sets a cookie: {}",
+        response.status()
+    );
+}
+
+/// Sends one wrong password from each of `count` addresses.
+async fn guess_from_many_addresses(panel: &Panel, username: &str, count: u8) -> anyhow::Result<()> {
+    for n in 1..=count {
+        let status = panel_login(panel, &format!("198.51.100.{n}"), username, "wrong").await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "guess {n}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guesses_from_many_addresses_close_the_account_for_new_addresses() -> anyhow::Result<()> {
+    let user = "spread";
+    with_panel_listening(true, one_attempt(), user, |panel| async move {
+        let owner = "203.0.113.61";
+        let first = panel_login(&panel, owner, user, PASSWORD).await?;
+        assert_eq!(first, StatusCode::OK);
+        guess_from_many_addresses(&panel, user, 10).await?;
+
+        let new_address = panel_login(&panel, "203.0.113.62", user, PASSWORD).await?;
+        assert_eq!(new_address, StatusCode::TOO_MANY_REQUESTS);
+        let page = page_login(&panel, user, PASSWORD).await?;
+        assert_eq!(page, StatusCode::TOO_MANY_REQUESTS);
+        let known = panel_login(&panel, owner, user, PASSWORD).await?;
+        assert_eq!(known, StatusCode::OK, "the owner must not be locked out");
+        Ok(())
+    })
+    .await
+}
+
+/// A name without an account closes like an account, so the answer does not tell an attacker which
+/// accounts exist.
+#[tokio::test]
+async fn guesses_from_many_addresses_close_a_name_without_an_account() -> anyhow::Result<()> {
+    with_panel_listening(true, one_attempt(), "existing", |panel| async move {
+        guess_from_many_addresses(&panel, "missing", 10).await?;
+        let closed = panel_login(&panel, "203.0.113.68", "missing", "wrong").await?;
+        assert_eq!(closed, StatusCode::TOO_MANY_REQUESTS);
+        let other = panel_login(&panel, "203.0.113.69", "existing", PASSWORD).await?;
+        assert_eq!(other, StatusCode::OK, "another account stays open");
+        Ok(())
+    })
+    .await
+}
+
+/// The panel and the sign-in page of a route check the same accounts, so they share one count. A
+/// sign-in of the owner during the attack gives the guessing addresses no new attempts.
+#[tokio::test]
+async fn the_panel_and_the_sign_in_page_count_together() -> anyhow::Result<()> {
+    let user = "shared";
+    with_panel_listening(true, one_attempt(), user, |panel| async move {
+        guess_from_many_addresses(&panel, user, 9).await?;
+        let below = panel_login(&panel, "203.0.113.63", user, PASSWORD).await?;
+        assert_eq!(below, StatusCode::OK, "9 failures are below the limit");
+
+        let page = page_login(&panel, user, "wrong").await?;
+        assert_eq!(page, StatusCode::UNAUTHORIZED);
+        let tenth = panel_login(&panel, "203.0.113.64", user, PASSWORD).await?;
+        assert_eq!(tenth, StatusCode::TOO_MANY_REQUESTS);
+        Ok(())
+    })
+    .await
+}
+
+/// An administrator lets one address in while the attack runs. The account stays closed for the
+/// other addresses.
+#[tokio::test]
+async fn an_unbanned_address_signs_in_to_a_closed_account() -> anyhow::Result<()> {
+    let user = "released";
+    with_panel_listening(true, one_attempt(), user, |panel| async move {
+        let admin = panel.browser("203.0.113.65")?;
+        let cookie = cookie_pair(&sign_in(&panel, &admin, user).await?);
+        guess_from_many_addresses(&panel, user, 10).await?;
+
+        let released = "203.0.113.66";
+        let before = panel_login(&panel, released, user, PASSWORD).await?;
+        assert_eq!(before, StatusCode::TOO_MANY_REQUESTS);
+        admin
+            .delete(panel.url(&format!("/api/banned-ips/{released}")))
+            .header("cookie", &cookie)
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let after = panel_login(&panel, released, user, PASSWORD).await?;
+        assert_eq!(after, StatusCode::OK);
+        let other = panel_login(&panel, "203.0.113.67", user, PASSWORD).await?;
+        assert_eq!(other, StatusCode::TOO_MANY_REQUESTS);
         Ok(())
     })
     .await

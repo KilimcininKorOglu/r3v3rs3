@@ -8,7 +8,7 @@ use crate::running::RunningWork;
 use crate::security::ban::IpBanTracker;
 use crate::security::login_attempts::{SharedLoginAttempts, TotpAttempts};
 use crate::server::rpc::auth::{
-    GetAdminListeners, GetAuditLog, GetPlatform, GetSessionBackend, GetSqlitePool,
+    GetAdminListeners, GetAuditLog, GetLoginAttempts, GetPlatform, GetSessionBackend, GetSqlitePool,
 };
 use crate::server::rpc::config::GetConfig;
 use crate::server::rpc::{ErasedRpcMethod, RpcCallback, RpcMethod, RpcWrapper};
@@ -227,8 +227,7 @@ async fn build_admin(
         .call_system(GetAdminListeners)
         .await
         .map_err(|err| anyhow::anyhow!("failed to load the listener counter: {err}"))?;
-    spawn_config_events(event, data.clone());
-    spawn_login_attempts_pruner(data);
+    spawn_config_events(event, data);
 
     let config_dir = app_state.data.lock().await.app_info.config_path.clone();
     control::spawn(app_state.clone(), &config_dir);
@@ -307,6 +306,10 @@ async fn load_server_state(app_state: &AppState) -> anyhow::Result<()> {
         .call_system(GetSessionBackend)
         .await
         .map_err(|err| anyhow::anyhow!("failed to load the sessions: {err}"))?;
+    let login_attempts = app_state
+        .call_system(GetLoginAttempts)
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to load the failed sign-ins: {err}"))?;
     let audit = app_state
         .call_system(GetAuditLog)
         .await
@@ -323,6 +326,7 @@ async fn load_server_state(app_state: &AppState) -> anyhow::Result<()> {
     let mut data = app_state.data.lock().await;
     data.config = *config;
     data.sessions = *sessions;
+    data.login_attempts = *login_attempts;
     data.audit = Some(*audit);
     data.platform = *platform;
 
@@ -1613,6 +1617,8 @@ pub struct Data {
     pub config: AppConfig,
     /// The server replaces these sessions with its own sessions at the start of the admin API.
     pub sessions: Arc<dyn SessionBackend>,
+    /// The server replaces these counters with the ones of its proxies at the start of the admin
+    /// API, and removes their expired entries.
     pub login_attempts: SharedLoginAttempts,
     pub totp_attempts: TotpAttempts,
     pub passkey_challenges: auth::PasskeyChallenges,
@@ -1648,19 +1654,6 @@ impl Data {
             mcp: oauth2::McpAuthorizations::default(),
         })
     }
-}
-
-fn spawn_login_attempts_pruner(data: Arc<Mutex<Data>>) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        loop {
-            interval.tick().await;
-            let data = data.lock().await;
-            let reset = data.config.admin.login_attempts_reset;
-            let now = std::time::Instant::now();
-            data.login_attempts.prune_expired(reset, now);
-        }
-    });
 }
 
 #[cfg(test)]

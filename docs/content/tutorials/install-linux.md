@@ -129,7 +129,7 @@ $ sudo /usr/local/bin/r3-server unblock 203.0.113.9 --config-dir /etc/r3v3rs3
 - Write the full path: the `secure_path` of sudo on RHEL, Rocky and AlmaLinux does not contain `/usr/local/bin`.
 
 - The command talks to the running server over `control.sock`. It needs no panel session and no API token, because the file permissions decide who can use it.
-- The output shows which block held the address. `false` in both fields means that the address was not blocked.
+- The output shows which block held the address. `login_ban` also covers the blocks of [failed sign-ins](@/reference/administration.md#failed-sign-ins): the address can then sign in to an account that is closed for new addresses. `false` in both fields means that the address was not blocked.
 - The audit log records the release with the account name `local-control`.
 - Without `--config-dir`, the command reads `R3V3RS3_CONFIG_DIR` or the default directory of the current user, which is not `/etc/r3v3rs3`.
 - The admin API opens the socket, so a server that runs with `--no-webui` has no socket.

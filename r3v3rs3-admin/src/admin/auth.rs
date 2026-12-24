@@ -139,7 +139,7 @@ async fn record_successful_login(
     peer_ip: &IpAddr,
     attempt: LoginReservation,
 ) {
-    attempt.succeed();
+    attempt.succeed(Instant::now());
     let mut data = state.data.lock().await;
     data.ban_tracker.clear(peer_ip);
     drop(data);
@@ -400,7 +400,7 @@ pub(crate) async fn reauthenticate(
     let outcome = *state.call(caller, Reauthenticate { confirmation }).await?;
     match outcome {
         ReauthenticateOutcome::Confirmed(proof) => {
-            attempt.succeed();
+            attempt.succeed(Instant::now());
             let mut data = state.data.lock().await;
             data.ban_tracker.clear(&key.0);
             data.totp_attempts.clear_account(&key.1);

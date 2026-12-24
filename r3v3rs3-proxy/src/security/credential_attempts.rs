@@ -1,20 +1,15 @@
 //! Limits password guessing per client address and username, per client address, and per username
 //! over all addresses.
 
-use super::login_attempts::{AttemptKey, LoginAttemptKey, LoginAttempts, Refusal};
+use super::login_attempts::{
+    ACCOUNT_LIMIT_FACTOR, KnownAddresses, LoginAttemptKey, LoginAttempts, Refusal,
+};
 use std::{
-    collections::HashMap,
     net::IpAddr,
     sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, futures::Notified};
-
-/// How many times the limit of one address the failures of an account over all addresses may reach.
-const ACCOUNT_LIMIT_FACTOR: u32 = 10;
-
-/// Maximum number of addresses remembered for each account.
-const MAX_KNOWN_ADDRESSES: usize = 128;
 
 /// Counts the wrong passwords. An address that signed in to an account before has only the limit of
 /// that address and account, so guesses from elsewhere cannot lock the account's owner out.
@@ -30,8 +25,7 @@ struct Counters {
     pairs: LoginAttempts,
     addresses: LoginAttempts<IpAddr>,
     accounts: LoginAttempts<String>,
-    /// The last sign-in of each address that signed in to an account.
-    known: HashMap<String, HashMap<IpAddr, Instant>>,
+    known: KnownAddresses,
 }
 
 impl CredentialAttempts {
@@ -81,13 +75,13 @@ impl CredentialAttempts {
     /// stay, because a browser sends its credentials with every request, and each one would
     /// otherwise clear the count of a client that guesses behind the same address.
     pub fn remember(&self, key: &LoginAttemptKey, now: Instant) {
-        self.lock().remember(key, now);
+        self.lock().known.remember(key, now);
     }
 
     fn refusal(&self, counters: &Counters, key: &LoginAttemptKey, now: Instant) -> Option<Refusal> {
         let (max, reset) = (self.max, self.reset);
         let pair = counters.pairs.refusal(key, max, reset, now);
-        if pair.is_some() || counters.is_known(key) {
+        if pair.is_some() || counters.known.contains(key) {
             return pair;
         }
         let account_max = max.saturating_mul(ACCOUNT_LIMIT_FACTOR);
@@ -97,25 +91,6 @@ impl CredentialAttempts {
 
     fn lock(&self) -> MutexGuard<'_, Counters> {
         self.counters.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Counters {
-    fn is_known(&self, (address, account): &LoginAttemptKey) -> bool {
-        self.known
-            .get(&account.bounded())
-            .is_some_and(|addresses| addresses.contains_key(address))
-    }
-
-    fn remember(&mut self, (address, account): &LoginAttemptKey, now: Instant) {
-        let addresses = self.known.entry(account.bounded()).or_default();
-        if !addresses.contains_key(address) && addresses.len() >= MAX_KNOWN_ADDRESSES {
-            let oldest = addresses.iter().min_by_key(|(_, last)| **last);
-            if let Some(oldest) = oldest.map(|(address, _)| *address) {
-                addresses.remove(&oldest);
-            }
-        }
-        addresses.insert(*address, now);
     }
 }
 
@@ -150,7 +125,7 @@ impl CredentialReservation<'_> {
     pub fn succeed(self, now: Instant) {
         let mut counters = self.attempts.lock();
         counters.pairs.clear(&self.key);
-        counters.remember(&self.key, now);
+        counters.known.remember(&self.key, now);
     }
 }
 

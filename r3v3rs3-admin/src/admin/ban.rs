@@ -8,7 +8,9 @@ use axum::{
     Extension, Json,
     extract::{Path, State},
 };
-use r3v3rs3_api::{audit::AuditAction, auth::BannedIpEntry, error::Error};
+use r3v3rs3_api::{
+    audit::AuditAction, auth::BannedIpEntry, client_ip::canonical_client_ip, error::Error,
+};
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -30,7 +32,20 @@ pub async fn list_banned_ips(
     Ok(Json(list))
 }
 
-/// Unbans a client IP address.
+/// Ends the sign-in ban of the address and the blocks of its failed sign-ins, and lets it sign in
+/// to an account that is closed for new addresses. Returns whether one of them held the address.
+pub(super) async fn release_address(state: &AppState, ip: IpAddr) -> bool {
+    let address = canonical_client_ip(ip);
+    let mut data = state.data.lock().await;
+    let banned = data.ban_tracker.unban(&address);
+    let reset = data.config.admin.login_attempts_reset;
+    let blocked = data
+        .login_attempts
+        .release_address(address, reset, Instant::now());
+    banned || blocked
+}
+
+/// Unbans a client IP address and ends the blocks of its failed sign-ins.
 #[utoipa::path(
     delete,
     path = "/{ip}",
@@ -48,10 +63,7 @@ pub async fn unban_ip(
     let ip: IpAddr = ip_str
         .parse()
         .map_err(|_| Error::InvalidCidr { cidr: ip_str })?;
-    let mut data = state.data.lock().await;
-    let was_banned = data.ban_tracker.unban(&ip);
-    drop(data);
-    if was_banned {
+    if release_address(&state, ip).await {
         let record = AuditRecord::new(AuditAction::UnbanIp).id(ip.to_string());
         state
             .record_audit(&caller.username, caller.client, record)

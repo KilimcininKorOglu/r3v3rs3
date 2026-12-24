@@ -26,6 +26,17 @@ The "Settings" section of the WebUI edits the server-wide options stored in the 
 
 Durations use a human-readable format, for example `30s`, `15m`, `1h`, or `7days`. Login Attempts Reset, Background Task Interval, Database Log Retention, Audit Log Retention and the Program Timeout of the [exec DNS provider](@/reference/certificates.md) must be longer than zero. The server refuses `0s` for them with the status code 400. If an earlier version saved a zero, the server writes an error to its log at the start and uses the default.
 
+### Failed Sign-ins
+
+Two limits stop password guessing. Both end after Login Attempts Reset.
+
+- One client IP address may fail Max Login Attempts times for one username.
+- All addresses together may fail 10 times that number for one username, 100 with the default. The account is then closed for new addresses, and they get `429` even with the right password. An address that signed in to the account before still gets in, so an attacker cannot lock the owner out. A sign-in of the owner does not clear this count.
+
+The panel and the sign-in pages of the proxies with Session authentication count the failures together. With `worker_mode = "workers"` they run in two processes, and each process counts on its own. The server keeps the counts and the known addresses in memory, so a restart clears them.
+
+To let a new address in during an attack, unban it (`r3 <server> security unban-ip <ip>`, the MCP tool `unban_ip`) or release it on the server (see [Release a Blocked Address](@/tutorials/install-linux.md#release-a-blocked-address)). In workers mode this reaches only the panel.
+
 
 ## WebUI
 

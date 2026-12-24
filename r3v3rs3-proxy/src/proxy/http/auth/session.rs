@@ -162,6 +162,11 @@ impl SessionService {
         self.state().config = config;
     }
 
+    /// The failed sign-ins, which the admin API of this process counts too.
+    pub fn login_attempts(&self) -> SharedLoginAttempts {
+        self.state().attempts.clone()
+    }
+
     fn state(&self) -> MutexGuard<'_, SessionState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -281,7 +286,7 @@ impl SessionService {
     }
 
     fn clear_failures(&self, client_ip: &IpAddr, attempt: LoginReservation) {
-        attempt.succeed();
+        attempt.succeed(Instant::now());
         self.state().ban_tracker.clear(client_ip);
     }
 

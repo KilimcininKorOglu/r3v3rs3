@@ -108,7 +108,7 @@ $ curl -s -b bob.txt -c bob.txt -X POST http://localhost:46492/api/login \
 "success"
 ```
 
-Yanlış kod, yanlış parola ile aynı yanıtı verir: 400 `invalid_login_credentials`. `max_login_attempts` (varsayılan 10) bir istemci IP adresi ve kullanıcı adı çiftini o kadar hatadan sonra engeller, `login_attempts_reset` (varsayılan 15 dakika) engeli kaldırır.
+Yanlış kod, yanlış parola ile aynı yanıtı verir: 400 `invalid_login_credentials`. `max_login_attempts` (varsayılan 10) bir istemci IP adresi ve kullanıcı adı çiftini o kadar hatadan sonra engeller, `login_attempts_reset` (varsayılan 15 dakika) engeli kaldırır. Çok sayıda adresten gelen hatalar hesabı yeni adreslere kapatır (bkz. [Başarısız girişler](@/reference/administration.tr.md#basarisiz-girisler)).
 
 ## Adım 5: Aynı hesaplarla bir uygulamayı koruyun
 
