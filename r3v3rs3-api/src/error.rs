@@ -85,6 +85,9 @@ pub enum Error {
     #[error("a disaster recovery backup needs a passphrase")]
     DisasterRecoveryPassphraseRequired,
 
+    #[error("the passphrase is wrong, or the file is no intact disaster recovery bundle")]
+    DisasterRecoveryBundleRefused,
+
     #[error("PROXY protocol works only on TCP, TLS, HTTP and HTTPS ports")]
     ProxyProtocolNotSupported,
 

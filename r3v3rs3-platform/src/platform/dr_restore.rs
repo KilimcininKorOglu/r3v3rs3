@@ -10,7 +10,7 @@ use super::disaster_recovery::{
     DATABASES, RESTORE_RESERVE, existing_bundle, is_state_file, required_passphrase, unpack_tar_gz,
     validate_no_symlinks_in_path,
 };
-use super::dr_bundle::open_bundle;
+use super::dr_bundle::{open_bundle, unwrap_refusal};
 use super::transfer::{DiskRoom, Scratch};
 use super::volume_backup::receive;
 use crate::audit::{AuditRecord, AuditStore as _, SqliteAuditStore};
@@ -103,7 +103,7 @@ fn unpack_bundle(
     fs::create_dir_all(&config_dir)?;
     let staging = PrivateDir::create(config_dir.join(STAGING_DIR))?;
     let mut room = DiskRoom::with_reserve(&config_dir, RESTORE_RESERVE)?;
-    let files = unpack_tar_gz(archive, &staging.0, &mut room)?;
+    let files = unpack_tar_gz(archive, &staging.0, &mut room).map_err(unwrap_refusal)?;
     Ok(StagedRestore {
         config_dir,
         staging,

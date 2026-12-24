@@ -11,6 +11,7 @@ use anyhow::{Context as _, anyhow};
 use argon2::Argon2;
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use r3v3rs3_api::error::Error;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
@@ -31,7 +32,7 @@ const CHUNK_LEN: usize = 1024 * 1024;
 /// The largest bundle of an older release that is read, because its content has to fit in memory.
 const MAX_OLD_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 
-const REFUSED: &str = "invalid passphrase or corrupted disaster recovery bundle";
+const REFUSED: Error = Error::DisasterRecoveryBundleRefused;
 
 type Header = [u8; HEADER_LEN];
 
@@ -212,15 +213,12 @@ pub(super) fn open_bundle(path: &Path, passphrase: &str) -> anyhow::Result<Box<d
     let file = File::open(path)
         .with_context(|| format!("failed to read bundle file: {}", path.display()))?;
     let size = file.metadata()?.len();
+    // Every version has a header and at least one tag.
+    anyhow::ensure!(size >= (HEADER_LEN + TAG_LEN) as u64, REFUSED);
     let mut input = BufReader::new(file);
     let mut header = [0u8; HEADER_LEN];
-    input
-        .read_exact(&mut header)
-        .context("disaster recovery bundle is too short")?;
-    anyhow::ensure!(
-        header.starts_with(MAGIC),
-        "invalid disaster recovery bundle magic bytes"
-    );
+    input.read_exact(&mut header)?;
+    anyhow::ensure!(header.starts_with(MAGIC), REFUSED);
     match header[MAGIC.len()] {
         1 | 2 => open_old_bundle(input, size, &header, passphrase),
         VERSION => Ok(Box::new(ChunkReader {
@@ -230,8 +228,20 @@ pub(super) fn open_bundle(path: &Path, passphrase: &str) -> anyhow::Result<Box<d
             at: 0,
             done: false,
         })),
-        version => anyhow::bail!("unsupported disaster recovery bundle version: {version}"),
+        version => anyhow::bail!(Error::RestoreFailed {
+            reason: format!("this release does not know version {version} of the bundle"),
+        }),
     }
+}
+
+/// Gives an error of the readers its own type again. They return it inside an `io::Error`, which
+/// hides it from a downcast.
+pub(super) fn unwrap_refusal(err: anyhow::Error) -> anyhow::Error {
+    let refused = err
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>()?.get_ref())
+        .any(|inner| inner.is::<Error>());
+    if refused { REFUSED.into() } else { err }
 }
 
 /// Decrypts a bundle of version 1 or 2. Its nonce has no counter, so the header of version 3
@@ -244,13 +254,15 @@ fn open_old_bundle(
 ) -> anyhow::Result<Box<dyn Read>> {
     anyhow::ensure!(
         size <= MAX_OLD_BUNDLE_BYTES,
-        "the disaster recovery bundle of an older release is larger than {MAX_OLD_BUNDLE_BYTES} bytes"
+        Error::RestoreFailed {
+            reason: format!(
+                "the bundle of an older release is larger than {MAX_OLD_BUNDLE_BYTES} bytes"
+            ),
+        }
     );
     let mut nonce = [0u8; NONCE_LEN];
     nonce[..PREFIX_LEN].copy_from_slice(&header[PREFIX_AT..]);
-    input
-        .read_exact(&mut nonce[PREFIX_LEN..])
-        .context("disaster recovery bundle is too short")?;
+    input.read_exact(&mut nonce[PREFIX_LEN..])?;
     let salt = &header[SALT_AT..PREFIX_AT];
     let key = match header[MAGIC.len()] {
         1 => derive_key_v1(passphrase, salt),
@@ -264,7 +276,7 @@ fn open_old_bundle(
             Aad::from(AAD_BYTES),
             &mut body,
         )
-        .map_err(|_| anyhow!(REFUSED))?
+        .map_err(|_| REFUSED)?
         .len();
     body.truncate(len);
     Ok(Box::new(Cursor::new(body)))

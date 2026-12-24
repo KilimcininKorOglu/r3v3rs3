@@ -714,6 +714,7 @@
   "error.route_response_conflict": "Bir route'ta hem sunucu hem de sabit yanıt tanımlanamaz.",
   "error.tls_termination_config_missing": "TLS termination ayarı eksik.",
   "error.disaster_recovery_passphrase_required": "Felaket kurtarma yedeği için parola gerekir.",
+  "error.disaster_recovery_bundle_refused": "Parola yanlış veya dosya sağlam bir felaket kurtarma paketi değil.",
   "error.too_many_certificates": "Bir istek en fazla {max} sertifika silebilir.",
   "error.too_many_login_attempts": "Çok fazla giriş denemesi yapıldı. Daha sonra tekrar deneyin.",
   "error.ip_banned": "Bu IP adresi ardışık başarısız giriş denemeleri nedeniyle geçici olarak engellendi. {seconds} saniye sonra tekrar deneyin.",

@@ -3612,6 +3612,74 @@ async fn a_dr_request_without_a_passphrase_is_refused_as_bad_request() -> anyhow
     .await
 }
 
+/// Creates a DR backup with the passphrase `right` and returns its bundle.
+async fn dr_bundle(base: &str, token: &str) -> anyhow::Result<Vec<u8>> {
+    let client = Client::new();
+    let created = client
+        .post(format!("{base}/backups"))
+        .bearer_auth(token)
+        .json(&json!({ "passphrase": "right" }))
+        .send()
+        .await?
+        .error_for_status()?;
+    let entry: Value = created.json().await?;
+    let id = entry["id"].as_str().context("no DR backup id")?;
+    let bundle = client
+        .get(format!("{base}/backups/{id}/download"))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(bundle.bytes().await?.to_vec())
+}
+
+/// A wrong passphrase and a file that is no intact bundle are errors of the client (RFC 9110
+/// 15.5.1, 400 Bad Request), and the answer has to say so. An operator who gets a 500 looks for
+/// the fault in the server.
+#[tokio::test]
+async fn a_dr_upload_that_does_not_open_is_refused_as_bad_request() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-dr-refused")?;
+    // Random content does not shrink, so the bundle has more than one encrypted chunk.
+    let certs = dir.0.join("certs");
+    std::fs::create_dir_all(&certs)?;
+    let random: Vec<u8> = std::iter::repeat_with(rand::random).take(3 << 20).collect();
+    std::fs::write(certs.join("large.pem"), random)?;
+    let config_dir = dir.0.clone();
+    with_admin(&dir.0, |addr| async move {
+        let token = access_token(&addr).await?;
+        let base = format!("http://{addr}/api/disaster-recovery");
+        let bundle = dr_bundle(&base, &token).await?;
+        let mut damaged = bundle.clone();
+        *damaged.last_mut().context("an empty bundle")? ^= 1;
+        let cut = bundle[..bundle.len() / 2].to_vec();
+        let cases = [
+            ("wrong passphrase", "wrong", bundle),
+            ("damaged end", "right", damaged),
+            ("cut file", "right", cut),
+            ("another file", "right", vec![b'x'; 4096]),
+            ("short file", "right", b"R3DR".to_vec()),
+            ("empty file", "right", Vec::new()),
+        ];
+        for (case, passphrase, body) in cases {
+            let res = Client::new()
+                .post(format!("{base}/restore-upload"))
+                .bearer_auth(&token)
+                .header("x-passphrase", passphrase)
+                .body(body)
+                .send()
+                .await?;
+            let status = res.status().as_u16();
+            let text = res.text().await?;
+            assert_eq!(status, 400, "{case}: {text}");
+            assert!(text.contains("passphrase"), "{case}: {text}");
+            let pending = config_dir.join(".disaster-recovery-pending");
+            assert!(!pending.exists(), "{case}: the next start would restore it");
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Sends `method` to `url` and returns the status with the body text.
 async fn dr_status(
     method: reqwest::Method,

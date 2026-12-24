@@ -232,6 +232,7 @@ mod tests {
             Error::TransparentLoopbackUpstream { addr: text() },
             Error::TlsTerminationConfigMissing,
             Error::DisasterRecoveryPassphraseRequired,
+            Error::DisasterRecoveryBundleRefused,
             Error::ProxyProtocolNotSupported,
             Error::ProxyProtocolTrustedMissing,
             Error::CertificateInUse {
