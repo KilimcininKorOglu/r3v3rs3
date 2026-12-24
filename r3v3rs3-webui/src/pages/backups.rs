@@ -1270,7 +1270,7 @@ fn disaster_recovery_tab(props: &SubTabProps) -> Html {
             let question = locale.t("settings.dr_restore_confirm").to_string();
             dialog::confirm_then(locale, question, async move {
                 is_restoring.set(true);
-                handle_dr_file_upload(file, pass, locale).await;
+                handle_dr_restore_upload(locale, file, pass).await;
                 is_restoring.set(false);
             });
         })
@@ -1319,28 +1319,15 @@ async fn execute_dr_create(
     }
 }
 
-async fn handle_dr_file_upload(file: web_sys::File, pass: String, locale: Locale) {
-    match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
-        Ok(js_buf) => {
-            let uint8_array = js_sys::Uint8Array::new(&js_buf);
-            let bytes = uint8_array.to_vec();
-            handle_dr_restore_upload(locale, bytes, pass).await;
-        }
-        Err(_) => {
-            dialog::message(locale, locale.t("backups.file_read_failed"), Icon::Error).await;
-        }
-    }
-}
-
-/// Does not load the list again after a restore, because the server restarts.
-async fn handle_dr_restore_upload(locale: Locale, bytes: Vec<u8>, passphrase: String) {
+/// Sends the file itself, so the browser reads it from the disk while it sends it. Does not load
+/// the list again after a restore, because the server restarts.
+async fn handle_dr_restore_upload(locale: Locale, file: web_sys::File, passphrase: String) {
     let mut builder = Request::post(&format!("{API_ENDPOINT}/disaster-recovery/restore-upload"))
         .header("content-type", "application/octet-stream");
     if !passphrase.is_empty() {
         builder = builder.header("x-passphrase", &passphrase);
     }
-    let body = wasm_bindgen::JsValue::from(js_sys::Uint8Array::from(bytes.as_slice()));
-    let sent = match builder.body(body) {
+    let sent = match builder.body(file) {
         Ok(request) => send_request(locale, request).await.map(|_| ()),
         Err(err) => Err(format_network_error(locale, &err)),
     };
