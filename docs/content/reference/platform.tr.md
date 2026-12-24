@@ -830,7 +830,7 @@ Uzak sunucuda Docker Engine, Compose uygulamaları için de Compose eklentili `d
 curl -fsSL https://raw.githubusercontent.com/KilimcininKorOglu/r3v3rs3/main/install.sh | sudo bash -s -- --agent --master master.example.com:9443
 ```
 
-Script binary'yi kurar, `/var/lib/r3v3rs3-agent` veri dizinini kullanan `r3v3rs3-agent` systemd servisini oluşturur, agent kaydolana kadar bekler ve sonra token'ı siler. Token unit dosyasına hiç yazılmaz. Güncellemek için script'i `--agent` ile yeniden çalıştırın. Kayıtlı bir agent token istemez. Yeni bir token ile script agent'ı yeniden kaydeder. Bu kayıt başarısız olursa önceki kimliği geri yükler.
+Script binary'yi kurar, `/var/lib/r3v3rs3-agent` veri dizinini kullanan `r3-agent` systemd servisini oluşturur, agent kaydolana kadar bekler ve sonra token'ı siler. Token unit dosyasına hiç yazılmaz. Güncellemek için script'i `--agent` ile yeniden çalıştırın. Kayıtlı bir agent token istemez. Yeni bir token ile script agent'ı yeniden kaydeder. Bu kayıt başarısız olursa önceki kimliği geri yükler.
 
 | Seçenek       | Ortam değişkeni           | Varsayılan                            | Açıklama                                                                              |
 |---------------|---------------------------|---------------------------------------|---------------------------------------------------------------------------------------|
