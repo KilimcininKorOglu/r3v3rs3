@@ -2104,7 +2104,17 @@ impl ServerState {
         &self.config_dir
     }
 
-    pub async fn set_config(&mut self, mut config: AppConfig) -> Result<(), Error> {
+    pub async fn set_config(&mut self, config: AppConfig) -> Result<(), Error> {
+        let config = self.checked_config(config)?;
+        self.storage.save_app_config(&config).await?;
+        self.apply_config(config).await;
+        Ok(())
+    }
+
+    /// The config as it is saved: with the secrets and the file-only settings of the running
+    /// one, after every check passed. It changes nothing, so a caller with more to write checks
+    /// the config before its first write.
+    fn checked_config(&self, mut config: AppConfig) -> Result<AppConfig, Error> {
         config.keep_secrets(&self.config);
         config.keep_file_only(&self.config);
         config.validate_durations()?;
@@ -2114,9 +2124,7 @@ impl ServerState {
         config.notifications.validate()?;
         config.admin.validate()?;
         config.auto_quarantine.validate()?;
-        self.storage.save_app_config(&config).await?;
-        self.apply_config(config).await;
-        Ok(())
+        Ok(config)
     }
 
     async fn apply_config_registries(
@@ -2245,7 +2253,9 @@ impl ServerState {
         &mut self,
         backup: r3v3rs3_api::config_backup::ConfigBackup,
     ) -> Result<(), Error> {
-        backup.config.validate_durations()?;
+        // Every check runs before the first write, so a refused backup changes nothing.
+        let config = self.checked_config(backup.config)?;
+        let acmes = self.restored_acmes(backup.acme)?;
         let mut access_lists = backup.access_lists;
         restore_access_list_secrets(&mut access_lists, &self.access_lists);
         let mut proxies = backup.proxies;
@@ -2267,29 +2277,38 @@ impl ServerState {
         self.storage.save_proxies(&proxies).await?;
         self.reload_manual_proxies().await;
 
-        self.restore_acme_configs(backup.acme).await?;
+        self.replace_acmes(acmes).await?;
 
-        self.set_config(backup.config).await?;
+        self.storage.save_app_config(&config).await?;
+        self.apply_config(config).await;
         self.reload_proxies().await;
         Ok(())
     }
 
-    async fn restore_acme_configs(
-        &mut self,
+    /// The ACME entries of a backup with the secrets and the accounts that this server has.
+    fn restored_acmes(
+        &self,
         backup_acme: Vec<r3v3rs3_api::config_backup::AcmeBackupEntry>,
-    ) -> Result<(), Error> {
-        let backup_ids: HashSet<ShortId> = backup_acme.iter().map(|e| e.id).collect();
+    ) -> Result<Vec<AcmeEntry>, Error> {
+        backup_acme
+            .into_iter()
+            .map(|entry| {
+                let id = entry.id;
+                restore_acme_entry(entry, self.acmes.get(id))
+            })
+            .collect()
+    }
+
+    /// Saves `entries` as the ACME entries of the server and deletes every other one.
+    async fn replace_acmes(&mut self, entries: Vec<AcmeEntry>) -> Result<(), Error> {
+        let kept: HashSet<ShortId> = entries.iter().map(|entry| entry.id).collect();
         for existing in self.acmes.entries() {
-            if !backup_ids.contains(&existing.id) {
+            if !kept.contains(&existing.id) {
                 self.storage.delete_acme(existing.id).await?;
             }
         }
-        let mut entries = Vec::with_capacity(backup_acme.len());
-        for entry in backup_acme {
-            let id = entry.id;
-            let restored = restore_acme_entry(entry, self.acmes.get(id))?;
-            self.storage.save_acme(&restored).await?;
-            entries.push(restored);
+        for entry in &entries {
+            self.storage.save_acme(entry).await?;
         }
         self.acmes = entries.into_iter().collect();
         self.update_acmes().await;

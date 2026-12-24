@@ -94,6 +94,39 @@ async fn a_backup_with_a_zero_duration_changes_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A backup file comes from outside. A backup whose settings fail a check that is not about a
+/// duration (here a time zone that does not exist) must also be refused before the first write:
+/// the ports, proxies, access lists and ACME entries of the server stay, in the storage and in
+/// the running server.
+#[tokio::test]
+async fn a_backup_with_an_invalid_setting_changes_nothing() -> anyhow::Result<()> {
+    let storage = TestStorage::builder().build();
+    seed_source_storage(&storage).await?;
+    let saved = storage.load_app_config().await;
+
+    let mut backup = large_backup();
+    backup.config.admin.display_timezone = "Mars/Olympus_Mons".into();
+    with_server(storage.clone(), |mut channels| async move {
+        let backup = Box::new(backup);
+        let result = common::call(&mut channels, ImportConfigBackup { backup }).await?;
+        assert!(
+            matches!(&result, Err(Error::InvalidDisplayTimezone { .. })),
+            "{result:?}"
+        );
+        let running = common::call(&mut channels, GetAcmeList).await??;
+        assert_eq!(running.len(), 1, "the running server lost its ACME entry");
+        Ok(())
+    })
+    .await?;
+
+    assert_eq!(storage.load_app_config().await, saved);
+    assert_eq!(storage.load_ports().await.len(), 1);
+    assert_eq!(storage.load_proxies().await.len(), 1);
+    assert_eq!(storage.load_access_lists().await.len(), 1);
+    assert_eq!(storage.load_acmes().await.len(), 1);
+    Ok(())
+}
+
 /// The required behavior: a backup file holds no secret, so it can be stored and sent. A server that
 /// has the proxy keeps the secrets of its forward auth URL and of its server URLs. A server without
 /// it must refuse the backup before the first change, because it cannot know the secrets.
