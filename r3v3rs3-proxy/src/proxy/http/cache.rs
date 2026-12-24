@@ -1000,18 +1000,20 @@ fn stale_window(headers: &HeaderMap, configured: Duration) -> Duration {
     directive_seconds(headers, "stale-while-revalidate").unwrap_or(default)
 }
 
+/// A number of seconds from a header, at most 2^31 (RFC 9111 1.2.2). The upstream server chooses
+/// the number, and the sum of two larger ones would overflow a `Duration`, which panics.
+fn delta_seconds(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.min(1 << 31))
+}
+
 fn directive_seconds(headers: &HeaderMap, directive: &str) -> Option<Duration> {
     header_items(headers, CACHE_CONTROL).find_map(|item| {
         let (name, value) = item.split_once('=')?;
         if !name.trim().eq_ignore_ascii_case(directive) {
             return None;
         }
-        value
-            .trim()
-            .trim_matches('"')
-            .parse()
-            .ok()
-            .map(Duration::from_secs)
+        let seconds = value.trim().trim_matches('"').parse().ok()?;
+        Some(delta_seconds(seconds))
     })
 }
 
@@ -1032,7 +1034,7 @@ fn header_time(value: Option<&HeaderValue>) -> Option<SystemTime> {
 
 fn age(headers: &HeaderMap) -> Duration {
     header_number(headers, AGE)
-        .map(Duration::from_secs)
+        .map(delta_seconds)
         .unwrap_or_default()
 }
 
@@ -1364,6 +1366,30 @@ mod tests {
             },
             body: Bytes::from_static(b"body"),
             stored_at: Instant::now(),
+        }
+    }
+
+    /// Source: RFC 9111 section 1.2.2 (a cache bounds a number of seconds that it cannot hold). The
+    /// upstream server chooses these values, and none of them may end the request with a panic.
+    #[test]
+    fn the_largest_header_times_do_not_overflow() {
+        let max = u64::MAX;
+        let control = format!("max-age={max}, stale-while-revalidate={max}");
+        for (response_age, fresh) in [("0".to_string(), true), (max.to_string(), false)] {
+            let mut entry = stored_entry();
+            entry.head.headers = headers(&[
+                ("cache-control", &control),
+                ("age", &response_age),
+                ("etag", "\"v1\""),
+            ]);
+            entry.head.initial_age = age(&entry.head.headers);
+            entry.head.freshness = freshness(&entry.head.headers, Duration::ZERO);
+            assert_eq!(entry.is_fresh(), fresh, "{response_age}");
+            assert_eq!(entry.is_stale_revalidatable(Duration::ZERO), !fresh);
+            let expiry = EntryExpiry {
+                default_swr: Duration::ZERO,
+            };
+            assert!(expiry.lifetime(&entry) >= REVALIDATION_WINDOW);
         }
     }
 
