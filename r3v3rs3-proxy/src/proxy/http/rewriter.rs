@@ -17,7 +17,7 @@ use super::affinity::CookieSlot;
 use super::client_ip::{CLIENT_IP_HEADERS, ClientAddr};
 use super::compression::ResponseCompression;
 use super::error::{ErrorTemplate, error_headers, map_error, status_text};
-use super::header_rules::{self, CompiledHeaderRules, HeaderVariables};
+use super::header_rules::{CompiledHeaderRules, HeaderVariables};
 use super::page::PagePreferences;
 use hyper::header::HeaderName;
 
@@ -312,6 +312,8 @@ pub struct ResponseRewriter {
     hide_branding: bool,
     grpc_web: Option<Option<String>>,
     variables: Option<HeaderVariables>,
+    /// The id that the error page shows, also when the request ended before it got variables.
+    request_id: String,
 }
 
 impl ResponseRewriter {
@@ -361,6 +363,7 @@ impl ResponseRewriter {
                     &self.error_pages,
                     self.variables.as_ref(),
                     self.hide_branding,
+                    &self.request_id,
                 )?;
                 self.apply_post_headers(res.headers_mut());
                 Ok(res)
@@ -504,23 +507,16 @@ fn error_response(
     error_pages: &[CustomErrorPage],
     variables: Option<&HeaderVariables>,
     hide_branding: bool,
+    request_id: &str,
 ) -> Result<Response<BoxBody<Bytes, anyhow::Error>>, anyhow::Error> {
     let headers = error_headers(&err);
     let code = map_error(err);
-    let generated_id;
-    let req_id = match variables {
-        Some(v) if !v.request_id.is_empty() => v.request_id.as_str(),
-        _ => {
-            generated_id = header_rules::new_request_id();
-            generated_id.as_str()
-        }
-    };
     let (body, content_type) = render_error_body(
         code,
         preferences,
         error_pages,
         variables,
-        req_id,
+        request_id,
         hide_branding,
     )?;
     let mut res = Response::new(BoxBody::new(
@@ -537,7 +533,7 @@ fn error_response(
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("frame-ancestors 'none'"),
     );
-    if let Ok(val) = HeaderValue::from_str(req_id) {
+    if let Ok(val) = HeaderValue::from_str(request_id) {
         res.headers_mut()
             .insert(HeaderName::from_static("x-request-id"), val);
     }
@@ -605,6 +601,11 @@ impl ResponseRewriterBuilder {
         self
     }
 
+    pub fn request_id(mut self, request_id: String) -> Self {
+        self.inner.request_id = request_id;
+        self
+    }
+
     pub fn build(self) -> ResponseRewriter {
         self.inner
     }
@@ -626,7 +627,7 @@ mod test {
     #[test]
     fn the_error_page_is_never_stored() {
         let err = anyhow::Error::new(super::super::error::ProxyError::NoUpstreamServers);
-        let res = error_response(err, PagePreferences::default(), &[], None, false).unwrap();
+        let res = error_response(err, PagePreferences::default(), &[], None, false, "id").unwrap();
         assert_eq!(res.status(), 502);
         assert_eq!(res.headers()[CACHE_CONTROL], "no-store");
         assert_eq!(res.headers()[CONTENT_TYPE], "text/html; charset=utf-8");
@@ -680,7 +681,8 @@ mod test {
             status: 502,
             body: "<h1>Custom 502 Bad Gateway</h1>".to_string(),
         }];
-        let res = error_response(err, PagePreferences::default(), &pages, None, false).unwrap();
+        let preferences = PagePreferences::default();
+        let res = error_response(err, preferences, &pages, None, false, "id").unwrap();
         assert_eq!(res.status(), 502);
         assert_eq!(res.headers()[CACHE_CONTROL], "no-store");
         assert_eq!(res.headers()[CONTENT_TYPE], "text/html; charset=utf-8");
@@ -703,8 +705,9 @@ mod test {
             client_cert_subject: String::new(),
             client_cert_fingerprint: String::new(),
         };
-        let res =
-            error_response(err, PagePreferences::default(), &pages, Some(&vars), false).unwrap();
+        let preferences = PagePreferences::default();
+        let id = &vars.request_id;
+        let res = error_response(err, preferences, &pages, Some(&vars), false, id).unwrap();
         assert_eq!(res.status(), 502);
         let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
         let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
@@ -937,7 +940,8 @@ mod test {
             client_cert_fingerprint: String::new(),
         };
         let err = anyhow::anyhow!(crate::proxy::http::error::ProxyError::NoUpstreamServers);
-        let resp = error_response(err, PagePreferences::default(), &[], Some(&vars), false)
+        let preferences = PagePreferences::default();
+        let resp = error_response(err, preferences, &[], Some(&vars), false, &vars.request_id)
             .expect("must generate error response");
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(
@@ -957,7 +961,8 @@ mod test {
     async fn error_response_respects_hide_branding() {
         use http_body_util::BodyExt;
         let err = anyhow::Error::new(super::super::error::ProxyError::NoUpstreamServers);
-        let res_hidden = error_response(err, PagePreferences::default(), &[], None, true).unwrap();
+        let preferences = PagePreferences::default();
+        let res_hidden = error_response(err, preferences, &[], None, true, "id").unwrap();
         let bytes = res_hidden.into_body().collect().await.unwrap().to_bytes();
         let body_str = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(!body_str.contains("Powered by r3v3rs3"));

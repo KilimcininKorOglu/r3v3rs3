@@ -93,39 +93,41 @@ pub fn resolve_request_id(headers: &HeaderMap) -> String {
     super::header_rules::new_request_id()
 }
 
-/// Extracts incoming W3C trace context, updates or injects `traceparent` and `x-request-id`
-/// headers for upstream request propagation, and returns the resolved request ID.
-pub fn extract_and_propagate_trace_context(headers: &mut HeaderMap) -> String {
+/// Updates or injects the `traceparent` and `x-request-id` headers of the request to the upstream
+/// server. `request_id` is the id that [`resolve_request_id`] gave the request, so the upstream
+/// server, the error page and the log name the same id.
+pub fn propagate_trace_context(headers: &mut HeaderMap, request_id: &str) {
+    let has_request_id = headers
+        .get(X_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
     let incoming_tp = headers
         .get(TRACEPARENT)
         .and_then(|v| v.to_str().ok())
         .and_then(TraceParent::parse);
 
-    let (trace_id, outbound_tp) = match incoming_tp {
-        Some(tp) => {
-            let outbound = tp.child_traceparent();
-            (tp.trace_id, outbound)
+    let outbound_tp = match incoming_tp {
+        Some(tp) => tp.child_traceparent(),
+        // The id of the client is no trace id, so its trace gets a random one.
+        None if has_request_id || !is_non_zero_hex(request_id, 32) => {
+            TraceParent::new_root(&super::header_rules::new_request_id())
         }
-        None => {
-            let trace_id = super::header_rules::new_request_id();
-            let outbound = TraceParent::new_root(&trace_id);
-            (trace_id, outbound)
-        }
+        None => TraceParent::new_root(&request_id.to_ascii_lowercase()),
     };
-
     if let Ok(val) = HeaderValue::from_str(&outbound_tp) {
         headers.insert(HeaderName::from_static(TRACEPARENT), val);
     }
-
-    match headers.get(X_REQUEST_ID).and_then(|v| v.to_str().ok()) {
-        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => {
-            if let Ok(val) = HeaderValue::from_str(&trace_id) {
-                headers.insert(HeaderName::from_static(X_REQUEST_ID), val);
-            }
-            trace_id
-        }
+    if !has_request_id && let Ok(val) = HeaderValue::from_str(request_id) {
+        headers.insert(HeaderName::from_static(X_REQUEST_ID), val);
     }
+}
+
+/// Resolves the request id and propagates it, as the proxy does for each request.
+#[cfg(test)]
+fn extract_and_propagate_trace_context(headers: &mut HeaderMap) -> String {
+    let request_id = resolve_request_id(headers);
+    propagate_trace_context(headers, &request_id);
+    request_id
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ use super::{
     },
 };
 use crate::certs::cert_list::CertList;
+use crate::log::logged_request_id;
 use anyhow::Context as _;
 use arc_swap::{ArcSwap, Cache};
 use bytes::{Buf, Bytes};
@@ -607,6 +608,7 @@ async fn start(
         let draining = draining.clone();
 
         async move {
+            let request_id = trace::resolve_request_id(req.headers());
             let info = RequestInfo {
                 remote,
                 peer,
@@ -615,6 +617,8 @@ async fn start(
                 proto: forwarded_proto,
                 client_cert: client_cert.as_deref(),
                 early_data,
+                log_id: logged_request_id(&request_id),
+                request_id,
             };
             let fronting = is_domain_fronting(&req, sni.as_deref());
             let is_get = req.method() == Method::GET;
@@ -747,7 +751,10 @@ async fn proxied_response(
     }
     let own_response = answered_by_r3v3rs3(&req);
     let res = upstream_response(req).await;
-    let mapped = response_rewriter.build().map_response(res);
+    let mapped = response_rewriter
+        .request_id(info.request_id.clone())
+        .build()
+        .map_response(res);
     let duration = start.elapsed();
     crate::stats::record_request_duration(duration, proxy_id.as_deref(), route_path.as_deref());
 
@@ -766,6 +773,7 @@ async fn proxied_response(
             request_body,
             content_type,
             is_websocket,
+            log_id: info.log_id.clone(),
         },
         duration,
         &mapped,
@@ -937,6 +945,7 @@ struct AccessLogMeta {
     request_body: Option<String>,
     content_type: Option<String>,
     is_websocket: bool,
+    log_id: String,
 }
 
 /// The access log line of one request, written when its response body ends, because the bytes
@@ -949,6 +958,7 @@ struct CompletedLine {
     uri: String,
     status: u16,
     latency_ms: f64,
+    log_id: String,
 }
 
 impl CompletedLine {
@@ -957,6 +967,7 @@ impl CompletedLine {
             info!(
                 target: "r3v3rs3::access_log",
                 resource_id = ?self.resource_id,
+                request_id = %self.log_id,
                 client = %self.client_ip,
                 method = %self.method,
                 host = %self.host,
@@ -971,6 +982,7 @@ impl CompletedLine {
         info!(
             target: "r3v3rs3::access_log",
             resource_id = ?self.resource_id,
+            request_id = %self.log_id,
             client = %self.client_ip,
             method = %self.method,
             host = %self.host,
@@ -1019,6 +1031,7 @@ fn record_access_log<B>(
         uri: meta.uri.clone(),
         status,
         latency_ms,
+        log_id: meta.log_id,
     };
     let line = match error.as_deref() {
         Some(err) => {
@@ -1274,6 +1287,10 @@ struct RequestInfo<'a> {
     /// The verified client certificate of the TLS connection.
     client_cert: Option<&'a ClientCertInfo>,
     early_data: bool,
+    /// The id that the upstream server and the error page get.
+    request_id: String,
+    /// The same id as the log lines of the request show it.
+    log_id: String,
 }
 
 fn split_host_port(host: &str) -> Option<&str> {
@@ -1354,7 +1371,6 @@ fn no_route_fallback<B>(
     info: &RequestInfo<'_>,
     request_host: Option<String>,
     response_rewriter: ResponseRewriterBuilder,
-    headers: &hyper::HeaderMap,
 ) -> (
     ProxiedRequest<Request<B>>,
     ResponseRewriterBuilder,
@@ -1365,12 +1381,11 @@ fn no_route_fallback<B>(
     let error_pages = shared.router.find_error_pages(request_host.as_deref());
     let hide_branding = shared.router.is_branding_hidden(request_host.as_deref());
     let client_cert = info.client_cert.cloned().unwrap_or_default();
-    let request_id = trace::resolve_request_id(headers);
     let fallback_vars = header_rules::HeaderVariables {
         client_ip: info.remote.ip(),
         host: request_host.unwrap_or_default(),
         scheme: request_scheme(info.proto),
-        request_id,
+        request_id: info.request_id.clone(),
         route: String::new(),
         client_cert_subject: client_cert.subject,
         client_cert_fingerprint: client_cert.fingerprint,
@@ -1448,7 +1463,7 @@ where
     let header_host = header_host(&req).map(str::to_string);
     let request_host = request_host(&req, header_host.clone(), info.sni);
     let Some((res, route)) = shared.router.get_route(&req, request_host.as_deref()) else {
-        return no_route_fallback(shared, info, request_host, response_rewriter, req.headers());
+        return no_route_fallback(shared, info, request_host, response_rewriter);
     };
     let secure = info.proto != "http";
     let response_rewriter = configure_response_rewriter(response_rewriter, route, &req, secure);
@@ -1477,7 +1492,7 @@ where
     ) {
         Ok(upstream) => upstream,
         Err(EarlyExit::Err(err)) => {
-            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, error = %err);
+            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, error = %err);
             return (
                 ProxiedRequest::Err(err),
                 response_rewriter,
@@ -1488,7 +1503,7 @@ where
         }
         Err(EarlyExit::Respond(response)) => {
             if route.maintenance.enabled {
-                info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, status = route.maintenance.status);
+                info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, status = route.maintenance.status);
             }
             return (
                 ProxiedRequest::Respond(*response),
@@ -1546,7 +1561,7 @@ where
     }
     if upstream.servers.is_empty() {
         let err = ProxyError::NoUpstreamServers;
-        info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, error = %err);
+        info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, error = %err);
         return (
             ProxiedRequest::Err(err),
             response_rewriter,
@@ -1559,7 +1574,7 @@ where
     let concurrency_guard = match acquire_concurrency(route, req.headers(), client.ip) {
         Ok(guard) => guard,
         Err(err) => {
-            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, error = %err);
+            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, error = %err);
             return (
                 ProxiedRequest::Err(err),
                 response_rewriter,
@@ -1761,7 +1776,7 @@ where
         Authenticated::Respond(response) => Err(Box::new(ProxiedRequest::Respond(response))),
         Authenticated::Rejected(rejection) => {
             let resource_id = route.resource_id;
-            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, error = %rejection);
+            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, error = %rejection);
             Err(Box::new(rejected(rejection)))
         }
     }
@@ -1832,7 +1847,7 @@ where
     let sticky_cookie = match upstream.select(&mut req, res.path_segments, client.ip, secure) {
         Ok(sticky_cookie) => sticky_cookie,
         Err(err) => {
-            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, error = %err);
+            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, error = %err);
             return (
                 ProxiedRequest::Err(err),
                 response_rewriter,
@@ -1862,13 +1877,13 @@ where
     };
 
     let target = redact::redact_uri(&req.uri().to_string());
-    info!(target: "r3v3rs3::access_log", remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, target = %target);
-    let span: Span = span!(Level::INFO, "http", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, target = %target);
+    info!(target: "r3v3rs3::access_log", remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, target = %target);
+    let span: Span = span!(Level::INFO, "http", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, target = %target);
 
     let stream_permit = match apply_stream_priority(route, &mut req, client.ip) {
         Ok(permit) => permit,
         Err(err) => {
-            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, error = %err);
+            info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, error = %err);
             return (
                 ProxiedRequest::Err(err),
                 response_rewriter,
@@ -1973,13 +1988,13 @@ fn apply_header_rules(
     info: &RequestInfo<'_>,
     response_rewriter: ResponseRewriterBuilder,
 ) -> ResponseRewriterBuilder {
-    let request_id = trace::extract_and_propagate_trace_context(headers);
+    trace::propagate_trace_context(headers, &info.request_id);
     let client_cert = info.client_cert.cloned().unwrap_or_default();
     let variables = HeaderVariables {
         client_ip: client,
         host: host.unwrap_or_default(),
         scheme: request_scheme(info.proto),
-        request_id,
+        request_id: info.request_id.clone(),
         route: if route.base_path.is_empty() {
             "/".to_string()
         } else {
@@ -2145,6 +2160,7 @@ where
     <T as BidiStream<Bytes>>::SendStream: Send + 'static,
 {
     let shared = shared_cache.load();
+    let request_id = trace::resolve_request_id(req.headers());
     let info = RequestInfo {
         remote: ctx.remote,
         peer: ctx.remote,
@@ -2153,6 +2169,8 @@ where
         proto: "h3",
         client_cert: ctx.client_cert.as_deref(),
         early_data: false,
+        log_id: logged_request_id(&request_id),
+        request_id,
     };
     let start = std::time::Instant::now();
     let is_get = req.method() == Method::GET;
@@ -2184,7 +2202,10 @@ where
 
     let own_response = answered_by_r3v3rs3(&req);
     let res = upstream_response(req).await;
-    let mapped = response_rewriter.build().map_response(res);
+    let mapped = response_rewriter
+        .request_id(info.request_id.clone())
+        .build()
+        .map_response(res);
     let duration = start.elapsed();
     crate::stats::record_request_duration(duration, proxy_id.as_deref(), route_path.as_deref());
     let country = shared.geoip.lookup_country(client_ip);
@@ -2202,6 +2223,7 @@ where
             request_body: None,
             content_type,
             is_websocket: false,
+            log_id: info.log_id.clone(),
         },
         duration,
         &mapped,
@@ -2551,6 +2573,8 @@ mod tests {
             proto: "https",
             client_cert: None,
             early_data: false,
+            request_id: String::new(),
+            log_id: String::new(),
         };
         let mut req = Request::builder()
             .header(r3v3rs3_api::early_data::EARLY_DATA_HEADER, "1")

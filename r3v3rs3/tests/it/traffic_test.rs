@@ -1109,3 +1109,97 @@ async fn the_proxy_log_hides_the_secrets_of_a_url() -> anyhow::Result<()> {
     assert_hides_secrets(&lines.text()?, &kept);
     Ok(())
 }
+
+fn request_id_of(headers: &reqwest::header::HeaderMap) -> String {
+    let id = headers.get("x-request-id").map(|id| id.as_bytes());
+    String::from_utf8_lossy(id.unwrap_or_default()).into_owned()
+}
+
+/// A proxy whose `/live` route answers with the request id that its server received, and whose
+/// `/down` route has a server that refuses the connection.
+async fn request_id_proxy() -> anyhow::Result<r3v3rs3_api::proxy::HttpProxy> {
+    let live = axum::Router::new()
+        .fallback(|headers: axum::http::HeaderMap| async move { request_id_of(&headers) });
+    let live = common::serve_http_upstream(live).await?;
+    let down = common::closed_tcp_port().http_url("/");
+    Ok(r3v3rs3_api::proxy::HttpProxy {
+        routes: vec![
+            common::http_route("/live", live.as_str(), None),
+            common::http_route("/down", down.as_str(), None),
+        ],
+        upgrade_insecure: false,
+        ..Default::default()
+    })
+}
+
+/// Waits for a log line that holds both texts, because the line of a request is written when its
+/// response body ends.
+async fn wait_for_line(lines: &LogLines, path: &str, id: &str) -> anyhow::Result<()> {
+    for _ in 0..100 {
+        let text = lines.text()?;
+        if text.lines().any(|l| l.contains(path) && l.contains(id)) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("no log line of {path} holds {id}: {}", lines.text()?)
+}
+
+/// The requirement: one id finds a request everywhere. The upstream server and the error page get
+/// it, so the log line of the same request must name it too, also when no route matches.
+#[tokio::test]
+async fn the_proxy_log_names_the_id_of_the_request() -> anyhow::Result<()> {
+    let dir = TempDir::new("log-request-id")?;
+    let port = alloc_tcp_port().await?;
+    let proxy = request_id_proxy().await?;
+    let storage = accounts()
+        .ports(vec![common::http_port_entry("p", &port)])
+        .proxies(vec![common::http_proxy_entry("logid", "p", proxy)])
+        .build();
+    let lines = LogLines::default();
+    let _capture = capture_log(&lines);
+    with_admin_storage(&dir.0, storage, |_| async move {
+        let client = Client::new();
+        let live = client.get(port.http_url("/live")).send().await?;
+        let mut ids = vec![("/live", live.text().await?)];
+        for path in ["/down", "/nowhere"] {
+            let page = client.get(port.http_url(path)).send().await?;
+            assert!(!page.status().is_success(), "{path}: {}", page.status());
+            ids.push((path, request_id_of(page.headers())));
+        }
+        for (path, id) in &ids {
+            assert!(!id.is_empty(), "{path} has no request id");
+            wait_for_line(&lines, path, &format!("request_id={id}")).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The attack: a client writes fields of its own, or thousands of characters, into the log with
+/// its `X-Request-Id`. The upstream server still gets the header as the client sent it.
+#[tokio::test]
+async fn a_hostile_request_id_forges_no_field_of_the_proxy_log() -> anyhow::Result<()> {
+    let dir = TempDir::new("log-hostile-id")?;
+    let port = alloc_tcp_port().await?;
+    let proxy = request_id_proxy().await?;
+    let storage = accounts()
+        .ports(vec![common::http_port_entry("p", &port)])
+        .proxies(vec![common::http_proxy_entry("logbad", "p", proxy)])
+        .build();
+    let lines = LogLines::default();
+    let _capture = capture_log(&lines);
+    with_admin_storage(&dir.0, storage, |_| async move {
+        let hostile = format!("a b=c\"level=ERROR {}", "x".repeat(4000));
+        let request = Client::new().get(port.http_url("/live"));
+        let request = request.header("x-request-id", &hostile);
+        assert_eq!(request.send().await?.text().await?, hostile);
+
+        wait_for_line(&lines, "/live", "request_id=a_b_c_level_ERROR_x").await?;
+        let log = lines.text()?;
+        assert!(!log.contains("level=ERROR"), "{log}");
+        assert!(!log.contains(&"x".repeat(200)), "{log}");
+        Ok(())
+    })
+    .await
+}

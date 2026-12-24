@@ -106,8 +106,31 @@ where
 pub struct DatabaseLayer {
     pool: SqlitePool,
     handle: Handle,
-    span_map: Arc<DashMap<span::Id, String>>,
+    span_map: Arc<DashMap<span::Id, ResourceSpan>>,
     level_filter: LevelFilter,
+}
+
+/// The fields of a span that every log row of its events carries.
+struct ResourceSpan {
+    resource_id: String,
+    request_id: Option<String>,
+}
+
+const REQUEST_ID_FIELD: &str = "request_id";
+const MAX_LOGGED_REQUEST_ID: usize = 128;
+
+/// The request id as a log line shows it. A client can send any `X-Request-Id`, so a long value is
+/// cut, and a character that could forge another field of the line becomes `_`.
+pub fn logged_request_id(request_id: &str) -> String {
+    request_id
+        .chars()
+        .take(MAX_LOGGED_REQUEST_ID)
+        .map(|c| if is_id_character(c) { c } else { '_' })
+        .collect()
+}
+
+fn is_id_character(c: char) -> bool {
+    c.is_ascii_graphic() && !matches!(c, '=' | '"' | '\\')
 }
 
 /// Opens the log database and creates it when it does not exist.
@@ -245,7 +268,12 @@ where
         let mut visitor = KeyValueVisitor::default();
         attrs.record(&mut visitor);
         if let Some(resource_id) = visitor.values.remove("resource_id") {
-            self.span_map.insert(id.clone(), resource_id);
+            let request_id = visitor.values.remove(REQUEST_ID_FIELD);
+            let span = ResourceSpan {
+                resource_id,
+                request_id,
+            };
+            self.span_map.insert(id.clone(), span);
         }
     }
 
@@ -267,11 +295,16 @@ where
         if let Some(span) = ctx.lookup_current()
             && let Some(entry) = self.span_map.get(&span.id())
         {
-            let resource_id = entry.value().to_string();
+            let resource_id = entry.resource_id.clone();
             let timestamp = OffsetDateTime::now_utc();
             let level = level_to_number(metadata.level());
             let mut visitor = KeyValueVisitor::default();
             event.record(&mut visitor);
+            if let Some(request_id) = &entry.request_id {
+                visitor
+                    .values
+                    .insert(REQUEST_ID_FIELD.to_string(), request_id.clone());
+            }
             let message = visitor.values.remove("message").unwrap_or_default();
             let fields = serialize_fields(&visitor.values);
 
@@ -364,6 +397,44 @@ mod tests {
             assert!(layer.span_map.is_empty());
         });
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The requirement: the log page of a proxy names the request of each entry, so the id that a
+    /// client reports finds its entries.
+    #[tokio::test]
+    async fn an_entry_of_a_request_holds_its_request_id() -> anyhow::Result<()> {
+        use tracing_subscriber::layer::SubscriberExt;
+        let dir = std::env::temp_dir().join(format!("r3-log-id-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let layer =
+            super::DatabaseLayer::new(&dir.join("log.db"), super::LevelFilter::INFO).await?;
+        let subscriber = tracing_subscriber::registry().with(layer.clone());
+        // A second subscriber keeps the callsite on while other tests run without one.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("http", resource_id = "prx", request_id = "req-42");
+            span.in_scope(|| tracing::info!(attempt = 2, "retrying the request"));
+        });
+
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for _ in 0..100 {
+            entries = sqlx::query_as("SELECT message, fields FROM system_log")
+                .fetch_all(&layer.pool)
+                .await?;
+            if !entries.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "retrying the request");
+        let fields: std::collections::HashMap<String, String> =
+            serde_json::from_str(&entries[0].1)?;
+        assert_eq!(fields.get("request_id").map(String::as_str), Some("req-42"));
+        assert_eq!(fields.get("attempt").map(String::as_str), Some("2"));
+        layer.pool.close().await;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[tokio::test]

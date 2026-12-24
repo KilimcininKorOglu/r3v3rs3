@@ -936,6 +936,7 @@ r3v3rs3, W3C Trace Context standardına uygun olarak dağıtık izleme (distribu
 - **Tracestate İletimi**: Gelen `tracestate` başlıkları değiştirilmeden korunur ve upstream servise iletilir.
 - **İstek ID Senkronizasyonu**: İlişkilendirme kimliği (`{request_id}`), gelen `X-Request-Id` değeriyle veya 32 karakterlik hex trace ID ile eşleşir. Gelen istekte `X-Request-Id` yoksa r3v3rs3 upstream isteğine trace ID değerini içeren `X-Request-Id` başlığını ekler.
 - **Hata Yanıtlarında İlişkilendirme**: r3v3rs3 tarafından üretilen tüm hata yanıtları (örneğin 502 Bad Gateway, 504 Gateway Timeout veya 404 Not Found) `X-Request-Id` HTTP yanıt başlığını ekler ve hata ayıklama için varsayılan ve özel hata sayfalarında istek kimliğini gösterir.
+- **Log'larda İstek Kimliği**: Bir isteğin access log satırları ve proxy'sinin log sayfasındaki satırları aynı kimliği `request_id` alanında taşır. Böylece bir isteğin log'unu, hata sayfasındaki kimlikle bulursunuz. Yönetim API'sine gelen isteğin log satırları, API'nin `X-Request-Id` header'ında ve hatanın `request_id` alanında döndürdüğü kimliği taşır. Log'lar, istemcinin gönderdiği kimliğin en fazla 128 karakterini gösterir. Boşluk, çift tırnak, `=`, `\` ve ASCII olmayan karakterlerin yerine `_` yazar.
 
 ### Güvenlik Üstbilgisi Sertleştirme Profilleri
 

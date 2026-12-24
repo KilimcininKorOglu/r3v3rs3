@@ -1,6 +1,7 @@
 use crate::accounts::{AccountDirectory, AccountEntry, Caller};
 use crate::audit::{AuditLog, AuditRecord};
 use crate::command::{SERVER_TIMEOUT, ServerCommand};
+use crate::log::logged_request_id;
 use crate::platform::PlatformHandle;
 use crate::proxy::http::is_event_stream;
 use crate::proxy::panel;
@@ -54,7 +55,7 @@ use tokio_util::sync::CancellationToken;
 use tower_governor::governor::GovernorConfigBuilder;
 use tower_governor::{GovernorError, GovernorLayer};
 use tower_http::compression::CompressionLayer;
-use tracing::{error, trace, warn};
+use tracing::{Instrument, error, trace, warn};
 use utoipa::OpenApi;
 use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouterExt};
 use utoipa_axum::routes;
@@ -505,7 +506,9 @@ async fn request_id_middleware(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let request_id = extract_or_generate_request_id(req.headers());
-    let mut res = next.run(req).await;
+    // The level keeps the span, and with it the id, at every log level that logs an error.
+    let span = tracing::error_span!("api", request_id = %logged_request_id(&request_id));
+    let mut res = next.run(req).instrument(span).await;
     if let Ok(val) = HeaderValue::from_str(&request_id) {
         res.headers_mut().insert(X_REQUEST_ID, val);
     }
