@@ -5,6 +5,7 @@
 use crate::clock::MAX_DURATION;
 use std::{
     collections::HashMap,
+    hash::Hash,
     net::IpAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -15,13 +16,37 @@ pub type LoginAttemptKey = (IpAddr, String);
 pub const MAX_LOGIN_USERNAME_LEN: usize = 128;
 pub const MAX_LOGIN_ATTEMPTS_ENTRIES: usize = 10_000;
 
-pub fn bounded_key(key: &LoginAttemptKey) -> LoginAttemptKey {
-    if key.1.len() <= MAX_LOGIN_USERNAME_LEN {
-        key.clone()
-    } else {
-        let end = key.1.floor_char_boundary(MAX_LOGIN_USERNAME_LEN);
-        (key.0, key.1[..end].to_string())
+/// What failed logins are counted for.
+pub trait AttemptKey: Clone + Eq + Hash {
+    /// The key with its username cut to `MAX_LOGIN_USERNAME_LEN` bytes.
+    fn bounded(&self) -> Self;
+}
+
+impl AttemptKey for IpAddr {
+    fn bounded(&self) -> Self {
+        *self
     }
+}
+
+impl AttemptKey for String {
+    fn bounded(&self) -> Self {
+        self[..self.floor_char_boundary(MAX_LOGIN_USERNAME_LEN)].to_string()
+    }
+}
+
+impl AttemptKey for LoginAttemptKey {
+    fn bounded(&self) -> Self {
+        (self.0, self.1.bounded())
+    }
+}
+
+/// Why a login attempt cannot start now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The limit is reached. The block ends after this time.
+    Blocked(Duration),
+    /// The attempts that still run could reach the limit.
+    Busy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,59 +57,71 @@ struct LoginAttempt {
     blocked_until: Option<Instant>,
 }
 
-/// Counts failed logins per client IP and username.
-#[derive(Default)]
-pub struct LoginAttempts {
-    entries: HashMap<LoginAttemptKey, LoginAttempt>,
+/// Counts failed logins, per client IP and username unless another key is named.
+pub struct LoginAttempts<K = LoginAttemptKey> {
+    entries: HashMap<K, LoginAttempt>,
 }
 
-impl LoginAttempts {
+impl<K> Default for LoginAttempts<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<K: AttemptKey> LoginAttempts<K> {
     /// Attempts to acquire an in-flight login attempt slot in O(1) time.
-    pub fn acquire(
-        &mut self,
-        key: &LoginAttemptKey,
+    pub fn acquire(&mut self, key: &K, max_attempts: u32, reset: Duration, now: Instant) -> bool {
+        let free = self.refusal(key, max_attempts, reset, now).is_none();
+        if free {
+            self.begin(key, reset, now);
+        }
+        free
+    }
+
+    /// Why the key gets no attempt now, or `None` when one is free.
+    pub fn refusal(
+        &self,
+        key: &K,
         max_attempts: u32,
         reset: Duration,
         now: Instant,
-    ) -> bool {
-        let key = bounded_key(key);
-        let max = max_attempts.max(1);
-        let attempt = self.get_or_insert_attempt(key, reset, now);
+    ) -> Option<Refusal> {
+        let attempt = self.entries.get(&key.bounded())?;
+        if !attempt.is_active(reset, now) {
+            return None;
+        }
+        if let Some(until) = attempt.blocked_until.filter(|until| *until > now) {
+            return Some(Refusal::Blocked(until - now));
+        }
+        let used = attempt.failures.saturating_add(attempt.in_flight);
+        (used >= max_attempts.max(1)).then_some(Refusal::Busy)
+    }
 
-        if attempt.blocked_until.is_some_and(|until| until > now) {
-            return false;
-        }
-        if attempt.failures.saturating_add(attempt.in_flight) >= max {
-            return false;
-        }
-        attempt.in_flight += 1;
-        true
+    /// Counts an attempt that starts now, without a check of the limit.
+    pub fn begin(&mut self, key: &K, reset: Duration, now: Instant) {
+        self.get_or_insert_attempt(key.bounded(), reset, now)
+            .in_flight += 1;
     }
 
     /// Releases an in-flight attempt slot without recording a failure.
-    pub fn release(&mut self, key: &LoginAttemptKey) {
-        let key = bounded_key(key);
-        if let Some(attempt) = self.entries.get_mut(&key) {
+    pub fn release(&mut self, key: &K) {
+        if let Some(attempt) = self.entries.get_mut(&key.bounded()) {
             attempt.in_flight = attempt.in_flight.saturating_sub(1);
         }
     }
 
     /// Returns true while the key is blocked. O(1) lookup without scanning the whole map.
-    pub fn is_blocked(&self, key: &LoginAttemptKey, reset: Duration, now: Instant) -> bool {
-        let key = bounded_key(key);
-        self.entries.get(&key).is_some_and(|attempt| {
-            attempt.is_active(reset, now) && attempt.blocked_until.is_some_and(|until| until > now)
-        })
+    pub fn is_blocked(&self, key: &K, reset: Duration, now: Instant) -> bool {
+        matches!(
+            self.refusal(key, u32::MAX, reset, now),
+            Some(Refusal::Blocked(_))
+        )
     }
 
-    pub fn record_failure(
-        &mut self,
-        key: LoginAttemptKey,
-        max_attempts: u32,
-        reset: Duration,
-        now: Instant,
-    ) {
-        let key = bounded_key(&key);
+    pub fn record_failure(&mut self, key: K, max_attempts: u32, reset: Duration, now: Instant) {
+        let key = key.bounded();
         let attempt = self.get_or_insert_attempt(key, reset, now);
         attempt.in_flight = attempt.in_flight.saturating_sub(1);
         attempt.failures += 1;
@@ -93,9 +130,8 @@ impl LoginAttempts {
         }
     }
 
-    pub fn clear(&mut self, key: &LoginAttemptKey) {
-        let key = bounded_key(key);
-        self.entries.remove(&key);
+    pub fn clear(&mut self, key: &K) {
+        self.entries.remove(&key.bounded());
     }
 
     /// Prunes expired attempt entries outside the request path.
@@ -104,11 +140,19 @@ impl LoginAttempts {
             .retain(|_, attempt| attempt.is_active(reset, now));
     }
 
+    /// Removes the oldest entry with the fewest failures, so invented usernames that fill the map
+    /// do not end the block of an account.
     fn prune_oldest(&mut self) {
         if let Some(oldest) = self
             .entries
             .iter()
-            .min_by_key(|(_, attempt)| attempt.window_start)
+            .min_by_key(|(_, attempt)| {
+                (
+                    attempt.in_flight > 0,
+                    attempt.failures,
+                    attempt.window_start,
+                )
+            })
             .map(|(k, _)| k.clone())
         {
             self.entries.remove(&oldest);
@@ -117,7 +161,7 @@ impl LoginAttempts {
 
     fn get_or_insert_attempt(
         &mut self,
-        key: LoginAttemptKey,
+        key: K,
         reset: Duration,
         now: Instant,
     ) -> &mut LoginAttempt {
@@ -392,6 +436,23 @@ mod tests {
             attempts.record_failure(key(&name), 1, reset, now);
             assert!(attempts.is_blocked(&key(&name), reset, now));
         }
+    }
+
+    /// The attack: a client invents usernames until the map is full, to push out the entry that
+    /// blocks an account.
+    #[test]
+    fn invented_usernames_do_not_end_a_block() {
+        let reset = Duration::from_secs(60);
+        let now = Instant::now();
+        let mut attempts = LoginAttempts::default();
+        for _ in 0..2 {
+            attempts.record_failure(key("admin"), 2, reset, now);
+        }
+        let later = now + Duration::from_secs(1);
+        for n in 0..=MAX_LOGIN_ATTEMPTS_ENTRIES {
+            attempts.record_failure(key(&format!("invented{n}")), 2, reset, later);
+        }
+        assert!(attempts.is_blocked(&key("admin"), reset, later));
     }
 
     #[test]

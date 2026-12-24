@@ -680,7 +680,15 @@ Geçerli kullanıcı adı ve parola göndermeyen istemciler `WWW-Authenticate: B
 
 r3v3rs3 `users` içinde tanımlanan parolaları argon2 hash olarak saklar; düz metin parolayı hiçbir zaman kaydetmez. Admin API hash'i döndürmez. Parolası olan kullanıcı için `password_set: true` döndürür. Parolayı değiştirmek istemiyorsanız parola alanını boş bırakın. r3v3rs3, isteği upstream sunucuya göndermeden önce `Authorization` header'ını siler.
 
-Argon2 kasıtlı olarak CPU harcar. r3v3rs3 her kimlik bilgisini bir kez doğrular ve sonucu ayarlar değişene kadar bellekte tutar. Parola denemelerini sınırlamak için rate limit kullanın.
+Argon2 kasıtlı olarak CPU harcar. r3v3rs3 her kimlik bilgisini bir kez doğrular ve sonucu ayarlar değişene kadar bellekte tutar.
+
+r3v3rs3 parola denemelerini kendisi sınırlar. Engellenen istemci, `Retry-After` header'ıyla birlikte `429 Too Many Requests` alır:
+
+- Bir istemci IP adresi, 60 saniye içinde 10 yanlış parola gönderirse 60 saniye engellenir. Bir kullanıcının başarılı girişi, başka bir kullanıcı için yapılan yanlış denemeleri silmez.
+- Bir kullanıcı adı için bütün adreslerden 60 saniye içinde toplam 100 yanlış parola gelirse o kullanıcı adı 60 saniye engellenir.
+- Bir kullanıcı adıyla daha önce giriş yapılmış bir adres, başkalarının yanlış denemelerinden etkilenmez. Bu adres, o kullanıcı adı için yalnızca kendisi 10 yanlış parola gönderirse engellenir. Böylece kimse bir kullanıcıyı her zaman kullandığı adresten kilitleyemez.
+
+Kendi Basic Auth ayarı olan her proxy veya route ayrı sayılır. IPv6 istemcileri /64 prefix'leriyle sayılır. Sayaçlar ve tanınan adresler bellekte durur, yeniden başlatma veya proxy ayarlarının değişmesi onları sıfırlar. Daha sıkı bir sınır için rate limit ekleyin.
 
 `proxies.toml` dosyasında `password_hash` yerine `password` yazabilirsiniz. r3v3rs3 başlarken bu değeri hash'e çevirir. Ayrıca `user_file` da belirtebilirsiniz:
 

@@ -1,4 +1,6 @@
 use crate::proxy::http::error::ProxyError;
+use crate::security::credential_attempts::{CredentialAttempts, CredentialReservation};
+use crate::security::login_attempts::{LoginAttemptKey, Refusal};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::phc::PasswordHash};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -12,6 +14,7 @@ use std::{
     io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -44,13 +47,6 @@ static UNKNOWN_USER_HASH: Lazy<Option<String>> =
 enum StoredPassword {
     Argon2(String),
     Plain(String),
-}
-
-#[derive(Clone, Debug)]
-struct ClientAttempts {
-    failures: u32,
-    window_start: Instant,
-    blocked_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -94,7 +90,7 @@ pub struct BasicAuthenticator {
     challenge: HeaderValue,
     /// SHA-256 digests of credentials that passed verification.
     verified: Mutex<HashSet<[u8; 32]>>,
-    attempts: Mutex<HashMap<IpAddr, ClientAttempts>>,
+    attempts: CredentialAttempts,
 }
 
 impl fmt::Debug for BasicAuthenticator {
@@ -205,50 +201,8 @@ impl BasicAuthenticator {
             file_users: Mutex::new(file_users),
             challenge: challenge(&config.realm),
             verified: Mutex::new(HashSet::new()),
-            attempts: Mutex::new(HashMap::new()),
+            attempts: CredentialAttempts::new(MAX_BASIC_ATTEMPTS, BASIC_ATTEMPTS_RESET),
         }
-    }
-
-    fn check_blocked(&self, client_ip: &IpAddr, now: Instant) -> Result<(), ProxyError> {
-        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        attempts.retain(|_, a| {
-            a.blocked_until.map_or_else(
-                || now.duration_since(a.window_start) < BASIC_ATTEMPTS_RESET,
-                |until| until > now,
-            )
-        });
-        if let Some(attempt) = attempts.get(client_ip)
-            && let Some(blocked_until) = attempt.blocked_until
-            && blocked_until > now
-        {
-            let retry_after = blocked_until.duration_since(now);
-            return Err(ProxyError::TooManyRequests { retry_after });
-        }
-        Ok(())
-    }
-
-    fn record_failure(&self, client_ip: IpAddr, now: Instant) {
-        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        let attempt = attempts.entry(client_ip).or_insert(ClientAttempts {
-            failures: 0,
-            window_start: now,
-            blocked_until: None,
-        });
-        if now.duration_since(attempt.window_start) >= BASIC_ATTEMPTS_RESET {
-            attempt.failures = 1;
-            attempt.window_start = now;
-            attempt.blocked_until = None;
-        } else {
-            attempt.failures = attempt.failures.saturating_add(1);
-            if attempt.failures >= MAX_BASIC_ATTEMPTS {
-                attempt.blocked_until = Some(now + BASIC_ATTEMPTS_RESET);
-            }
-        }
-    }
-
-    fn record_success(&self, client_ip: &IpAddr) {
-        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        attempts.remove(client_ip);
     }
 
     pub async fn authorize(
@@ -256,20 +210,74 @@ impl BasicAuthenticator {
         headers: &mut HeaderMap,
         client_ip: IpAddr,
     ) -> Result<(), ProxyError> {
-        let client_ip = canonical_client_ip(client_ip);
-        let now = Instant::now();
-        self.check_blocked(&client_ip, now)?;
         let Some((username, password)) = headers.get(AUTHORIZATION).and_then(parse_credentials)
         else {
             return Err(self.unauthorized());
         };
-        if !self.verify(&username, password).await? {
-            self.record_failure(client_ip, now);
-            return Err(self.unauthorized());
+        let key = (canonical_client_ip(client_ip), username);
+        let stored = self.get_user(&key.1);
+        let digest = stored
+            .as_ref()
+            .map(|stored| credential_digest(stored, &password));
+        if let Some(attempt) = self.reserve_attempt(&key, digest.as_ref()).await? {
+            if !verify(stored, password).await? {
+                attempt.fail(Instant::now());
+                return Err(self.unauthorized());
+            }
+            if let Some(digest) = digest {
+                self.store_verified(digest);
+            }
+            attempt.succeed(Instant::now());
         }
-        self.record_success(&client_ip);
         headers.remove(AUTHORIZATION);
         Ok(())
+    }
+
+    /// Reserves an attempt for the password check. Returns `None` when the same credentials passed
+    /// a check before. When the running checks use up the limit, the request waits for their
+    /// results, because the parallel requests of one page can all carry a valid password.
+    async fn reserve_attempt(
+        &self,
+        key: &LoginAttemptKey,
+        digest: Option<&[u8; 32]>,
+    ) -> Result<Option<CredentialReservation<'_>>, ProxyError> {
+        let reservation = async {
+            loop {
+                let mut settled = pin!(self.attempts.settled());
+                // Registers before the check, so a result between the check and the wait counts.
+                settled.as_mut().enable();
+                if let Some(result) = self.try_reserve(key, digest) {
+                    return result;
+                }
+                settled.await;
+            }
+        };
+        tokio::time::timeout(super::HASH_PERMIT_TIMEOUT, reservation)
+            .await
+            .unwrap_or(Err(ProxyError::TooManyConcurrentRequests))
+    }
+
+    /// Returns `None` while the running checks use up the limit.
+    fn try_reserve(
+        &self,
+        key: &LoginAttemptKey,
+        digest: Option<&[u8; 32]>,
+    ) -> Option<Result<Option<CredentialReservation<'_>>, ProxyError>> {
+        let now = Instant::now();
+        if let Some(retry_after) = self.attempts.blocked(key, now) {
+            return Some(Err(ProxyError::TooManyRequests { retry_after }));
+        }
+        if digest.is_some_and(|digest| self.lock_verified().contains(digest)) {
+            self.attempts.record_success(key, now);
+            return Some(Ok(None));
+        }
+        match self.attempts.reserve(key, now) {
+            Ok(attempt) => Some(Ok(Some(attempt))),
+            Err(Refusal::Blocked(retry_after)) => {
+                Some(Err(ProxyError::TooManyRequests { retry_after }))
+            }
+            Err(Refusal::Busy) => None,
+        }
     }
 
     fn unauthorized(&self) -> ProxyError {
@@ -317,27 +325,6 @@ impl BasicAuthenticator {
         state.last_modified = modified;
         state.users = parse_user_file(&content);
         self.lock_verified().clear();
-    }
-
-    async fn verify(&self, username: &str, password: String) -> Result<bool, ProxyError> {
-        let Some(stored) = self.get_user(username) else {
-            if let Some(hash) = UNKNOWN_USER_HASH.as_ref() {
-                verify_password(hash.clone(), password).await?;
-            }
-            return Ok(false);
-        };
-        let digest = credential_digest(&stored, &password);
-        if self.lock_verified().contains(&digest) {
-            return Ok(true);
-        }
-        let valid = match stored {
-            StoredPassword::Argon2(hash) => verify_password(hash, password).await?,
-            StoredPassword::Plain(plain) => bool::from(plain.as_bytes().ct_eq(password.as_bytes())),
-        };
-        if valid {
-            self.store_verified(digest);
-        }
-        Ok(valid)
     }
 
     fn store_verified(&self, digest: [u8; 32]) {
@@ -404,6 +391,22 @@ fn credential_digest(secret: &StoredPassword, password: &str) -> [u8; 32] {
     hasher.update([0]);
     hasher.update(password.as_bytes());
     hasher.finalize().into()
+}
+
+/// Checks the password of a user, or takes the same time for an unknown one.
+async fn verify(stored: Option<StoredPassword>, password: String) -> Result<bool, ProxyError> {
+    match stored {
+        Some(StoredPassword::Argon2(hash)) => verify_password(hash, password).await,
+        Some(StoredPassword::Plain(plain)) => {
+            Ok(bool::from(plain.as_bytes().ct_eq(password.as_bytes())))
+        }
+        None => {
+            if let Some(hash) = UNKNOWN_USER_HASH.as_ref() {
+                verify_password(hash.clone(), password).await?;
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// Verifies the password on a blocking thread, bounded by PASSWORD_HASH_SEMAPHORE.
@@ -637,5 +640,115 @@ mod tests {
         let mut headers = basic("alice:s3cr:et");
         let err = auth.authorize(&mut headers, client_ip).await.unwrap_err();
         assert!(matches!(err, ProxyError::TooManyRequests { .. }));
+    }
+
+    const OFFICE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+
+    /// An authenticator with the plain text users `alice:right` and `bob:right`, whose checks take
+    /// no Argon2 time.
+    fn plain_authenticator(name: &str) -> BasicAuthenticator {
+        let config_dir = temp_config_dir(name);
+        std::fs::write(config_dir.join("users.txt"), "alice:right\nbob:right\n").unwrap();
+        file_authenticator(&config_dir, "users.txt")
+    }
+
+    async fn sign_in(
+        auth: &BasicAuthenticator,
+        client_ip: IpAddr,
+        credentials: &str,
+    ) -> Result<(), ProxyError> {
+        auth.authorize(&mut basic(credentials), client_ip).await
+    }
+
+    async fn fail(auth: &BasicAuthenticator, client_ip: IpAddr, credentials: &str) {
+        let err = sign_in(auth, client_ip, credentials).await.unwrap_err();
+        assert!(matches!(err, ProxyError::Unauthorized { .. }), "{err}");
+    }
+
+    async fn assert_blocked(auth: &BasicAuthenticator, client_ip: IpAddr, credentials: &str) {
+        let err = sign_in(auth, client_ip, credentials).await.unwrap_err();
+        assert!(matches!(err, ProxyError::TooManyRequests { .. }), "{err}");
+    }
+
+    /// The attack: a client sends its guesses at the same time, so that all of them pass the block
+    /// check before the first one fails. Only the 10 guesses of the limit may be checked.
+    #[tokio::test]
+    async fn a_burst_of_guesses_does_not_pass_the_limit() {
+        let auth = authenticator("Staff");
+        let guesses: Vec<_> = (0..13).map(|n| format!("alice:wrong{n}")).collect();
+        let results =
+            futures::future::join_all(guesses.iter().map(|guess| sign_in(&auth, OFFICE, guess)))
+                .await;
+        let count = |matches: fn(&ProxyError) -> bool| {
+            let errors = results.iter().filter_map(|result| result.as_ref().err());
+            errors.filter(|err| matches(err)).count()
+        };
+        let checked = count(|err| matches!(err, ProxyError::Unauthorized { .. }));
+        let refused = count(|err| matches!(err, ProxyError::TooManyRequests { .. }));
+        assert_eq!((checked, refused), (10, 3));
+    }
+
+    /// A browser opens a page with many requests at once. None of them may fail while the password
+    /// of the first one is still being checked.
+    #[tokio::test]
+    async fn concurrent_requests_with_a_valid_password_all_pass() {
+        let auth = authenticator("Staff");
+        let requests = (0..25).map(|_| sign_in(&auth, OFFICE, "alice:s3cr:et"));
+        for result in futures::future::join_all(requests).await {
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    /// The attack: a client that knows the password of one user signs in between its guesses for
+    /// another user, to clear the count of its address.
+    #[tokio::test]
+    async fn a_sign_in_of_one_user_does_not_clear_the_failures_of_another() {
+        let auth = plain_authenticator("other-user");
+        for _ in 0..9 {
+            fail(&auth, OFFICE, "alice:wrong").await;
+        }
+        assert!(sign_in(&auth, OFFICE, "bob:right").await.is_ok());
+        fail(&auth, OFFICE, "alice:wrong").await;
+        assert_blocked(&auth, OFFICE, "alice:right").await;
+    }
+
+    /// The attack: guesses for one user from many addresses. The user closes for new addresses, but
+    /// the address the user signed in from still gets in, so the attacker cannot lock the user out.
+    #[tokio::test]
+    async fn guesses_from_many_addresses_close_the_user_for_new_addresses() {
+        let auth = plain_authenticator("many-addresses");
+        assert!(sign_in(&auth, OFFICE, "alice:right").await.is_ok());
+        for n in 0..100 {
+            fail(&auth, IpAddr::from([198, 51, 100, n]), "alice:wrong").await;
+        }
+        let new_address = IpAddr::from([203, 0, 113, 7]);
+        assert_blocked(&auth, new_address, "alice:right").await;
+        assert!(sign_in(&auth, new_address, "bob:right").await.is_ok());
+        assert!(sign_in(&auth, OFFICE, "alice:right").await.is_ok());
+    }
+
+    /// The attack: one address tries one password for many usernames. The address closes, but a
+    /// user who signed in from it before, for example from the same office, still gets in.
+    #[tokio::test]
+    async fn guesses_for_many_usernames_close_the_address() {
+        let auth = plain_authenticator("many-names");
+        assert!(sign_in(&auth, OFFICE, "alice:right").await.is_ok());
+        for n in 0..10 {
+            fail(&auth, OFFICE, &format!("user{n}:wrong")).await;
+        }
+        assert_blocked(&auth, OFFICE, "bob:right").await;
+        assert!(sign_in(&auth, OFFICE, "alice:right").await.is_ok());
+    }
+
+    /// The attack: a client hangs up during the password check to use up the attempts of a user.
+    #[tokio::test]
+    async fn a_request_that_hangs_up_gives_its_attempt_back() {
+        let auth = authenticator("Staff");
+        for _ in 0..10 {
+            let mut headers = basic("alice:wrong");
+            let mut request = Box::pin(auth.authorize(&mut headers, OFFICE));
+            assert!(futures::poll!(request.as_mut()).is_pending());
+        }
+        assert!(sign_in(&auth, OFFICE, "alice:s3cr:et").await.is_ok());
     }
 }

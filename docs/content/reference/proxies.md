@@ -680,7 +680,15 @@ Clients without a valid username and password receive `401 Unauthorized` with a 
 
 r3v3rs3 stores each password as an argon2 hash and never saves the plain text password. The admin API does not return the hash. It returns `password_set: true` for a user with a password. Leave the password field empty to keep the current password. r3v3rs3 removes the `Authorization` header before it sends the request to the upstream server.
 
-Argon2 takes CPU time on purpose. r3v3rs3 verifies each credential once and keeps the result in memory until the configuration changes. Use a rate limit to limit password guessing.
+Argon2 takes CPU time on purpose. r3v3rs3 verifies each credential once and keeps the result in memory until the configuration changes.
+
+r3v3rs3 limits password guessing on its own. A blocked client receives `429 Too Many Requests` with a `Retry-After` header:
+
+- After 10 wrong passwords within 60 seconds, a client IP address is blocked for 60 seconds. A successful sign-in of one user does not clear the wrong passwords for another user.
+- After 100 wrong passwords for one username from all addresses within 60 seconds, that username is blocked for 60 seconds.
+- An address that signed in to a username before is not affected by the wrong passwords of others. It is blocked for that username only after its own 10 wrong passwords for it. So nobody can lock a user out of the address that the user normally uses.
+
+Each proxy or route with its own Basic Auth settings counts separately. An IPv6 client counts with its /64 prefix. The counts and the known addresses live in memory, and a restart or a change of the proxy settings resets them. Add a rate limit for a stricter limit.
 
 In `proxies.toml`, you can write a `password` instead of a `password_hash`. r3v3rs3 replaces it with a hash at startup. You can also specify `user_file`:
 
