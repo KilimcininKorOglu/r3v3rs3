@@ -567,6 +567,45 @@ mod tests {
         assert!(attempts.is_blocked(&key("admin"), reset, later));
     }
 
+    /// Reaches the limit of the account `admin` with one failure from each of ten addresses.
+    fn close_account(attempts: &SharedLoginAttempts, net: u8, reset: Duration, now: Instant) {
+        for host in 1..=ACCOUNT_LIMIT_FACTOR as u8 {
+            let key = (IpAddr::from([198, 51, net, host]), "admin".to_string());
+            attempts.reserve(&key, 1, reset, now).unwrap().fail(now);
+        }
+    }
+
+    /// The requirement: guesses from many addresses close an account for the reset time only, so
+    /// they do not lock a new address out for good.
+    #[test]
+    fn a_closed_account_opens_after_the_reset_time() {
+        let reset = Duration::from_secs(60);
+        let now = Instant::now();
+        let attempts = SharedLoginAttempts::default();
+        close_account(&attempts, 100, reset, now);
+
+        let last = now + reset - Duration::from_secs(1);
+        assert!(attempts.reserve(&key("admin"), 1, reset, last).is_none());
+        let later = now + reset + Duration::from_secs(1);
+        assert!(attempts.reserve(&key("admin"), 1, reset, later).is_some());
+    }
+
+    /// The requirement: a release by an administrator exempts the address for the reset time only.
+    /// After that a closed account refuses the address again.
+    #[test]
+    fn the_exemption_of_a_released_address_ends_after_the_reset_time() {
+        let reset = Duration::from_secs(60);
+        let now = Instant::now();
+        let attempts = SharedLoginAttempts::default();
+        close_account(&attempts, 100, reset, now);
+        assert!(attempts.release_address(key("admin").0, reset, now));
+        assert!(attempts.reserve(&key("admin"), 1, reset, now).is_some());
+
+        let later = now + reset + Duration::from_secs(1);
+        close_account(&attempts, 101, reset, later);
+        assert!(attempts.reserve(&key("admin"), 1, reset, later).is_none());
+    }
+
     #[test]
     fn failures_from_same_ipv6_prefix_share_attempts() {
         let reset = Duration::from_secs(60);
