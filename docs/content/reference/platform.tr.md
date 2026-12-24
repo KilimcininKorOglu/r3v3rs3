@@ -1041,7 +1041,7 @@ Her uygulama konsolunun üst gezinme çubuğunda, çalışan deployment containe
 
 Her komut tanımı şunları içerir:
 - **İsim**: Görevi tanımlayan açıklayıcı bir isim.
-- **Zamanlama**: Zaman ifadesi. Günlük UTC saati `HH:MM` (ör. `03:00`), standart 5 alanlı cron sözdizimi (ör. `*/15 * * * *`, `0 2 * * *`), kısaltma makroları (`@hourly`, `@daily`) veya aralık ifadeleri (`@every 15m`, `@every 1h`, `@every 30s`; asgari aralık 10s'dir) desteklenir.
+- **Zamanlama**: Zaman ifadesi. Günlük UTC saati `HH:MM` (ör. `03:00`), standart 5 alanlı cron sözdizimi (ör. `*/15 * * * *`, `0 2 * * *`), kısaltma makroları (`@hourly`, `@daily`) veya aralık ifadeleri (`@every 15m`, `@every 1h`, `@every 30s`; asgari aralık 10s'dir) desteklenir. Cron ifadesinde haftanın günü alanı pazarı hem `0` hem `7` olarak kabul eder. `*/2` gibi bir adım, alanın ilk değerinden sayılır: dakika ve saat 0'dan, ayın günü ve ay 1'den başlar (`0 0 */2 * *` ayın 1, 3, 5 ve sonraki tek günlerinde çalışır).
 - **Komut**: Container içinde `sh -c` ile çalıştırılacak komut.
 - **Etkin**: Arka plan zamanlayıcısının süresi gelen görevi otomatik olarak çalıştırıp çalıştırmayacağı.
 

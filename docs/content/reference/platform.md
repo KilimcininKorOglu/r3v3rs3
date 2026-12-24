@@ -1041,7 +1041,7 @@ Each application console provides a dedicated **Commands** (`/apps/{id}/commands
 
 Each command configuration specifies:
 - **Name**: A descriptive name for the task.
-- **Schedule**: A timing expression. Supports daily time `HH:MM` (UTC), standard 5-field cron syntax (e.g. `*/15 * * * *`, `0 2 * * *`), shorthand macros (`@hourly`, `@daily`), or interval expressions (`@every 15m`, `@every 1h`, `@every 30s`; minimum interval is 10s).
+- **Schedule**: A timing expression. Supports daily time `HH:MM` (UTC), standard 5-field cron syntax (e.g. `*/15 * * * *`, `0 2 * * *`), shorthand macros (`@hourly`, `@daily`), or interval expressions (`@every 15m`, `@every 1h`, `@every 30s`; minimum interval is 10s). In a cron expression the day of the week takes Sunday as `0` and as `7`, and a step such as `*/2` counts from the first value of its field: minutes and hours from 0, days of the month and months from 1 (`0 0 */2 * *` runs on days 1, 3, 5 and so on).
 - **Command**: The command to execute inside the container, passed to `sh -c`.
 - **Enabled**: Whether the background scheduler runs the task when due.
 

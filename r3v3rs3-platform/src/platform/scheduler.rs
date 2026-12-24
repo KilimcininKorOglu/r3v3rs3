@@ -350,22 +350,29 @@ fn match_cron_5(schedule: &str, dt: &OffsetDateTime) -> bool {
     let month = dt.month() as u32;
     let dow = dt.weekday().number_days_from_sunday() as u32;
 
-    match_cron_field(fields[0], min)
-        && match_cron_field(fields[1], hour)
-        && match_cron_field(fields[2], dom)
-        && match_cron_field(fields[3], month)
-        && match_cron_field(fields[4], dow)
+    match_cron_field(fields[0], min, 0)
+        && match_cron_field(fields[1], hour, 0)
+        && match_cron_field(fields[2], dom, 1)
+        && match_cron_field(fields[3], month, 1)
+        && match_cron_weekday(fields[4], dow)
 }
 
-/// Matches a single cron field against an integer value.
-fn match_cron_field(expr: &str, val: u32) -> bool {
+/// Matches the day-of-week field. Sunday is 0 and also 7, as in crontab(5).
+fn match_cron_weekday(expr: &str, days_from_sunday: u32) -> bool {
+    match_cron_field(expr, days_from_sunday, 0)
+        || (days_from_sunday == 0 && match_cron_field(expr, 7, 0))
+}
+
+/// Matches a single cron field against an integer value. `first` is the lowest value of the
+/// field: a step counts from it, so `*/2` of the day of the month is 1, 3, 5 and so on.
+fn match_cron_field(expr: &str, val: u32, first: u32) -> bool {
     if expr == "*" {
         return true;
     }
     if let Some(step_str) = expr.strip_prefix("*/")
         && let Ok(step) = step_str.parse::<u32>()
     {
-        return step > 0 && val.is_multiple_of(step);
+        return step > 0 && val >= first && (val - first).is_multiple_of(step);
     }
     for part in expr.split(',') {
         if let Some((start, end)) = part.split_once('-')
@@ -421,14 +428,70 @@ mod tests {
     #[test]
     fn cron_5_field_matching() {
         let dt = OffsetDateTime::from_unix_timestamp(1700000000).unwrap();
-        assert!(match_cron_field("*", 5));
-        assert!(match_cron_field("*/5", 15));
-        assert!(!match_cron_field("*/5", 16));
-        assert!(match_cron_field("1,2,5", 5));
-        assert!(!match_cron_field("1,2,5", 3));
-        assert!(match_cron_field("1-5", 3));
-        assert!(!match_cron_field("1-5", 6));
+        assert!(match_cron_field("*", 5, 0));
+        assert!(match_cron_field("*/5", 15, 0));
+        assert!(!match_cron_field("*/5", 16, 0));
+        assert!(match_cron_field("1,2,5", 5, 0));
+        assert!(!match_cron_field("1,2,5", 3, 0));
+        assert!(match_cron_field("1-5", 3, 0));
+        assert!(!match_cron_field("1-5", 6, 0));
         assert!(match_cron_5("* * * * *", &dt));
+    }
+
+    /// Midnight UTC of a day of the calendar.
+    fn midnight(year: i32, month: time::Month, day: u8) -> OffsetDateTime {
+        time::Date::from_calendar_date(year, month, day)
+            .unwrap()
+            .midnight()
+            .assume_utc()
+    }
+
+    /// crontab(5): in the day-of-week field "0 or 7 is Sunday". The validation accepts 7, so a
+    /// schedule with it must run on Sunday. 27 December 2026 is a Sunday.
+    #[test]
+    fn day_of_week_seven_is_sunday() {
+        use time::Month::December;
+        let sunday = midnight(2026, December, 27);
+        let saturday = midnight(2026, December, 26);
+        let monday = midnight(2026, December, 28);
+        for schedule in ["0 0 * * 7", "0 0 * * 0", "0 0 * * 5-7", "0 0 * * 1,7"] {
+            assert!(match_cron_5(schedule, &sunday), "{schedule}");
+        }
+        assert!(!match_cron_5("0 0 * * 7", &saturday));
+        assert!(!match_cron_5("0 0 * * 7", &monday));
+        assert!(match_cron_5("0 0 * * 5-7", &saturday));
+        assert!(!match_cron_5("0 0 * * 5-7", &monday));
+    }
+
+    /// crontab(5): a step after `*` walks the whole range of the field, and the range of the
+    /// day of the month and of the month starts at 1. So `*/2` is 1, 3, 5 and so on there.
+    #[test]
+    fn a_step_counts_from_the_first_value_of_its_field() {
+        use time::Month::{December, February, January, November};
+        let every_other_day = "0 0 */2 * *";
+        assert!(match_cron_5(every_other_day, &midnight(2026, December, 1)));
+        assert!(!match_cron_5(every_other_day, &midnight(2026, December, 2)));
+        assert!(match_cron_5(every_other_day, &midnight(2026, December, 31)));
+
+        let every_other_month = "0 0 1 */2 *";
+        assert!(match_cron_5(every_other_month, &midnight(2027, January, 1)));
+        assert!(!match_cron_5(
+            every_other_month,
+            &midnight(2027, February, 1)
+        ));
+        assert!(match_cron_5(
+            every_other_month,
+            &midnight(2026, November, 1)
+        ));
+        assert!(!match_cron_5(
+            every_other_month,
+            &midnight(2026, December, 1)
+        ));
+
+        // Minutes and hours start at 0, so their steps stay where they were.
+        let noon = midnight(2026, December, 1) + Duration::from_secs(12 * 3600);
+        assert!(match_cron_5("0 */6 * * *", &noon));
+        assert!(!match_cron_5("0 */5 * * *", &noon));
     }
 
     #[test]
