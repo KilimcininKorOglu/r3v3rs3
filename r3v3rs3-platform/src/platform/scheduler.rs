@@ -267,7 +267,9 @@ fn format_command_result(result: anyhow::Result<Vec<u8>>) -> (bool, String, Stri
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
             let truncated = if text.len() > MAX_OUTPUT_CHARS {
-                format!("{}... [truncated]", &text[..MAX_OUTPUT_CHARS])
+                // The limit counts bytes, and a cut inside a character would panic.
+                let end = text.floor_char_boundary(MAX_OUTPUT_CHARS);
+                format!("{}... [truncated]", &text[..end])
             } else {
                 text.into_owned()
             };
@@ -393,6 +395,21 @@ fn match_cron_field(expr: &str, val: u32, first: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Source: the output of a command is outside data, and a run must always be recorded. A
+    /// character that crosses the size limit must shorten the output, not stop the run.
+    #[test]
+    fn long_output_is_cut_before_a_character_that_crosses_the_limit() {
+        let ascii = "a".repeat(MAX_OUTPUT_CHARS - 1);
+        for tail in ["é".as_bytes(), &[0xff, 0xff][..]] {
+            let mut output = ascii.clone().into_bytes();
+            output.extend_from_slice(tail);
+            let (ok, status, text) = format_command_result(Ok(output));
+            assert!(ok);
+            assert_eq!(status, "ok");
+            assert_eq!(text, format!("{ascii}... [truncated]"));
+        }
+    }
 
     #[test]
     fn daily_schedule_due_check() {
