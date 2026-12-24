@@ -277,7 +277,7 @@ fn render_overview_tab(locale: &Locale, entry: &AccessLogEntry) -> Html {
                     <span class="font-mono font-bold text-neutral-900 dark:text-neutral-100">{country}</span>
                 </div>
                 <div>
-                    <span class="text-neutral-500 dark:text-neutral-400 block text-xs">{"Protocol"}</span>
+                    <span class="text-neutral-500 dark:text-neutral-400 block text-xs">{locale.t("traffic.protocol")}</span>
                     <span class="font-mono text-neutral-900 dark:text-neutral-100">{&entry.proto}</span>
                 </div>
                 <div>
@@ -288,11 +288,11 @@ fn render_overview_tab(locale: &Locale, entry: &AccessLogEntry) -> Html {
 
             <div class="bg-neutral-50 dark:bg-neutral-800 p-4 rounded-lg border border-neutral-200 dark:border-neutral-700 space-y-2">
                 <div>
-                    <span class="text-neutral-500 dark:text-neutral-400 block text-xs">{"Host"}</span>
+                    <span class="text-neutral-500 dark:text-neutral-400 block text-xs">{locale.t("proxy_form.host")}</span>
                     <span class="font-mono text-neutral-900 dark:text-neutral-100 font-semibold">{&entry.host}</span>
                 </div>
                 <div>
-                    <span class="text-neutral-500 dark:text-neutral-400 block text-xs">{"URI Path"}</span>
+                    <span class="text-neutral-500 dark:text-neutral-400 block text-xs">{locale.t("http_form.path")}</span>
                     <span class="font-mono text-neutral-900 dark:text-neutral-100 break-all">{&entry.uri}</span>
                 </div>
                 if let Some(ct) = &entry.content_type {
@@ -386,7 +386,7 @@ fn render_payload_tab(
         <div class="space-y-3">
             <div class="flex items-center justify-between">
                 <span class="text-xs font-mono text-neutral-500 dark:text-neutral-400">
-                    {format!("Length: {} bytes", body.len())}
+                    {locale.tf("traffic.body_length", &[("bytes", &body.len().to_string())])}
                 </span>
                 <button
                     type="button"
@@ -433,7 +433,7 @@ fn render_replay_tab(locale: &Locale, args: ReplayTabArgs<'_>) -> Html {
                     class={classes!(INPUT_CLASS, "font-mono", "text-xs")}
                 />
                 <p class={HINT_CLASS}>
-                    {"Adjust target URL or proxy domain before firing a replay."}
+                    {locale.t("traffic.target_url_hint")}
                 </p>
             </div>
 
@@ -486,7 +486,7 @@ fn render_replay_response_card(locale: &Locale, res: &RequestReplayResponse) -> 
         <div class="p-4 bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg space-y-3 font-mono text-xs">
             <div class="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-neutral-700">
                 <span class={classes!("px-2", "py-0.5", "rounded", "font-bold", status_cls)}>
-                    {format!("{} Response", res.status)}
+                    {locale.tf("traffic.replay_response", &[("status", &res.status.to_string())])}
                 </span>
                 <span class={classes!("font-semibold", lat_cls)}>
                     {format!("{}: {}", locale.t("traffic.replay_latency"), lat_str)}
@@ -501,7 +501,7 @@ fn render_replay_response_card(locale: &Locale, res: &RequestReplayResponse) -> 
 
             if !res.body.is_empty() {
                 <div>
-                    <span class="font-sans font-bold text-neutral-500 block mb-1">{"Response Body"}</span>
+                    <span class="font-sans font-bold text-neutral-500 block mb-1">{locale.t("grpc.response")}</span>
                     <pre class="p-3 bg-neutral-900 text-neutral-100 rounded overflow-x-auto max-h-[220px] whitespace-pre-wrap break-all">
                         {&res.body}
                     </pre>
