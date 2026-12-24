@@ -58,8 +58,9 @@ impl AntiReplayBuffer {
         }
     }
 
-    /// Checks if a 0-RTT request has already been seen in the current window.
-    /// Returns `true` if the request is fresh (allowed), or `false` if it is a replay (rejected).
+    /// Records a 0-RTT request. Returns `false` when the request must be refused: it is a replay
+    /// inside the current window, or the buffer is full, so a replay of it could not be detected.
+    /// No live entry leaves the buffer early, because its request could then be replayed.
     pub fn check_and_record(&self, client_ip: IpAddr, method: &str, path_and_query: &str) -> bool {
         let key = ReplayKey {
             client_ip,
@@ -73,28 +74,18 @@ impl AntiReplayBuffer {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        self.evict_expired_or_overflow(&mut map, now);
-
-        if map
+        if map.len() > self.max_entries / 2 {
+            map.retain(|_, &mut seen_at| now.duration_since(seen_at) < self.window);
+        }
+        let replayed = map
             .get(&key)
-            .is_some_and(|&seen_at| now.duration_since(seen_at) < self.window)
-        {
+            .is_some_and(|&seen_at| now.duration_since(seen_at) < self.window);
+        if replayed || map.len() >= self.max_entries {
             return false;
         }
 
         map.insert(key, now);
         true
-    }
-
-    /// Prunes expired entries and caps size to `max_entries`.
-    fn evict_expired_or_overflow(&self, map: &mut HashMap<ReplayKey, Instant>, now: Instant) {
-        if map.len() > self.max_entries / 2 {
-            let window = self.window;
-            map.retain(|_, &mut seen_at| now.duration_since(seen_at) < window);
-        }
-        if map.len() >= self.max_entries {
-            map.clear();
-        }
     }
 
     /// Returns the current number of tracked entries.
@@ -180,5 +171,24 @@ mod tests {
 
         // After window expires, request should be accepted again
         assert!(buffer.check_and_record(ip, "GET", "/status"));
+    }
+
+    /// Source: RFC 8446 section 8. An attacker who fills the buffer with other requests must not
+    /// be able to replay an early request inside the window. A request that cannot be recorded is
+    /// refused, and RFC 8470 section 5.2 lets its client send it again after the handshake.
+    #[test]
+    fn a_full_buffer_still_refuses_a_replay() {
+        let window = Duration::from_millis(500);
+        let buffer = AntiReplayBuffer::new(window, 10);
+        let ip: IpAddr = Ipv4Addr::new(192, 0, 2, 1).into();
+        assert!(buffer.check_and_record(ip, "GET", "/victim"));
+        for n in 0..30 {
+            buffer.check_and_record(ip, "GET", &format!("/flood?{n}"));
+        }
+        assert!(!buffer.check_and_record(ip, "GET", "/victim"));
+        assert!(!buffer.check_and_record(ip, "GET", "/unrecorded"));
+
+        std::thread::sleep(window + Duration::from_millis(50));
+        assert!(buffer.check_and_record(ip, "GET", "/unrecorded"));
     }
 }

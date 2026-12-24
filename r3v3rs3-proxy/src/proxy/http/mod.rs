@@ -1317,7 +1317,7 @@ fn validate_early_data<B>(
         req.method().as_str(),
         path_and_query,
     ) {
-        return Some(too_early_response("425 Too Early (Replay Detected)\n"));
+        return Some(too_early_response("425 Too Early (Possible Replay)\n"));
     }
 
     if !r3v3rs3_api::early_data::is_safe_http_method(req.method().as_str()) {
