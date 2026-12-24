@@ -332,8 +332,9 @@ fn strip_panel_cookie<B>(req: &mut Request<B>) {
 }
 
 /// Hands the request to the router of a panel that this process serves, without a TCP
-/// connection. The panel sees the client that the proxy resolved as the peer address and the
-/// `Host` that the client sent. An upgrade request keeps the upgrade of the client connection,
+/// connection. The panel sees the peer of the proxy connection as the peer address and the
+/// `Host` that the client sent, and resolves the client address itself from the
+/// [`ProxiedClient`] extension. An upgrade request keeps the upgrade of the client connection,
 /// which the panel takes over itself.
 async fn panel_send(
     mut panel: axum::Router,
@@ -342,7 +343,7 @@ async fn panel_send(
     let client = req.extensions().get::<ProxiedClient>().cloned();
     let ip = client
         .as_ref()
-        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |client| client.ip);
+        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |client| client.peer);
     req.extensions_mut()
         .insert(axum::extract::ConnectInfo(SocketAddr::new(ip, 0)));
     if let Some(host) = client.and_then(|client| client.host) {

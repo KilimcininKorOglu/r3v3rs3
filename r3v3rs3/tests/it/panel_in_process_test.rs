@@ -22,8 +22,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use crate::common;
 use common::{TestStorage, alloc_tcp_port, http_port_entry, http_proxy_entry, http_route};
 
-/// Answers with the peer address, the `Host`, and the client that the proxy resolved: the panel
-/// takes its client address for bans, rate limits and audit records from the last one.
+/// Answers with the peer address, the `Host`, and the connection that the proxy saw: the panel
+/// resolves its client address for bans, rate limits and audit records from the last one.
 async fn whoami(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     proxied: Option<axum::Extension<ProxiedClient>>,
@@ -35,7 +35,17 @@ async fn whoami(
         .unwrap_or_default();
     let client = proxied.map_or_else(
         || "none".to_string(),
-        |axum::Extension(client)| format!("{} secure={}", client.ip, client.secure),
+        |axum::Extension(client)| {
+            let forwarded = client
+                .forwarded
+                .get("x-forwarded-for")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("none");
+            format!(
+                "{} {} forwarded={forwarded} secure={}",
+                client.peer, client.remote, client.secure
+            )
+        },
     );
     format!("{} {host} {client}", peer.ip())
 }
@@ -136,9 +146,10 @@ async fn a_slow_panel_answer_outlasts_the_request_timeout() -> anyhow::Result<()
     result
 }
 
-/// Checks that the panel gets the `Host` of the client and the client that the proxy resolved,
-/// also when the client forges the client address headers: the proxy trusts no peer here, so
-/// the client is the address of the connection, and the plain HTTP connection is not secure.
+/// Checks that the panel gets the `Host` of the client and the connection as the proxy saw it:
+/// the address of the peer, the client address header as the client sent it (the panel decides
+/// with its own trusted proxy list whether to believe it), and a plain HTTP connection that is
+/// not secure, whatever `X-Forwarded-Proto` the client sent.
 async fn check_whoami(port: u16) -> anyhow::Result<()> {
     let whoami = reqwest::Client::new()
         .get(format!("http://localhost:{port}/whoami"))
@@ -152,7 +163,9 @@ async fn check_whoami(port: u16) -> anyhow::Result<()> {
         .await?;
     assert_eq!(
         whoami,
-        format!("127.0.0.1 localhost:{port} 127.0.0.1 secure=false")
+        format!(
+            "127.0.0.1 localhost:{port} 127.0.0.1 127.0.0.1 forwarded=203.0.113.9 secure=false"
+        )
     );
     Ok(())
 }

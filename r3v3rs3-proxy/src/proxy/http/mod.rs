@@ -1792,10 +1792,11 @@ struct PreparedRequest<'a> {
     concurrency_guard: Option<concurrency_limit::ConcurrencyGuard>,
 }
 
-/// The client of the request with the `Host` it sent, an HTTP/2 client in the URI authority.
+/// The connection of the request with the client IP headers and the `Host` that it sent, an
+/// HTTP/2 client in the URI authority. The caller takes it before the header rules run.
 fn proxied_client<B>(
     req: &Request<B>,
-    ip: std::net::IpAddr,
+    info: &RequestInfo<'_>,
     secure: bool,
 ) -> client_ip::ProxiedClient {
     let host = req.headers().get(hyper::header::HOST).cloned().or_else(|| {
@@ -1803,7 +1804,13 @@ fn proxied_client<B>(
             .authority()
             .and_then(|authority| hyper::header::HeaderValue::from_str(authority.as_str()).ok())
     });
-    client_ip::ProxiedClient { ip, secure, host }
+    client_ip::ProxiedClient {
+        peer: info.peer.ip().to_canonical(),
+        remote: info.remote.ip().to_canonical(),
+        forwarded: client_ip::client_ip_headers(req.headers()),
+        secure,
+        host,
+    }
 }
 
 /// Selects the upstream server, applies the header rules and builds the cache request. The route
@@ -1839,7 +1846,7 @@ where
     let resource_id = route.resource_id;
     let route_path = route.route_path.clone();
     let secure = info.proto != "http";
-    let proxied = proxied_client(&req, client.ip, secure);
+    let proxied = proxied_client(&req, info, secure);
     req.extensions_mut().insert(proxied);
     let sticky_cookie = match upstream.select(&mut req, res.path_segments, client.ip, secure) {
         Ok(sticky_cookie) => sticky_cookie,

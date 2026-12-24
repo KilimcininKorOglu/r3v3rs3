@@ -163,27 +163,52 @@ pub(crate) fn forwarded_client_ip(
         .copied()
 }
 
-/// The address of the client. A request that the proxy of this process handed over carries the
-/// client that the proxy resolved. Any other request gives the forwarded address when the peer is
-/// a trusted proxy of the admin API, else the peer address. Every audit record, ban and rate
-/// limit of the admin API takes the client address from here.
+/// The address of the client, with the trusted proxies of the admin API. A request that came
+/// over TCP gives the forwarded address when the peer is a trusted proxy, else the peer address.
+///
+/// A request that the proxy of this process handed over follows the same rule with the peer and
+/// the headers of the proxy connection. The address of a PROXY protocol header counts only from
+/// a trusted peer, and the edge server of a known CDN may name its client in the header of its
+/// provider. The client IP settings of the proxy are never read: an account that may only edit
+/// proxies could trust every address there and let a client name any address.
+pub(crate) fn client_ip_with(
+    trusted_proxies: &[ipnet::IpNet],
+    peer: IpAddr,
+    headers: &axum::http::HeaderMap,
+    proxied: Option<&ProxiedClient>,
+) -> IpAddr {
+    let trusted = |ip: &IpAddr| trusted_proxies.iter().any(|net| net.contains(ip));
+    let Some(client) = proxied else {
+        return trusted(&peer)
+            .then(|| forwarded_client_ip(trusted_proxies, headers))
+            .flatten()
+            .unwrap_or(peer);
+    };
+    let hop = if trusted(&client.peer) {
+        client.remote
+    } else {
+        client.peer
+    };
+    if trusted(&hop) {
+        return forwarded_client_ip(trusted_proxies, &client.forwarded).unwrap_or(hop);
+    }
+    let table = crate::cdn::table();
+    crate::proxy::http::client_ip::cdn_client_ip(hop, &client.forwarded, &table).unwrap_or(hop)
+}
+
+/// The address of the client ([`client_ip_with`]). Every audit record, ban and rate limit of the
+/// admin API takes the client address from that rule.
 pub(crate) async fn resolve_client_ip(
     state: &AppState,
     peer: &SocketAddr,
     headers: &axum::http::HeaderMap,
     proxied: Option<&ProxiedClient>,
 ) -> IpAddr {
-    if let Some(client) = proxied {
-        return client.ip;
-    }
     let trusted = {
         let data = state.data.lock().await;
         data.config.admin.trusted_proxies.clone()
     };
-    if !trusted.iter().any(|net| net.contains(&peer.ip())) {
-        return peer.ip();
-    }
-    forwarded_client_ip(&trusted, headers).unwrap_or_else(|| peer.ip())
+    client_ip_with(&trusted, peer.ip(), headers, proxied)
 }
 
 /// Whether the client reached the panel over TLS. A request that the proxy of this process handed
@@ -1124,7 +1149,7 @@ pub async fn verify(
                 Some(peer) => {
                     Some(resolve_client_ip(&state, &peer, request.headers(), proxied).await)
                 }
-                None => proxied.map(|client| client.ip),
+                None => proxied.map(|client| client.peer),
             };
             request.extensions_mut().insert(caller);
             request.extensions_mut().insert(credential);
@@ -1231,6 +1256,85 @@ impl PasskeyChallenges {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    /// A request that the proxy of this process handed over, with the client IP headers that
+    /// the peer of the proxy sent.
+    fn handed_over(peer: &str, remote: &str, forwarded: &[(&'static str, &str)]) -> ProxiedClient {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in forwarded {
+            headers.append(*name, value.parse().unwrap());
+        }
+        ProxiedClient {
+            peer: ip(peer),
+            remote: ip(remote),
+            forwarded: headers,
+            secure: true,
+            host: None,
+        }
+    }
+
+    /// The client address of a handed-over request. The panel sees a loopback peer and headers
+    /// that the proxy rewrote, so neither may decide the address.
+    fn seen(trusted: &[&str], client: &ProxiedClient) -> IpAddr {
+        let trusted: Vec<ipnet::IpNet> = trusted.iter().map(|net| net.parse().unwrap()).collect();
+        let mut rewritten = axum::http::HeaderMap::new();
+        rewritten.insert("x-forwarded-for", "192.0.2.200".parse().unwrap());
+        client_ip_with(&trusted, ip("127.0.0.1"), &rewritten, Some(client))
+    }
+
+    /// The attack: an account that may only edit proxies points a route at the panel and trusts
+    /// every address in the client IP settings of that proxy. A client then names any address in
+    /// `X-Forwarded-For`, a provider header or a PROXY protocol header, and gets new sign-in
+    /// attempts and a false audit address with each one. The required behavior: without a
+    /// trusted proxy of the admin API, the client is the peer of the connection.
+    #[test]
+    fn a_handed_over_request_cannot_name_its_own_address() {
+        let attacker = "203.0.113.7";
+        let forged = [
+            ("x-forwarded-for", "198.51.100.99"),
+            ("x-real-ip", "198.51.100.98"),
+            ("cf-connecting-ip", "198.51.100.97"),
+            ("forwarded", "for=198.51.100.96"),
+        ];
+        let direct = handed_over(attacker, attacker, &forged);
+        assert_eq!(seen(&[], &direct), ip(attacker));
+        // A PROXY protocol header from a peer that the admin API does not trust.
+        let proxy_header = handed_over(attacker, "198.51.100.95", &forged);
+        assert_eq!(seen(&[], &proxy_header), ip(attacker));
+        // Another trusted proxy does not make this peer trusted.
+        assert_eq!(seen(&["10.0.0.0/8"], &proxy_header), ip(attacker));
+    }
+
+    /// A trusted proxy of the admin API in front of the port names the client: in
+    /// `X-Forwarded-For` (the rightmost entry that is no trusted proxy; the client wrote the
+    /// entries left of it), or in its PROXY protocol header.
+    #[test]
+    fn a_trusted_proxy_of_the_admin_api_names_the_client_of_a_handed_over_request() {
+        let balancer = "10.0.0.5";
+        let chain = [("x-forwarded-for", "203.0.113.195, 198.51.100.20")];
+        let forwarded = handed_over(balancer, balancer, &chain);
+        assert_eq!(seen(&["10.0.0.0/8"], &forwarded), ip("198.51.100.20"));
+        let silent = handed_over(balancer, balancer, &[]);
+        assert_eq!(seen(&["10.0.0.0/8"], &silent), ip(balancer));
+        let proxy_header = handed_over(balancer, "198.51.100.30", &chain);
+        assert_eq!(seen(&["10.0.0.0/8"], &proxy_header), ip("198.51.100.30"));
+    }
+
+    /// The edge server of a known CDN names its client in the header of its provider (Cloudflare:
+    /// `CF-Connecting-IP`; 173.245.48.0/20 is a published Cloudflare range). The same header from
+    /// any other peer is the word of the client.
+    #[test]
+    fn a_cdn_edge_names_the_client_of_a_handed_over_request() {
+        let visitor = [("cf-connecting-ip", "198.51.100.40")];
+        let edge = handed_over("173.245.48.10", "173.245.48.10", &visitor);
+        assert_eq!(seen(&[], &edge), ip("198.51.100.40"));
+        let other = handed_over("203.0.113.7", "203.0.113.7", &visitor);
+        assert_eq!(seen(&[], &other), ip("203.0.113.7"));
+    }
 
     /// Source: WebAuthn Level 2 7.1 step 9 (the origin of the registration matches the relying
     /// party). Without a public address the page and the request have the same host; a proxy can

@@ -729,15 +729,15 @@ struct ResolvedClientIpKeyExtractor {
 }
 
 impl ResolvedClientIpKeyExtractor {
-    /// The trusted proxies of the admin API when the peer is one of them. A loopback peer is not
-    /// trusted on its own, because any process of the host can send forged headers from there.
-    fn trusted_proxies_of(&self, peer_ip: &IpAddr) -> Option<Vec<ipnet::IpNet>> {
-        let data = self.state.data.try_lock().ok()?;
-        let trusted = &data.config.admin.trusted_proxies;
-        trusted
-            .iter()
-            .any(|net| net.contains(peer_ip))
-            .then(|| trusted.clone())
+    /// The trusted proxies of the admin API. A loopback peer is not trusted on its own, because
+    /// any process of the host can send forged headers from there. While another task holds the
+    /// state, no peer is trusted and the limit counts the address of the connection.
+    fn trusted_proxies(&self) -> Vec<ipnet::IpNet> {
+        self.state
+            .data
+            .try_lock()
+            .map(|data| data.config.admin.trusted_proxies.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -745,17 +745,11 @@ impl tower_governor::key_extractor::KeyExtractor for ResolvedClientIpKeyExtracto
     type Key = IpAddr;
 
     fn extract<T>(&self, req: &axum::http::Request<T>) -> Result<Self::Key, GovernorError> {
-        if let Some(client) = req
+        let proxied = req
             .extensions()
-            .get::<crate::proxy::http::client_ip::ProxiedClient>()
-        {
-            return Ok(r3v3rs3_api::client_ip::canonical_client_ip(client.ip));
-        }
+            .get::<crate::proxy::http::client_ip::ProxiedClient>();
         let peer_ip = tower_governor::key_extractor::PeerIpKeyExtractor.extract(req)?;
-        let ip = self
-            .trusted_proxies_of(&peer_ip)
-            .and_then(|trusted| auth::forwarded_client_ip(&trusted, req.headers()))
-            .unwrap_or(peer_ip);
+        let ip = auth::client_ip_with(&self.trusted_proxies(), peer_ip, req.headers(), proxied);
         Ok(r3v3rs3_api::client_ip::canonical_client_ip(ip))
     }
 }
@@ -1701,19 +1695,25 @@ mod tests {
         let key = extractor.extract(&req).unwrap();
         assert_eq!(key, IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-        // The client that the proxy of this process resolved wins over every header.
+        // A request that the proxy of this process handed over counts for the peer of the proxy
+        // connection. A header that the client wrote there names no other address.
+        let attacker = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let mut forged = HeaderMap::new();
+        forged.insert("x-forwarded-for", "198.51.100.99".parse().unwrap());
         let req = Request::builder()
             .header("x-forwarded-for", "198.51.100.99")
-            .extension(loopback())
+            .extension(ConnectInfo(SocketAddr::new(attacker, 0)))
             .extension(crate::proxy::http::client_ip::ProxiedClient {
-                ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+                peer: attacker,
+                remote: attacker,
+                forwarded: forged,
                 secure: true,
                 host: None,
             })
             .body(())
             .unwrap();
         let key = extractor.extract(&req).unwrap();
-        assert_eq!(key, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        assert_eq!(key, attacker);
 
         state.data.lock().await.config.admin.trusted_proxies =
             vec!["127.0.0.1/32".parse().unwrap()];

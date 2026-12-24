@@ -366,9 +366,14 @@ async fn audit_client_at(
 }
 
 /// A signed-in account changes the state through the proxy: the cookie is `Secure`, the
-/// `Origin` check accepts the public URL, and the audit log records the internet address.
-async fn the_session_works_through_the_proxy(panel: Panel, username: &str) -> anyhow::Result<()> {
+/// `Origin` check accepts the public URL, and the audit log records the address `recorded`.
+async fn the_session_works_through_the_proxy(
+    panel: Panel,
+    username: &str,
+    edge: Edge,
+) -> anyhow::Result<()> {
     let client = "203.0.113.51";
+    let recorded = edge.recorded(client);
     let browser = panel.browser(client)?;
     let set_cookie = sign_in(&panel, &browser, username).await?;
     assert!(
@@ -390,8 +395,8 @@ async fn the_session_works_through_the_proxy(panel: Panel, username: &str) -> an
             audit_client(&panel, &browser, &cookie, username, action)
                 .await?
                 .as_deref(),
-            Some(client),
-            "the audit entry {action} must record the internet address"
+            Some(recorded),
+            "the audit entry {action} must record {recorded}"
         );
     }
     Ok(())
@@ -537,6 +542,7 @@ async fn check_mcp_initialize(
 async fn an_mcp_client_signs_in_through_the_proxy(
     panel: Panel,
     username: &str,
+    edge: Edge,
 ) -> anyhow::Result<()> {
     let client = "203.0.113.52";
     let browser = panel.browser(client)?;
@@ -557,7 +563,7 @@ async fn an_mcp_client_signs_in_through_the_proxy(
         audit_client(&panel, &browser, &cookie, username, "approve_mcp_client")
             .await?
             .as_deref(),
-        Some(client)
+        Some(edge.recorded(client))
     );
     Ok(())
 }
@@ -566,10 +572,32 @@ fn loopback() -> Vec<IpNet> {
     vec!["127.0.0.1/32".parse().unwrap()]
 }
 
+/// The edge in front of the HTTPS port, which connects from the loopback address and names the
+/// client in `X-Forwarded-For`.
+#[derive(Clone, Copy)]
+enum Edge {
+    /// The trusted proxy list of the admin API holds the address of the edge.
+    Trusted,
+    /// Only the client IP settings of the panel proxy trust the edge. An account that may only
+    /// edit proxies can write those settings, so the panel must not follow them.
+    TrustedByTheProxyOnly,
+}
+
+impl Edge {
+    /// The client address that the panel must record for a request that names `client`: the
+    /// named client behind a trusted edge, else the address of the connection.
+    fn recorded(self, client: &'static str) -> &'static str {
+        match self {
+            Edge::Trusted => client,
+            Edge::TrustedByTheProxyOnly => "127.0.0.1",
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_session_works_through_the_proxy_with_the_production_settings() -> anyhow::Result<()> {
     with_panel(loopback(), "prod-session", |panel| {
-        the_session_works_through_the_proxy(panel, "prod-session")
+        the_session_works_through_the_proxy(panel, "prod-session", Edge::Trusted)
     })
     .await
 }
@@ -578,7 +606,7 @@ async fn a_session_works_through_the_proxy_with_the_production_settings() -> any
 async fn an_mcp_client_signs_in_through_the_proxy_with_the_production_settings()
 -> anyhow::Result<()> {
     with_panel(loopback(), "prod-mcp", |panel| {
-        an_mcp_client_signs_in_through_the_proxy(panel, "prod-mcp")
+        an_mcp_client_signs_in_through_the_proxy(panel, "prod-mcp", Edge::Trusted)
     })
     .await
 }
@@ -668,14 +696,36 @@ async fn the_sign_in_rate_limit_counts_each_client_of_a_trusted_proxy() -> anyho
     .await
 }
 
-// The proxy serves the panel in process: the panel learns the client from the proxy itself,
-// so the production behavior needs no trusted proxy list and no forwarded header that another
-// process could forge.
+// The proxy serves the panel in process, so the panel needs no trusted proxy list and no header
+// that another process of the host could forge. The attack of the tests below: an account that
+// may only edit proxies trusts every address in the client IP settings of a proxy that points at
+// the panel, and a client then names any address in `X-Forwarded-For`. The required behavior:
+// without a trusted proxy of the admin API, the panel records the address of the connection.
 
 #[tokio::test]
 async fn a_session_works_through_the_proxy_without_a_trusted_proxy_list() -> anyhow::Result<()> {
     with_panel(Vec::new(), "target-session", |panel| {
-        the_session_works_through_the_proxy(panel, "target-session")
+        the_session_works_through_the_proxy(panel, "target-session", Edge::TrustedByTheProxyOnly)
+    })
+    .await
+}
+
+/// A client that the admin API has no reason to believe gets no new sign-in attempts from the
+/// addresses that it writes: with a limit of one failure, the second guess is refused, and so is
+/// the right password, whatever address each request names.
+#[tokio::test]
+async fn a_forged_address_gives_no_new_sign_in_attempts() -> anyhow::Result<()> {
+    let user = "forged";
+    let admin = AdminConfig {
+        max_login_attempts: 1,
+        ..Default::default()
+    };
+    with_panel_listening(true, admin, user, |panel| async move {
+        let first = panel_login(&panel, "198.51.100.1", user, "wrong").await?;
+        assert_eq!(first, StatusCode::BAD_REQUEST);
+        let second = panel_login(&panel, "198.51.100.2", user, PASSWORD).await?;
+        assert_eq!(second, StatusCode::TOO_MANY_REQUESTS);
+        Ok(())
     })
     .await
 }
@@ -684,13 +734,16 @@ async fn a_session_works_through_the_proxy_without_a_trusted_proxy_list() -> any
 /// whole panel in process.
 #[tokio::test]
 async fn the_panel_works_without_its_tcp_listener() -> anyhow::Result<()> {
-    let admin = AdminConfig::default();
+    let admin = AdminConfig {
+        trusted_proxies: loopback(),
+        ..Default::default()
+    };
     with_panel_listening(false, admin, "no-listener", |panel| async move {
         assert!(
             tokio::net::TcpStream::connect(panel.admin).await.is_err(),
             "the admin address must not accept connections"
         );
-        the_session_works_through_the_proxy(panel, "no-listener").await
+        the_session_works_through_the_proxy(panel, "no-listener", Edge::Trusted).await
     })
     .await
 }
@@ -727,10 +780,12 @@ async fn a_sign_in_over_plain_http_sets_no_secure_cookie() -> anyhow::Result<()>
 // address over all addresses closes the account for new addresses, on every sign-in page, while an
 // address that signed in before still gets in.
 
-/// The limit of one address in these tests, so an account closes after 10 failures.
+/// The limit of one address in these tests, so an account closes after 10 failures. The admin
+/// API trusts the edge in front of the port, so each address that a request names is one client.
 fn one_attempt() -> AdminConfig {
     AdminConfig {
         max_login_attempts: 1,
+        trusted_proxies: loopback(),
         ..Default::default()
     }
 }
@@ -906,7 +961,7 @@ async fn an_unbanned_address_signs_in_to_a_closed_account() -> anyhow::Result<()
 async fn an_mcp_client_signs_in_through_the_proxy_without_a_trusted_proxy_list()
 -> anyhow::Result<()> {
     with_panel(Vec::new(), "target-mcp", |panel| {
-        an_mcp_client_signs_in_through_the_proxy(panel, "target-mcp")
+        an_mcp_client_signs_in_through_the_proxy(panel, "target-mcp", Edge::TrustedByTheProxyOnly)
     })
     .await
 }

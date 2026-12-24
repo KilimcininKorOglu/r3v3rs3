@@ -19,13 +19,19 @@ pub const CLIENT_IP_HEADERS: &[&str] = &[
     "incap-client-ip",
 ];
 
-/// The client of a proxied request as the proxy resolved it. It travels as a request extension,
+/// The connection of a proxied request as the proxy saw it. It travels as a request extension,
 /// so it never reaches an upstream server over the network and no client can forge it. The panel
-/// that the proxy serves in process reads it instead of the forwarding headers.
+/// that the proxy serves in process resolves its client address from these facts with its own
+/// trusted proxy list. It carries no address that the client IP settings of the proxy resolved,
+/// because an account below the administrator can change those settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxiedClient {
-    /// The resolved client address.
-    pub ip: IpAddr,
+    /// The address of the TCP or QUIC peer of the proxy.
+    pub peer: IpAddr,
+    /// The address that the PROXY protocol header of the connection names, else the peer.
+    pub remote: IpAddr,
+    /// The client IP headers as the peer sent them, before the proxy rewrote them.
+    pub forwarded: HeaderMap,
     /// True when the client reached the proxy over TLS or QUIC.
     pub secure: bool,
     /// The `Host` of the client request, before the proxy pointed it at the upstream server.
@@ -122,6 +128,23 @@ pub fn x_forwarded_for_ips(headers: &HeaderMap) -> Vec<IpAddr> {
         .flat_map(|value| value.split(','))
         .filter_map(parse_forwarded_ip)
         .collect()
+}
+
+/// The client address that the edge server of a known CDN reports in the header of its provider.
+/// `None` when `peer` is no address of a known CDN, or when the provider has no such header.
+pub fn cdn_client_ip(peer: IpAddr, headers: &HeaderMap, table: &CdnTable) -> Option<IpAddr> {
+    provider_header_ip(table.lookup(peer)?, headers)
+}
+
+/// The client IP headers of a request, copied before the proxy rewrites them.
+pub fn client_ip_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut copy = HeaderMap::new();
+    for name in CLIENT_IP_HEADERS {
+        for value in headers.get_all(*name) {
+            copy.append(*name, value.clone());
+        }
+    }
+    copy
 }
 
 fn provider_header_ip(provider: CdnProvider, headers: &HeaderMap) -> Option<IpAddr> {
