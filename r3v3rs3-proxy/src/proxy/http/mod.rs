@@ -2445,9 +2445,11 @@ fn dictionary_response(
         CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    // `private`: the client passed the access checks of the route for this answer, so no shared
+    // cache may store it and give it to another client (RFC 9111 section 5.2.2.7).
     headers.insert(
         CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
     headers.insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
     let use_as_dict = format!("match=\"{}\", id=\"{}\"", dict.match_pattern, dict.id);

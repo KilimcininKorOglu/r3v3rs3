@@ -368,6 +368,32 @@ async fn a_client_without_credentials_gets_no_dictionary() -> anyhow::Result<()>
     Ok(())
 }
 
+/// Source: RFC 9111 section 5.2.2.7: a shared cache must not store a `private` response, and
+/// section 5.2.2.9: `public` lets it store one. The route gives the dictionary only to a client
+/// that its IP filter lets in, so a cache in front of the proxy must not keep the answer and
+/// hand it to a client that the filter refuses.
+#[tokio::test]
+async fn a_shared_cache_may_not_store_a_dictionary() -> anyhow::Result<()> {
+    let limited = HttpProxy {
+        ip_filter: r3v3rs3_api::policy::IpFilter {
+            allow: vec!["127.0.0.0/8".parse()?],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (status, headers, body) = dictionary_answer(limited).await?;
+    assert_eq!(status, 200);
+    assert_eq!(body, DICT_RAW);
+    let cache_control = headers
+        .get("cache-control")
+        .context("the dictionary has no Cache-Control")?
+        .to_str()?;
+    let directives: Vec<&str> = cache_control.split(',').map(str::trim).collect();
+    assert!(directives.contains(&"private"), "{cache_control}");
+    assert!(!directives.contains(&"public"), "{cache_control}");
+    Ok(())
+}
+
 /// RFC 9842 section 5: the body starts with the 8 fixed bytes and the SHA-256 digest of the
 /// dictionary, and a Zstandard frame with the raw dictionary follows.
 fn check_dcz_body(body: &[u8]) -> anyhow::Result<()> {
@@ -422,9 +448,10 @@ async fn check_dictionary_served(client: &reqwest::Client, url: &url::Url) -> an
     );
     let use_as_dict = dict_headers.get("use-as-dictionary").unwrap().to_str()?;
     assert!(use_as_dict.contains("match=\"/api/*\""));
+    // The dictionary keeps its long freshness lifetime in the cache of the client.
     assert_eq!(
         dict_headers.get("cache-control").unwrap().to_str()?,
-        "public, max-age=31536000, immutable"
+        "private, max-age=31536000, immutable"
     );
     let served_bytes = dict_resp.text().await?;
     assert_eq!(served_bytes, DICT_RAW);
