@@ -615,6 +615,69 @@ mod tests {
         Ok(())
     }
 
+    /// A running app with a scheduled command that never ends, and a time limit of 300 ms.
+    async fn app_with_endless_command(setup: &mut Setup) -> anyhow::Result<(ShortId, ShortId)> {
+        let platform = Arc::get_mut(&mut setup.platform).context("the platform is shared")?;
+        platform.timing.command_timeout = Duration::from_millis(300);
+        let (id, name) = deployed(&setup.platform, None).await?;
+        setup.runtime.set(&name, true, &[(80, 40001)]);
+        let request = r3v3rs3_api::platform::ScheduledCommandRequest {
+            name: "report".into(),
+            schedule: "@every 5m".into(),
+            command: "sleep 600".into(),
+            enabled: true,
+        };
+        let cmd = setup.platform.add_scheduled_command(id, request).await?;
+        setup.runtime.state().exec_hang = Some("sleep 600".into());
+        Ok((id, cmd.id))
+    }
+
+    /// Waits until the runtime killed a command that ran past its limit.
+    async fn killed_commands(runtime: &FakeRuntime) -> anyhow::Result<Vec<String>> {
+        for _ in 0..300 {
+            let kills = runtime.state().exec_kills.clone();
+            if !kills.is_empty() {
+                return Ok(kills);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::bail!("no command was killed")
+    }
+
+    /// The lock of a scheduled command exists so that one copy runs at a time. A command that
+    /// runs past its time limit must therefore be killed in the container before its failure is
+    /// recorded: a run that only stops waiting leaves the process alive under the next run.
+    #[tokio::test]
+    async fn a_command_past_its_limit_is_killed_before_it_fails() -> anyhow::Result<()> {
+        let mut setup = setup().await?;
+        let (id, cmd) = app_with_endless_command(&mut setup).await?;
+        let result = setup.platform.execute_scheduled_command(id, cmd).await?;
+        assert!(!result.success, "{}", result.status);
+        assert_eq!(setup.runtime.state().exec_kills, ["sh -c sleep 600"]);
+
+        setup.runtime.state().exec_hang = None;
+        let next = setup.platform.execute_scheduled_command(id, cmd).await?;
+        assert!(next.success, "{}", next.status);
+        Ok(())
+    }
+
+    /// The attack on the lock: the caller of **Run now** goes away while the command runs. The
+    /// command must stay locked until the runtime ended it, or a second copy starts beside it.
+    #[tokio::test]
+    async fn a_caller_that_goes_away_keeps_the_command_locked() -> anyhow::Result<()> {
+        let mut setup = setup().await?;
+        let (id, cmd) = app_with_endless_command(&mut setup).await?;
+        let run = setup.platform.execute_scheduled_command(id, cmd);
+        let gone = tokio::time::timeout(Duration::from_millis(50), run).await;
+        assert!(gone.is_err(), "the command ended before the caller left");
+
+        let second = setup.platform.execute_scheduled_command(id, cmd).await;
+        let refused = second.err().context("a second copy started")?;
+        assert!(refused.to_string().contains("already running"), "{refused}");
+        assert_eq!(killed_commands(&setup.runtime).await?, ["sh -c sleep 600"]);
+        Ok(())
+    }
+
     /// A stopped app whose deploy window is open, with a pending deployment; returns its id.
     async fn stopped_app_with_pending_deployment(setup: &Setup) -> anyhow::Result<ShortId> {
         let (id, _) = deployed(&setup.platform, None).await?;

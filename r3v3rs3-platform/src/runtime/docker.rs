@@ -1393,6 +1393,16 @@ impl ContainerRuntime for DockerRuntime {
         DockerRuntime::exec_capture(self, name, command, env).await
     }
 
+    async fn exec_capture_within(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        limit: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        DockerRuntime::exec_capture_within(self, name, command, env, limit).await
+    }
+
     async fn list_dir(
         &self,
         name: &ContainerName,

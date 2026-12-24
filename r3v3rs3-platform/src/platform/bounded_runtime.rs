@@ -270,6 +270,18 @@ impl ContainerRuntime for BoundedRuntime {
         Ok(out)
     }
 
+    async fn exec_capture_within(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        limit: std::time::Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.inner
+            .exec_capture_within(name, command, env, limit)
+            .await
+    }
+
     async fn stats(&self, name: &ContainerName) -> anyhow::Result<ContainerStats> {
         self.inner.stats(name).await
     }

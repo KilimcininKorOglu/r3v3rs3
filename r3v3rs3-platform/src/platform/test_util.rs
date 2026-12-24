@@ -54,6 +54,7 @@ pub async fn platform_with(
         drain: Duration::ZERO,
         stop_timeout: Duration::ZERO,
         fast_checkpoint: false,
+        command_timeout: Duration::from_secs(300),
     };
     Ok((platform, runtime, dir))
 }

@@ -15,9 +15,6 @@ use time::OffsetDateTime;
 /// How often the scheduler wakes up to check for due commands.
 const SCHEDULER_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Execution timeout for a scheduled command (5 minutes).
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
-
 /// Maximum output bytes recorded for a command execution.
 const MAX_OUTPUT_CHARS: usize = 4096;
 
@@ -133,10 +130,17 @@ impl Platform {
         if cmd.app_id != app_id {
             return Err(r3v3rs3_api::error::Error::ScheduledCommandNotFound { id: cmd_id }.into());
         }
-        let Some(_lock) = self.lock_scheduled_command(cmd_id) else {
+        let Some(lock) = self.lock_scheduled_command(cmd_id) else {
             anyhow::bail!("scheduled command {cmd_id} is already running");
         };
-        self.execute_scheduled_command_impl(cmd_id).await
+        // The run is its own task: a caller that goes away must not release the lock while the
+        // command still runs in the container.
+        let this = self.clone();
+        let run = tokio::spawn(async move {
+            let _lock = lock;
+            this.execute_scheduled_command_impl(cmd_id).await
+        });
+        run.await.context("the scheduled command stopped")?
     }
 
     async fn execute_scheduled_command_impl(
@@ -160,8 +164,12 @@ impl Platform {
         let exec_cmd = vec!["sh".into(), "-c".into(), cmd.command.clone()];
         let run_at = unix_ms() as i64;
 
-        let exec_future = runtime.exec_capture(&container, exec_cmd, Vec::new());
-        let result = tokio::time::timeout(COMMAND_TIMEOUT, exec_future).await;
+        // The runtime keeps the limit: it kills the processes of a command that runs past it
+        // before it answers, so the lock of the command is free only once they are gone.
+        let limit = self.timing.command_timeout;
+        let result = runtime
+            .exec_capture_within(&container, exec_cmd, Vec::new(), limit)
+            .await;
         let duration_ms = start.elapsed().as_millis() as u64;
 
         let (success, status, output) = format_command_result(result);
@@ -254,11 +262,9 @@ impl Platform {
     }
 }
 
-fn format_command_result(
-    result: Result<Result<Vec<u8>, anyhow::Error>, tokio::time::error::Elapsed>,
-) -> (bool, String, String) {
+fn format_command_result(result: anyhow::Result<Vec<u8>>) -> (bool, String, String) {
     match result {
-        Ok(Ok(bytes)) => {
+        Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
             let truncated = if text.len() > MAX_OUTPUT_CHARS {
                 format!("{}... [truncated]", &text[..MAX_OUTPUT_CHARS])
@@ -267,12 +273,8 @@ fn format_command_result(
             };
             (true, "ok".to_string(), truncated)
         }
-        Ok(Err(err)) => {
+        Err(err) => {
             let err_msg = format!("{err:#}");
-            (false, format!("failed: {err_msg}"), err_msg)
-        }
-        Err(_) => {
-            let err_msg = format!("command timed out after {}s", COMMAND_TIMEOUT.as_secs());
             (false, format!("failed: {err_msg}"), err_msg)
         }
     }
@@ -431,13 +433,13 @@ mod tests {
 
     #[test]
     fn format_command_result_success_and_errors() {
-        let ok_res = Ok(Ok(b"hello world".to_vec()));
+        let ok_res = Ok(b"hello world".to_vec());
         let (success, status, output) = format_command_result(ok_res);
         assert!(success);
         assert_eq!(status, "ok");
         assert_eq!(output, "hello world");
 
-        let err_res = Ok(Err(anyhow::anyhow!("exec failed")));
+        let err_res = Err(anyhow::anyhow!("exec failed"));
         let (success, status, output) = format_command_result(err_res);
         assert!(!success);
         assert!(status.contains("failed: exec failed"));

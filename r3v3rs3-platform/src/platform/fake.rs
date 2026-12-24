@@ -60,6 +60,8 @@ pub struct FakeState {
     pub exec_error: Option<(String, String)>,
     /// A captured command that contains this text waits until the field changes.
     pub exec_hang: Option<String>,
+    /// The captured commands that ran past their limit and were killed.
+    pub exec_kills: Vec<String>,
     /// The files inside the containers, keyed by the container and the path.
     pub files: BTreeMap<(String, String), Vec<u8>>,
     /// A log read waits this long before it answers.
@@ -692,6 +694,24 @@ impl ContainerRuntime for FakeRuntime {
         match &self.check()?.exec_error {
             Some((part, error)) if text.contains(part) => bail!("{error}"),
             _ => Ok(b"hook output".to_vec()),
+        }
+    }
+
+    async fn exec_capture_within(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        limit: std::time::Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        let text = command.join(" ");
+        let run = self.exec_capture(name, command, env);
+        match tokio::time::timeout(limit, run).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.check()?.exec_kills.push(text);
+                bail!("the command still ran after {limit:?} and was killed")
+            }
         }
     }
 

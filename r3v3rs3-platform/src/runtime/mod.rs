@@ -228,6 +228,20 @@ pub trait ContainerRuntime: Send + Sync {
         anyhow::bail!("the runtime does not support a captured command");
     }
 
+    /// [`Self::exec_capture`] for a command that may run for `limit` at most. The runtime kills
+    /// every process of a command that still runs then, and only after that answers with an
+    /// error, so the caller can start the command again.
+    async fn exec_capture_within(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        limit: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        let _ = (name, command, env, limit);
+        anyhow::bail!("the runtime does not support a captured command");
+    }
+
     /// The resource usage of the container. Like the files of a container, only the local
     /// runtime carries it.
     async fn stats(&self, name: &ContainerName) -> anyhow::Result<ContainerStats> {

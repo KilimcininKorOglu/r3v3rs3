@@ -1042,7 +1042,7 @@ Her komut tanımı şunları içerir:
 
 Oluşturma ve güncelleme sırasında sunucu; komut adının ve komutun boş olmadığını, zamanlamanın ise geçerli biçimlerden biriyle tam eşleştiğini doğrular.
 
-Sunucu, süresi gelen komutları kontrol edip çalıştırmak için her 30 saniyede bir arka plan döngüsü yürütür. Mevcut bir komut **Düzenle** modal'ı üzerinden güncellenebilir (`PUT /api/apps/{id}/commands/{cmd_id}`) veya **Şimdi çalıştır** butonu ile anında elle de çalıştırılabilir. Her satırda son çalıştırma durumu, çıkış kodu ve süresi kaydedilir; **Çıktı** butonu ise en son çalıştırmanın stdout ve stderr çıktısını gösteren bir modal açar.
+Sunucu, süresi gelen komutları kontrol edip çalıştırmak için her 30 saniyede bir arka plan döngüsü yürütür. Mevcut bir komut **Düzenle** modal'ı üzerinden güncellenebilir (`PUT /api/apps/{id}/commands/{cmd_id}`) veya **Şimdi çalıştır** butonu ile anında elle de çalıştırılabilir. Her satırda son çalıştırma durumu, çıkış kodu ve süresi kaydedilir; **Çıktı** butonu ise en son çalıştırmanın stdout ve stderr çıktısını gösteren bir modal açar. Bir komut en fazla 5 dakika çalışır. Süre dolunca r3v3rs3 komutun process'lerini container içinde sonlandırır ve çalıştırmayı başarısız olarak kaydeder. Sonraki çalıştırma ancak bundan sonra başlar. **Şimdi çalıştır** isteğini gönderen bağlantısını kapatsa da bu kural geçerlidir.
 
 ### Hedefler
 

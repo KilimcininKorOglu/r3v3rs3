@@ -64,11 +64,14 @@ pub struct Timing {
     /// checkpoint over minutes, which keeps the I/O of a live server flat. Tests set it so a
     /// base backup does not wait for that spread.
     pub fast_checkpoint: bool,
+    /// The time that a scheduled command may run before its processes are killed.
+    pub command_timeout: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
         Self {
+            command_timeout: Duration::from_secs(300),
             health_timeout: Duration::from_secs(120),
             health_interval: Duration::from_secs(1),
             probe_timeout: Duration::from_secs(5),
