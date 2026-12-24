@@ -21,6 +21,24 @@ pub const ENABLED_ENV: &str = "R3V3RS3_FIREWALL_ENABLED";
 /// a firewall that the operator stops or starts shows up without a change of the settings.
 const WARNING_REFRESH: Duration = Duration::from_secs(60);
 
+/// The wait before a table that nft refused is applied again. Each further failure doubles
+/// the wait, up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// What the task reaches the host through.
+struct Host<D, N> {
+    /// Reads the warnings about the other firewalls of the host.
+    detect: D,
+    /// Runs an nft script.
+    nft: N,
+    refresh_every: Duration,
+    retry_first: Duration,
+}
+
+/// The next try of a table that nft refused, and the wait that led to it.
+type Retry = Option<(tokio::time::Instant, Duration)>;
+
 /// What the table should hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Wanted {
@@ -42,13 +60,13 @@ impl FirewallControl {
     pub fn spawn(ssh_dir: PathBuf) -> Self {
         let (wanted, receiver) = watch::channel(Wanted::Nothing);
         let status = Arc::new(Mutex::new(FirewallStatus::default()));
-        tokio::spawn(run(
-            receiver,
-            status.clone(),
-            ssh_dir,
-            crate::firewall_conflicts::detect,
-            WARNING_REFRESH,
-        ));
+        let host = Host {
+            detect: crate::firewall_conflicts::detect,
+            nft: |script: String| async move { run_nft(&script).await },
+            refresh_every: WARNING_REFRESH,
+            retry_first: RETRY_FIRST,
+        };
+        tokio::spawn(run(receiver, status.clone(), ssh_dir, host));
         Self { wanted, status }
     }
 
@@ -136,60 +154,98 @@ pub fn wanted_ports<'a>(
     all
 }
 
-/// Applies each wanted table, and reads the warnings again every `refresh_every` while the
-/// table is in place.
-async fn run<D, F>(
+/// Applies each wanted table, applies a table that nft refused again until it is in place, and
+/// reads the warnings again every `refresh_every` while the table is in place.
+async fn run<D, F, N, R>(
     mut receiver: watch::Receiver<Wanted>,
     status: Arc<Mutex<FirewallStatus>>,
     ssh_dir: PathBuf,
-    detect: D,
-    refresh_every: Duration,
+    host: Host<D, N>,
 ) where
     D: Fn() -> F,
     F: Future<Output = Vec<String>>,
+    N: Fn(String) -> R,
+    R: Future<Output = anyhow::Result<()>>,
 {
-    let mut refresh = tokio::time::interval(refresh_every);
+    let mut refresh = tokio::time::interval(host.refresh_every);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut retry: Retry = None;
     loop {
-        tokio::select! {
+        let last_wait = tokio::select! {
             changed = receiver.changed() => {
                 if changed.is_err() {
                     return;
                 }
-                let wanted = receiver.borrow_and_update().clone();
-                apply(&wanted, &status, &ssh_dir, &detect).await;
+                None
             }
-            _ = refresh.tick() => refresh_warnings(&status, &detect).await,
-        }
+            _ = retry_time(retry) => retry.map(|(_, wait)| wait),
+            _ = refresh.tick() => {
+                refresh_warnings(&status, &host.detect).await;
+                continue;
+            }
+        };
+        // The same wanted ports send no new change, so only a new try brings a refused table
+        // into place.
+        let wanted = receiver.borrow_and_update().clone();
+        let applied = apply(&wanted, &status, &ssh_dir, &host).await;
+        retry = next_retry(applied, last_wait, host.retry_first);
     }
 }
 
-async fn apply<D, F>(wanted: &Wanted, status: &Mutex<FirewallStatus>, ssh_dir: &Path, detect: &D)
+/// Waits for the next try of a refused table, and forever when no table was refused.
+async fn retry_time(retry: Retry) {
+    match retry {
+        Some((at, _)) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next try after an update: none when it worked, else after `first`, or after twice the
+/// last wait when a retry failed again.
+fn next_retry(applied: bool, last_wait: Option<Duration>, first: Duration) -> Retry {
+    if applied {
+        return None;
+    }
+    let wait = last_wait.map_or(first, |last| (last * 2).min(RETRY_MAX));
+    Some((tokio::time::Instant::now() + wait, wait))
+}
+
+/// Puts the wanted table in place. `false` tells that nft refused it.
+async fn apply<D, F, N, R>(
+    wanted: &Wanted,
+    status: &Mutex<FirewallStatus>,
+    ssh_dir: &Path,
+    host: &Host<D, N>,
+) -> bool
 where
     D: Fn() -> F,
     F: Future<Output = Vec<String>>,
+    N: Fn(String) -> R,
+    R: Future<Output = anyhow::Result<()>>,
 {
     let (script, enabled, ports) = match wanted {
-        Wanted::Nothing => return,
+        Wanted::Nothing => return true,
         Wanted::Remove => (render_removal(), false, Vec::new()),
         Wanted::Apply(ports) => {
             let rules = FirewallRules::new(ports.iter().copied(), &ssh_ports(ssh_dir));
             (render(&rules), true, rules.ports.into_iter().collect())
         }
     };
-    let result = run_nft(&script).await;
+    let result = (host.nft)(script).await;
+    let applied = result.is_ok();
     match &result {
         Ok(()) => info!(enabled, ports = ports.len(), "updated the firewall table"),
         Err(err) => error!(%err, "failed to update the firewall table"),
     }
     let warnings = match enabled {
-        true => detect().await,
+        true => (host.detect)().await,
         false => Vec::new(),
     };
     if let Ok(mut current) = status.lock() {
         *current = next_status(&current, enabled, ports, result);
         current.warnings = warnings;
     }
+    applied
 }
 
 /// Reads the warnings again while the status says the table is in place.
@@ -317,7 +373,13 @@ mod tests {
         }));
         let (_wanted, receiver) = watch::channel(Wanted::Nothing);
         let every = Duration::from_millis(20);
-        let task = tokio::spawn(run(receiver, status.clone(), PathBuf::new(), detect, every));
+        let host = Host {
+            detect,
+            nft: |_script: String| async { Ok(()) },
+            refresh_every: every,
+            retry_first: RETRY_FIRST,
+        };
+        let task = tokio::spawn(run(receiver, status.clone(), PathBuf::new(), host));
 
         // The operator runs `systemctl disable --now firewalld`.
         answer.lock().map_err(|e| anyhow::anyhow!("{e}"))?.clear();
@@ -345,6 +407,58 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         false
+    }
+
+    /// A table that nft refuses must reach the host without a change of the settings: the same
+    /// wanted ports send no new update, so a refused table would otherwise stay out of date
+    /// until the next restart. Here nft is busy twice, as with a held nftables lock.
+    #[tokio::test]
+    async fn a_refused_table_is_applied_again_until_it_is_in_place() -> anyhow::Result<()> {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nft = {
+            let runs = runs.clone();
+            move |_script: String| {
+                let run = runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    anyhow::ensure!(run >= 2, "nft failed: Resource busy");
+                    Ok(())
+                }
+            }
+        };
+        let host = Host {
+            detect: || async { Vec::new() },
+            nft,
+            refresh_every: Duration::from_secs(60),
+            retry_first: Duration::from_millis(10),
+        };
+        let status = Arc::new(Mutex::new(FirewallStatus::default()));
+        let (wanted, receiver) = watch::channel(Wanted::Nothing);
+        let task = tokio::spawn(run(receiver, status.clone(), PathBuf::new(), host));
+
+        let open: HostPort = "tcp/8443".parse()?;
+        wanted.send(Wanted::Apply(vec![open]))?;
+        let in_place = wait_for(|| status.lock().is_ok_and(|s| s.ports.contains(&open))).await;
+        task.abort();
+        assert!(in_place, "the refused table was never applied");
+        let current = status.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(current.error, None);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    /// The waits between the tries grow, so a host without nft is not asked every few
+    /// seconds, and they stop growing at the longest wait.
+    #[tokio::test]
+    async fn the_wait_between_two_tries_doubles_up_to_the_longest_wait() {
+        let first = Duration::from_secs(5);
+        assert!(next_retry(true, Some(first), first).is_none());
+        let wait = |retry: Retry| retry.map(|(_, wait)| wait);
+        assert_eq!(wait(next_retry(false, None, first)), Some(first));
+        assert_eq!(wait(next_retry(false, Some(first), first)), Some(first * 2));
+        assert_eq!(
+            wait(next_retry(false, Some(RETRY_MAX), first)),
+            Some(RETRY_MAX)
+        );
     }
 
     /// A failed nft run leaves the previous table, so the status must keep its ports and say
