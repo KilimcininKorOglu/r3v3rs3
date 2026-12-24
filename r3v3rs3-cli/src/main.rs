@@ -1620,12 +1620,22 @@ pub enum PlatformCommand {
     GetUpgradeStatus,
 }
 
-/// The client of every request. Only the connection has a time limit: many operations of the admin
-/// API answer after their work ended, and a transfer takes as long as its file needs. The TCP
-/// keepalive of reqwest ends the wait for a server that is gone.
+/// The client of every request to a r3v3rs3 server. Only the connection has a time limit: many
+/// operations of the admin API answer after their work ended, and a transfer takes as long as its
+/// file needs. The TCP keepalive of reqwest ends the wait for a server that is gone.
 fn http_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
+        .build()
+        .context("failed to build the HTTP client")
+}
+
+/// The client of `r3 update`. The release files come at once, so a server that sends nothing for 30
+/// seconds has stopped; a slow download that still moves goes on.
+fn release_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(30))
         .build()
         .context("failed to build the HTTP client")
 }
@@ -1657,10 +1667,10 @@ async fn main() -> anyhow::Result<()> {
         .install_default()
         .expect("failed to install the rustls crypto provider");
     let args = Args::parse();
-    let client = http_client()?;
     if let Command::Update = args.command {
-        return update(&client).await;
+        return update(&release_client()?).await;
     }
+    let client = http_client()?;
     let server =
         origin(args.server.as_deref().context(
             "this command needs the server origin, for example http://127.0.0.1:46492",
@@ -3445,6 +3455,38 @@ mod tests {
                 bail!("the command still waits after an hour");
             }
             upgraded = api.upgrade_server() => assert!(upgraded.is_err()),
+        }
+        Ok(())
+    }
+
+    /// Source: `r3 update` must end when the release server stops in the middle of a file. This
+    /// server announces a file and sends no byte of it.
+    #[tokio::test]
+    async fn a_download_that_stops_ends_the_update() -> anyhow::Result<()> {
+        let (listener, api) = local_api("http").await?;
+        let client = release_client()?;
+        let url = format!("{}/r3.tar.gz", api.server);
+        let stopped = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = [0u8; 4096];
+            anyhow::ensure!(
+                stream.read(&mut request).await? > 0,
+                "the client sent nothing"
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n")
+                .await?;
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            served = stopped => {
+                served?;
+                bail!("the download still waits after an hour");
+            }
+            file = download(&client, &url) => assert!(file.is_err()),
         }
         Ok(())
     }
