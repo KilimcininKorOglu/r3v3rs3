@@ -1,5 +1,6 @@
 //! Answers a request with the first redirect rule of its proxy that matches it.
 
+use super::redact::redact_uri;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::header::{HeaderValue, LOCATION};
@@ -22,9 +23,11 @@ pub fn redirect_rule<B>(
     rules.iter().find_map(|rule| {
         let location = rule.location(&subject)?;
         let value = HeaderValue::from_str(&location)
-            .inspect_err(
-                |err| warn!(%err, location, "the redirect target is not a valid header value"),
-            )
+            .inspect_err(|err| {
+                // The target can hold the query string of the client.
+                let location = redact_uri(&location);
+                warn!(%err, location, "the redirect target is not a valid header value");
+            })
             .ok()?;
         Response::builder()
             .status(rule.status.code())
