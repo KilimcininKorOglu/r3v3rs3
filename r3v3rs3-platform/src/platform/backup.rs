@@ -447,6 +447,28 @@ fn validate_backup_targets(config: &BackupConfig, stored: &BackupConfig) -> anyh
     Ok(())
 }
 
+/// Checks the schedule and the retention of the backup settings. The scheduler reads a schedule
+/// that it cannot parse as no schedule, so a wrong value would turn every scheduled backup off
+/// without an error.
+fn validate_backup_policy(config: &BackupConfig) -> anyhow::Result<()> {
+    if !config.schedule.is_empty() && !is_time_of_day(&config.schedule) {
+        bail!("the schedule must be a time of day from 00:00 to 23:59 as HH:MM, or empty");
+    }
+    if config.keep == 0 {
+        bail!("keep must be at least 1");
+    }
+    Ok(())
+}
+
+/// Whether the text is `HH:MM` with two digits each, from `00:00` to `23:59`.
+fn is_time_of_day(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let digits = [0, 1, 3, 4]
+        .iter()
+        .all(|&at| bytes.get(at).is_some_and(u8::is_ascii_digit));
+    bytes.len() == 5 && bytes[2] == b':' && digits && &text[..2] < "24" && &text[3..] < "60"
+}
+
 impl Platform {
     /// The backup settings stored in the platform database, or the defaults.
     pub async fn backup_config(&self) -> anyhow::Result<BackupConfig> {
@@ -461,9 +483,11 @@ impl Platform {
     /// without secrets; they live sealed in their own rows.
     pub async fn set_backup_config(&self, mut config: BackupConfig) -> anyhow::Result<()> {
         let stored = self.backup_config().await?;
-        validate_backup_targets(&config, &stored).map_err(|err| Error::InvalidBackupConfig {
-            reason: format!("{err:#}"),
-        })?;
+        validate_backup_policy(&config)
+            .and_then(|()| validate_backup_targets(&config, &stored))
+            .map_err(|err| Error::InvalidBackupConfig {
+                reason: format!("{err:#}"),
+            })?;
         let mut tx = self.store.pool().begin().await?;
         self.save_s3_secret(&mut tx, &mut config.s3).await?;
         self.save_sftp_secret(&mut tx, &mut config.sftp).await?;
@@ -3387,6 +3411,65 @@ mod tests {
             "{written} bytes reached the disk"
         );
         Ok(())
+    }
+
+    /// The schedule is a time of day as `HH:MM` and `keep` is the number of backups that survive
+    /// (the API description of `BackupConfig`). A value outside of that is refused and the
+    /// stored settings stay, because the scheduler would take no backup at all with it.
+    #[tokio::test]
+    async fn backup_settings_with_a_wrong_schedule_or_no_kept_backup_are_refused()
+    -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let valid = BackupConfig {
+            schedule: "03:30".into(),
+            keep: 2,
+            ..Default::default()
+        };
+        platform.set_backup_config(valid.clone()).await?;
+        let wrong_schedules = [
+            "25:00",
+            "24:00",
+            "03:60",
+            " 03:00",
+            "03:00 ",
+            "3:00",
+            "3:00 PM",
+            "03:00:00",
+            "0300",
+            "+3:00",
+            "03-00",
+            "aa:bb",
+            "٠٣:٠٠",
+        ];
+        for schedule in wrong_schedules {
+            let config = BackupConfig {
+                schedule: schedule.into(),
+                ..valid.clone()
+            };
+            let refused = platform.set_backup_config(config).await;
+            assert!(is_invalid_backup_config(&refused), "{schedule:?}");
+        }
+        let no_backup = BackupConfig {
+            keep: 0,
+            ..valid.clone()
+        };
+        let refused = platform.set_backup_config(no_backup).await;
+        assert!(is_invalid_backup_config(&refused));
+        assert_eq!(platform.backup_config().await?, valid);
+
+        for schedule in ["", "00:00", "23:59"] {
+            let config = BackupConfig {
+                schedule: schedule.into(),
+                ..valid.clone()
+            };
+            platform.set_backup_config(config).await?;
+        }
+        Ok(())
+    }
+
+    fn is_invalid_backup_config(result: &anyhow::Result<()>) -> bool {
+        let error = result.as_ref().err().and_then(|err| err.downcast_ref());
+        matches!(error, Some(Error::InvalidBackupConfig { .. }))
     }
 
     #[tokio::test]

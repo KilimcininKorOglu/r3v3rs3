@@ -427,6 +427,7 @@ Deleting an app keeps its backups: both folders are renamed to `<id>.deleted-<un
 
 Centralized backup settings (managed under the **Backups** console or via the direct storage settings link) configure the daily time in UTC that every database is backed up at, the number of backups per database that survive (the oldest go first), remote upload destinations, and heartbeat health checks:
 
+- **Schedule and retention**: The time is `HH:MM` from `00:00` to `23:59`, and an empty value turns the schedule off. The number of backups that survive is 1 or more. The server refuses every other value with `400 invalid_backup_config` and keeps the stored settings.
 - **S3**: An S3-compatible bucket endpoint with region, path prefix, access key, and secret key.
 - **SFTP**: Uploads dumps via SSH/SFTP specifying `host`, `port` (default 22), `user`, target `path`, the required `host_key` of the server, and an optional private key or password.
 - **rsync**: Transfers dumps using `rsync` over SSH to a remote target directory. A target over SSH needs the `host_key` of the server too. An `rsync://` target and a local directory have no host key, and `rsync://` does not encrypt the backups.

@@ -427,6 +427,7 @@ Bir uygulama silindiğinde yedekleri korunur: iki klasörün adı da `<id>.delet
 
 Merkezi yedekleme ayarları (**Yedekler** konsolunda veya doğrudan depolama bağlantısıyla yönetilir), her veritabanının yedeklendiği UTC'deki günlük saati, veritabanı başına kalacak yedek sayısını (en eskiler önce gider), uzak depolama hedeflerini ve nabız (heartbeat) izleme kontrolünü yapılandırır:
 
+- **Zamanlama ve saklama**: Saat `HH:MM` biçimindedir ve `00:00` ile `23:59` arasındadır. Boş değer zamanlamayı kapatır. Kalacak yedek sayısı 1 veya daha fazladır. Sunucu başka her değeri `400 invalid_backup_config` ile reddeder ve kayıtlı ayarları korur.
 - **S3**: Bucket'ı yolunda taşıyan bir `http` veya `https` endpoint, bir region, bir key prefix, bir access key ve secret key.
 - **SFTP**: `host`, `port` (varsayılan 22), `user`, hedef `path`, sunucunun zorunlu `host_key` değeri ve isteğe bağlı SSH private key (veya parola) ile aktarım.
 - **rsync**: SSH üzerinden uzak hedef dizine `rsync` ile yedek aktarımı. SSH kullanan hedef için de sunucunun `host_key` değeri gerekir. `rsync://` hedefinin ve yerel dizinin host key'i yoktur. `rsync://` yedekleri şifrelemeden gönderir.
