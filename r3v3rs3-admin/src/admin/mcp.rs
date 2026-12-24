@@ -6818,7 +6818,10 @@ impl McpServer {
         let mut config = monitor.get_config();
         apply_ct_config_overrides(&mut config, params);
 
-        monitor.save_config(config.clone()).map_err(tool_error)?;
+        monitor
+            .save_config(config.clone())
+            .await
+            .map_err(any_error)?;
 
         let record = AuditRecord::new(AuditAction::UpdateCtConfig)
             .summary("Updated Certificate Transparency monitor configuration via MCP");
@@ -6914,9 +6917,10 @@ impl McpServer {
             params.status.as_deref(),
             r3v3rs3_api::ct::CtAlertStatus::Dismissed,
         )?);
-        monitor.dismiss_alert(&params.id, status).map_err(|e| {
-            ErrorData::invalid_params(format!("failed to dismiss alert: {e}"), None)
-        })?;
+        monitor
+            .dismiss_alert(&params.id, status)
+            .await
+            .map_err(any_error)?;
 
         let record = AuditRecord::new(AuditAction::DismissCtAlert).summary(format!(
             "Dismissed Certificate Transparency alert {} via MCP",

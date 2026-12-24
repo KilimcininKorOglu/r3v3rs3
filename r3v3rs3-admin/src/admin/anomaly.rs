@@ -3,7 +3,9 @@
 use super::{AppError, AppState};
 use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
+use crate::config::file::write_atomic;
 use crate::stats;
+use anyhow::Context as _;
 use axum::{Extension, extract::State, response::Json};
 use r3v3rs3_api::anomaly::{
     AnomalyAlert, AnomalyAlertRules, AnomalyKind, AnomalySeverity, SystemAnomaliesSnapshot,
@@ -24,6 +26,8 @@ static ANOMALY_STATE: OnceLock<AnomalyMonitorState> = OnceLock::new();
 pub struct AnomalyMonitorState {
     config_dir: PathBuf,
     rules: Mutex<AnomalyAlertRules>,
+    /// Held while the rules are saved, so the file and the memory end with the same rules.
+    saving: tokio::sync::Mutex<()>,
     active_anomalies: Mutex<Vec<AnomalyAlert>>,
     recent_anomalies: Mutex<VecDeque<AnomalyAlert>>,
     cooldowns: Mutex<HashMap<AnomalyKind, Instant>>,
@@ -47,6 +51,7 @@ impl AnomalyMonitorState {
         Self {
             config_dir,
             rules: Mutex::new(rules),
+            saving: tokio::sync::Mutex::default(),
             active_anomalies: Mutex::new(Vec::new()),
             recent_anomalies: Mutex::new(VecDeque::new()),
             cooldowns: Mutex::new(HashMap::new()),
@@ -59,14 +64,16 @@ impl AnomalyMonitorState {
         *self.rules.lock().unwrap()
     }
 
-    pub fn save_rules(&self, new_rules: AnomalyAlertRules) -> Result<(), AppError> {
-        new_rules.validate().map_err(AppError::from)?;
+    /// Writes the rules to the disk and then applies them, so a rule that a restart would lose is
+    /// never reported as saved.
+    pub async fn save_rules(&self, new_rules: AnomalyAlertRules) -> Result<(), AppError> {
+        new_rules.validate()?;
+        let bytes = serde_json::to_vec_pretty(&new_rules).map_err(anyhow::Error::from)?;
+        let _saving = self.saving.lock().await;
+        write_atomic(&self.config_dir.join("anomaly_rules.json"), bytes)
+            .await
+            .context("cannot save the anomaly alert rules")?;
         *self.rules.lock().unwrap() = new_rules;
-
-        let rules_path = self.config_dir.join("anomaly_rules.json");
-        if let Ok(bytes) = serde_json::to_vec_pretty(&new_rules) {
-            let _ = std::fs::write(rules_path, bytes);
-        }
         Ok(())
     }
 
@@ -439,7 +446,7 @@ pub async fn update_rules(
         data.app_info.config_path.clone()
     };
     let monitor = get_or_init_state(&config_dir);
-    monitor.save_rules(rules)?;
+    monitor.save_rules(rules).await?;
 
     let record = AuditRecord::new(AuditAction::UpdateAnomalyRules).summary(format!(
         "Updated anomaly alert rules (enabled: {})",
@@ -510,5 +517,29 @@ mod tests {
         assert_eq!(second.current_rps, 30.0);
         assert_eq!(second.error_rate_5xx_percent, 10.0);
         assert_eq!(monitor.last_metrics(), second);
+    }
+
+    /// The requirement: rules that do not reach the disk are lost at the next start, so the save
+    /// fails and the old rules stay. A file in the place of the config directory refuses the write.
+    #[tokio::test]
+    async fn rules_that_cannot_be_written_are_not_applied() {
+        let dir = std::env::temp_dir().join(format!("r3-anomaly-save-{}", std::process::id()));
+        std::fs::write(&dir, b"a file").unwrap();
+        let monitor = AnomalyMonitorState::new(dir.clone());
+        let before = monitor.get_rules();
+        let mut changed = before;
+        changed.enabled = !before.enabled;
+
+        let refused = monitor.save_rules(changed).await;
+        assert!(matches!(refused, Err(AppError::Anyhow(_))));
+        assert_eq!(monitor.get_rules(), before);
+
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(monitor.save_rules(changed).await.is_ok());
+        assert_eq!(monitor.get_rules(), changed);
+        let restarted = AnomalyMonitorState::new(dir.clone()).get_rules();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(restarted, changed);
     }
 }

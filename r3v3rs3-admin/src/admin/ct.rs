@@ -1,8 +1,10 @@
 //! Certificate Transparency (CT) log monitor and rogue certificate detection engine.
 
-use super::AppState;
+use super::{AppError, AppState};
+use crate::config::file::write_atomic;
 use crate::server::rpc::acme::GetAcmeList;
 use crate::server::rpc::certs::GetCertList;
+use anyhow::Context as _;
 use r3v3rs3_api::auth::Role;
 use r3v3rs3_api::ct::{
     CtAlertStatus, CtEntriesQuery, CtLogEntry, CtMonitorConfig, CtMonitorStatus, parse_crt_sh_entry,
@@ -15,10 +17,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 static CT_STATES: Mutex<Option<HashMap<PathBuf, Arc<CtMonitorState>>>> = Mutex::new(None);
 const MAX_ENTRIES_CAPACITY: usize = 500;
+/// Every account with Read permission sees this text, so the path and the reason are in the log.
+const NOT_SAVED: &str = "the results were not saved to the disk, see the server log";
 /// A shorter interval of the settings counts as this one, so the public CT log is not queried
 /// all the time.
 const MIN_CHECK_INTERVAL_SECS: u64 = 300;
@@ -49,6 +53,8 @@ pub struct CtMonitorState {
     config_dir: PathBuf,
     config: Mutex<CtMonitorConfig>,
     entries: Mutex<Vec<CtLogEntry>>,
+    /// Held while the state is saved, so the file and the memory end with the same state.
+    saving: tokio::sync::Mutex<()>,
     status: Mutex<CtMonitorStatus>,
     /// The one permit of the running check. A check that ends early gives it back too.
     check_permit: Semaphore,
@@ -77,6 +83,7 @@ impl CtMonitorState {
             config_dir,
             config: Mutex::new(config),
             entries: Mutex::new(entries),
+            saving: tokio::sync::Mutex::default(),
             status: Mutex::new(status),
             check_permit: Semaphore::new(1),
         }
@@ -86,18 +93,19 @@ impl CtMonitorState {
         self.config.lock().unwrap().clone()
     }
 
-    pub fn save_config(&self, new_config: CtMonitorConfig) -> Result<(), Error> {
+    /// Writes the settings to the disk and then applies them, so a setting that a restart would
+    /// lose is never reported as saved.
+    pub async fn save_config(&self, new_config: CtMonitorConfig) -> Result<(), AppError> {
         new_config.validate()?;
-        let mut cfg = self.config.lock().unwrap();
-        *cfg = new_config.clone();
-        drop(cfg);
+        let _saving = self.saving.lock().await;
+        let entries = self.entries.lock().unwrap().clone();
+        self.write_to_disk(new_config.clone(), entries).await?;
 
         let mut st = self.status.lock().unwrap();
         st.enabled = new_config.enabled;
         st.monitored_domains = new_config.monitored_domains.clone();
         drop(st);
-
-        self.persist_to_disk();
+        *self.config.lock().unwrap() = new_config;
         Ok(())
     }
 
@@ -126,17 +134,19 @@ impl CtMonitorState {
             .collect()
     }
 
-    pub fn dismiss_alert(&self, id: &str, status: Option<CtAlertStatus>) -> Result<(), Error> {
-        let mut entries = self.entries.lock().unwrap();
-        let entry = entries
-            .iter_mut()
-            .find(|e| e.id == id)
-            .ok_or_else(|| Error::CtEntryNotFound { id: id.to_string() })?;
-
-        entry.status = status.unwrap_or(CtAlertStatus::Dismissed);
-        drop(entries);
-
-        self.persist_to_disk();
+    /// Writes the new state of the alert to the disk and then applies it. A check can add entries
+    /// during the write, so only the state of this entry changes in the memory.
+    pub async fn dismiss_alert(
+        &self,
+        id: &str,
+        status: Option<CtAlertStatus>,
+    ) -> Result<(), AppError> {
+        let status = status.unwrap_or(CtAlertStatus::Dismissed);
+        let _saving = self.saving.lock().await;
+        let mut entries = self.entries.lock().unwrap().clone();
+        set_entry_status(&mut entries, id, status)?;
+        self.write_to_disk(self.get_config(), entries).await?;
+        set_entry_status(&mut self.entries.lock().unwrap(), id, status)?;
         Ok(())
     }
 
@@ -180,7 +190,6 @@ impl CtMonitorState {
         if specific_domain.is_none() {
             self.finish_full_check(now_unix, &config, domains);
         }
-        self.persist_to_disk();
 
         let new_rogues = newly_discovered_rogues.len();
         // The entries are known from now on, so no later check reports them again. A task of its
@@ -192,8 +201,30 @@ impl CtMonitorState {
                 dispatch_failure_notification(&state, &fetch_errors.join(", ")).await;
             }
         });
+        self.save_check_results().await;
 
         Ok(new_rogues)
+    }
+
+    /// Writes the results of a check to the disk. The results stay in use when that fails, so the
+    /// status tells that the next start loses them.
+    async fn save_check_results(&self) {
+        let _saving = self.saving.lock().await;
+        let entries = self.entries.lock().unwrap().clone();
+        let Err(err) = self.write_to_disk(self.get_config(), entries).await else {
+            return;
+        };
+        error!("{err:#}");
+        let mut st = self.status.lock().unwrap();
+        st.last_check_status = "partial_error".to_string();
+        let failures = [st.last_error.take(), Some(NOT_SAVED.to_string())];
+        st.last_error = Some(
+            failures
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
     }
 
     fn integrate_entries(&self, found: Vec<CtLogEntry>) -> Vec<CtLogEntry> {
@@ -240,17 +271,35 @@ impl CtMonitorState {
         }
     }
 
-    fn persist_to_disk(&self) {
+    /// The caller holds `saving`, so an older state never replaces a newer one.
+    async fn write_to_disk(
+        &self,
+        config: CtMonitorConfig,
+        entries: Vec<CtLogEntry>,
+    ) -> anyhow::Result<()> {
         let data = CtPersistedData {
-            config: self.get_config(),
-            entries: self.entries.lock().unwrap().clone(),
+            config,
+            entries,
             last_check_at: self.status.lock().unwrap().last_check_at,
         };
-        let file_path = self.config_dir.join("ct_monitor.json");
-        if let Ok(bytes) = serde_json::to_vec_pretty(&data) {
-            let _ = std::fs::write(file_path, bytes);
-        }
+        let bytes = serde_json::to_vec_pretty(&data)?;
+        write_atomic(&self.config_dir.join("ct_monitor.json"), bytes)
+            .await
+            .context("cannot save the state of the Certificate Transparency monitor")
     }
+}
+
+fn set_entry_status(
+    entries: &mut [CtLogEntry],
+    id: &str,
+    status: CtAlertStatus,
+) -> Result<(), Error> {
+    let entry = entries
+        .iter_mut()
+        .find(|e| e.id == id)
+        .ok_or_else(|| Error::CtEntryNotFound { id: id.to_string() })?;
+    entry.status = status;
+    Ok(())
 }
 
 fn wildcard_base_matches(wildcard_name: &str, other: &str) -> bool {
@@ -645,6 +694,61 @@ mod tests {
             monitor.finish_full_check(now, &config, Vec::new());
             let next = monitor.get_status().next_check_at.unwrap();
             assert!(next >= now + earliest, "{interval}: {next}");
+        }
+    }
+
+    /// The requirement: a setting or a dismissed alert that does not reach the disk is lost at the
+    /// next start, so the save fails and the old state stays. The results of a check stay in use,
+    /// and the status tells that they are not saved. A file in the place of the config directory
+    /// refuses the write.
+    #[tokio::test]
+    async fn a_state_that_cannot_be_written_is_not_reported_as_saved() {
+        let dir = std::env::temp_dir().join(format!("r3-ct-save-{}", std::process::id()));
+        std::fs::write(&dir, b"a file").unwrap();
+        let monitor = CtMonitorState::new(dir.clone());
+        let entry = CtLogEntry {
+            id: "1".into(),
+            domain: "example.com".into(),
+            issuer_name: "CN=Unknown CA".into(),
+            common_name: "example.com".into(),
+            san: Vec::new(),
+            serial_number: "01".into(),
+            logged_at: None,
+            not_before: None,
+            not_after: None,
+            is_rogue: true,
+            rogue_reason: None,
+            status: CtAlertStatus::Investigating,
+        };
+        assert_eq!(monitor.integrate_entries(vec![entry]).len(), 1);
+        let before = monitor.get_config();
+        let changed = CtMonitorConfig {
+            enabled: !before.enabled,
+            ..before.clone()
+        };
+        let state_of =
+            |monitor: &CtMonitorState| monitor.list_entries(CtEntriesQuery::default())[0].status;
+
+        let refused = monitor.save_config(changed.clone()).await;
+        assert!(matches!(refused, Err(AppError::Anyhow(_))));
+        assert_eq!(monitor.get_config(), before);
+        assert_eq!(monitor.get_status().enabled, before.enabled);
+        let refused = monitor.dismiss_alert("1", None).await;
+        assert!(matches!(refused, Err(AppError::Anyhow(_))));
+        assert_eq!(state_of(&monitor), CtAlertStatus::Investigating);
+        monitor.save_check_results().await;
+        assert_eq!(monitor.get_status().last_error.as_deref(), Some(NOT_SAVED));
+        assert_eq!(state_of(&monitor), CtAlertStatus::Investigating);
+
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(monitor.save_config(changed.clone()).await.is_ok());
+        assert!(monitor.dismiss_alert("1", None).await.is_ok());
+        let restarted = CtMonitorState::new(dir.clone());
+        std::fs::remove_dir_all(&dir).unwrap();
+        for monitor in [&monitor, &restarted] {
+            assert_eq!(monitor.get_config(), changed);
+            assert_eq!(state_of(monitor), CtAlertStatus::Dismissed);
         }
     }
 

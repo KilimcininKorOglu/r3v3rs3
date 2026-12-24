@@ -352,7 +352,7 @@ pub async fn put_ct_config(
     caller.authorize(Permission::Edit)?;
     let config_dir = state.data.lock().await.app_info.config_path.clone();
     let monitor = super::ct::get_or_init_state(&config_dir);
-    monitor.save_config(body.config.clone())?;
+    monitor.save_config(body.config.clone()).await?;
     let record = crate::audit::AuditRecord::new(AuditAction::UpdateCtConfig)
         .summary("Updated Certificate Transparency monitor configuration");
     state
@@ -444,7 +444,7 @@ pub async fn dismiss_ct_alert(
     caller.authorize(Permission::Edit)?;
     let config_dir = state.data.lock().await.app_info.config_path.clone();
     let monitor = super::ct::get_or_init_state(&config_dir);
-    monitor.dismiss_alert(&body.id, body.status)?;
+    monitor.dismiss_alert(&body.id, body.status).await?;
     let record = crate::audit::AuditRecord::new(AuditAction::DismissCtAlert).summary(format!(
         "Dismissed Certificate Transparency alert for entry {}",
         body.id
