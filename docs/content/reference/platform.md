@@ -521,19 +521,19 @@ An app runs one deployment at a time. A second deploy, a rollback or a deletion 
 
 `POST /api/apps/{id}/stop` stops the containers of the running deployment of an app and keeps them. A Compose app runs `docker compose stop`. The domains of a stopped app answer `503` with the page of the error page theme, and the app list and the app page show it as stopped. A stopped container stays stopped after a restart of Docker or of the server, and a platform prune keeps it.
 
-`POST /api/apps/{id}/start` starts the same containers again without a build, a pull or a new container (`docker compose start` for a Compose app), and the domains route to them again. `POST /api/apps/{id}/restart` stops and starts the containers; a stopped app only starts. An app without a running deployment answers `400 app_not_deployed`. The three operations need the Edit permission, write the audit actions `stop_app`, `start_app` and `restart_app`, and are the MCP tools of the same names and `r3 app stop|start|restart <id>`. On the app page they are the **Stop**, **Start** and **Restart** buttons.
+`POST /api/apps/{id}/start` starts the same containers again without a build, a pull or a new container (`docker compose start` for a Compose app), and the domains route to them again. `POST /api/apps/{id}/restart` stops and starts the containers; a stopped app only starts. An app without a running deployment answers `409 app_not_deployed`. The three operations need the Edit permission, write the audit actions `stop_app`, `start_app` and `restart_app`, and are the MCP tools of the same names and `r3 app stop|start|restart <id>`. On the app page they are the **Stop**, **Start** and **Restart** buttons.
 
 While an app is stopped, r3v3rs3 starts none of its automatic jobs: a webhook push or preview deployment (the webhook answers `202` with the outcome `skipped_stopped`), an image auto-update, a pending deployment whose window opens, a scheduled command and a scheduled database backup wait. Each skipped job is written once per stop to the audit log as `skip_stopped_app`. A manual deployment runs the app again and clears its stopped state.
 
 ### Rollback
 
-`POST /api/deployments/{id}/rollback` starts a new deployment with the image digest, the container settings and the environment variables of an earlier deployment. The domains and the other [settings of the proxy](#apps) do not go back: they stay as you saved them last. The digest, not the tag, selects the image, so a rollback runs the same image even after the tag moved. A deployment that failed before it pulled its image has no digest and answers `400 rollback_unavailable`.
+`POST /api/deployments/{id}/rollback` starts a new deployment with the image digest, the container settings and the environment variables of an earlier deployment. The domains and the other [settings of the proxy](#apps) do not go back: they stay as you saved them last. The digest, not the tag, selects the image, so a rollback runs the same image even after the tag moved. A deployment that failed before it pulled its image has no digest and answers `409 rollback_unavailable`.
 
 A rollback does not change the saved settings of the app. When they differ from the settings of the deployment that runs, the notice of the app page says that the app runs an earlier deployment, and the app has `deploy_needed: true` and `running_rollback: true`. The next deployment runs the saved settings again.
 
 A rollback of a Git app starts the built image again and does not build. r3v3rs3 keeps the images of the 5 newest deployments of an app and of its running deployment, and removes older ones. A rollback to a deployment whose image is removed fails with the message `the image ... is no longer present`.
 
-A rollback of a Compose app clones the recorded commit of the earlier deployment and runs `docker compose up --build` again, with the container settings and the environment variables of that deployment. A Compose deployment that failed before it recorded its commit answers `400 rollback_unavailable`.
+A rollback of a Compose app clones the recorded commit of the earlier deployment and runs `docker compose up --build` again, with the container settings and the environment variables of that deployment. A Compose deployment that failed before it recorded its commit answers `409 rollback_unavailable`.
 
 ### Deployment Approval and Deploy Windows
 

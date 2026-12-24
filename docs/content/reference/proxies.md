@@ -841,7 +841,7 @@ The "Access Lists" page of the WebUI adds, changes and deletes the lists. The "A
 - A route without its own list or override uses the settings of the proxy, including the list of the proxy.
 - A proxy or a route with a list cannot also set its own IP filter or authentication. The admin API answers `400 access_list_conflict`.
 - A proxy that names an unknown list gets `400 access_list_not_found`. When the list is missing at runtime, the proxy or the route answers every client with `403 Forbidden`.
-- A list that a proxy or a route uses cannot be deleted. The admin API answers `400 access_list_in_use`.
+- A list that a proxy or a route uses cannot be deleted. The admin API answers `409 access_list_in_use`.
 
 `access_lists.toml` in the configuration directory holds the lists. r3v3rs3 writes the file with mode `0600`, because it holds the password hashes and the token digests. The admin API does not return the hashes, like the proxy authentication.
 

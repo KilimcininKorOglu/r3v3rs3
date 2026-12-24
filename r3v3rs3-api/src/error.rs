@@ -676,6 +676,15 @@ impl Error {
             // RFC 4918 section 11.5: the server cannot store what the request needs.
             Self::ServerDiskFull { .. } => 507,
             Self::AccountExists { .. }
+            | Self::IdAlreadyExists { .. }
+            | Self::DnsCredentialNameTaken { .. }
+            | Self::CertificateInUse { .. }
+            | Self::AccessListInUse { .. }
+            | Self::DnsCredentialInUse { .. }
+            | Self::AppNotDeployed { .. }
+            | Self::RollbackUnavailable { .. }
+            | Self::DeploymentNotPendingApproval { .. }
+            | Self::DeploymentNotActive { .. }
             | Self::AppNameExists { .. }
             | Self::AppBusy { .. }
             | Self::UpgradeRunning
@@ -697,6 +706,7 @@ impl Error {
             | Self::PlatformFailed
             | Self::FailedToInvokeRpc => 503,
             Self::NotificationFailed { .. }
+            | Self::AcmeAccountCreationFailed
             | Self::GitProviderFailed { .. }
             | Self::FailedToRefreshAppStore
             | Self::FailedToRefreshEngines
@@ -710,6 +720,9 @@ impl Error {
             | Self::ReleaseVersionNotSet
             | Self::FailedToHashPassword
             | Self::FailedToLoadAccounts
+            | Self::FailedToCreateAccount
+            | Self::FailedToLoadDnsCredentials
+            | Self::FailedToBuildDnsResolver { .. }
             | Self::FailedToLoadAppProxySettings
             | Self::FailedToCreateCertificateArchive
             | Self::FailedToListNetworkInterfaces
@@ -744,6 +757,43 @@ mod tests {
         assert_eq!(Error::FailedToRefreshAppStore.status_code(), 502);
         assert_eq!(Error::Unauthorized.status_code(), 401);
         assert_eq!(Error::Forbidden.status_code(), 403);
+    }
+
+    /// RFC 9110 section 15.5.10: 409 tells that the request conflicts with the current state, so
+    /// the client can solve the conflict and send it again. A name that is taken, a resource in
+    /// use and an app or a deployment in another state are such conflicts.
+    #[test]
+    fn a_conflict_with_the_current_state_answers_409() {
+        let (id, name) = (ShortId::new(), || "main".to_string());
+        for err in [
+            Error::IdAlreadyExists { id },
+            Error::DnsCredentialNameTaken { name: name() },
+            Error::CertificateInUse { id },
+            Error::AccessListInUse { id },
+            Error::DnsCredentialInUse { name: name() },
+            Error::AppNotDeployed { name: name() },
+            Error::RollbackUnavailable { id },
+            Error::DeploymentNotPendingApproval { id },
+            Error::DeploymentNotActive { id },
+        ] {
+            assert_eq!(err.status_code(), 409, "{err}");
+        }
+    }
+
+    /// RFC 9110 sections 15.6.1 and 15.6.3: a failure of the server itself is 500, and a failure
+    /// of the server behind it, here the certificate authority, is 502. Neither is the fault of
+    /// the request.
+    #[test]
+    fn a_failure_of_the_server_is_no_client_error() {
+        let reason = "no nameserver".to_string();
+        for (err, status) in [
+            (Error::FailedToLoadDnsCredentials, 500),
+            (Error::FailedToCreateAccount, 500),
+            (Error::FailedToBuildDnsResolver { reason }, 500),
+            (Error::AcmeAccountCreationFailed, 502),
+        ] {
+            assert_eq!(err.status_code(), status, "{err}");
+        }
     }
 
     /// `IdNotFound` answers for tokens, proxies, apps and every other resource, so its message
