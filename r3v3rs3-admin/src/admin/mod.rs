@@ -721,7 +721,7 @@ const MAX_HOOK_BODY: usize = 5 * 1024 * 1024;
 /// Maximum body limit for application file uploads (100MB).
 const MAX_APP_FILE_BODY: usize = 100 * 1024 * 1024;
 
-/// Maximum body limit for volume archives and disaster recovery bundles (512MB).
+/// Maximum body limit for volume archives (512MB).
 const MAX_ARCHIVE_BODY: usize = 512 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -1029,10 +1029,7 @@ fn platform_routes() -> OpenApiRouter<AppState> {
                 .routes(routes!(disaster_recovery::download))
                 .routes(routes!(disaster_recovery::delete))
                 .routes(routes!(disaster_recovery::restore))
-                .routes(
-                    routes!(disaster_recovery::restore_upload)
-                        .layer(DefaultBodyLimit::max(MAX_ARCHIVE_BODY)),
-                ),
+                .routes(routes!(disaster_recovery::restore_upload)),
         )
         .nest(
             "/git/connections",

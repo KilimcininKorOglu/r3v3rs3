@@ -15,7 +15,7 @@ use r3v3rs3::config::new_appinfo;
 use r3v3rs3::config::sqlite::SqliteStorage;
 use r3v3rs3::config::storage::Storage;
 use r3v3rs3::log::DatabaseLayer;
-use r3v3rs3::platform::dr_restore::{apply_pending_restore, has_pending_restore};
+use r3v3rs3::platform::dr_restore::{apply_pending_restore, discard_uploads, has_pending_restore};
 use r3v3rs3::runtime::docker::DockerCli;
 use r3v3rs3::server::upgrade::{Handover, Inherited, ProcessRequest, UPGRADE_IPC_FD};
 use r3v3rs3::server::{Server, ServerChannels};
@@ -420,6 +420,10 @@ async fn load_state(
     webui: SocketAddr,
     previous: Option<u32>,
 ) -> anyhow::Result<(AppConfig, InheritedState)> {
+    // The previous process of an upgrade can still receive one.
+    if previous.is_none() {
+        discard_uploads(config_dir);
+    }
     if !has_pending_restore(config_dir)? {
         let local = read_local_config(config_dir).await?;
         return Ok((local, inherit(webui).await?));

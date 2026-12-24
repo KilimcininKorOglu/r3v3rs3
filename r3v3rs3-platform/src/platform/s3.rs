@@ -868,6 +868,39 @@ mod tests {
         );
     }
 
+    /// The requirement: the copy of a disaster recovery backup goes to the bucket in parts too, and
+    /// the parts are the bundle of the local backup.
+    #[tokio::test]
+    async fn a_large_disaster_recovery_backup_goes_up_in_parts() {
+        let (server, seen) = multipart_bucket(None).await;
+        let (platform, dir) = crate::platform::tests::platform().await.unwrap();
+        crate::platform::tests::set_s3(&platform, &server.url(), "db")
+            .await
+            .unwrap();
+        let (_file_dir, large, _) = random_file(PART_SIZE as usize + 5).await;
+        std::fs::create_dir_all(dir.0.join("certs")).unwrap();
+        std::fs::rename(large, dir.0.join("certs/large.pem")).unwrap();
+
+        let entry = crate::platform::disaster_recovery::create_dr_backup(
+            &dir.0,
+            Some("passphrase"),
+            true,
+            Some(&platform),
+        )
+        .await
+        .unwrap();
+        assert!(entry.s3_replicated);
+        let name = format!("disaster-recovery/{}.r3bundle", entry.id);
+        let seen = seen.lock().unwrap();
+        let parts: Vec<_> = seen.iter().filter(|(m, _, _)| m == "PUT").collect();
+        for (_, path, body) in &parts {
+            assert!(path.starts_with(&format!("/bucket/db/{name}?")), "{path}");
+            assert!(body.len() as u64 <= PART_SIZE, "{} bytes", body.len());
+        }
+        let joined: Vec<u8> = parts.iter().flat_map(|(_, _, body)| body.clone()).collect();
+        assert!(joined == std::fs::read(dir.0.join(name)).unwrap());
+    }
+
     /// A part that the bucket refuses fails the upload, and the upload is aborted, so the parts
     /// sent before it do not stay in the bucket.
     #[tokio::test]

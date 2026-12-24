@@ -473,7 +473,11 @@ async fn finish_helper(
 }
 
 /// Writes a request body into `dest` within the room of the disk.
-async fn receive<S, E>(mut body: S, dest: &Path, room: &mut DiskRoom) -> anyhow::Result<u64>
+pub(super) async fn receive<S, E>(
+    mut body: S,
+    dest: &Path,
+    room: &mut DiskRoom,
+) -> anyhow::Result<u64>
 where
     S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
     E: std::fmt::Display,

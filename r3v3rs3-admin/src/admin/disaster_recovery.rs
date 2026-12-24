@@ -4,14 +4,14 @@ use super::{AppError, AppState};
 use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
 use crate::platform::disaster_recovery::{
-    create_dr_backup, delete_dr_backup, download_dr_backup, list_dr_backups,
+    create_dr_backup, delete_dr_backup, list_dr_backups, open_dr_backup,
 };
-use crate::platform::dr_restore::{StagedRestore, stage_backup_restore, stage_restore};
+use crate::platform::dr_restore::{StagedRestore, stage_backup_restore, stage_uploaded_restore};
 use crate::server::upgrade::ProcessRequest;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::platform::{
@@ -87,26 +87,18 @@ pub async fn download(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
-) -> Result<Response, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     caller.authorize_platform(Permission::Admin)?;
     let config_dir = state.data.lock().await.app_info.config_path.clone();
-    let bytes = download_dr_backup(&config_dir, &id)
+    let file = open_dr_backup(&config_dir, &id)
         .await
         .map_err(platform_error)?;
-
-    let filename = format!("{id}.r3bundle");
-    let response = (
-        [
-            ("content-type", "application/octet-stream"),
-            (
-                "content-disposition",
-                &format!("attachment; filename=\"{filename}\""),
-            ),
-        ],
-        bytes,
-    )
-        .into_response();
-    Ok(response)
+    let kind = ("application/octet-stream", "backup.r3bundle");
+    Ok(super::backups::file_response(
+        file,
+        kind,
+        &format!("{id}.r3bundle"),
+    ))
 }
 
 /// Deletes one disaster recovery backup.
@@ -207,12 +199,13 @@ pub async fn restore_upload(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<Json<usize>, AppError> {
     caller.authorize_platform(Permission::Admin)?;
     let passphrase = headers.get("x-passphrase").and_then(|v| v.to_str().ok());
     let config_dir = state.data.lock().await.app_info.config_path.clone();
-    let staged = stage_restore(&config_dir, &body, passphrase)
+    // The body streams to the disk; the free space bounds it while it arrives.
+    let staged = stage_uploaded_restore(&config_dir, body.into_data_stream(), passphrase)
         .await
         .map_err(platform_error)?;
     let record = AuditRecord::new(AuditAction::RestoreDisasterRecoveryUpload)

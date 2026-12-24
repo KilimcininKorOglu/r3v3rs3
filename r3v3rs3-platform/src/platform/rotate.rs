@@ -918,16 +918,17 @@ mod tests {
     }
 
     async fn backup(dir: &Path) -> anyhow::Result<Vec<u8>> {
-        use crate::platform::disaster_recovery::{
-            collect_bundle_files, encrypt_dr_bundle, pack_tar_gz,
-        };
-        let archive = pack_tar_gz(&collect_bundle_files(dir).await?)?;
-        encrypt_dr_bundle(&archive, "restore-passphrase")
+        let path = dir.join("backup.r3bundle");
+        crate::platform::disaster_recovery::write_bundle(dir, &path, "restore-passphrase").await?;
+        Ok(std::fs::read(path)?)
     }
 
     async fn restore(dir: &Path, bundle: &[u8]) -> anyhow::Result<()> {
         use crate::platform::dr_restore::{apply_pending_restore, stage_restore};
-        stage_restore(dir, bundle, Some("restore-passphrase"))
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("restore.r3bundle");
+        std::fs::write(&path, bundle)?;
+        stage_restore(dir, &path, Some("restore-passphrase"))
             .await?
             .commit()?;
         apply_pending_restore(dir).await

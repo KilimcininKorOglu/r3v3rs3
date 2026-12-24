@@ -7,9 +7,12 @@
 //!    the process opens the database. An interrupted run is completed by the next one.
 
 use super::disaster_recovery::{
-    DATABASES, decrypt_dr_bundle, download_dr_backup, is_state_file, required_passphrase,
-    unpack_tar_gz, validate_no_symlinks_in_path,
+    DATABASES, RESTORE_RESERVE, existing_bundle, is_state_file, required_passphrase, unpack_tar_gz,
+    validate_no_symlinks_in_path,
 };
+use super::dr_bundle::open_bundle;
+use super::transfer::{DiskRoom, Scratch};
+use super::volume_backup::receive;
 use crate::audit::{AuditRecord, AuditStore as _, SqliteAuditStore};
 use crate::config::DATABASE_FILE;
 use crate::config::sqlite::SqliteStorage;
@@ -27,6 +30,7 @@ use tracing::{info, warn};
 
 const STAGING_DIR: &str = ".disaster-recovery-staging";
 const PENDING_DIR: &str = ".disaster-recovery-pending";
+const UPLOAD_DIR: &str = ".disaster-recovery-upload";
 
 /// Primary SQLite result codes: https://www.sqlite.org/rescode.html
 const SQLITE_BUSY: i32 = 5;
@@ -36,13 +40,14 @@ const SQLITE_NOTADB: i32 = 26;
 /// Only one restore uses the staging directory at a time.
 static STAGING: Mutex<()> = Mutex::const_new(());
 
-/// The staging directory. It holds decrypted secrets, so it goes when the restore stops early.
-struct StagingDir(PathBuf);
+/// A directory for decrypted secrets, which only the server account can read. It goes with the
+/// value.
+pub(super) struct PrivateDir(pub(super) PathBuf);
 
-impl StagingDir {
-    fn create(config_dir: &Path) -> anyhow::Result<Self> {
+impl PrivateDir {
+    /// Creates the directory again when an earlier process left it.
+    pub(super) fn create(path: PathBuf) -> anyhow::Result<Self> {
         use std::os::unix::fs::DirBuilderExt as _;
-        let path = config_dir.join(STAGING_DIR);
         remove_dir(&path)?;
         fs::DirBuilder::new()
             .mode(0o700)
@@ -52,10 +57,10 @@ impl StagingDir {
     }
 }
 
-impl Drop for StagingDir {
+impl Drop for PrivateDir {
     fn drop(&mut self) {
         if let Err(err) = remove_dir(&self.0) {
-            warn!("the staging directory of the restore stays: {err:#}");
+            warn!("a directory with decrypted secrets stays: {err:#}");
         }
     }
 }
@@ -63,32 +68,74 @@ impl Drop for StagingDir {
 /// A checked bundle that waits for its `commit`. Without it the bundle is dropped.
 pub struct StagedRestore {
     config_dir: PathBuf,
-    staging: StagingDir,
+    staging: PrivateDir,
     files: usize,
     _turn: MutexGuard<'static, ()>,
 }
 
-/// Unpacks and checks a bundle next to the live files. The config directory keeps its state.
+/// Unpacks and checks a bundle file next to the live files. The config directory keeps its state.
 pub async fn stage_restore(
     config_dir: &Path,
-    bundle: &[u8],
+    bundle: &Path,
     passphrase: Option<&str>,
 ) -> anyhow::Result<StagedRestore> {
-    let archive = decrypt_dr_bundle(bundle, required_passphrase(passphrase)?)?;
+    let passphrase = required_passphrase(passphrase)?.to_owned();
     let turn = STAGING.lock().await;
-    fs::create_dir_all(config_dir)?;
-    let staging = StagingDir::create(config_dir)?;
-    let files = unpack_tar_gz(&archive, &staging.0)?;
-    open_staged_state(&staging.0).await?;
-    for file in relative_files(&staging.0)? {
-        validate_no_symlinks_in_path(config_dir, &file)?;
+    let (config_dir, bundle) = (config_dir.to_owned(), bundle.to_owned());
+    // The thread keeps the turn and the directory, because it goes on when the request is dropped.
+    let staged =
+        tokio::task::spawn_blocking(move || unpack_bundle(config_dir, &bundle, &passphrase, turn))
+            .await??;
+    open_staged_state(&staged.staging.0).await?;
+    for file in relative_files(&staged.staging.0)? {
+        validate_no_symlinks_in_path(&staged.config_dir, &file)?;
     }
+    Ok(staged)
+}
+
+fn unpack_bundle(
+    config_dir: PathBuf,
+    bundle: &Path,
+    passphrase: &str,
+    turn: MutexGuard<'static, ()>,
+) -> anyhow::Result<StagedRestore> {
+    let archive = open_bundle(bundle, passphrase)?;
+    fs::create_dir_all(&config_dir)?;
+    let staging = PrivateDir::create(config_dir.join(STAGING_DIR))?;
+    let mut room = DiskRoom::with_reserve(&config_dir, RESTORE_RESERVE)?;
+    let files = unpack_tar_gz(archive, &staging.0, &mut room)?;
     Ok(StagedRestore {
-        config_dir: config_dir.to_owned(),
+        config_dir,
         staging,
         files,
         _turn: turn,
     })
+}
+
+/// Stages the restore of an uploaded bundle. The upload goes to the disk while it arrives.
+pub async fn stage_uploaded_restore<S, E>(
+    config_dir: &Path,
+    upload: S,
+    passphrase: Option<&str>,
+) -> anyhow::Result<StagedRestore>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    required_passphrase(passphrase)?;
+    let scratch = Scratch::new(&config_dir.join(UPLOAD_DIR)).await?;
+    let bundle = scratch.path("upload.r3bundle");
+    let mut room = DiskRoom::with_reserve(config_dir, RESTORE_RESERVE)?;
+    receive(upload, &bundle, &mut room).await?;
+    stage_restore(config_dir, &bundle, passphrase).await
+}
+
+/// Removes the uploads that a killed process left. Call it while no other process serves the
+/// panel of this config directory.
+pub fn discard_uploads(config_dir: &Path) {
+    if let Err(err) = remove_dir(&config_dir.join(UPLOAD_DIR)) {
+        warn!("an interrupted upload of a backup stays: {err:#}");
+    }
 }
 
 /// Stages the restore of a backup of this server.
@@ -98,7 +145,7 @@ pub async fn stage_backup_restore(
     passphrase: Option<&str>,
 ) -> anyhow::Result<StagedRestore> {
     required_passphrase(passphrase)?;
-    let bundle = download_dr_backup(config_dir, id).await?;
+    let bundle = existing_bundle(config_dir, id)?;
     stage_restore(config_dir, &bundle, passphrase).await
 }
 
@@ -267,7 +314,7 @@ fn move_files(from: &Path, to: &Path) -> anyhow::Result<()> {
 }
 
 /// The files below `dir` as paths relative to it.
-fn relative_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+pub(super) fn relative_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut open = vec![dir.to_owned()];
     while let Some(current) = open.pop() {
@@ -294,7 +341,7 @@ fn sync_parents(dir: &Path) -> anyhow::Result<()> {
     sync_path(dir)
 }
 
-fn sync_path(path: &Path) -> anyhow::Result<()> {
+pub(super) fn sync_path(path: &Path) -> anyhow::Result<()> {
     fs::File::open(path)
         .and_then(|file| file.sync_all())
         .with_context(|| format!("cannot sync {}", path.display()))

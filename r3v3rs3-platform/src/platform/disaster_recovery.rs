@@ -4,27 +4,25 @@
 //! ports, proxies, access lists, ACME certificates, user accounts, platform.db (SQLite database),
 //! platform secrets key, and cluster sealing keys into an AES-256-GCM encrypted `.r3bundle`.
 
-use super::dr_restore::{apply_pending_restore, ensure_database_closed, stage_restore};
+use super::dr_bundle::BundleWriter;
+use super::dr_restore::{
+    PrivateDir, apply_pending_restore, ensure_database_closed, stage_restore, sync_path,
+};
+use super::transfer::{DiskRoom, Scratch, sha256_file};
 use crate::config::{DATABASE_FILE, KEY_FILE, KEY_FILE_NEW, KEY_FILE_OLD};
-use anyhow::{Context as _, anyhow};
-use argon2::Argon2;
-use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use anyhow::Context as _;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use r3v3rs3_api::platform::DisasterRecoveryBackupEntry;
-use sha2::{Digest, Sha256};
 use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tar::Header;
 
-const DR_MAGIC: &[u8; 4] = b"R3DR";
-const DR_VERSION: u8 = 2;
-pub const SALT_LEN: usize = 16;
-const AAD_BYTES: &[u8] = b"r3v3rs3-disaster-recovery";
 pub const DISASTER_RECOVERY_DIR: &str = "disaster-recovery";
 
 /// The files of a backup in the order of their reads. A key rotation can run at the same time, so
@@ -60,115 +58,17 @@ pub(super) fn is_state_file(name: &str) -> bool {
     ROOT_CONFIG_FILES.contains(&name) && (name.ends_with(".db") || name.ends_with(".toml"))
 }
 
-/// Derives a 32-byte AES-256 key from a passphrase and salt using Argon2id.
-pub fn derive_dr_key(passphrase: &str, salt: &[u8; SALT_LEN]) -> anyhow::Result<[u8; 32]> {
-    let mut key = [0u8; 32];
-    Argon2::default()
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
-        .map_err(|e| anyhow!("failed to derive key with Argon2id: {e}"))?;
-    Ok(key)
+/// The content of a file at the root of the bundle.
+enum Content {
+    Bytes(Vec<u8>),
+    /// A copy of a database, which can be too large for the memory.
+    Snapshot(PathBuf),
 }
 
-/// Legacy V1 key derivation using iterated SHA-256 (supported for backwards compatibility when decrypting).
-fn derive_dr_key_v1(passphrase: &str, salt: &[u8; SALT_LEN]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"R3DR-KDF-V1");
-    hasher.update(salt);
-    hasher.update(passphrase.as_bytes());
-    let mut round = hasher.finalize();
-    for i in 0..10_000u32 {
-        let mut h = Sha256::new();
-        h.update(round);
-        h.update(i.to_le_bytes());
-        h.update(salt);
-        h.update(passphrase.as_bytes());
-        round = h.finalize();
-    }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&round);
-    key
-}
-
-/// Encrypts raw bundle bytes with AES-256-GCM and prepends the magic header, version, salt, and nonce.
-pub fn encrypt_dr_bundle(payload: &[u8], passphrase: &str) -> anyhow::Result<Vec<u8>> {
-    let pass = passphrase.trim();
-    if pass.is_empty() {
-        anyhow::bail!("passphrase must not be empty");
-    }
-    let random = SystemRandom::new();
-    let mut salt = [0u8; SALT_LEN];
-    random
-        .fill(&mut salt)
-        .map_err(|_| anyhow!("failed to generate random salt"))?;
-    let key_bytes = derive_dr_key(pass, &salt)?;
-    let key =
-        UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| anyhow!("invalid encryption key"))?;
-    let safe_key = LessSafeKey::new(key);
-    let mut nonce = [0u8; NONCE_LEN];
-    random
-        .fill(&mut nonce)
-        .map_err(|_| anyhow!("failed to generate random nonce"))?;
-    let mut body = payload.to_vec();
-    safe_key
-        .seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(AAD_BYTES),
-            &mut body,
-        )
-        .map_err(|_| anyhow!("failed to encrypt disaster recovery bundle"))?;
-    Ok([DR_MAGIC.as_slice(), &[DR_VERSION], &salt, &nonce, &body].concat())
-}
-
-/// Decrypts an encrypted `.r3bundle` into its raw `.tar.gz` payload.
-pub fn decrypt_dr_bundle(bundle: &[u8], passphrase: &str) -> anyhow::Result<Vec<u8>> {
-    let pass = passphrase.trim();
-    if pass.is_empty() {
-        anyhow::bail!("passphrase must not be empty");
-    }
-    let min_len = 4 + 1 + SALT_LEN + NONCE_LEN + 16;
-    if bundle.len() < min_len {
-        anyhow::bail!("disaster recovery bundle is too short");
-    }
-    if &bundle[0..4] != DR_MAGIC {
-        anyhow::bail!("invalid disaster recovery bundle magic bytes");
-    }
-    let version = bundle[4];
-    if version != 1 && version != DR_VERSION {
-        anyhow::bail!("unsupported disaster recovery bundle version: {version}");
-    }
-    let mut salt = [0u8; SALT_LEN];
-    salt.copy_from_slice(&bundle[5..5 + SALT_LEN]);
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce.copy_from_slice(&bundle[5 + SALT_LEN..5 + SALT_LEN + NONCE_LEN]);
-    let body_start = 5 + SALT_LEN + NONCE_LEN;
-    let mut body = bundle[body_start..].to_vec();
-    let key_bytes = if version == 1 {
-        derive_dr_key_v1(pass, &salt)
-    } else {
-        derive_dr_key(pass, &salt)?
-    };
-    let key =
-        UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| anyhow!("invalid decryption key"))?;
-    let safe_key = LessSafeKey::new(key);
-    let len = safe_key
-        .open_in_place(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(AAD_BYTES),
-            &mut body,
-        )
-        .map_err(|_| anyhow!("invalid passphrase or corrupted disaster recovery bundle"))?
-        .len();
-    body.truncate(len);
-    Ok(body)
-}
-
-/// A consistent copy of a live SQLite database. `VACUUM INTO` reads through SQLite, so rows
-/// that are still in the WAL are included even while the server holds connections open.
-async fn snapshot_db(db_path: &Path) -> anyhow::Result<Vec<u8>> {
-    let snapshot = db_path.with_extension("db.dr-snapshot");
-    if snapshot.exists() {
-        fs::remove_file(&snapshot)?;
-    }
+/// Writes a consistent copy of a live SQLite database to `snapshot`. `VACUUM INTO` reads through
+/// SQLite, so rows that are still in the WAL are included even while the server holds connections
+/// open.
+async fn snapshot_db(db_path: &Path, snapshot: &Path) -> anyhow::Result<()> {
     let options = SqliteConnectOptions::new()
         .filename(db_path)
         .read_only(true)
@@ -182,98 +82,202 @@ async fn snapshot_db(db_path: &Path) -> anyhow::Result<Vec<u8>> {
         .await;
     pool.close().await;
     result.with_context(|| format!("cannot snapshot {}", db_path.display()))?;
-    let bytes = fs::read(&snapshot);
-    fs::remove_file(&snapshot)?;
-    Ok(bytes?)
+    Ok(())
 }
 
-/// Collects root files and subdirectories from `config_dir` for the bundle. A file that exists
-/// but cannot be read fails the backup, so a bundle never misses a key or a certificate.
-pub async fn collect_bundle_files(config_dir: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+async fn read_root_files(
+    config_dir: &Path,
+    snapshots: &Path,
+) -> anyhow::Result<Vec<(String, Content)>> {
     let mut files = Vec::new();
-    collect_root_files(config_dir, &mut files).await?;
-    for subdir in SUBDIRS {
-        let dir_path = config_dir.join(subdir);
-        if dir_path.is_dir() {
-            collect_dir_recursive(&dir_path, subdir, &mut files)?;
+    for name in ROOT_CONFIG_FILES {
+        let path = config_dir.join(name);
+        if let Some(content) = read_root_file(&path, &snapshots.join(name)).await? {
+            files.push(((*name).to_string(), content));
         }
     }
     Ok(files)
 }
 
-async fn collect_root_files(
-    config_dir: &Path,
-    files: &mut Vec<(String, Vec<u8>)>,
-) -> anyhow::Result<()> {
-    for filename in ROOT_CONFIG_FILES {
-        if let Some(bytes) = read_root_file(&config_dir.join(filename)).await? {
-            files.push(((*filename).to_string(), bytes));
-        }
-    }
-    Ok(())
-}
-
 /// `None` when the file does not exist. The last step of a key rotation renames a key file, so it
 /// can also go between the check and the read.
-async fn read_root_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+async fn read_root_file(path: &Path, snapshot: &Path) -> anyhow::Result<Option<Content>> {
     if !path.is_file() {
         return Ok(None);
     }
     if path.extension().is_some_and(|extension| extension == "db") {
-        return snapshot_db(path).await.map(Some);
+        snapshot_db(path, snapshot).await?;
+        return Ok(Some(Content::Snapshot(snapshot.to_owned())));
     }
     match fs::read(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         bytes => bytes
-            .map(Some)
+            .map(|bytes| Some(Content::Bytes(bytes)))
             .with_context(|| format!("cannot read {}", path.display())),
     }
 }
 
-fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
-    fs::read(path).with_context(|| format!("cannot read {}", path.display()))
+/// The archive of a bundle. It reads each file in pieces while it writes.
+struct Pack<W: Write> {
+    tar: tar::Builder<W>,
+    mtime: u64,
+    files: usize,
 }
 
-fn collect_dir_recursive(
-    dir: &Path,
-    prefix: &str,
-    files: &mut Vec<(String, Vec<u8>)>,
-) -> anyhow::Result<()> {
-    let entries = fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))?;
-    for entry in entries {
-        let path = entry?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let rel_path = format!("{prefix}/{name}");
-        if path.is_file() {
-            files.push((rel_path, read_file(&path)?));
-        } else if path.is_dir() {
-            collect_dir_recursive(&path, &rel_path, files)?;
+impl<W: Write> Pack<W> {
+    fn add(&mut self, name: &str, size: u64, content: impl Read) -> anyhow::Result<()> {
+        let mut header = Header::new_old();
+        header.set_size(size);
+        header.set_mtime(self.mtime);
+        header.set_mode(0o600);
+        header.set_cksum();
+        // The archive holds exactly the size of the header, also when the file changes meanwhile.
+        let mut content = content.take(size);
+        self.tar.append_data(&mut header, name, &mut content)?;
+        anyhow::ensure!(
+            content.limit() == 0,
+            "{name} became shorter during the backup"
+        );
+        self.files += 1;
+        Ok(())
+    }
+
+    /// A file that exists but cannot be read fails the backup, so a bundle never misses a key or
+    /// a certificate.
+    fn add_file(&mut self, name: &str, path: &Path) -> anyhow::Result<()> {
+        let file =
+            fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let size = file.metadata()?.len();
+        self.add(name, size, file)
+    }
+
+    fn add_dir(&mut self, prefix: &str, dir: &Path) -> anyhow::Result<()> {
+        let entries =
+            fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))?;
+        for entry in entries {
+            let path = entry?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let name = format!("{prefix}/{name}");
+            if path.is_file() {
+                self.add_file(&name, &path)?;
+            } else if path.is_dir() {
+                self.add_dir(&name, &path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_content(&mut self, name: &str, content: Content) -> anyhow::Result<()> {
+        match content {
+            Content::Bytes(bytes) => self.add(name, bytes.len() as u64, bytes.as_slice()),
+            Content::Snapshot(path) => self.add_file(name, &path),
         }
     }
-    Ok(())
+
+    fn add_subdirs(&mut self, config_dir: &Path) -> anyhow::Result<()> {
+        for subdir in SUBDIRS {
+            let dir = config_dir.join(subdir);
+            if dir.is_dir() {
+                self.add_dir(subdir, &dir)?;
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Packs collected files into a gzipped tar archive.
-pub fn pack_tar_gz(files: &[(String, Vec<u8>)]) -> anyhow::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mtime = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    {
-        let enc = GzEncoder::new(&mut buf, Compression::default());
-        let mut tar = tar::Builder::new(enc);
-        for (name, content) in files {
-            let mut header = Header::new_old();
-            header.set_size(content.len() as _);
-            header.set_mtime(mtime);
-            header.set_mode(0o600);
-            header.set_cksum();
-            tar.append_data(&mut header, name, content.as_slice())?;
-        }
-        tar.into_inner()?.finish()?;
+/// Packs and encrypts the server state into the new file `dest`. Returns the number of files.
+fn pack_bundle(
+    root: Vec<(String, Content)>,
+    config_dir: &Path,
+    dest: &Path,
+    passphrase: &str,
+) -> anyhow::Result<usize> {
+    let bundle = BundleWriter::new(fs::File::create(dest)?, passphrase)?;
+    let mut pack = Pack {
+        tar: tar::Builder::new(GzEncoder::new(bundle, Compression::default())),
+        mtime: crate::clock::unix_ms() / 1000,
+        files: 0,
+    };
+    for (name, content) in root {
+        pack.add_content(&name, content)?;
     }
-    Ok(buf)
+    pack.add_subdirs(config_dir)?;
+    let file = pack.tar.into_inner()?.finish()?.finish()?;
+    file.sync_all()?;
+    Ok(pack.files)
+}
+
+/// A bundle on the disk.
+pub(super) struct WrittenBundle {
+    files_count: usize,
+    size: u64,
+    sha256: String,
+}
+
+/// Writes the state of the server as a bundle to `dest`, which appears only complete. The
+/// passphrase must not be blank.
+pub(super) async fn write_bundle(
+    config_dir: &Path,
+    dest: &Path,
+    passphrase: &str,
+) -> anyhow::Result<WrittenBundle> {
+    let snapshots = SnapshotDir::create(config_dir).await?;
+    let root = read_root_files(config_dir, &snapshots.dir.0).await?;
+    let out = Scratch::new(parent_dir(dest)).await?;
+    let temp = out.path("bundle");
+    let (config_dir, passphrase) = (config_dir.to_owned(), passphrase.to_owned());
+    // The thread keeps both directories, because it goes on when the request is dropped.
+    let (files_count, _out) = tokio::task::spawn_blocking(move || {
+        let _snapshots = snapshots;
+        let packed = pack_bundle(root, &config_dir, &out.path("bundle"), &passphrase);
+        packed.map(|files_count| (files_count, out))
+    })
+    .await??;
+    let (size, sha256) = sha256_file(&temp).await?;
+    move_into_place(&temp, dest)?;
+    Ok(WrittenBundle {
+        files_count,
+        size,
+        sha256,
+    })
+}
+
+fn move_into_place(temp: &Path, dest: &Path) -> anyhow::Result<()> {
+    fs::rename(temp, dest).with_context(|| format!("cannot create {}", dest.display()))?;
+    sync_path(parent_dir(dest))
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+const SNAPSHOT_DIR: &str = ".disaster-recovery-snapshot";
+
+/// The directory of the database copies of one backup. The copies are not encrypted, so the name
+/// is fixed: the next backup removes what a killed process left.
+struct SnapshotDir {
+    dir: PrivateDir,
+    /// The lock of the config directory. It keeps the backups of the server and of the command
+    /// apart, and the kernel releases it when the process ends.
+    _turn: fs::File,
+}
+
+impl SnapshotDir {
+    async fn create(config_dir: &Path) -> anyhow::Result<Self> {
+        let config_dir = config_dir.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let turn = fs::File::open(&config_dir)
+                .with_context(|| format!("cannot open {}", config_dir.display()))?;
+            turn.lock()?;
+            Ok(Self {
+                dir: PrivateDir::create(config_dir.join(SNAPSHOT_DIR))?,
+                _turn: turn,
+            })
+        })
+        .await?
+    }
 }
 
 /// Tells whether `name` is a file that SQLite keeps next to a known database. Bundles of older
@@ -370,32 +374,12 @@ fn extract_entry(
     Ok(true)
 }
 
-pub const MAX_DR_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_DR_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
-pub const MAX_DR_ENTRY_COUNT: usize = 5000;
+/// Free space that a restore leaves on the disk. It is smaller than the reserve of the other
+/// transfers, because a restore must also work on a small server.
+pub(super) const RESTORE_RESERVE: u64 = 64 * 1024 * 1024;
 
-fn check_entry_limits(
-    entry: &tar::Entry<impl std::io::Read>,
-    entries_scanned: usize,
-    total_unpacked_bytes: &mut u64,
-) -> anyhow::Result<()> {
-    if entries_scanned > MAX_DR_ENTRY_COUNT {
-        anyhow::bail!("archive contains too many entries (exceeds limit of {MAX_DR_ENTRY_COUNT})");
-    }
-    let entry_size = entry.header().size()?;
-    if entry_size > MAX_DR_ENTRY_BYTES {
-        anyhow::bail!(
-            "archive entry exceeds maximum allowed file size of {MAX_DR_ENTRY_BYTES} bytes"
-        );
-    }
-    *total_unpacked_bytes = total_unpacked_bytes.saturating_add(entry_size);
-    if *total_unpacked_bytes > MAX_DR_UNPACKED_BYTES {
-        anyhow::bail!(
-            "total uncompressed archive size exceeds limit of {MAX_DR_UNPACKED_BYTES} bytes"
-        );
-    }
-    Ok(())
-}
+/// The disk block that an entry takes besides its content, so empty entries count too.
+const ENTRY_OVERHEAD: u64 = 4096;
 
 fn unpack_single_entry(
     entry: tar::Entry<impl std::io::Read>,
@@ -411,24 +395,28 @@ fn unpack_single_entry(
     extract_entry(entry, &target, is_dir)
 }
 
-/// Unpacks a gzipped tar archive into `dest_dir` with path traversal protections.
-pub fn unpack_tar_gz(archive_bytes: &[u8], dest_dir: &Path) -> anyhow::Result<usize> {
+/// Unpacks a gzipped tar archive into `dest_dir` with path traversal protections. The archive has
+/// no size limit of its own, so a decompression bomb stops at the end of `room`.
+pub(super) fn unpack_tar_gz(
+    mut archive: impl Read,
+    dest_dir: &Path,
+    room: &mut DiskRoom,
+) -> anyhow::Result<usize> {
     let canonical_dest = dest_dir
         .canonicalize()
         .unwrap_or_else(|_| dest_dir.to_path_buf());
-    let dec = GzDecoder::new(archive_bytes);
-    let mut tar = tar::Archive::new(dec);
+    let mut tar = tar::Archive::new(GzDecoder::new(&mut archive));
     let mut file_count = 0;
-    let mut total_bytes = 0u64;
-    let mut scanned = 0;
     for entry in tar.entries()? {
         let entry = entry?;
-        scanned += 1;
-        check_entry_limits(&entry, scanned, &mut total_bytes)?;
+        room.take(entry.size().saturating_add(ENTRY_OVERHEAD))?;
         if unpack_single_entry(entry, &canonical_dest)? {
             file_count += 1;
         }
     }
+    // The tar reader stops before the end of the bundle. Only the last chunk proves that the
+    // bundle is complete.
+    std::io::copy(&mut archive, &mut std::io::sink())?;
     Ok(file_count)
 }
 
@@ -472,25 +460,18 @@ pub async fn create_dr_backup(
     platform: Option<&crate::platform::Platform>,
 ) -> anyhow::Result<DisasterRecoveryBackupEntry> {
     let pass = required_passphrase(passphrase)?;
-    let files = collect_bundle_files(config_dir).await?;
-    let files_count = files.len();
-    let tar_gz = pack_tar_gz(&files)?;
-    let encrypted_bundle = encrypt_dr_bundle(&tar_gz, pass)?;
     let id = dr_backup_id();
-    let sha256 = hex::encode(Sha256::digest(&encrypted_bundle));
-    let size = encrypted_bundle.len() as u64;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
 
     let dir = dr_dir(config_dir);
-    fs::create_dir_all(&dir)?;
     let bundle_path = dir.join(format!("{id}.r3bundle"));
-    super::wal::write_atomic(&bundle_path, &encrypted_bundle).await?;
+    let bundle = write_bundle(config_dir, &bundle_path, pass).await?;
 
     let s3_replicated = if upload_s3 && let Some(p) = platform {
-        replicate_to_s3(p, &id, &encrypted_bundle).await
+        replicate_to_s3(p, &id, &bundle_path).await
     } else {
         false
     };
@@ -498,11 +479,11 @@ pub async fn create_dr_backup(
     let entry = DisasterRecoveryBackupEntry {
         id: id.clone(),
         created_at: now,
-        size,
-        sha256,
+        size: bundle.size,
+        sha256: bundle.sha256,
         encrypted: true,
         s3_replicated,
-        files_count,
+        files_count: bundle.files_count,
     };
 
     let manifest_path = dir.join(format!("{id}.json"));
@@ -517,11 +498,7 @@ pub async fn create_dr_backup(
     Ok(entry)
 }
 
-async fn replicate_to_s3(
-    platform: &crate::platform::Platform,
-    id: &str,
-    bundle_bytes: &[u8],
-) -> bool {
+async fn replicate_to_s3(platform: &crate::platform::Platform, id: &str, bundle: &Path) -> bool {
     let Ok(config) = platform.backup_config().await else {
         return false;
     };
@@ -539,7 +516,7 @@ async fn replicate_to_s3(
         return false;
     };
     let key = format!("disaster-recovery/{id}.r3bundle");
-    super::s3::upload_key(http_client, &s3, &key, bundle_bytes.to_vec())
+    super::s3::upload_file(http_client, &s3, &key, bundle)
         .await
         .is_ok()
 }
@@ -581,7 +558,7 @@ pub fn validate_dr_backup_id(id: &str) -> anyhow::Result<()> {
 }
 
 /// The bundle path of an existing backup; an unknown id is `BackupNotFound`.
-fn existing_bundle(config_dir: &Path, id: &str) -> anyhow::Result<PathBuf> {
+pub(super) fn existing_bundle(config_dir: &Path, id: &str) -> anyhow::Result<PathBuf> {
     validate_dr_backup_id(id)?;
     let path = dr_dir(config_dir).join(format!("{id}.r3bundle"));
     if path.is_file() {
@@ -591,10 +568,14 @@ fn existing_bundle(config_dir: &Path, id: &str) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// Reads the raw encrypted `.r3bundle` of a backup.
-pub async fn download_dr_backup(config_dir: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
+/// Opens the raw encrypted `.r3bundle` of a backup for a download, with its size.
+pub async fn open_dr_backup(config_dir: &Path, id: &str) -> anyhow::Result<(tokio::fs::File, u64)> {
     let path = existing_bundle(config_dir, id)?;
-    fs::read(&path).with_context(|| format!("cannot read {}", path.display()))
+    let file = tokio::fs::File::open(&path)
+        .await
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let size = file.metadata().await?.len();
+    Ok((file, size))
 }
 
 /// Deletes a backup and its manifest. A bundle from an older release may have no manifest.
@@ -629,13 +610,7 @@ pub async fn run_cli_backup(
     if pass.is_empty() {
         anyhow::bail!("passphrase must not be empty");
     }
-    let files = collect_bundle_files(config_dir).await?;
-    let files_count = files.len();
-    let tar_gz = pack_tar_gz(&files)?;
-    let encrypted = encrypt_dr_bundle(&tar_gz, pass)?;
     let id = dr_backup_id();
-    let sha256 = hex::encode(Sha256::digest(&encrypted));
-    let size = encrypted.len() as u64;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -643,23 +618,18 @@ pub async fn run_cli_backup(
 
     let dest_path = match output {
         Some(p) => p.to_path_buf(),
-        None => {
-            let dir = dr_dir(config_dir);
-            fs::create_dir_all(&dir)?;
-            dir.join(format!("{id}.r3bundle"))
-        }
+        None => dr_dir(config_dir).join(format!("{id}.r3bundle")),
     };
-
-    super::wal::write_atomic(&dest_path, &encrypted).await?;
+    let bundle = write_bundle(config_dir, &dest_path, pass).await?;
 
     let entry = DisasterRecoveryBackupEntry {
         id,
         created_at: now,
-        size,
-        sha256,
+        size: bundle.size,
+        sha256: bundle.sha256,
         encrypted: true,
         s3_replicated: false,
-        files_count,
+        files_count: bundle.files_count,
     };
 
     Ok((entry, dest_path))
@@ -675,10 +645,8 @@ pub async fn run_cli_restore(
     if pass.is_empty() {
         anyhow::bail!("passphrase must not be empty");
     }
-    let bytes = fs::read(file_path)
-        .with_context(|| format!("failed to read bundle file: {}", file_path.display()))?;
     ensure_database_closed(config_dir).await?;
-    let restored = stage_restore(config_dir, &bytes, Some(pass))
+    let restored = stage_restore(config_dir, file_path, Some(pass))
         .await?
         .commit()?;
     apply_pending_restore(config_dir).await?;
@@ -687,8 +655,11 @@ pub async fn run_cli_restore(
 
 #[cfg(test)]
 mod tests {
+    use super::super::dr_bundle::{open_bundle, tests::seal_old};
+    use super::super::dr_restore::{discard_uploads, relative_files, stage_uploaded_restore};
     use super::*;
     use crate::config::sqlite::SqliteStorage;
+    use futures::StreamExt as _;
 
     #[test]
     fn test_dr_backup_id_validation() {
@@ -701,48 +672,144 @@ mod tests {
         assert!(validate_dr_backup_id("dr.r3bundle").is_err());
     }
 
-    #[test]
-    fn test_dr_bundle_encrypt_decrypt_round_trip() {
-        let plaintext = b"Hello r3v3rs3 disaster recovery test payload!";
-        let passphrase = "my-secret-dr-passphrase";
-        let encrypted = encrypt_dr_bundle(plaintext, passphrase).unwrap();
-        assert_ne!(&encrypted[..], plaintext);
-        assert_eq!(&encrypted[0..4], DR_MAGIC);
+    /// The files as a gzipped tar archive, as every release packs them.
+    fn pack_tar_gz(files: &[(String, Vec<u8>)]) -> anyhow::Result<Vec<u8>> {
+        let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        for (name, content) in files {
+            let mut header = Header::new_old();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            tar.append_data(&mut header, name, content.as_slice())?;
+        }
+        Ok(tar.into_inner()?.finish()?)
+    }
 
-        // Correct passphrase
-        let decrypted = decrypt_dr_bundle(&encrypted, passphrase).unwrap();
-        assert_eq!(&decrypted, plaintext);
+    fn unpack(archive: &[u8], dir: &Path) -> anyhow::Result<usize> {
+        unpack_tar_gz(archive, dir, &mut DiskRoom::with_reserve(dir, 0)?)
+    }
 
-        // Wrong passphrase
-        assert!(decrypt_dr_bundle(&encrypted, "wrong-passphrase").is_err());
-
-        // Empty passphrase rejected
-        assert!(encrypt_dr_bundle(plaintext, "").is_err());
-        assert!(encrypt_dr_bundle(plaintext, "   ").is_err());
-        assert!(decrypt_dr_bundle(&encrypted, "").is_err());
-        assert!(decrypt_dr_bundle(&encrypted, "   ").is_err());
+    /// The files that a backup of `dir` holds.
+    async fn collect_bundle_files(dir: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        let out = Scratch::new(&format!("collect_{:08x}", rand::random::<u32>()));
+        let bundle = out.path().join("state.r3bundle");
+        write_bundle(dir, &bundle, PASS).await?;
+        let mut tar = tar::Archive::new(GzDecoder::new(open_bundle(&bundle, PASS)?));
+        let mut files = Vec::new();
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content)?;
+            files.push((entry.path()?.to_string_lossy().into_owned(), content));
+        }
+        Ok(files)
     }
 
     #[test]
-    fn test_dr_bundle_decrypt_v1_backward_compatibility() {
-        let plaintext = b"V1 backward compatibility payload!";
-        let passphrase = "v1-legacy-passphrase";
-        let salt = [42u8; SALT_LEN];
-        let nonce = [7u8; NONCE_LEN];
-        let key_bytes = derive_dr_key_v1(passphrase, &salt);
-        let key = UnboundKey::new(&AES_256_GCM, &key_bytes).unwrap();
-        let safe_key = LessSafeKey::new(key);
-        let mut body = plaintext.to_vec();
-        safe_key
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(AAD_BYTES),
-                &mut body,
-            )
+    fn a_blank_passphrase_is_refused() {
+        for blank in [None, Some(""), Some("   ")] {
+            assert!(required_passphrase(blank).is_err(), "{blank:?}");
+        }
+    }
+
+    /// The requirement: the server restores every backup that it creates. Neither the size of a
+    /// file nor the number of files makes a backup that cannot be restored.
+    #[tokio::test]
+    async fn a_large_backup_restores() {
+        const SIZE: u64 = 257 * 1024 * 1024;
+        const FILES: usize = 5001;
+        let source = stopped_state("large_source", "bundled").await;
+        let certs = source.path().join("certs");
+        fs::create_dir(&certs).unwrap();
+        for i in 0..FILES {
+            fs::write(certs.join(format!("{i}.pem")), b"CERT").unwrap();
+        }
+        let large = fs::File::create(certs.join("large.pem")).unwrap();
+        large.set_len(SIZE).unwrap();
+        let bundle = source.path().join("large.r3bundle");
+        let written = write_bundle(source.path(), &bundle, PASS).await.unwrap();
+
+        let target = Scratch::new("large_target");
+        let staged = stage_restore(target.path(), &bundle, Some(PASS))
+            .await
             .unwrap();
-        let v1_bundle = [DR_MAGIC.as_slice(), &[1u8], &salt, &nonce, &body].concat();
-        let decrypted = decrypt_dr_bundle(&v1_bundle, passphrase).unwrap();
-        assert_eq!(&decrypted, plaintext);
+        assert_eq!(staged.files(), written.files_count);
+        assert!(staged.files() > FILES);
+        let restored = target
+            .path()
+            .join(".disaster-recovery-staging/certs/large.pem");
+        assert_eq!(fs::metadata(restored).unwrap().len(), SIZE);
+    }
+
+    /// The requirement: a backup leaves only its bundle, no decrypted copy of the database.
+    #[tokio::test]
+    async fn a_backup_leaves_no_other_file() {
+        let source = stopped_state("leftover", "bundled").await;
+        let before = all_files(source.path());
+        // A killed process leaves its database copy.
+        let snapshots = source.path().join(SNAPSHOT_DIR);
+        fs::create_dir(&snapshots).unwrap();
+        fs::write(snapshots.join("r3v3rs3.db"), b"left by a killed backup").unwrap();
+        let bundle = source.path().join("state.r3bundle");
+        write_bundle(source.path(), &bundle, PASS).await.unwrap();
+        fs::remove_file(bundle).unwrap();
+        // SQLite creates an empty WAL and its index when it reads the database of a stopped server.
+        let sqlite = ["r3v3rs3.db-wal", "r3v3rs3.db-shm"];
+        let mut after = all_files(source.path());
+        after.retain(|name, content| {
+            !sqlite.contains(&name.as_str()) && before.get(name) != Some(content)
+        });
+        let left: Vec<_> = after
+            .iter()
+            .map(|(name, content)| (name, content.len()))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// The requirement: every backup that reports success restores, also when the panel and the
+    /// command create backups at the same time.
+    #[tokio::test]
+    async fn backups_at_the_same_time_all_restore() {
+        let source = stopped_state("parallel", "bundled").await;
+        let bundles: Vec<_> = (0..8)
+            .map(|i| source.path().join(format!("{i}.r3bundle")))
+            .collect();
+        let writes = bundles
+            .iter()
+            .map(|bundle| write_bundle(source.path(), bundle, PASS));
+        for written in futures::future::join_all(writes).await {
+            written.unwrap();
+        }
+        for bundle in &bundles {
+            let target = Scratch::new("parallel_target");
+            run_cli_restore(bundle, target.path(), PASS).await.unwrap();
+            assert_eq!(markers(target.path()).await, ["bundled"]);
+        }
+    }
+
+    /// The requirement: an upload that a killed process left goes at the next start. The start
+    /// removes the files of an upload that is still open here.
+    #[tokio::test]
+    async fn a_start_removes_an_interrupted_upload() {
+        let target = stopped_state("upload_target", "live").await;
+        let before = all_files(target.path());
+        let (started, mut wait) = tokio::sync::mpsc::channel::<()>(1);
+        let first = futures::stream::once(async { Ok::<_, std::io::Error>("R3DR".into()) });
+        let stalled = futures::stream::once(async move {
+            started.send(()).await.unwrap();
+            std::future::pending().await
+        });
+        let body = Box::pin(first.chain(stalled));
+        let upload = stage_uploaded_restore(target.path(), body, Some(PASS));
+        tokio::select! {
+            _ = upload => panic!("the upload ended"),
+            _ = async {
+                wait.recv().await.unwrap();
+                assert!(all_files(target.path()) != before);
+                discard_uploads(target.path());
+                assert!(all_files(target.path()) == before);
+            } => {}
+        }
     }
 
     #[test]
@@ -756,7 +823,7 @@ mod tests {
             ("certs/site.pem".to_string(), b"CERT DATA".to_vec()),
         ];
         let archive = pack_tar_gz(&files).unwrap();
-        let count = unpack_tar_gz(&archive, &temp_dir).unwrap();
+        let count = unpack(&archive, &temp_dir).unwrap();
         assert_eq!(count, 2);
 
         assert_eq!(
@@ -805,7 +872,7 @@ mod tests {
             tar.into_inner().unwrap().finish().unwrap();
         }
 
-        let count = unpack_tar_gz(&tar_bytes, &temp_dir).unwrap();
+        let count = unpack(&tar_bytes, &temp_dir).unwrap();
         assert_eq!(count, 4);
 
         for name in key_files {
@@ -828,7 +895,7 @@ mod tests {
         // 1. Unauthorized path outside whitelist
         let files = vec![("cron.d/malicious".to_string(), b"echo evil".to_vec())];
         let archive = pack_tar_gz(&files).unwrap();
-        assert!(unpack_tar_gz(&archive, &temp_dir).is_err());
+        assert!(unpack(&archive, &temp_dir).is_err());
 
         // 2. Symlink creation attempt
         let mut tar_bytes = Vec::new();
@@ -843,29 +910,31 @@ mod tests {
                 .unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
-        assert!(unpack_tar_gz(&tar_bytes, &temp_dir).is_err());
-
-        // 3. Decompression bomb / oversized file entry
-        let mut bomb_bytes = Vec::new();
-        {
-            let enc =
-                flate2::write::GzEncoder::new(&mut bomb_bytes, flate2::Compression::default());
-            let mut tar = tar::Builder::new(enc);
-            let mut header = tar::Header::new_old();
-            header.set_size(MAX_DR_ENTRY_BYTES + 1024);
-            header.set_cksum();
-            tar.append_data(&mut header, "config.toml", std::io::empty())
-                .unwrap();
-            tar.into_inner().unwrap().finish().unwrap();
-        }
-        let err = unpack_tar_gz(&bomb_bytes, &temp_dir).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("exceeds maximum allowed file size"),
-            "{err}"
-        );
+        assert!(unpack(&tar_bytes, &temp_dir).is_err());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// A decompression bomb is a small file that fills the disk. The restore stops while the disk
+    /// still has the reserve, also when the entries are empty.
+    #[test]
+    fn a_bundle_larger_than_the_free_space_is_refused() {
+        const ROOM: u64 = 4 * 1024 * 1024;
+        let large = vec![("config.toml".to_string(), vec![0; 2 * ROOM as usize])];
+        let many: Vec<_> = (0..2000)
+            .map(|i| (format!("certs/{i}.pem"), Vec::new()))
+            .collect();
+        for files in [large, many] {
+            let dir = Scratch::new(&format!("bomb_{}", files.len()));
+            let free = crate::platform::prune::get_disk_space(dir.path())
+                .unwrap()
+                .available_bytes;
+            let mut room = DiskRoom::with_reserve(dir.path(), free - ROOM).unwrap();
+            let archive = pack_tar_gz(&files).unwrap();
+            let err = unpack_tar_gz(archive.as_slice(), dir.path(), &mut room).unwrap_err();
+            assert!(err.to_string().contains("would keep less than"), "{err}");
+            assert!(!dir.path().join("config.toml").exists());
+        }
     }
 
     #[tokio::test]
@@ -1051,9 +1120,24 @@ mod tests {
         rows
     }
 
+    /// The files as a bundle in the format `version`.
+    fn bundle_of(version: u8, files: &[(String, Vec<u8>)]) -> anyhow::Result<Vec<u8>> {
+        let archive = pack_tar_gz(files)?;
+        if version < 3 {
+            return Ok(seal_old(version, &archive, PASS));
+        }
+        let mut bundle = BundleWriter::new(Vec::new(), PASS)?;
+        bundle.write_all(&archive)?;
+        Ok(bundle.finish()?)
+    }
+
     /// Restores the files as a bundle with the command of the server binary.
-    async fn restore_files(files: &[(String, Vec<u8>)], dir: &Path) -> anyhow::Result<usize> {
-        let bundle = encrypt_dr_bundle(&pack_tar_gz(files)?, PASS)?;
+    async fn restore_files(
+        version: u8,
+        files: &[(String, Vec<u8>)],
+        dir: &Path,
+    ) -> anyhow::Result<usize> {
+        let bundle = bundle_of(version, files)?;
         let source = Scratch::new(&format!(
             "bundle_{}",
             hex::encode(rand::random::<[u8; 4]>())
@@ -1064,9 +1148,14 @@ mod tests {
     }
 
     fn all_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
-        let mut files = Vec::new();
-        collect_dir_recursive(dir, "", &mut files).unwrap();
-        files.into_iter().collect()
+        relative_files(dir)
+            .unwrap()
+            .into_iter()
+            .map(|file| {
+                let content = fs::read(dir.join(&file)).unwrap();
+                (file.to_string_lossy().into_owned(), content)
+            })
+            .collect()
     }
 
     /// SQLite: a WAL belongs to one database file, and a WAL of another file corrupts it
@@ -1080,7 +1169,7 @@ mod tests {
             fs::write(target.path().join(name), bytes).unwrap();
         }
 
-        restore_files(&files, target.path()).await.unwrap();
+        restore_files(3, &files, target.path()).await.unwrap();
         assert_eq!(markers(target.path()).await, ["bundled"]);
     }
 
@@ -1102,12 +1191,14 @@ mod tests {
 
         for files in [bad_path, without_key, certs_only, Vec::new()] {
             let names: Vec<_> = files.iter().map(|(name, _)| name.clone()).collect();
-            let result = restore_files(&files, target.path()).await;
-            assert!(result.is_err(), "{names:?} was restored");
-            assert!(
-                all_files(target.path()) == before,
-                "{names:?} changed a file"
-            );
+            for version in [2, 3] {
+                let result = restore_files(version, &files, target.path()).await;
+                assert!(result.is_err(), "{names:?} was restored");
+                assert!(
+                    all_files(target.path()) == before,
+                    "{names:?} changed a file"
+                );
+            }
         }
         assert_eq!(markers(target.path()).await, ["live"]);
     }
@@ -1118,7 +1209,7 @@ mod tests {
         let files = crashed_files("old_release", "in-wal").await;
         let target = stopped_state("old_release_target", "live").await;
 
-        restore_files(&files, target.path()).await.unwrap();
+        restore_files(1, &files, target.path()).await.unwrap();
         assert!(!target.path().join("r3v3rs3.db-wal").exists());
         assert!(!target.path().join("r3v3rs3.db-shm").exists());
         assert_eq!(markers(target.path()).await, ["in-wal"]);
@@ -1137,8 +1228,32 @@ mod tests {
             .collect();
         let target = stopped_state("old_name_target", "live").await;
 
-        restore_files(&files, target.path()).await.unwrap();
+        restore_files(2, &files, target.path()).await.unwrap();
         assert_eq!(markers(target.path()).await, ["bundled"]);
+    }
+
+    /// The end of the archive comes before the end of the bundle. A cut there must not pass, and
+    /// it must change nothing.
+    #[tokio::test]
+    async fn a_bundle_without_its_last_chunk_changes_no_file() {
+        const SEALED_CHUNK: usize = 1024 * 1024 + 16;
+        const HEADER: usize = 28;
+        let source = stopped_state("cut_source", "bundled").await;
+        let archive = pack_tar_gz(&collect_bundle_files(source.path()).await.unwrap()).unwrap();
+        let mut writer = BundleWriter::new(Vec::new(), PASS).unwrap();
+        // The archive ends in the first of three chunks, so its reader never sees the cut.
+        assert!(archive.len() < 1024 * 1024);
+        writer.write_all(&archive).unwrap();
+        writer.write_all(&vec![0; 2 * 1024 * 1024]).unwrap();
+        let whole = writer.finish().unwrap();
+        let target = stopped_state("cut_target", "live").await;
+        let before = all_files(target.path());
+
+        let path = source.path().join("cut.r3bundle");
+        fs::write(&path, &whole[..HEADER + 2 * SEALED_CHUNK]).unwrap();
+        let result = run_cli_restore(&path, target.path(), PASS).await;
+        assert!(result.is_err());
+        assert!(all_files(target.path()) == before);
     }
 
     /// SQLite: a database file must not be replaced while a connection is open
@@ -1151,7 +1266,7 @@ mod tests {
         let running = open_state(target.path(), "live").await;
         let before = all_files(target.path());
 
-        let result = restore_files(&files, target.path()).await;
+        let result = restore_files(3, &files, target.path()).await;
         let after = all_files(target.path());
         running.pool().close().await;
         let err = result.unwrap_err().to_string();
@@ -1168,7 +1283,8 @@ mod tests {
         let source = stopped_state("halfway_source", "bundled").await;
         let mut files = collect_bundle_files(source.path()).await.unwrap();
         files.push(("certs/site.pem".to_string(), b"CERT".to_vec()));
-        let bundle = encrypt_dr_bundle(&pack_tar_gz(&files).unwrap(), PASS).unwrap();
+        let bundle = source.path().join("state.r3bundle");
+        fs::write(&bundle, bundle_of(3, &files).unwrap()).unwrap();
         let target = Scratch::new("halfway_target");
         for (name, bytes) in crashed_files("halfway_crash", "live").await {
             fs::write(target.path().join(name), bytes).unwrap();
