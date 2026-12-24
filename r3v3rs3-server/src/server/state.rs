@@ -25,7 +25,7 @@ use crate::platform::PlatformHandle;
 use crate::proxy::http::SessionService;
 use crate::proxy::tls::upstream_client_config;
 use crate::running::RunningWork;
-use crate::security::login_attempts::SharedLoginAttempts;
+use crate::security::{ban::SharedIpBans, login_attempts::SharedLoginAttempts};
 use crate::sessions::{self, SessionBackend};
 use crate::{
     command::ServerCommand,
@@ -757,8 +757,8 @@ impl ServerState {
         self.session_backend.clone()
     }
 
-    pub fn login_attempts(&self) -> SharedLoginAttempts {
-        self.sessions.login_attempts()
+    pub fn login_attempts(&self) -> (SharedLoginAttempts, SharedIpBans) {
+        (self.sessions.login_attempts(), self.sessions.ip_bans())
     }
 
     pub fn audit_log(&self) -> Arc<AuditLog> {

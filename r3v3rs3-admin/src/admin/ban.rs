@@ -27,17 +27,16 @@ pub async fn list_banned_ips(
     Extension(caller): Extension<Caller>,
 ) -> Result<Json<Vec<BannedIpEntry>>, AppError> {
     caller.authorize(Permission::Admin)?;
-    let mut data = state.data.lock().await;
-    let list = data.ban_tracker.banned_ips(Instant::now());
-    Ok(Json(list))
+    let bans = state.data.lock().await.ip_bans.clone();
+    Ok(Json(bans.banned_ips(Instant::now())))
 }
 
 /// Ends the sign-in ban of the address and the blocks of its failed sign-ins, and lets it sign in
 /// to an account that is closed for new addresses. Returns whether one of them held the address.
 pub(super) async fn release_address(state: &AppState, ip: IpAddr) -> bool {
     let address = canonical_client_ip(ip);
-    let mut data = state.data.lock().await;
-    let banned = data.ban_tracker.unban(&address);
+    let data = state.data.lock().await;
+    let banned = data.ip_bans.unban(&address);
     let reset = data.config.admin.login_attempts_reset;
     let blocked = data
         .login_attempts

@@ -140,9 +140,8 @@ async fn record_successful_login(
     attempt: LoginReservation,
 ) {
     attempt.succeed(Instant::now());
-    let mut data = state.data.lock().await;
-    data.ban_tracker.clear(&canonical_client_ip(*peer_ip));
-    drop(data);
+    let bans = state.data.lock().await.ip_bans.clone();
+    bans.clear(&canonical_client_ip(*peer_ip));
     let record = AuditRecord::new(AuditAction::Login);
     state.record_audit(username, Some(*peer_ip), record).await;
 }
@@ -321,9 +320,9 @@ async fn reserve_login_attempt(
     state: &AppState,
     key: &LoginAttemptKey,
 ) -> Result<LoginReservation, Error> {
-    let mut data = state.data.lock().await;
+    let data = state.data.lock().await;
     let now = Instant::now();
-    data.ban_tracker.check_banned(&key.0, now)?;
+    data.ip_bans.check_banned(&key.0, now)?;
     let reset = data.config.admin.login_attempts_reset;
     let max = data.config.admin.max_login_attempts;
     data.login_attempts
@@ -369,16 +368,8 @@ async fn record_login_failure(state: &AppState, key: LoginAttemptKey, attempt: L
     state
         .record_audit(&audit_username, Some(key.0), record)
         .await;
-    let mut data = state.data.lock().await;
-    let admin = data.config.admin.clone();
-    let ban_threshold = admin.max_login_attempts.saturating_mul(2).max(5);
-    data.ban_tracker.record_failure(
-        key.0,
-        ban_threshold,
-        admin.login_attempts_reset,
-        admin.login_attempts_reset.max(Duration::from_secs(300)),
-        now,
-    );
+    let data = state.data.lock().await;
+    data.ip_bans.record_failure(key.0, &data.config.admin, now);
 }
 
 /// Checks the password and the TOTP code of the account of the caller before a change of its
@@ -402,7 +393,7 @@ pub(crate) async fn reauthenticate(
         ReauthenticateOutcome::Confirmed(proof) => {
             attempt.succeed(Instant::now());
             let mut data = state.data.lock().await;
-            data.ban_tracker.clear(&key.0);
+            data.ip_bans.clear(&key.0);
             data.totp_attempts.clear_account(&key.1);
             return Ok(proof);
         }

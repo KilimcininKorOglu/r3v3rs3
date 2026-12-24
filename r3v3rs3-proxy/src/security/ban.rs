@@ -3,10 +3,14 @@
 //! independent of the attempted username.
 
 use crate::clock::{MAX_DURATION, unix_ms};
-use r3v3rs3_api::{auth::BannedIpEntry, error::Error};
+use r3v3rs3_api::{app::AdminConfig, auth::BannedIpEntry, error::Error};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+/// The shortest ban of an address, also when the failed sign-ins are forgotten earlier.
+const MIN_BAN_DURATION: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 struct IpAttempt {
@@ -105,6 +109,45 @@ impl IpBanTracker {
                 Some(until) => until > now,
                 None => now.duration_since(attempt.window_start) < Duration::from_secs(3600),
             });
+    }
+}
+
+/// The bans that the sign-in pages of the proxies and the admin API of this process share, behind
+/// a lock that no caller holds across an await.
+#[derive(Clone, Default)]
+pub struct SharedIpBans(Arc<Mutex<IpBanTracker>>);
+
+impl SharedIpBans {
+    pub fn check_banned(&self, ip: &IpAddr, now: Instant) -> Result<(), Error> {
+        self.lock().check_banned(ip, now)
+    }
+
+    /// Counts a failure of the address. The limits of the sign-in set when and how long it is
+    /// banned.
+    pub fn record_failure(&self, ip: IpAddr, config: &AdminConfig, now: Instant) {
+        self.lock().record_failure(
+            ip,
+            config.max_login_attempts.saturating_mul(2).max(5),
+            config.login_attempts_reset,
+            config.login_attempts_reset.max(MIN_BAN_DURATION),
+            now,
+        );
+    }
+
+    pub fn clear(&self, ip: &IpAddr) {
+        self.lock().clear(ip);
+    }
+
+    pub fn unban(&self, ip: &IpAddr) -> bool {
+        self.lock().unban(ip)
+    }
+
+    pub fn banned_ips(&self, now: Instant) -> Vec<BannedIpEntry> {
+        self.lock().banned_ips(now)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, IpBanTracker> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

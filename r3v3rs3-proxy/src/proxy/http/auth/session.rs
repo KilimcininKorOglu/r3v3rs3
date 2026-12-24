@@ -3,7 +3,7 @@ use super::super::page::PagePreferences;
 use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
 use crate::accounts::AccountDirectory;
 use crate::config::storage::Storage;
-use crate::security::ban::IpBanTracker;
+use crate::security::ban::SharedIpBans;
 use crate::security::login_attempts::{LoginReservation, SharedLoginAttempts};
 use crate::sessions::{self, SessionBackend, SessionRecord, SessionScope};
 use bytes::Bytes;
@@ -64,7 +64,7 @@ pub struct SessionService {
 struct SessionState {
     config: AdminConfig,
     attempts: SharedLoginAttempts,
-    ban_tracker: IpBanTracker,
+    bans: SharedIpBans,
     rate_limits: HashMap<IpAddr, (u32, Instant)>,
 }
 
@@ -131,7 +131,7 @@ impl SessionService {
         let state = Arc::new(Mutex::new(SessionState {
             config,
             attempts: SharedLoginAttempts::default(),
-            ban_tracker: Default::default(),
+            bans: SharedIpBans::default(),
             rate_limits: HashMap::new(),
         }));
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -165,6 +165,11 @@ impl SessionService {
     /// The failed sign-ins, which the admin API of this process counts too.
     pub fn login_attempts(&self) -> SharedLoginAttempts {
         self.state().attempts.clone()
+    }
+
+    /// The banned addresses, which the admin API of this process uses, lists and releases too.
+    pub fn ip_bans(&self) -> SharedIpBans {
+        self.state().bans.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, SessionState> {
@@ -261,7 +266,7 @@ impl SessionService {
         if !state.check_rate_limit(&client_ip, now) {
             return Err(Error::TooManyLoginAttempts);
         }
-        state.ban_tracker.check_banned(&client_ip, now)?;
+        state.bans.check_banned(&client_ip, now)?;
         let reset = state.config.login_attempts_reset;
         let max = state.config.max_login_attempts;
         state
@@ -273,21 +278,13 @@ impl SessionService {
     fn record_failure(&self, client_ip: IpAddr, attempt: LoginReservation) {
         let now = Instant::now();
         attempt.fail(now);
-        let mut state = self.state();
-        let config = state.config.clone();
-        let ban_threshold = config.max_login_attempts.saturating_mul(2).max(5);
-        state.ban_tracker.record_failure(
-            client_ip,
-            ban_threshold,
-            config.login_attempts_reset,
-            config.login_attempts_reset.max(Duration::from_secs(300)),
-            now,
-        );
+        let state = self.state();
+        state.bans.record_failure(client_ip, &state.config, now);
     }
 
     fn clear_failures(&self, client_ip: &IpAddr, attempt: LoginReservation) {
         attempt.succeed(Instant::now());
-        self.state().ban_tracker.clear(client_ip);
+        self.state().bans.clear(client_ip);
     }
 
     /// Checks the password, and the TOTP code when the account requires one. Every request carries
@@ -828,6 +825,77 @@ mod tests {
             Action::NotAllowed("POST")
         ));
         assert!(matches!(action("other", &Method::GET), Action::NotFound));
+    }
+
+    /// Sends the sign-in form of a site from `peer`.
+    async fn submit(
+        page: &SessionAuthenticator,
+        peer: IpAddr,
+        username: &str,
+    ) -> Response<Full<Bytes>> {
+        let segments = [".r3v3rs3", "auth", "login"].map(str::to_string);
+        let ctx = AuthContext {
+            client: peer,
+            peer,
+            host: Some("site.example.com"),
+            port: None,
+            proto: "https",
+            base_path: "",
+            path_segments: &segments,
+            preferences: PagePreferences::default(),
+            vhosts: &[],
+        };
+        let form = format!("username={username}&password=secret");
+        let req = Request::post("/.r3v3rs3/auth/login")
+            .body(Full::new(Bytes::from(form)))
+            .unwrap();
+        match page.serve(req, &ctx).await {
+            ControlFlow::Break(response) => response,
+            ControlFlow::Continue(_) => panic!("the sign-in endpoint must answer"),
+        }
+    }
+
+    /// The panel lifts a ban through the shared handle. A ban that only the panel forgets keeps
+    /// the client out of the site.
+    #[tokio::test]
+    async fn a_lifted_ban_lets_the_client_sign_in_to_the_site() {
+        let dir = std::env::temp_dir().join(format!("r3-session-ban-{}", std::process::id()));
+        let storage = crate::config::sqlite::SqliteStorage::open(&dir)
+            .await
+            .unwrap();
+        storage
+            .add_account("owner", "secret", false, r3v3rs3_api::auth::Role::Admin)
+            .await
+            .unwrap();
+        let accounts = AccountDirectory::new(&storage.load_accounts().await.unwrap());
+        let (_accounts, receiver) = watch::channel(Arc::new(accounts));
+        // One failure blocks one username, and five failures ban the address.
+        let config = AdminConfig {
+            max_login_attempts: 1,
+            ..Default::default()
+        };
+        let service = Arc::new(SessionService::new(
+            Arc::new(storage),
+            Arc::new(sessions::LocalSessions::default()),
+            receiver,
+            config,
+        ));
+        let page = SessionAuthenticator::new(service.clone(), ShortId::new());
+        let peer: IpAddr = "203.0.113.92".parse().unwrap();
+        for guess in ["a", "b", "c", "d", "e"] {
+            let refused = submit(&page, peer, guess).await;
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{guess}");
+        }
+
+        let banned = submit(&page, peer, "owner").await;
+        assert_eq!(banned.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!banned.headers().contains_key(SET_COOKIE));
+
+        assert!(service.ip_bans().unban(&peer), "the handle holds the ban");
+        let signed_in = submit(&page, peer, "owner").await;
+        assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+        assert!(signed_in.headers().contains_key(SET_COOKIE));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1490,8 +1490,8 @@ pub async fn token(
     );
     let now = Instant::now();
     {
-        let mut data = state.data.lock().await;
-        if let Err(err) = data.ban_tracker.check_banned(&ip, now) {
+        let data = state.data.lock().await;
+        if let Err(err) = data.ip_bans.check_banned(&ip, now) {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({ "error": "slow_down", "error_description": err.to_string() })),
@@ -1573,16 +1573,9 @@ pub async fn token(
 
 async fn record_token_failure(state: &AppState, ip: IpAddr) {
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut data = state.data.lock().await;
-    let admin = data.config.admin.clone();
-    let ban_threshold = admin.max_login_attempts.saturating_mul(2).max(5);
-    data.ban_tracker.record_failure(
-        ip,
-        ban_threshold,
-        admin.login_attempts_reset,
-        admin.login_attempts_reset.max(Duration::from_secs(300)),
-        Instant::now(),
-    );
+    let data = state.data.lock().await;
+    data.ip_bans
+        .record_failure(ip, &data.config.admin, Instant::now());
 }
 
 /// Lists active authorized MCP client sessions.

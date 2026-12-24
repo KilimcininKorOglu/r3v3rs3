@@ -5,7 +5,7 @@ use crate::platform::PlatformHandle;
 use crate::proxy::http::is_event_stream;
 use crate::proxy::panel;
 use crate::running::RunningWork;
-use crate::security::ban::IpBanTracker;
+use crate::security::ban::SharedIpBans;
 use crate::security::login_attempts::{SharedLoginAttempts, TotpAttempts};
 use crate::server::rpc::auth::{
     GetAdminListeners, GetAuditLog, GetLoginAttempts, GetPlatform, GetSessionBackend, GetSqlitePool,
@@ -306,7 +306,7 @@ async fn load_server_state(app_state: &AppState) -> anyhow::Result<()> {
         .call_system(GetSessionBackend)
         .await
         .map_err(|err| anyhow::anyhow!("failed to load the sessions: {err}"))?;
-    let login_attempts = app_state
+    let (login_attempts, ip_bans) = *app_state
         .call_system(GetLoginAttempts)
         .await
         .map_err(|err| anyhow::anyhow!("failed to load the failed sign-ins: {err}"))?;
@@ -326,7 +326,8 @@ async fn load_server_state(app_state: &AppState) -> anyhow::Result<()> {
     let mut data = app_state.data.lock().await;
     data.config = *config;
     data.sessions = *sessions;
-    data.login_attempts = *login_attempts;
+    data.login_attempts = login_attempts;
+    data.ip_bans = ip_bans;
     data.audit = Some(*audit);
     data.platform = *platform;
 
@@ -1622,7 +1623,8 @@ pub struct Data {
     pub login_attempts: SharedLoginAttempts,
     pub totp_attempts: TotpAttempts,
     pub passkey_challenges: auth::PasskeyChallenges,
-    pub ban_tracker: IpBanTracker,
+    /// The server replaces these bans with the ones of its proxies at the start of the admin API.
+    pub ip_bans: SharedIpBans,
     pub log: Arc<LogReader>,
     /// The audit log of the server. The admin API reads it at its start.
     pub audit: Option<Arc<AuditLog>>,
@@ -1645,7 +1647,7 @@ impl Data {
             login_attempts: Default::default(),
             totp_attempts: Default::default(),
             passkey_challenges: Default::default(),
-            ban_tracker: Default::default(),
+            ip_bans: Default::default(),
             log: Arc::new(LogReader::new(&log).await?),
             audit: None,
             platform: PlatformHandle::default(),

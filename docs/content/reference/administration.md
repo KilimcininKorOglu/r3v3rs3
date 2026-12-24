@@ -28,14 +28,15 @@ Durations use a human-readable format, for example `30s`, `15m`, `1h`, or `7days
 
 ### Failed Sign-ins
 
-Two limits stop password guessing. Both end after Login Attempts Reset.
+Three limits stop password guessing. They end after Login Attempts Reset. The ban of an address lasts at least 5 minutes.
 
 - One client IP address may fail Max Login Attempts times for one username.
 - All addresses together may fail 10 times that number for one username, 100 with the default. The account is then closed for new addresses, and they get `429` even with the right password. An address that signed in to the account before still gets in, so an attacker cannot lock the owner out. A sign-in of the owner does not clear this count.
+- One client IP address may fail twice Max Login Attempts times over all usernames, and at least 5 times. The address is then banned. Refused requests at `/oauth/token` count too. A loopback address is never banned.
 
-The panel and the sign-in pages of the proxies with Session authentication count the failures together. With `worker_mode = "workers"` they run in two processes, and each process counts on its own. The server keeps the counts and the known addresses in memory, so a restart clears them.
+The panel and the sign-in pages of the proxies with Session authentication count the failures together, so a ban from one of them blocks the address on all of them and at `/oauth/token`. With `worker_mode = "workers"` the panel and the sites run in two processes, and each process keeps its own counts and bans. The server keeps the counts, the bans and the known addresses in memory, so a restart clears them.
 
-To let a new address in during an attack, unban it (`r3 <server> security unban-ip <ip>`, the MCP tool `unban_ip`) or release it on the server (see [Release a Blocked Address](@/tutorials/install-linux.md#release-a-blocked-address)). In workers mode this reaches only the panel.
+To lift the ban of an address, or to let a new address in during an attack, unban it (`r3 <server> security unban-ip <ip>`, the MCP tool `unban_ip`) or release it on the server (see [Release a Blocked Address](@/tutorials/install-linux.md#release-a-blocked-address)). In workers mode this reaches only the panel.
 
 
 ## WebUI

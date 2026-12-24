@@ -3,7 +3,7 @@ use crate::accounts::Permission;
 use crate::audit::AuditLog;
 use crate::platform::PlatformHandle;
 use crate::running::RunningWork;
-use crate::security::login_attempts::SharedLoginAttempts;
+use crate::security::{ban::SharedIpBans, login_attempts::SharedLoginAttempts};
 use crate::server::state::ServerState;
 use crate::sessions::SessionBackend;
 use r3v3rs3_api::{
@@ -24,11 +24,12 @@ impl RpcMethod for GetSessionBackend {
     }
 }
 
-/// The failed sign-ins that the admin API counts together with the proxies of this process.
+/// The failed sign-ins and the banned addresses that the admin API shares with the proxies of this
+/// process.
 pub struct GetLoginAttempts;
 
 impl RpcMethod for GetLoginAttempts {
-    type Output = SharedLoginAttempts;
+    type Output = (SharedLoginAttempts, SharedIpBans);
     const PERMISSION: Permission = Permission::Admin;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {

@@ -1605,7 +1605,7 @@ impl McpServer {
 
     /// Banned client IP addresses.
     #[tool(
-        description = "List the client addresses that the sign-in brute-force protection bans at the moment, with the failed sign-in count, the end time and the remaining seconds of each ban. These bans block sign-in to the panel only; `list_quarantined_ips` lists the addresses blocked from all traffic. Takes no arguments. Read-only; admin accounts only."
+        description = "List the client addresses that the sign-in brute-force protection bans at the moment, with the failed sign-in count, the end time and the remaining seconds of each ban. These bans block sign-in to the panel, to the sites with Session authentication and at the OAuth token endpoint; in workers mode the list holds only the bans of the panel and the token endpoint. `list_quarantined_ips` lists the addresses blocked from all traffic. Takes no arguments. Read-only; admin accounts only."
     )]
     async fn list_banned_ips(
         &self,
@@ -1623,7 +1623,7 @@ impl McpServer {
 
     /// Unban a client IP address.
     #[tool(
-        description = "Lift the sign-in ban of one client address (`ip`, IPv4 or IPv6) and the blocks of its failed sign-ins, so it can sign in to the panel again at once, also to an account that wrong passwords from many addresses closed. It does not release a quarantine; use `unquarantine_ip` for that. Needs a token with the edit scope and an admin account."
+        description = "Lift the sign-in ban of one client address (`ip`, IPv4 or IPv6) and the blocks of its failed sign-ins, so it can sign in to the panel and to the sites with Session authentication again at once, also to an account that wrong passwords from many addresses closed. In workers mode it reaches only the panel. It does not release a quarantine; use `unquarantine_ip` for that. Needs a token with the edit scope and an admin account."
     )]
     async fn unban_ip(
         &self,

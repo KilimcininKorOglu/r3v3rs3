@@ -129,7 +129,7 @@ $ sudo /usr/local/bin/r3-server unblock 203.0.113.9 --config-dir /etc/r3v3rs3
 - Tam yolu yazın: RHEL, Rocky ve AlmaLinux'ta sudo'nun `secure_path` değeri `/usr/local/bin` dizinini içermez.
 
 - Komut çalışan sunucuyla `control.sock` üzerinden konuşur. Panel oturumu veya API token'ı gerekmez, çünkü komutu kimin kullanabileceğine dosya izinleri karar verir.
-- Çıktı, adresi hangi engelin tuttuğunu gösterir. `login_ban` alanı [başarısız girişlerin](@/reference/administration.tr.md#basarisiz-girisler) engellerini de kapsar: adres, yeni adreslere kapanmış bir hesaba da giriş yapabilir. İki alanda da `false` değeri adresin engelli olmadığı anlamına gelir.
+- Çıktı, adresi hangi engelin tuttuğunu gösterir. `login_ban` alanı, paneldeki ve Session kimlik doğrulaması kullanan sitelerdeki [başarısız girişlerin](@/reference/administration.tr.md#basarisiz-girisler) bütün engellerini kapsar. Adres yeniden giriş yapabilir, yeni adreslere kapanmış bir hesaba da girebilir. Workers modunda bu işlem siteleri etkilemez. İki alanda da `false` değeri adresin engelli olmadığı anlamına gelir.
 - Denetim kaydı serbest bırakmayı `local-control` hesap adıyla kaydeder.
 - `--config-dir` verilmezse komut `R3V3RS3_CONFIG_DIR` değişkenini veya mevcut kullanıcının varsayılan dizinini okur. Bu dizin `/etc/r3v3rs3` değildir.
 - Socket'i admin API açar. Bu yüzden `--no-webui` ile çalışan bir sunucunun socket'i yoktur.

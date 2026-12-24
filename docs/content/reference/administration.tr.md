@@ -28,14 +28,15 @@ Süreleri `30s`, `15m`, `1h` veya `7days` gibi okunabilir bir biçimde yazın. �
 
 ### Başarısız girişler
 
-Parola denemelerini iki limit durdurur. İki engel de Giriş Denemesi Sıfırlama Süresi dolunca kalkar.
+Parola denemelerini üç limit durdurur. Engeller Giriş Denemesi Sıfırlama Süresi dolunca kalkar. Bir adresin yasağı en az 5 dakika sürer.
 
 - Bir istemci IP adresi, bir kullanıcı adı için Maksimum Giriş Denemesi kadar hata yapabilir.
 - Bütün adresler birlikte, bir kullanıcı adı için bu sayının 10 katı kadar hata yapabilir. Varsayılan ayarda bu sayı 100'dür. Ardından hesap yeni adreslere kapanır ve bu adresler doğru parolayla da `429` alır. Hesaba daha önce giriş yapmış bir adres girmeye devam eder. Bu yüzden saldırgan, hesabın sahibini dışarıda bırakamaz. Hesap sahibinin girişi bu sayacı sıfırlamaz.
+- Bir istemci IP adresi, bütün kullanıcı adları için toplam Maksimum Giriş Denemesi sayısının 2 katı kadar hata yapabilir. Bu sayı en az 5'tir. Ardından adres yasaklanır. `/oauth/token` adresinde reddedilen istekler de sayılır. Loopback adresleri yasaklanmaz.
 
-Panel ve Session kimlik doğrulaması kullanan proxy'lerin giriş sayfaları hataları birlikte sayar. `worker_mode = "workers"` ayarında ikisi ayrı process'lerde çalışır ve her process kendi sayacını tutar. Sunucu sayaçları ve tanınan adresleri bellekte tutar. Sunucu yeniden başlayınca bunlar silinir.
+Panel ve Session kimlik doğrulaması kullanan proxy'lerin giriş sayfaları hataları birlikte sayar. Bu yüzden birinde yasaklanan adres hepsinde ve `/oauth/token` adresinde engellenir. `worker_mode = "workers"` ayarında panel ve siteler ayrı process'lerde çalışır. Her process kendi sayaçlarını ve yasaklarını tutar. Sunucu sayaçları, yasakları ve tanınan adresleri bellekte tutar. Sunucu yeniden başlayınca bunlar silinir.
 
-Saldırı sürerken yeni bir adresin girebilmesi için adresin engelini kaldırın (`r3 <server> security unban-ip <ip>`, MCP aracı `unban_ip`) veya adresi sunucuda serbest bırakın (bkz. [Engellenen bir adresi serbest bırakma](@/tutorials/install-linux.tr.md#engellenen-bir-adresi-serbest-birakma)). Workers modunda bu işlem yalnız paneli etkiler.
+Bir adresin yasağını bitirmek veya saldırı sürerken yeni bir adresin girebilmesini sağlamak için adresin engelini kaldırın (`r3 <server> security unban-ip <ip>`, MCP aracı `unban_ip`) veya adresi sunucuda serbest bırakın (bkz. [Engellenen bir adresi serbest bırakma](@/tutorials/install-linux.tr.md#engellenen-bir-adresi-serbest-birakma)). Workers modunda bu işlem yalnız paneli etkiler.
 
 
 ## WebUI
