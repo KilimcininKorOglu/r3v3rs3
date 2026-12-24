@@ -115,6 +115,27 @@ fn create_copy_curl_callback(
     })
 }
 
+/// The captured headers of a repeated request. `Host` and `Content-Length` come from the address
+/// and the body that are sent, because the user can edit the address.
+fn repeated_headers(entry: &AccessLogEntry) -> impl Iterator<Item = &HeaderEntry> {
+    entry.request_headers.iter().filter(|header| {
+        !header.name.eq_ignore_ascii_case("host")
+            && !header.name.eq_ignore_ascii_case("content-length")
+    })
+}
+
+fn replay_request(entry: &AccessLogEntry, url: String) -> RequestReplayRequest {
+    RequestReplayRequest {
+        method: entry.method.clone(),
+        url,
+        headers: repeated_headers(entry).cloned().collect(),
+        body: entry.request_body.clone(),
+        timeout_ms: Some(10_000),
+        allow_internal: false,
+        insecure_skip_verify: false,
+    }
+}
+
 fn create_replay_callback(
     locale: Locale,
     entry: &AccessLogEntry,
@@ -133,15 +154,7 @@ fn create_replay_callback(
         let replay_result = replay_result.clone();
         replay_loading.set(true);
         spawn_local(async move {
-            let req_payload = RequestReplayRequest {
-                method: entry.method.clone(),
-                url,
-                headers: entry.request_headers.clone(),
-                body: entry.request_body.clone(),
-                timeout_ms: Some(10_000),
-                allow_internal: false,
-                insecure_skip_verify: false,
-            };
+            let req_payload = replay_request(&entry, url);
             let request = Request::post(&format!("{API_ENDPOINT}/traffic/replay"));
             let sent = crate::pages::settings::post_json::<RequestReplayResponse>(
                 locale,
@@ -513,12 +526,9 @@ fn render_replay_response_card(locale: &Locale, res: &RequestReplayResponse) -> 
 
 pub fn generate_curl_command(entry: &AccessLogEntry, target_url: &str) -> String {
     let mut curl = format!("curl -X {} '{}'", entry.method, target_url);
-    for h in &entry.request_headers {
-        let lower = h.name.to_ascii_lowercase();
-        if lower != "host" && lower != "content-length" {
-            let escaped = h.value.replace('\'', "'\\''");
-            curl.push_str(&format!(" \\\n  -H '{}: {}'", h.name, escaped));
-        }
+    for h in repeated_headers(entry) {
+        let escaped = h.value.replace('\'', "'\\''");
+        curl.push_str(&format!(" \\\n  -H '{}: {}'", h.name, escaped));
     }
     if let Some(body) = &entry.request_body
         && !body.is_empty()
@@ -559,9 +569,8 @@ fn copy_to_clipboard(text: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_generate_curl_command() {
-        let entry = AccessLogEntry {
+    fn sample_entry() -> AccessLogEntry {
+        AccessLogEntry {
             id: 1,
             timestamp: time::OffsetDateTime::UNIX_EPOCH,
             resource_id: None,
@@ -584,8 +593,24 @@ mod tests {
             response_body: None,
             content_type: Some("application/json".to_string()),
             is_websocket: Some(false),
-        };
+        }
+    }
 
+    /// Source: RFC 9110 section 7.2, `Host` names the host of the target URI. The user can edit
+    /// the target address, so the captured `Host` must not override the address in the field.
+    #[test]
+    fn a_replay_sends_the_host_of_the_edited_address() {
+        let url = "https://staging.example.com/v1/test";
+        let request = replay_request(&sample_entry(), url.to_string());
+        assert_eq!(request.url, url);
+        let names: Vec<&str> = request.headers.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["Authorization", "Content-Type"]);
+        assert_eq!(request.body.as_deref(), Some(r#"{"msg":"hi"}"#));
+    }
+
+    #[test]
+    fn test_generate_curl_command() {
+        let entry = sample_entry();
         let cmd = generate_curl_command(&entry, "http://api.example.com/v1/test");
         assert!(cmd.contains("curl -X POST 'http://api.example.com/v1/test'"));
         assert!(cmd.contains("-H 'Authorization: Bearer abc'"));
