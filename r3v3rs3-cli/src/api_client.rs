@@ -3519,22 +3519,9 @@ impl ApiClient {
     pub async fn traffic_replay(&self, id: u64) -> anyhow::Result<()> {
         let entry: r3v3rs3_api::traffic::AccessLogEntry =
             self.get_json(&format!("/api/traffic/{id}")).await?;
-        let url = if entry.uri.starts_with("http://") || entry.uri.starts_with("https://") {
-            entry.uri
-        } else {
-            format!("http://{}{}", entry.host, entry.uri)
-        };
-        let body = r3v3rs3_api::traffic::RequestReplayRequest {
-            method: entry.method,
-            url,
-            headers: entry.request_headers,
-            body: None,
-            timeout_ms: Some(10000),
-            allow_internal: false,
-            insecure_skip_verify: false,
-        };
+        let request = replay_request(entry);
         let res: r3v3rs3_api::traffic::RequestReplayResponse =
-            self.post_json("/api/traffic/replay", &body).await?;
+            self.post_json("/api/traffic/replay", &request).await?;
         println!(
             "traffic log entry {id} replayed (status: {}, latency: {:.2}ms)",
             res.status, res.latency_ms
@@ -3806,9 +3793,57 @@ pub fn build_pitr_restore_payload(
     })
 }
 
+/// The request that sends an access log entry again, with the body that the entry stored.
+fn replay_request(
+    entry: r3v3rs3_api::traffic::AccessLogEntry,
+) -> r3v3rs3_api::traffic::RequestReplayRequest {
+    let url = if entry.uri.starts_with("http://") || entry.uri.starts_with("https://") {
+        entry.uri
+    } else {
+        format!("http://{}{}", entry.host, entry.uri)
+    };
+    r3v3rs3_api::traffic::RequestReplayRequest {
+        method: entry.method,
+        url,
+        headers: entry.request_headers,
+        body: entry.request_body,
+        timeout_ms: Some(10000),
+        allow_internal: false,
+        insecure_skip_verify: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Source: the purpose of `r3 traffic replay-request --entry`, which sends the captured request
+    /// again. A POST without its body is another request (RFC 9110 section 6.4).
+    #[test]
+    fn a_replayed_entry_sends_its_stored_body() {
+        let entry: r3v3rs3_api::traffic::AccessLogEntry =
+            serde_json::from_value(serde_json::json!({
+                "id": 7,
+                "timestamp": 0,
+                "client_ip": "192.0.2.10",
+                "method": "POST",
+                "host": "app.example.com",
+                "uri": "/orders?page=2",
+                "status": 502,
+                "latency_ms": 1.5,
+                "proto": "http",
+                "request_headers": [{ "name": "content-type", "value": "application/json" }],
+                "request_body": "{\"item\":3}"
+            }))
+            .unwrap();
+        let headers = entry.request_headers.clone();
+
+        let request = replay_request(entry);
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.url, "http://app.example.com/orders?page=2");
+        assert_eq!(request.headers, headers);
+        assert_eq!(request.body.as_deref(), Some("{\"item\":3}"));
+    }
 
     #[test]
     fn the_quarantine_flags_replace_only_the_given_lists() {
