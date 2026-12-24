@@ -404,7 +404,7 @@ impl ApiClient {
     /// directory first, which is synced and then renamed over `target`, so a failed download
     /// never leaves a partial file.
     pub async fn download_to(&self, path: &str, target: &str) -> anyhow::Result<()> {
-        let res = self
+        let mut res = self
             .client
             .get(format!("{}{path}", self.server))
             .header("Authorization", format!("Bearer {}", self.token))
@@ -416,9 +416,14 @@ impl ApiClient {
             let text = res.text().await.unwrap_or_default();
             bail!("API error {status}: {text}");
         }
-        let bytes = res.bytes().await.context("failed to read the download")?;
-        write_atomic(std::path::Path::new(target), &bytes)?;
-        println!("saved {} bytes to {target}", bytes.len());
+        let mut part = PartFile::create(std::path::Path::new(target))?;
+        let mut size = 0;
+        while let Some(piece) = res.chunk().await.context("failed to read the download")? {
+            part.write(&piece)?;
+            size += piece.len();
+        }
+        part.finish()?;
+        println!("saved {size} bytes to {target}");
         Ok(())
     }
 
@@ -1861,19 +1866,21 @@ impl ApiClient {
         file: &str,
         passphrase: Option<&str>,
     ) -> anyhow::Result<()> {
-        let bytes =
-            std::fs::read(file).with_context(|| format!("failed to read bundle file: {file}"))?;
+        let unreadable = || format!("failed to read bundle file: {file}");
+        let bundle = tokio::fs::File::open(file).await.with_context(unreadable)?;
+        let size = bundle.metadata().await.with_context(unreadable)?.len();
         let url = format!("{}/api/disaster-recovery/restore-upload", self.server);
         let mut req = self
             .client
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.token))
-            .header("content-type", "application/octet-stream");
+            .header("content-type", "application/octet-stream")
+            .header("content-length", size);
         if let Some(pass) = passphrase {
             req = req.header("x-passphrase", pass);
         }
         let resp = req
-            .body(bytes)
+            .body(bundle)
             .send()
             .await
             .context("failed to upload disaster recovery bundle")?;
@@ -3697,25 +3704,56 @@ fn websocket_url(server: &str, path: &str) -> anyhow::Result<String> {
     Ok(format!("{}{path}", rest.trim_end_matches('/')))
 }
 
-/// Writes `bytes` to a temporary file next to `target`, syncs it and renames it over `target`.
-fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write;
-    let name = target
-        .file_name()
-        .context("the output path has no file name")?
-        .to_string_lossy();
-    let temp = target.with_file_name(format!(".{name}.{}.part", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, target)
-    })();
-    if let Err(err) = written {
-        let _cleanup = std::fs::remove_file(&temp);
-        return Err(err).with_context(|| format!("failed to write {}", target.display()));
+/// A file that gets the name `target` only when it is complete. Until then it is a temporary file
+/// next to `target`, which goes with the value.
+struct PartFile<'a> {
+    target: &'a std::path::Path,
+    temp: std::path::PathBuf,
+    file: std::fs::File,
+    finished: bool,
+}
+
+impl<'a> PartFile<'a> {
+    fn create(target: &'a std::path::Path) -> anyhow::Result<Self> {
+        let name = target
+            .file_name()
+            .context("the output path has no file name")?
+            .to_string_lossy();
+        let temp = target.with_file_name(format!(".{name}.{}.part", std::process::id()));
+        let file = std::fs::File::create(&temp)
+            .with_context(|| format!("failed to write {}", target.display()))?;
+        Ok(Self {
+            target,
+            temp,
+            file,
+            finished: false,
+        })
     }
-    Ok(())
+
+    fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        std::io::Write::write_all(&mut self.file, bytes)
+            .with_context(|| format!("failed to write {}", self.target.display()))
+    }
+
+    fn finish(mut self) -> anyhow::Result<()> {
+        self.file
+            .sync_all()
+            .and_then(|()| std::fs::rename(&self.temp, self.target))
+            .with_context(|| format!("failed to write {}", self.target.display()))?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartFile<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Err(err) = std::fs::remove_file(&self.temp) {
+            eprintln!("cannot remove {}: {err}", self.temp.display());
+        }
+    }
 }
 
 fn print_security_audit_item(item: &r3v3rs3_api::security_headers::HeaderAuditItem) {
@@ -3960,7 +3998,7 @@ protocol: http
         assert!(load_payload("").is_err());
     }
 
-    /// The temporary files that `write_atomic` leaves next to `target`.
+    /// The temporary files that a `PartFile` leaves next to `target`.
     fn leftovers(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_dir(dir)
             .into_iter()
@@ -3974,12 +4012,14 @@ protocol: http
     /// A download replaces the whole file in one rename and leaves no temporary file, so a
     /// reader never sees a half-written file.
     #[test]
-    fn write_atomic_replaces_the_whole_file() -> anyhow::Result<()> {
+    fn a_finished_part_file_replaces_the_whole_file() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("r3-atomic-ok-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let target = dir.join("bundle.r3bundle");
         std::fs::write(&target, b"an older and much longer bundle")?;
-        write_atomic(&target, b"new")?;
+        let mut part = PartFile::create(&target)?;
+        part.write(b"new")?;
+        part.finish()?;
         assert_eq!(std::fs::read(&target)?, b"new");
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
         std::fs::remove_dir_all(&dir)?;
@@ -3989,11 +4029,11 @@ protocol: http
     /// When the final rename fails, the target stays as it was and the temporary file is
     /// removed instead of left behind.
     #[test]
-    fn write_atomic_cleans_up_after_a_failed_rename() -> anyhow::Result<()> {
+    fn a_part_file_goes_after_a_failed_rename() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("r3-atomic-fail-{}", std::process::id()));
         let target = dir.join("bundle.r3bundle");
         std::fs::create_dir_all(target.join("occupied"))?;
-        assert!(write_atomic(&target, b"new").is_err());
+        assert!(PartFile::create(&target)?.finish().is_err());
         assert!(target.join("occupied").is_dir(), "the target was replaced");
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
         std::fs::remove_dir_all(&dir)?;

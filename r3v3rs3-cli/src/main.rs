@@ -3491,6 +3491,168 @@ mod tests {
         Ok(())
     }
 
+    /// A directory for the files of one test.
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> anyhow::Result<Self> {
+            let dir = std::env::temp_dir().join(format!("r3-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+
+        /// The name and the size of every file, sorted by name.
+        fn files(&self) -> anyhow::Result<Vec<(String, u64)>> {
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(&self.0)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                files.push((name, entry.metadata()?.len()));
+            }
+            files.sort();
+            Ok(files)
+        }
+
+        /// Waits for a file of `size` bytes.
+        async fn wait_for_size(&self, size: u64) -> anyhow::Result<()> {
+            for _ in 0..200 {
+                if self.files()?.iter().any(|(_, stored)| *stored == size) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            bail!("no file holds {size} bytes: {:?}", self.files()?)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("{} stays: {err}", self.0.display());
+            }
+        }
+    }
+
+    /// Reads the head of a request. Returns it with the first bytes of the body.
+    async fn read_head(stream: &mut tokio::net::TcpStream) -> anyhow::Result<(String, Vec<u8>)> {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        loop {
+            anyhow::ensure!(stream.read_buf(&mut head).await? > 0, "no whole head");
+            if let Some(end) = head.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                let body = head.split_off(end + 4);
+                return Ok((String::from_utf8(head)?.to_lowercase(), body));
+            }
+        }
+    }
+
+    /// Source: a bundle can be larger than the memory, so the command must read the file while it
+    /// sends it. The last byte changes after the server got the first one, and only a command that
+    /// has not read the whole file yet sends the new value. The length must be announced, because
+    /// without it a server cannot tell a file that ends early (RFC 9112 section 8).
+    #[tokio::test]
+    async fn a_bundle_is_read_while_it_is_uploaded() -> anyhow::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const SIZE: usize = 64 * 1024 * 1024;
+        let dir = TestDir::new("dr-upload")?;
+        let path = dir.0.join("state.r3bundle");
+        let mut file = std::fs::File::create(&path)?;
+        file.set_len(SIZE as u64)?;
+        let (listener, api) = local_api("http").await?;
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            let (head, mut body) = read_head(&mut stream).await?;
+            file.seek(SeekFrom::Start(SIZE as u64 - 1))?;
+            file.write_all(b"x")?;
+            anyhow::ensure!(
+                head.contains(&format!("content-length: {SIZE}\r\n")),
+                "{head}"
+            );
+            while body.len() < SIZE {
+                anyhow::ensure!(
+                    stream.read_buf(&mut body).await? > 0,
+                    "the upload ended early"
+                );
+            }
+            let answer = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+            stream.write_all(answer.as_bytes()).await?;
+            anyhow::Ok(body)
+        };
+        let file = path.to_string_lossy();
+        let (body, uploaded) = tokio::join!(server, api.restore_dr_file(&file, Some("secret")));
+        let body = body?;
+        uploaded?;
+        assert_eq!((body.len(), body.last()), (SIZE, Some(&b'x')));
+        Ok(())
+    }
+
+    /// Serves a download of two pieces. `between` runs once the client can have the first piece,
+    /// and tells whether the second one follows.
+    async fn serve_pieces(
+        listener: tokio::net::TcpListener,
+        piece: &[u8],
+        between: impl AsyncFnOnce() -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (mut stream, _) = listener.accept().await?;
+        read_head(&mut stream).await?;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            2 * piece.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(piece).await?;
+        if between().await? {
+            stream.write_all(piece).await?;
+        }
+        Ok(())
+    }
+
+    /// Source: a bundle can be larger than the memory, so the command must write it to the disk
+    /// while it arrives. The name of the target may show only a complete file.
+    #[tokio::test]
+    async fn a_download_goes_to_the_disk_while_it_arrives() -> anyhow::Result<()> {
+        let dir = TestDir::new("download")?;
+        let target = dir.0.join("state.r3bundle");
+        let piece = vec![7u8; 1024 * 1024];
+        let (listener, api) = local_api("http").await?;
+        let first_piece_is_stored = async || {
+            dir.wait_for_size(piece.len() as u64).await?;
+            anyhow::ensure!(!target.exists(), "half a file has the final name");
+            Ok(true)
+        };
+        let path = target.to_string_lossy();
+        let (served, saved) = tokio::join!(
+            serve_pieces(listener, &piece, first_piece_is_stored),
+            api.download_to("/file", &path)
+        );
+        served?;
+        saved?;
+        assert_eq!(std::fs::read(&target)?, piece.repeat(2));
+        assert_eq!(dir.files()?.len(), 1);
+        Ok(())
+    }
+
+    /// Source: a download that breaks must keep the earlier file and leave no part of the new one.
+    #[tokio::test]
+    async fn a_broken_download_keeps_the_earlier_file() -> anyhow::Result<()> {
+        let dir = TestDir::new("broken-download")?;
+        let target = dir.0.join("state.r3bundle");
+        std::fs::write(&target, b"earlier")?;
+        let (listener, api) = local_api("http").await?;
+        let path = target.to_string_lossy();
+        let (served, saved) = tokio::join!(
+            serve_pieces(listener, &[7u8; 1024], async || Ok(false)),
+            api.download_to("/file", &path)
+        );
+        served?;
+        assert!(saved.is_err());
+        assert_eq!(std::fs::read(&target)?, b"earlier");
+        assert_eq!(dir.files()?.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn a_newer_version_is_detected_by_number_not_by_text() {
         assert_eq!(newer_than("1.7.4", "1.7.3"), Some(true));
