@@ -182,6 +182,8 @@ An HTTP / HTTPS proxy can be placed into maintenance mode at any time without al
 - `body` (optional string): Custom HTML or plain text response body. When left blank, r3v3rs3 serves a built-in responsive dark-themed maintenance page (`text/html; charset=utf-8`).
 - `error_page` (boolean, default `false`): Answers with the page of `status` from the [error page theme](#centralized-error-page-themes-hub) of the proxy instead of `body`, in the language and color theme of the visitor. The proxy form shows it as **Use the error page theme**. The proxy of a [stopped platform app](@/reference/platform.md#stop-start-and-restart) uses it with status `503`.
 
+Every maintenance response carries `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`, so another site cannot show it in a frame. The [response header rules](#header-rules) of the proxy or the route apply to the page of `body` and to the built-in page, and a rule can replace these two headers.
+
 In the WebUI:
 - The **Proxies** list table includes a quick one-click action link (**Enter maintenance** / **Exit maintenance**) on every HTTP proxy, switching status immediately while updating the badge to amber **Maintenance**.
 - The proxy editing page provides a dedicated **Maintenance Mode** card to customize the status code, retry interval, and custom response body.
@@ -892,7 +894,7 @@ Write one rule per line:
 r3v3rs3 skips empty lines and lines that start with `#`.
 
 - **Request Headers**: The rules change the request that r3v3rs3 sends to the upstream server. They run after r3v3rs3 sets `Forwarded`, `X-Forwarded-*` and `Via`, so a rule can replace these headers.
-- **Response Headers**: The rules change the upstream response before r3v3rs3 sends it to the client. They do not change the responses that r3v3rs3 creates itself, like error pages, redirects and sign-in pages.
+- **Response Headers**: The rules change the upstream response before r3v3rs3 sends it to the client. They do not change the responses that r3v3rs3 creates itself, like error pages, redirects and sign-in pages. The one exception is the page of the [maintenance mode](#maintenance-mode) without `error_page`: the rules apply to it.
 
 Values can use these variables. Write `{{` and `}}` for a literal brace.
 

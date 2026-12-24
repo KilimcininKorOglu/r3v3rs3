@@ -1,6 +1,7 @@
 use axum::Router;
 use r3v3rs3::server::ServerChannels;
 use r3v3rs3::server::rpc::proxies::UpdateProxy;
+use r3v3rs3_api::header_rules::HeaderRule;
 use r3v3rs3_api::proxy::{HttpProxy, MaintenanceConfig, ProxyEntry, ProxyKind};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
@@ -182,6 +183,69 @@ async fn a_route_without_servers_in_themed_maintenance_answers_503() -> anyhow::
         Ok(())
     })
     .await
+}
+
+/// Serves a proxy in maintenance mode with its own page and returns the response headers.
+async fn maintenance_headers(proxy: HttpProxy) -> anyhow::Result<reqwest::header::HeaderMap> {
+    let port = alloc_tcp_port().await?;
+    let config = TestStorage::builder()
+        .ports(vec![http_port_entry("p1", &port)])
+        .proxies(vec![http_proxy_entry("px1", "p1", proxy)])
+        .build();
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let url = port.http_url("/");
+    with_server(config, |_| async move {
+        let resp = reqwest::get(url).await?;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        send.send(resp.headers().clone()).ok();
+        Ok(())
+    })
+    .await?;
+    Ok(recv.await?)
+}
+
+fn own_maintenance_page() -> HttpProxy {
+    HttpProxy {
+        routes: vec![http_route("/", "http://127.0.0.1:9/", None)],
+        maintenance: MaintenanceConfig {
+            enabled: true,
+            status: 503,
+            body: "<html><body>Back soon</body></html>".into(),
+            retry_after: None,
+            error_page: false,
+        },
+        ..Default::default()
+    }
+}
+
+/// The attack: another site shows the maintenance page of the proxy in a frame and puts its own
+/// content over it (clickjacking). Source: RFC 7034 (`X-Frame-Options: DENY`) and CSP Level 2
+/// `frame-ancestors 'none'`, which the error pages of the proxy already send.
+#[tokio::test]
+async fn the_maintenance_page_cannot_be_framed() -> anyhow::Result<()> {
+    let headers = maintenance_headers(own_maintenance_page()).await?;
+    assert_eq!(headers["x-frame-options"], "DENY");
+    assert_eq!(headers["content-security-policy"], "frame-ancestors 'none'");
+    Ok(())
+}
+
+/// The response header rules of a proxy apply to every response of the site, also to its
+/// maintenance page, and a rule replaces the default frame headers.
+#[tokio::test]
+async fn the_header_rules_apply_to_the_maintenance_page() -> anyhow::Result<()> {
+    let mut proxy = own_maintenance_page();
+    let rules = [
+        "set Strict-Transport-Security: max-age=600",
+        "set X-Frame-Options: SAMEORIGIN",
+    ];
+    proxy.headers.response = rules
+        .iter()
+        .map(|line| HeaderRule::parse_line(line).unwrap())
+        .collect();
+    let headers = maintenance_headers(proxy).await?;
+    assert_eq!(headers["strict-transport-security"], "max-age=600");
+    assert_eq!(headers["x-frame-options"], "SAMEORIGIN");
+    Ok(())
 }
 
 #[tokio::test]

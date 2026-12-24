@@ -182,6 +182,8 @@ HTTP / HTTPS proxy'si, mevcut route ve upstream sunucu yapılandırmasını kayb
 - `body` (isteğe bağlı metin): Özel HTML veya düz metin yanıt gövdesi. Boş bırakıldığında r3v3rs3 dahili, modern ve responsive koyu temalı bir bakım sayfası sunar (`text/html; charset=utf-8`).
 - `error_page` (boolean, varsayılan `false`): `body` yerine, proxy'nin [hata sayfası temasındaki](#merkezi-hata-sayfasi-temalari-havuzu) `status` koduna ait sayfayla, ziyaretçinin dilinde ve renk temasında yanıt verir. Proxy formunda **Hata sayfası temasını kullan** olarak görünür. [Durdurulmuş bir platform uygulamasının](@/reference/platform.tr.md#durdurma-baslatma-ve-yeniden-baslatma) proxy'si bu seçeneği `503` durum koduyla kullanır.
 
+Her bakım yanıtı `X-Frame-Options: DENY` ve `Content-Security-Policy: frame-ancestors 'none'` header'larını taşır, bu yüzden başka bir site sayfayı çerçeve içinde gösteremez. Proxy'nin veya route'un [yanıt header kuralları](#header-kurallari) `body` sayfasına ve dahili sayfaya uygulanır. Bir kural bu iki header'ı değiştirebilir.
+
 WebUI'da:
 - **Proxies** listesinde her HTTP proxy satırında tek tıkla durumu değiştiren **Bakıma al** / **Bakımdan çıkar** aksiyon bağlantısı bulunur; durum rozeti anında sarı **Bakımda** olarak güncellenir.
 - Proxy düzenleme formunda durum kodunu, yeniden deneme süresini ve özel yanıt metnini ayarlayabileceğiniz bir **Bakım Modu** kartı yer alır.
@@ -892,7 +894,7 @@ Her satıra bir kural yazın:
 Boş satırlar ve `#` ile başlayan satırlar atlanır.
 
 - **İstek Header'ları**: Kurallar, r3v3rs3'ün upstream sunucuya gönderdiği isteğe uygulanır. r3v3rs3 önce `Forwarded`, `X-Forwarded-*` ve `Via` header'larını ayarlar, kurallar bundan sonra çalışır. Yani bir kural bu header'ları da değiştirebilir.
-- **Yanıt Header'ları**: Kurallar, upstream yanıtı istemciye gitmeden önce uygulanır. Hata sayfaları, yönlendirmeler ve giriş sayfaları gibi r3v3rs3'ün kendi ürettiği yanıtlara uygulanmaz.
+- **Yanıt Header'ları**: Kurallar, upstream yanıtı istemciye gitmeden önce uygulanır. Hata sayfaları, yönlendirmeler ve giriş sayfaları gibi r3v3rs3'ün kendi ürettiği yanıtlara uygulanmaz. Tek istisna, `error_page` kullanmayan [bakım modu](#bakim-modu) sayfasıdır: kurallar bu sayfaya uygulanır.
 
 Değerlerde şu değişkenleri kullanabilirsiniz. Süslü parantez yazmak için `{{` ve `}}` kullanın.
 

@@ -1529,8 +1529,18 @@ where
             );
         }
         Err(EarlyExit::Respond(response)) => {
+            let mut response_rewriter = response_rewriter;
             if route.maintenance.enabled {
                 info!(target: "r3v3rs3::access_log", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, request_id = %info.log_id, action, status = route.maintenance.status);
+                // The maintenance page is a response of the site, so its header rules apply.
+                response_rewriter = apply_header_rules(
+                    route,
+                    req.headers_mut(),
+                    client.ip,
+                    request_host,
+                    info,
+                    response_rewriter,
+                );
             }
             return (
                 ProxiedRequest::Respond(*response),
@@ -2441,6 +2451,15 @@ fn maintenance_response(
     *res.status_mut() = status;
     res.headers_mut()
         .insert(hyper::header::CONTENT_TYPE, content_type);
+    // Another site must not show the page in a frame. A response header rule can replace both.
+    res.headers_mut().insert(
+        hyper::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    res.headers_mut().insert(
+        hyper::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
     if let Some(retry_after) = maintenance.retry_after
         && let Ok(val) = HeaderValue::from_str(&retry_after.to_string())
     {
