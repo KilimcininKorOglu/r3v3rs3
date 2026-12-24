@@ -55,6 +55,9 @@ pub enum Error {
     #[error("failed to install the server upgrade")]
     UpgradeFailed,
 
+    #[error("a server upgrade is already running")]
+    UpgradeRunning,
+
     #[error("failed to build the DNS resolver: {reason}")]
     FailedToBuildDnsResolver { reason: String },
 
@@ -659,6 +662,7 @@ impl Error {
             Self::AccountExists { .. }
             | Self::AppNameExists { .. }
             | Self::AppBusy { .. }
+            | Self::UpgradeRunning
             | Self::TargetNameExists { .. }
             | Self::GitConnectionNameExists { .. }
             | Self::GitConnectionNotConnected { .. }
@@ -715,6 +719,8 @@ mod tests {
             500
         );
         assert_eq!(Error::UpgradeFailed.status_code(), 500);
+        // The request conflicts with the current state (RFC 9110 section 15.5.10).
+        assert_eq!(Error::UpgradeRunning.status_code(), 409);
         assert_eq!(Error::FailedToSaveConfig.status_code(), 500);
         // The server cannot handle the request at the moment (RFC 9110 section 15.6.4).
         assert_eq!(Error::FailedToInvokeRpc.status_code(), 503);

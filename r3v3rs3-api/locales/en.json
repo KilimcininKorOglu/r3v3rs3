@@ -611,6 +611,7 @@
   "error.deployment_not_active": "The deployment {id} is not active.",
   "error.no_new_release": "No release newer than the running version is available.",
   "error.upgrade_failed": "Failed to install the server upgrade. The running server is not changed.",
+  "error.upgrade_running": "A server upgrade is already running. Wait until it ends.",
   "error.failed_to_save_config": "Failed to save the configuration. The change is not applied.",
   "error.fixed_body_too_large": "Fixed response body cannot be longer than {max} bytes.",
   "error.cert_field_too_large": "An uploaded certificate or key cannot be larger than {max} bytes.",

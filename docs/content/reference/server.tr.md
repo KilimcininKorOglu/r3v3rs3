@@ -44,6 +44,8 @@ Devir tek bir kurulumun içinde çalışır: eski süreç yeni binary'yi aynı m
 
 Admin, shell'e girmeden yükseltebilir: "Ayarlar" sayfasında "Sunucu Yükseltmesi" kartı durur. Düğme en yeni GitHub release'ini okur, bu platformun arşivini seçer, release API'sinin bildirdiği sha256 özetini doğrular, çalışan binary'yi değiştirir ve yeni sürümü yukarıda anlatılan yükseltmeyle başlatır. Panel, yeni sürüm yanıt verdiğinde yenilenir. Yükseltme çalışırken bir dialog paneli kapatır ve yükseltmenin adımını gösterir; adımı `GET /api/upgrade/status` bildirir. Daha yeni bir release bulamayan yükseltme hata yanıtlar ve çalışan sunucu değişmez. Denetim kaydı yükseltmeyi yazar.
 
+Aynı anda yalnız bir yükseltme çalışır: ikinci istek `409 upgrade_running` yanıtını alır. Yükseltmeyi başlatan istemcinin bağlantısı koparsa yükseltme sürer. GitHub 30 saniye içinde yanıt vermeye başlamazsa veya arşivin indirilmesi 10 dakikayı aşarsa yükseltme başarısız olur.
+
 Sunucu daha yeni bir release'i kendi başına da kontrol eder. "Ayarlar" sayfasının düzenlediği `upgrade.check_interval` ayarı, sunucunun release API'sini hangi sıklıkla sorduğunu belirler (varsayılan bir saat, en az bir dakika). Daha yeni bir release varken panelin her sayfasındaki banner onu adlandırır ve "Ayarlar" sayfasına bağlanır; sunucu yeniden en yeni sürümü çalıştırdığında banner kaybolur.
 
 ## HTTP/2 ve HTTP/3 limitleri

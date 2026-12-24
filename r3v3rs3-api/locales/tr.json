@@ -611,6 +611,7 @@
   "error.deployment_not_active": "{id} deployment'ı aktif değil.",
   "error.no_new_release": "Çalışan sürümden daha yeni bir release yok.",
   "error.upgrade_failed": "Sunucu yükseltmesi kurulamadı. Çalışan sunucu değişmedi.",
+  "error.upgrade_running": "Bir sunucu yükseltmesi zaten sürüyor. Bitmesini bekleyin.",
   "error.failed_to_save_config": "Yapılandırma kaydedilemedi. Değişiklik uygulanmadı.",
   "error.fixed_body_too_large": "Sabit yanıtın gövdesi {max} byte'tan uzun olamaz.",
   "error.cert_field_too_large": "Yüklenen sertifika veya key {max} byte'tan büyük olamaz.",

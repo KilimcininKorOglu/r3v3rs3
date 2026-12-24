@@ -5,14 +5,47 @@
 //! binary with a rename. The caller then hands the listeners to a new process over the usual
 //! upgrade path.
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::Response;
+use hyper::body::{Bytes, Incoming};
 use serde_derive::Deserialize;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use super::ServerCommand;
+use crate::cdn::fetch::{HttpClient, REQUEST_TIMEOUT};
+
+/// What one download may take. The running version applies these limits to every later release,
+/// so they leave room for a slow link and for a larger archive.
+struct Limits {
+    accept: &'static str,
+    /// The longest wait for the head of an answer, which includes the connection.
+    head: Duration,
+    /// The longest time of a whole body.
+    body: Duration,
+    /// The most bytes of a body.
+    size: usize,
+}
+
+const JSON_LIMITS: Limits = Limits {
+    accept: "application/vnd.github+json",
+    head: REQUEST_TIMEOUT,
+    body: REQUEST_TIMEOUT,
+    size: 4 * 1024 * 1024,
+};
+
+/// The archives of 3.10 have less than 30 MB. The archive stays in the memory until it is
+/// installed, so the limit also protects a small server.
+const ARCHIVE_LIMITS: Limits = Limits {
+    accept: "*/*",
+    head: REQUEST_TIMEOUT,
+    body: Duration::from_secs(600),
+    size: 128 * 1024 * 1024,
+};
 
 const RELEASES_API: &str = "https://api.github.com/repos/KilimcininKorOglu/r3v3rs3/releases/latest";
 /// The wait before the first check, so the startup of the server does not wait for GitHub.
@@ -110,27 +143,46 @@ fn parse_release_for(json: &str, current: &str, target: &str) -> anyhow::Result<
 }
 
 /// Downloads the release JSON of the latest release.
-pub async fn fetch_latest(
-    client: &crate::cdn::fetch::HttpClient,
-) -> anyhow::Result<hyper::body::Bytes> {
+pub async fn fetch_latest(client: &HttpClient) -> anyhow::Result<Bytes> {
+    let response = get(client, RELEASES_API, &JSON_LIMITS).await?;
+    read_body(response, &JSON_LIMITS)
+        .await
+        .context("the releases API did not send the release information")
+}
+
+/// Sends a GET request and waits for the head of its answer.
+async fn get(
+    client: &HttpClient,
+    url: &str,
+    limits: &Limits,
+) -> anyhow::Result<Response<Incoming>> {
     let request = hyper::Request::builder()
         .method(hyper::Method::GET)
-        .uri(RELEASES_API)
+        .uri(url)
         .header(
             "User-Agent",
             crate::release::user_agent("r3v3rs3-self-upgrade")?,
         )
-        .header("Accept", "application/vnd.github+json")
-        .body(http_body_util::Full::new(hyper::body::Bytes::new()))?;
-    let response = client.request(request).await?;
+        .header("Accept", limits.accept)
+        .body(Full::new(Bytes::new()))?;
+    let response = tokio::time::timeout(limits.head, client.request(request))
+        .await
+        .context("the server did not answer in time")??;
+    Ok(response)
+}
+
+/// Reads the body of a successful answer.
+async fn read_body(response: Response<Incoming>, limits: &Limits) -> anyhow::Result<Bytes> {
     let status = response.status();
-    let body = http_body_util::BodyExt::collect(response.into_body())
-        .await?
-        .to_bytes();
     if !status.is_success() {
-        bail!("the releases API answered {status}");
+        bail!("the server answered {status}");
     }
-    Ok(body)
+    let body = Limited::new(response.into_body(), limits.size).collect();
+    let body = tokio::time::timeout(limits.body, body)
+        .await
+        .context("the body did not end in time")?
+        .map_err(|err| anyhow!(err))?;
+    Ok(body.to_bytes())
 }
 
 /// Checks the releases API on every interval and tells the server loop whether a newer
@@ -175,30 +227,17 @@ async fn newest_release() -> anyhow::Result<Option<String>> {
 
 /// Downloads the archive of the release. GitHub answers the asset URL with a redirect to its
 /// CDN, and the shared client follows no redirects, so this loop walks them itself.
-pub async fn download(
-    client: &crate::cdn::fetch::HttpClient,
-    url: &str,
-) -> anyhow::Result<hyper::body::Bytes> {
+pub async fn download(client: &HttpClient, url: &str) -> anyhow::Result<Bytes> {
+    download_within(client, url, &ARCHIVE_LIMITS).await
+}
+
+/// [`download`] with explicit limits, so a test does not wait for minutes.
+async fn download_within(client: &HttpClient, url: &str, limits: &Limits) -> anyhow::Result<Bytes> {
     let mut next = url.to_string();
     for hop in 0..10 {
-        let request = hyper::Request::builder()
-            .method(hyper::Method::GET)
-            .uri(&next)
-            .header(
-                "User-Agent",
-                crate::release::user_agent("r3v3rs3-self-upgrade")?,
-            )
-            .body(http_body_util::Full::new(hyper::body::Bytes::new()))?;
-        let response = client.request(request).await?;
-        let status = response.status();
-        if !status.is_redirection() {
-            let body = http_body_util::BodyExt::collect(response.into_body())
-                .await?
-                .to_bytes();
-            if !status.is_success() {
-                bail!("the archive download answered {status}");
-            }
-            return Ok(body);
+        let response = get(client, &next, limits).await?;
+        if !response.status().is_redirection() {
+            return read_body(response, limits).await;
         }
         let location = response
             .headers()
@@ -213,49 +252,78 @@ pub async fn download(
 }
 
 /// Verifies the digest of the archive and installs it at the path of the running binary.
-/// Returns the version tag that the installation brought.
 pub fn install(release: &Release, archive: &[u8]) -> anyhow::Result<()> {
     verify_archive_digest(release, archive)?;
 
     let exe = upgrade_exe_path()?;
-    let dir = exe
-        .parent()
-        .context("the binary has no parent directory")?
-        .to_path_buf();
-    let (installed, extracted_digest) = stage_binary(release, archive, &dir)?;
+    let dir = exe.parent().context("the binary has no parent directory")?;
+    let staged = stage_binary(archive, dir)?;
     // A rename keeps the old inode open for the running process and puts the new binary at
     // the path that the upgrade spawns.
-    std::fs::rename(&installed, &exe).context("failed to replace the running binary")?;
+    std::fs::rename(&staged.binary, &exe).context("failed to replace the running binary")?;
+    sync(dir)?;
     // The release digest belongs to the compressed archive, so the binary at the path is
     // checked against the bytes that the extraction produced, not against that digest.
-    verify_installed_matches(&extracted_digest, &exe)?;
+    verify_installed_matches(&staged.digest, &exe)?;
     info!(tag = %release.tag, exe = %exe.display(), "installed the new release");
     Ok(())
 }
 
-/// Writes the archive into `dir`, extracts the binary and stages it as `r3v3rs3.new`. Returns
-/// the staged path and the sha256 digest of the extracted bytes.
-fn stage_binary(
-    release: &Release,
-    archive: &[u8],
-    dir: &std::path::Path,
-) -> anyhow::Result<(PathBuf, String)> {
-    let tmp = tempfile_dir(dir, &release.file);
-    std::fs::write(&tmp, archive).context("failed to write the downloaded archive")?;
-    let extracted = extract(&tmp, dir).context("failed to extract the archive")?;
-    std::fs::remove_file(&tmp).ok();
+/// An extracted binary that is ready to replace the running one.
+struct StagedBinary {
+    binary: PathBuf,
+    /// The sha256 digest of the extracted bytes.
+    digest: String,
+    _staging: StagingDir,
+}
+
+/// A directory of one upgrade, which goes with everything in it when the upgrade ends.
+struct StagingDir(PathBuf);
+
+impl StagingDir {
+    /// Creates the directory in `dir`, because a rename works only inside one file system.
+    fn create(dir: &Path) -> anyhow::Result<Self> {
+        let id = hex::encode(rand::random::<[u8; 8]>());
+        let path = dir.join(format!(".r3-server-upgrade.{id}"));
+        std::fs::create_dir(&path).context("failed to create the directory of the upgrade")?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.0) {
+            warn!(%err, path = %self.0.display(), "failed to remove the directory of the upgrade");
+        }
+    }
+}
+
+/// Extracts the binary of the archive into a new directory of `dir`.
+fn stage_binary(archive: &[u8], dir: &Path) -> anyhow::Result<StagedBinary> {
+    let staging = StagingDir::create(dir)?;
+    let file = staging.0.join("archive.tar.xz");
+    std::fs::write(&file, archive).context("failed to write the downloaded archive")?;
+    let binary = extract(&file, &staging.0).context("failed to extract the archive")?;
 
     use sha2::Digest as _;
-    let bytes = std::fs::read(&extracted).context("failed to read the extracted binary")?;
-    let extracted_digest = hex::encode(sha2::Sha256::digest(&bytes));
+    let bytes = std::fs::read(&binary).context("failed to read the extracted binary")?;
+    let digest = hex::encode(sha2::Sha256::digest(&bytes));
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+        .context("failed to set the permissions of the new binary")?;
+    sync(&binary)?;
+    Ok(StagedBinary {
+        binary,
+        digest,
+        _staging: staging,
+    })
+}
 
-    let installed = dir.join("r3v3rs3.new");
-    std::fs::rename(&extracted, &installed).context("failed to stage the new binary")?;
-    if let Some(staging) = extracted.parent() {
-        std::fs::remove_dir(staging).ok();
-    }
-    set_executable_permissions(&installed)?;
-    Ok((installed, extracted_digest))
+/// Writes a file or the entries of a directory to the disk, so a power loss after the rename
+/// cannot leave an empty binary.
+fn sync(path: &Path) -> anyhow::Result<()> {
+    std::fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .with_context(|| format!("failed to write {} to the disk", path.display()))
 }
 
 /// Checks the sha256 digest of the downloaded archive against the digest of the release.
@@ -280,19 +348,6 @@ fn verify_installed_matches(extracted_digest: &str, exe: &std::path::Path) -> an
     Ok(())
 }
 
-/// Makes the staged binary executable.
-#[cfg(unix)]
-fn set_executable_permissions(installed: &std::path::Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(installed, std::fs::Permissions::from_mode(0o755))
-        .context("failed to set the permissions of the new binary")
-}
-
-#[cfg(not(unix))]
-fn set_executable_permissions(_installed: &std::path::Path) -> anyhow::Result<()> {
-    Ok(())
-}
-
 /// The path that the upgrade spawns: the path of the running binary without the marker of a
 /// replaced file.
 fn upgrade_exe_path() -> anyhow::Result<PathBuf> {
@@ -304,35 +359,25 @@ fn upgrade_exe_path() -> anyhow::Result<PathBuf> {
     }
 }
 
-/// A temporary path in `dir` that carries the process id, so two upgrades never collide.
-fn tempfile_dir(dir: &std::path::Path, name: &str) -> PathBuf {
-    dir.join(format!(".{name}.{}", std::process::id()))
-}
-
-/// Extracts the single binary that the archive carries into a staging directory of `dir`.
+/// Extracts the single binary that the archive carries into the empty directory `staging`.
 /// The archive is extracted without a member name: GNU tar refuses to replace an existing
-/// file of a named member, and the target of an upgrade always exists.
-fn extract(archive: &std::path::Path, dir: &std::path::Path) -> anyhow::Result<PathBuf> {
-    let staging = dir.join(format!(".upgrade-extract.{}", std::process::id()));
-    std::fs::remove_dir_all(&staging).ok();
-    std::fs::create_dir_all(&staging).context("failed to create the extraction directory")?;
+/// file of a named member.
+fn extract(archive: &Path, staging: &Path) -> anyhow::Result<PathBuf> {
     let status = std::process::Command::new("tar")
         .arg("-xJf")
         .arg(archive)
         .arg("-C")
-        .arg(&staging)
+        .arg(staging)
         .status()
         .context("tar is not available")?;
-    let extracted = if staging.join("r3-server").exists() {
-        staging.join("r3-server")
-    } else {
-        staging.join("r3v3rs3")
-    };
     if !status.success() {
-        std::fs::remove_dir_all(&staging).ok();
         bail!("tar exited with {status}");
     }
-    Ok(extracted)
+    let binary = staging.join("r3-server");
+    if binary.exists() {
+        return Ok(binary);
+    }
+    Ok(staging.join("r3v3rs3"))
 }
 
 #[cfg(test)]
@@ -414,25 +459,164 @@ mod tests {
         assert_eq!(&body[..], b"body");
     }
 
-    #[test]
-    fn the_extract_replaces_an_existing_binary() {
-        let dir = std::env::temp_dir().join(format!("r33-extract-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("r3v3rs3"), b"the old binary").unwrap();
-        let staging = dir.join("archive-source");
-        std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(staging.join("r3v3rs3"), b"the new binary").unwrap();
+    /// Short limits for a server that hangs or sends too much.
+    const SHORT: Limits = Limits {
+        accept: "*/*",
+        head: Duration::from_millis(500),
+        body: Duration::from_millis(500),
+        size: 1024,
+    };
+
+    /// Accepts one connection, sends `answer` and keeps the connection open. Returns what a
+    /// download with `limits` gives, or an error when it does not end.
+    async fn download_from(
+        answer: Vec<u8>,
+        limits: &Limits,
+    ) -> anyhow::Result<anyhow::Result<Bytes>> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/file", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = [0u8; 1024];
+            if stream.read(&mut request).await? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            stream.write_all(&answer).await?;
+            std::future::pending::<std::io::Result<()>>().await
+        });
+        let client = crate::cdn::fetch::build_client().await?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            download_within(&client, &url, limits),
+        )
+        .await;
+        // A server that stopped closes the connection, and that ends every download.
+        anyhow::ensure!(!server.is_finished(), "the test server stopped");
+        server.abort();
+        result.context("the download did not end")
+    }
+
+    /// The requirement: a server that accepts the connection and sends nothing ends the
+    /// download, or the update check would never run again.
+    #[tokio::test]
+    async fn a_silent_server_ends_the_download() -> anyhow::Result<()> {
+        assert!(download_from(Vec::new(), &SHORT).await?.is_err());
+        Ok(())
+    }
+
+    /// The requirement: a body that stops in the middle ends the download too.
+    #[tokio::test]
+    async fn a_body_that_stops_ends_the_download() -> anyhow::Result<()> {
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart".to_vec();
+        assert!(download_from(answer, &SHORT).await?.is_err());
+        Ok(())
+    }
+
+    /// The requirement: a body without a declared length cannot fill the memory. The body is
+    /// complete and the time limits are longer than the test, so only its size can refuse it.
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused() -> anyhow::Result<()> {
+        let limits = Limits {
+            head: Duration::from_secs(60),
+            body: Duration::from_secs(60),
+            ..SHORT
+        };
+        let chunked = |size: usize| {
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            format!("{head}{size:x}\r\n{}\r\n0\r\n\r\n", "a".repeat(size)).into_bytes()
+        };
+        let full = download_from(chunked(limits.size), &limits).await??;
+        assert_eq!(full.len(), limits.size);
+        let over = download_from(chunked(limits.size + 1), &limits).await?;
+        assert!(over.is_err());
+        Ok(())
+    }
+
+    /// An empty directory for one test.
+    fn empty_dir() -> anyhow::Result<PathBuf> {
+        let id = rand::random::<u64>();
+        let dir = std::env::temp_dir().join(format!("r3-self-upgrade-{id}"));
+        std::fs::create_dir(&dir)?;
+        Ok(dir)
+    }
+
+    /// The bytes of a release archive that carries `binary` under `name`.
+    fn archive_of(name: &str, binary: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let dir = empty_dir()?;
+        std::fs::write(dir.join(name), binary)?;
         let status = std::process::Command::new("tar")
             .arg("-cJf")
             .arg(dir.join("archive.tar.xz"))
             .arg("-C")
-            .arg(&staging)
-            .arg("r3v3rs3")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let extracted = extract(&dir.join("archive.tar.xz"), &dir).unwrap();
-        assert_eq!(std::fs::read(&extracted).unwrap(), b"the new binary");
-        std::fs::remove_dir_all(&dir).ok();
+            .arg(&dir)
+            .arg(name)
+            .status()?;
+        anyhow::ensure!(status.success(), "tar exited with {status}");
+        let archive = std::fs::read(dir.join("archive.tar.xz"))?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(archive)
+    }
+
+    /// Stages a release archive that carries `binary`.
+    fn stage(binary: &[u8], dir: &Path) -> anyhow::Result<StagedBinary> {
+        stage_binary(&archive_of("r3-server", binary)?, dir)
+    }
+
+    /// The requirement: an archive with the old name `r3v3rs3` of the binary installs too, because
+    /// the release check accepts an archive of that name.
+    #[test]
+    fn an_archive_with_the_old_binary_name_is_staged() -> anyhow::Result<()> {
+        let dir = empty_dir()?;
+        let staged = stage_binary(&archive_of("r3v3rs3", b"the new binary")?, &dir)?;
+        assert_eq!(std::fs::read(&staged.binary)?, b"the new binary");
+        drop(staged);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The requirement: two upgrades use no common path, so one cannot install the half written
+    /// file of the other. Neither touches the running binary before its rename.
+    #[test]
+    fn two_upgrades_do_not_share_their_files() -> anyhow::Result<()> {
+        let dir = empty_dir()?;
+        std::fs::write(dir.join("r3-server"), b"the running binary")?;
+
+        let first = stage(b"the first binary", &dir)?;
+        let second = stage(b"the second binary", &dir)?;
+        assert_eq!(std::fs::read(&first.binary)?, b"the first binary");
+        assert_eq!(std::fs::read(&second.binary)?, b"the second binary");
+        assert_eq!(std::fs::read(dir.join("r3-server"))?, b"the running binary");
+
+        drop((first, second));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The requirement: the upgrade starts the installed file, so it must be executable whatever
+    /// mode the archive carries.
+    #[test]
+    fn a_staged_binary_is_executable() -> anyhow::Result<()> {
+        let dir = empty_dir()?;
+        let staged = stage(b"the new binary", &dir)?;
+        let mode = std::fs::metadata(&staged.binary)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        drop(staged);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The requirement: an upgrade leaves no archive and no binary behind, whether it fails or
+    /// not, because each one has tens of megabytes.
+    #[test]
+    fn an_upgrade_leaves_no_files_behind() -> anyhow::Result<()> {
+        let dir = empty_dir()?;
+        assert!(stage_binary(b"not an archive", &dir).is_err());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 0, "a failed upgrade");
+
+        drop(stage(b"the new binary", &dir)?);
+        // The directory must be empty for this call.
+        std::fs::remove_dir(&dir)?;
+        Ok(())
     }
 }

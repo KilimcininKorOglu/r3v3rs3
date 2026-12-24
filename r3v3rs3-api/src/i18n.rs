@@ -219,6 +219,7 @@ mod tests {
             },
             Error::NoNewRelease,
             Error::UpgradeFailed,
+            Error::UpgradeRunning,
             Error::FailedToBuildDnsResolver { reason: text() },
             Error::InvalidMultiaddr { addr: text() },
             Error::InvalidHostPort { value: text() },
