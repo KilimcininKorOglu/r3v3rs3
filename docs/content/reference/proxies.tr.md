@@ -20,6 +20,8 @@ Bir portu birden fazla HTTP / HTTPS proxy'si kullanıyorsa r3v3rs3, porttaki bü
 2. Host eşleşmesi aynı olan route'lar arasında yolu en uzun olan route kazanır. Yol tam bölümlerle eşleşir. Bu yüzden `/api` yolu hem `/api` hem de `/api/users` isteğiyle eşleşir, `/apiv2` ile eşleşmez.
 3. İki route'un host eşleşmesi ve yolu aynıysa önce gelen route kazanır.
 
+Route yolu yalnız URL yolunda geçen karakterleri içerir: harfler, rakamlar ve `/ - . _ ~ % ! $ & ' ( ) * + , = : @`. r3v3rs3 `;`, `?`, `#`, boşluk, kontrol karakteri veya ASCII dışı karakter içeren yolu reddeder, çünkü yol aynı zamanda r3v3rs3'ün route için yazdığı cookie'lerin `Path` değeridir. Böyle bir karakteri tarayıcının gönderdiği gibi yüzde kodlamasıyla yazın (`/a%20b`).
+
 Örneğin aşağıdaki route'larda `GET /api/users` isteği `http://api:8080/` sunucusuna, `GET /about` isteği `http://web:3000/` sunucusuna gider. `app.example.com` için gelen istek, yolu `/api` olsa da `my-app` proxy'sine gider.
 
 ```toml

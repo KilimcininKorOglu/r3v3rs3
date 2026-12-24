@@ -1,6 +1,25 @@
 //! Reads and removes the cookies of a request that only r3v3rs3 uses.
 
 use hyper::header::{COOKIE, HeaderMap, HeaderValue};
+use r3v3rs3_api::proxy::is_route_path_byte;
+use std::borrow::Cow;
+
+/// The value of the `Path` attribute of a cookie for a route path, `/` for the root route. A byte
+/// that a route path must not hold is percent-encoded, so a path that an older release stored
+/// cannot end the attribute or add another one.
+pub fn path_attribute(base_path: &str) -> Cow<'_, str> {
+    if base_path.is_empty() {
+        return Cow::Borrowed("/");
+    }
+    if base_path.bytes().all(is_route_path_byte) {
+        return Cow::Borrowed(base_path);
+    }
+    let encode = |byte: u8| match is_route_path_byte(byte) {
+        true => char::from(byte).to_string(),
+        false => format!("%{byte:02X}"),
+    };
+    Cow::Owned(base_path.bytes().map(encode).collect())
+}
 
 fn trim_ascii(bytes: &[u8]) -> &[u8] {
     let mut start = 0;
@@ -82,6 +101,20 @@ fn without_cookie(value: &HeaderValue, name: &str) -> Option<HeaderValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The attack: a route path that a release without the path check stored holds
+    /// `;Domain=example.com`, and the cookie of the route goes to the parent domain.
+    /// Source: RFC 6265 section 4.1.1, the path value holds no `;` and no control character.
+    #[test]
+    fn a_stored_route_path_cannot_add_a_cookie_attribute() {
+        assert_eq!(path_attribute(""), "/");
+        assert_eq!(path_attribute("/api/v1"), "/api/v1");
+        assert_eq!(
+            path_attribute("/a;Domain=example.com"),
+            "/a%3BDomain=example.com"
+        );
+        assert_eq!(path_attribute("/a b\r\n"), "/a%20b%0D%0A");
+    }
 
     #[test]
     fn a_cookie_is_found_in_every_header_and_removed() {

@@ -373,6 +373,7 @@ mod tests {
             Error::InvalidStickyCookieName { name: text() },
             Error::InvalidPathRegex { pattern: text() },
             Error::InvalidPathPrefix { prefix: text() },
+            Error::InvalidRoutePath { path: text() },
             Error::InvalidRedirectRule { rule: text() },
             Error::InvalidRedirectStatus { status: 303 },
             Error::InvalidRedirectTarget { target: text() },

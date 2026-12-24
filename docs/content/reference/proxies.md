@@ -20,6 +20,8 @@ When several HTTP / HTTPS proxies share a port, r3v3rs3 compares every route of 
 2. Of the routes with the same host match, the route with the longest path wins. The path matches whole segments, so `/api` matches `/api` and `/api/users` but not `/apiv2`.
 3. When two routes have the same host match and the same path, the first route wins.
 
+A route path holds only the characters of a URL path: letters, digits and `/ - . _ ~ % ! $ & ' ( ) * + , = : @`. r3v3rs3 refuses a path with `;`, `?`, `#`, a space, a control character or a character outside ASCII, because the path is also the `Path` of the cookies that r3v3rs3 sets for the route. Write such a character percent-encoded, as the browser sends it (`/a%20b`).
+
 For example, with the routes below, `GET /api/users` goes to `http://api:8080/` and `GET /about` goes to `http://web:3000/`. A request for `app.example.com` goes to the `my-app` proxy, also when its path is `/api`.
 
 ```toml

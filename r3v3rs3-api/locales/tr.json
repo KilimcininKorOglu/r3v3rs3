@@ -679,6 +679,7 @@
   "error.upstream_range_mismatch": "Upstream sunucuları {addr} portu kadar port içermelidir",
   "error.invalid_path_prefix": "Yol öneki / ile başlamalıdır ve ? veya # içeremez: {prefix}",
   "error.invalid_path_regex": "Geçersiz yol regex'i: {pattern}",
+  "error.invalid_route_path": "Route yolu ;, ?, #, boşluk veya URL yolunda geçmeyen bir karakter içeremez: {path}",
   "error.invalid_redirect_rule": "Geçersiz yönlendirme kuralı: {rule}. Durum kodu, regex ve hedef değerlerini boşlukla ayırarak yazın.",
   "error.invalid_redirect_status": "Yönlendirme durum kodu 301, 302, 307 veya 308 olmalıdır: {status}",
   "error.invalid_redirect_target": "Yönlendirme hedefi boş olamaz ve kontrol karakteri içeremez: {target}",

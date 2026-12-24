@@ -460,6 +460,9 @@ pub enum Error {
     #[error("path prefix must start with / and cannot contain ? or #: {prefix}")]
     InvalidPathPrefix { prefix: String },
 
+    #[error("route path cannot contain ;, ?, #, a space or a character outside a URL path: {path}")]
+    InvalidRoutePath { path: String },
+
     #[error("invalid redirect rule: {rule}")]
     InvalidRedirectRule { rule: String },
 

@@ -108,7 +108,7 @@ impl Affinity {
         base_path: &str,
     ) -> Option<Self> {
         let (proxy, route) = key;
-        let path = if base_path.is_empty() { "/" } else { base_path };
+        let path = super::cookie::path_attribute(base_path);
         let max_age = config
             .max_age
             .map(|max_age| format!("; Max-Age={}", max_age.as_secs()))
@@ -134,7 +134,7 @@ impl Affinity {
                 cookies,
             }),
             Err(err) => {
-                error!(%err, %proxy, path, "the sticky cookie is not a valid header value");
+                error!(%err, %proxy, %path, "the sticky cookie is not a valid header value");
                 None
             }
         }
@@ -198,6 +198,19 @@ mod tests {
         };
         let key = ("sticky".parse().unwrap(), Some(route));
         Affinity::new(&config, key, &servers(), base_path).unwrap()
+    }
+
+    /// The attack: a stored route path with `;Domain=example.com` sends the sticky cookie to the
+    /// parent domain. Source: RFC 6265 section 4.1.1, a `;` ends a cookie attribute.
+    #[test]
+    fn a_route_path_adds_no_attribute_to_the_sticky_cookie() {
+        let affinity = affinity(0, "/a;Domain=example.com", None);
+        let cookie = affinity.set_cookie(0, false).unwrap();
+        let attributes: Vec<&str> = cookie.to_str().unwrap().split("; ").skip(1).collect();
+        assert_eq!(
+            attributes,
+            ["Path=/a%3BDomain=example.com", "HttpOnly", "SameSite=Lax"]
+        );
     }
 
     fn cookie_value(affinity: &Affinity, index: usize) -> String {

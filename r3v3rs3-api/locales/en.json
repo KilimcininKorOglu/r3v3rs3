@@ -679,6 +679,7 @@
   "error.upstream_range_mismatch": "The upstream servers must name as many ports as the port {addr}",
   "error.invalid_path_prefix": "Path prefix must start with / and cannot contain ? or #: {prefix}",
   "error.invalid_path_regex": "Invalid path regex: {pattern}",
+  "error.invalid_route_path": "Route path cannot contain ;, ?, #, a space or a character outside a URL path: {path}",
   "error.invalid_redirect_rule": "Invalid redirect rule: {rule}. Write the status, the regex and the target, separated by spaces.",
   "error.invalid_redirect_status": "Redirect status must be 301, 302, 307 or 308: {status}",
   "error.invalid_redirect_target": "Redirect target cannot be empty or contain a control character: {target}",

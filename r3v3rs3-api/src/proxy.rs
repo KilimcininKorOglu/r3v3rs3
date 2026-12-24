@@ -154,8 +154,25 @@ fn validate_http_upstream(http: &HttpProxy) -> Result<(), Error> {
     validate_route_overrides(http)
 }
 
-/// The target, the weights, the mirrors and the rewrite of one route.
+/// Whether the byte may stand in a route path: the path characters of RFC 3986 section 3.3
+/// without `;`, which ends the `Path` attribute of a cookie.
+pub fn is_route_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"/-._~%!$&'()*+,=:@".contains(&byte)
+}
+
+/// The route path goes into the `Path` attribute of the cookies and into `Location` headers.
+fn validate_route_path(path: &str) -> Result<(), Error> {
+    if path.bytes().all(is_route_path_byte) {
+        return Ok(());
+    }
+    Err(Error::InvalidRoutePath {
+        path: path.to_string(),
+    })
+}
+
+/// The path, the target, the weights, the mirrors and the rewrite of one route.
 fn validate_route(route: &Route) -> Result<(), Error> {
+    validate_route_path(&route.path)?;
     if let Some(ref auth) = route.auth {
         auth.validate()?;
     }
@@ -913,6 +930,43 @@ pub struct ProxyDryRunResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn proxy_with_route_path(path: &str) -> ProxyKind {
+        let route = Route {
+            path: path.into(),
+            ..Default::default()
+        };
+        ProxyKind::Http(Box::new(HttpProxy {
+            routes: vec![route],
+            ..Default::default()
+        }))
+    }
+
+    /// The attack: an account that may edit a proxy saves the route path
+    /// `/a;Domain=example.com`, and the session cookie of that route goes to the parent domain.
+    /// Source: RFC 6265 section 4.1.1, a `;` ends a cookie attribute, and RFC 3986 section 3.3
+    /// for the characters of a path.
+    #[test]
+    fn a_route_path_with_a_cookie_or_header_delimiter_is_refused() {
+        for path in [
+            "/a;Domain=example.com",
+            "/a b",
+            "/a\r\nSet-Cookie: x=1",
+            "/a?x=1",
+            "/a#x",
+            "/a\"b",
+            "/a<b",
+            "/\u{e7}ay",
+        ] {
+            let result = proxy_with_route_path(path).validate_upstream();
+            let refused = matches!(&result, Err(Error::InvalidRoutePath { path: p }) if p == path);
+            assert!(refused, "{path:?}: {result:?}");
+        }
+        for path in ["/", "", "/api/v1", "/a%20b", "/@user/~x:1,2=(3)", "api"] {
+            let result = proxy_with_route_path(path).validate_upstream();
+            assert!(result.is_ok(), "{path:?}: {result:?}");
+        }
+    }
 
     #[test]
     fn a_server_url_accepts_the_srv_schemes_without_a_port() {

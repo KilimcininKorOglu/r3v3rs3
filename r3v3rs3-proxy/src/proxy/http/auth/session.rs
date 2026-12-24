@@ -653,12 +653,8 @@ fn secure_attribute(ctx: &AuthContext<'_>) -> &'static str {
     if ctx.proto == "http" { "" } else { "; Secure" }
 }
 
-fn cookie_path<'a>(ctx: &'a AuthContext<'_>) -> &'a str {
-    if ctx.base_path.is_empty() {
-        "/"
-    } else {
-        ctx.base_path
-    }
+fn cookie_path<'a>(ctx: &'a AuthContext<'_>) -> std::borrow::Cow<'a, str> {
+    super::super::cookie::path_attribute(ctx.base_path)
 }
 
 fn query_redirect<B>(req: &Request<B>) -> String {

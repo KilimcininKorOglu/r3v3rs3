@@ -564,12 +564,8 @@ fn callback_uri(ctx: &AuthContext<'_>) -> String {
     )
 }
 
-fn cookie_path<'a>(ctx: &'a AuthContext<'_>) -> &'a str {
-    if ctx.base_path.is_empty() {
-        "/"
-    } else {
-        ctx.base_path
-    }
+fn cookie_path<'a>(ctx: &'a AuthContext<'_>) -> std::borrow::Cow<'a, str> {
+    super::super::cookie::path_attribute(ctx.base_path)
 }
 
 fn new_random_string(len: usize) -> String {
