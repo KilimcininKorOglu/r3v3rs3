@@ -387,6 +387,9 @@ pub struct KeyRotationReport {
     /// and an approval read this copy.
     #[serde(default)]
     pub resealed_deployment_env: u32,
+    /// The accounts whose TOTP seed was sealed again.
+    #[serde(default)]
+    pub resealed_account_totp: u32,
 }
 
 /// A container registry credential entry for private image pulls.

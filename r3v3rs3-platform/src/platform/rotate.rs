@@ -43,6 +43,33 @@ struct ResealedCounts {
     acme_configs: u32,
     config_secrets: u32,
     deployment_env: u32,
+    account_totp: u32,
+}
+
+/// The counts of the tables that the server keeps, also without the platform.
+struct ServerCounts {
+    dns_credentials: u32,
+    acme_configs: u32,
+    config_secrets: u32,
+    account_totp: u32,
+}
+
+async fn reseal_server_tables(
+    conn: &mut SqliteConnection,
+    keys: &ClusterKeys,
+) -> anyhow::Result<ServerCounts> {
+    Ok(ServerCounts {
+        dns_credentials: reseal_dns_credentials(conn, keys)
+            .await
+            .context("dns_credentials")?,
+        acme_configs: reseal_acme_configs(conn, keys)
+            .await
+            .context("acme_configs")?,
+        config_secrets: reseal_config_secrets(conn, keys)
+            .await
+            .context("server_config_secrets")?,
+        account_totp: reseal_account_totp(conn, keys).await.context("accounts")?,
+    })
 }
 
 struct AppAndGitCounts {
@@ -89,6 +116,7 @@ async fn reseal_all_tables(
     keys: &ClusterKeys,
 ) -> anyhow::Result<ResealedCounts> {
     let app_git = reseal_app_and_git(conn, keys).await?;
+    let server = reseal_server_tables(conn, keys).await?;
     Ok(ResealedCounts {
         app_env: app_git.app_env,
         app_secrets: app_git.app_secrets,
@@ -103,15 +131,10 @@ async fn reseal_all_tables(
         webhooks: reseal_webhooks(conn, keys)
             .await
             .context("outbound_webhooks")?,
-        dns_credentials: reseal_dns_credentials(conn, keys)
-            .await
-            .context("dns_credentials")?,
-        acme_configs: reseal_acme_configs(conn, keys)
-            .await
-            .context("acme_configs")?,
-        config_secrets: reseal_config_secrets(conn, keys)
-            .await
-            .context("server_config_secrets")?,
+        dns_credentials: server.dns_credentials,
+        acme_configs: server.acme_configs,
+        config_secrets: server.config_secrets,
+        account_totp: server.account_totp,
     })
 }
 
@@ -243,6 +266,7 @@ fn rotation_report(new_key_id: String, counts: &ResealedCounts) -> KeyRotationRe
         resealed_acme_configs: counts.acme_configs,
         resealed_config_secrets: counts.config_secrets,
         resealed_deployment_env: counts.deployment_env,
+        resealed_account_totp: counts.account_totp,
     }
 }
 
@@ -649,6 +673,38 @@ async fn reseal_config_secrets(
         sqlx::query("UPDATE server_config_secrets SET sealed = ? WHERE path = ?")
             .bind(resealed)
             .bind(path)
+            .execute(&mut *conn)
+            .await?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Seals the TOTP seeds of the accounts again. A seed that no key opens keeps its value, because
+/// the other accounts still sign in.
+async fn reseal_account_totp(
+    conn: &mut SqliteConnection,
+    keys: &ClusterKeys,
+) -> anyhow::Result<u32> {
+    if !table_exists(conn, "accounts").await? {
+        return Ok(0);
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT username, data FROM accounts")
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut count = 0;
+    for (username, data) in rows {
+        let resealed = match crate::config::account_rows::reseal(keys, &username, &data) {
+            Ok(Some(resealed)) => resealed,
+            Ok(None) => continue,
+            Err(err) => {
+                error!(%username, "cannot seal the TOTP seed of the account with the new key: {err:#}");
+                continue;
+            }
+        };
+        sqlx::query("UPDATE accounts SET data = ? WHERE username = ?")
+            .bind(resealed)
+            .bind(username)
             .execute(&mut *conn)
             .await?;
         count += 1;
@@ -1216,6 +1272,32 @@ mod tests {
         assert_eq!(serde_json::to_value(loaded)?, serde_json::json!([entry]));
         assert_eq!(report.resealed_acme_configs, 1);
         assert_eq!(stored, unknown);
+        Ok(())
+    }
+
+    /// Source: the second factor of an account must work after any number of rotations, and the
+    /// key directory keeps only the current key and the one before it. So a seed that a rotation
+    /// leaves out is lost after the second one. An account without a seed has nothing to seal.
+    #[tokio::test]
+    async fn the_totp_seed_of_an_account_opens_after_two_key_rotations() -> anyhow::Result<()> {
+        let (platform, dir) = platform().await?;
+        let storage = SqliteStorage::open(&dir.0).await?;
+        let admin = r3v3rs3_api::auth::Role::Admin;
+        let alice = storage
+            .add_account("alice", "password-1", true, admin)
+            .await?;
+        storage
+            .add_account("bob", "password-2", false, admin)
+            .await?;
+        assert!(alice.totp.is_some(), "alice has no seed");
+
+        let report = rotate_twice(&platform).await?;
+
+        let restarted = SqliteStorage::open(&dir.0).await?;
+        let mut accounts = restarted.load_accounts().await?;
+        let stored = accounts.remove("alice").and_then(|account| account.totp);
+        assert_eq!(stored, alice.totp);
+        assert_eq!(report.resealed_account_totp, 1);
         Ok(())
     }
 

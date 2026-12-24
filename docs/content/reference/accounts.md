@@ -49,6 +49,7 @@ Each panel account has a role. An editor or a viewer can also have a proxy list.
 - A new password deletes the passkeys of the account, also when another admin sets it. A person who added an own passkey to the account then loses the access. Add your passkeys again with the new password.
 - An account that changes its own password sends the current password, and the TOTP code when TOTP is on. The same applies when an account adds or deletes a passkey. A wrong value gets `400 invalid_login_credentials` and counts as a failed sign-in, so repeated wrong values get `429 too_many_login_attempts`.
 - A TOTP code works only once. If you signed in just now, wait for the next code, at most 30 seconds.
+- r3v3rs3 seals the TOTP secret of an account with `r3v3rs3.key`, so a copy of `r3v3rs3.db` alone does not give the second factor. The first start of a release after 3.10.2 seals the secrets that an older release stored as plain text. When the key file does not open a secret, the account fails its TOTP step, and the secret stays in the database for the key that opens it. A release up to 3.10.2 cannot read a sealed secret, so after a downgrade an account with TOTP cannot sign in.
 - A deleted account loses its sessions.
 
 User accounts, their password hashes, passkeys, and API tokens are securely stored in the unified SQLite database (`r3v3rs3.db`). Any existing `accounts.toml` file is automatically imported into SQLite on startup and migrated.

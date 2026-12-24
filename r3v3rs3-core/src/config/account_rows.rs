@@ -1,20 +1,145 @@
 //! The accounts in the database. The server, a sign-in at a proxy and `add-user`, which is another
 //! process, change them at the same time.
+//!
+//! The TOTP seed of an account is sealed with the key file of the config directory, so a copy of
+//! the database alone gives nobody the second factor. Releases up to 3.10.2 stored the seed as
+//! plain text.
 
+use crate::keys::crypto::ClusterKeys;
+use anyhow::Context as _;
 use r3v3rs3_api::auth::Account;
 use r3v3rs3_api::error::Error;
 use sqlx::{SqliteConnection, SqliteExecutor, SqlitePool};
 use std::collections::HashMap;
-use tracing::error;
+use tracing::{error, info};
 
 /// Every account by its user name.
 type Accounts = HashMap<String, Account>;
 
-/// The stored JSON of every account by its user name.
+/// The JSON of every account by its user name.
 type StoredRows = HashMap<String, String>;
 
-pub(super) async fn load(pool: &SqlitePool) -> Result<Accounts, Error> {
-    parse(&stored_rows(pool).await?)
+/// Marks a sealed TOTP seed. Base32 has no colon, so an older release refuses the value at the
+/// TOTP step and does not sign the account in without its second factor.
+const SEALED: &str = "sealed:";
+
+/// The associated data that binds a sealed seed to its account.
+fn kv_key(username: &str) -> String {
+    format!("account/{username}/totp")
+}
+
+/// The seed as the database holds it. A seed that did not open is still sealed and stays as it is.
+fn sealed_seed(keys: Option<&ClusterKeys>, username: &str, seed: &str) -> anyhow::Result<String> {
+    if seed.starts_with(SEALED) {
+        return Ok(seed.to_string());
+    }
+    let keys = keys.context("the encryption key is not readable")?;
+    let sealed = keys.seal_text(&kv_key(username), seed.as_bytes())?;
+    Ok(format!("{SEALED}{sealed}"))
+}
+
+/// The seed that the sign-in checks. A seed of an older release is plain text.
+fn opened_seed(keys: Option<&ClusterKeys>, username: &str, seed: &str) -> anyhow::Result<String> {
+    let Some(sealed) = seed.strip_prefix(SEALED) else {
+        return Ok(seed.to_string());
+    };
+    let keys = keys.context("the encryption key is not readable")?;
+    let seed = keys.open_text(&kv_key(username), sealed)?;
+    String::from_utf8(seed).context("the seed is not text")
+}
+
+/// Opens the TOTP seed of an account. A seed that does not open stays sealed: the account then
+/// fails its TOTP step, and a save writes the stored value back.
+fn open_seed(keys: Option<&ClusterKeys>, username: &str, account: &mut Account) {
+    let Some(seed) = &account.totp else {
+        return;
+    };
+    match opened_seed(keys, username, seed) {
+        Ok(seed) => account.totp = Some(seed),
+        Err(err) => error!(%username, "cannot open the TOTP seed of the account: {err:#}"),
+    }
+}
+
+/// The JSON of an account as the database holds it, with its TOTP seed sealed.
+fn stored_json(
+    keys: Option<&ClusterKeys>,
+    username: &str,
+    account: &Account,
+) -> anyhow::Result<String> {
+    let mut account = account.clone();
+    if let Some(seed) = &account.totp {
+        account.totp = Some(sealed_seed(keys, username, seed)?);
+    }
+    Ok(serde_json::to_string(&account)?)
+}
+
+/// The message of the parser can quote a value of the account, so it stays out of the error.
+fn parse_account(data: &str) -> anyhow::Result<Account> {
+    serde_json::from_str(data).map_err(|err| {
+        anyhow::anyhow!(
+            "invalid JSON at line {} column {}",
+            err.line(),
+            err.column()
+        )
+    })
+}
+
+/// Seals the TOTP seed of a stored account with the primary key again. A seed of an older release
+/// is sealed for the first time. `None` for an account without a seed.
+pub fn reseal(keys: &ClusterKeys, username: &str, data: &str) -> anyhow::Result<Option<String>> {
+    let mut account = parse_account(data)?;
+    let Some(seed) = &account.totp else {
+        return Ok(None);
+    };
+    let seed = opened_seed(Some(keys), username, seed)?;
+    account.totp = Some(sealed_seed(Some(keys), username, &seed)?);
+    Ok(Some(serde_json::to_string(&account)?))
+}
+
+async fn plain_seed_rows(executor: impl SqliteExecutor<'_>) -> sqlx::Result<Vec<(String, String)>> {
+    sqlx::query_as(
+        "SELECT username, data FROM accounts
+         WHERE data LIKE '%\"totp\":\"%' AND data NOT LIKE '%\"totp\":\"sealed:%'",
+    )
+    .fetch_all(executor)
+    .await
+}
+
+/// Seals the TOTP seeds that an older release stored as plain text. An account that does not
+/// parse stays as it is, and the log names it.
+pub(super) async fn seal_plain_seeds(pool: &SqlitePool, keys: &ClusterKeys) -> anyhow::Result<()> {
+    if plain_seed_rows(pool).await?.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let rows = plain_seed_rows(&mut *tx).await?;
+    for (username, data) in &rows {
+        let sealed = match reseal(keys, username, data) {
+            Ok(Some(sealed)) => sealed,
+            Ok(None) => continue,
+            Err(err) => {
+                error!(%username, "cannot seal the TOTP seed of the account: {err:#}");
+                continue;
+            }
+        };
+        sqlx::query("UPDATE accounts SET data = ? WHERE username = ?")
+            .bind(sealed)
+            .bind(username)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // The file still holds the plain text in its free space until
+    // `acme_rows::remove_plain_text` ran.
+    sqlx::query("PRAGMA user_version = 0")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    info!(count = rows.len(), "sealed the TOTP seeds of the accounts");
+    Ok(())
+}
+
+pub(super) async fn load(pool: &SqlitePool, keys: Option<&ClusterKeys>) -> Result<Accounts, Error> {
+    parse(keys, &stored_rows(pool).await?)
 }
 
 /// Reads the accounts, runs `change` and saves the accounts that it changed, in one transaction.
@@ -23,6 +148,7 @@ pub(super) async fn load(pool: &SqlitePool) -> Result<Accounts, Error> {
 /// because every other write to the database waits for it.
 pub(super) async fn edit<T: Send>(
     pool: &SqlitePool,
+    keys: Option<&ClusterKeys>,
     change: impl FnOnce(&mut Accounts) -> Result<(T, bool), Error> + Send,
 ) -> Result<T, Error> {
     let mut tx = pool
@@ -30,14 +156,25 @@ pub(super) async fn edit<T: Send>(
         .await
         .map_err(save_error)?;
     let stored = stored_rows(&mut *tx).await?;
-    let mut accounts = parse(&stored)?;
+    let mut accounts = parse(keys, &stored)?;
+    let before = plain_json(&accounts)?;
     let (answer, changed) = change(&mut accounts)?;
     if changed {
         delete_removed(&mut tx, &stored, &accounts).await?;
-        save_changed(&mut tx, &stored, &accounts).await?;
+        save_changed(&mut tx, keys, &before, &accounts).await?;
         tx.commit().await.map_err(save_error)?;
     }
     Ok(answer)
+}
+
+/// The JSON of every account with its opened seed, to find the accounts that a change touched. A
+/// sealed seed is different at each sealing, so the stored JSON cannot tell.
+fn plain_json(accounts: &Accounts) -> Result<StoredRows, Error> {
+    let json = |account| serde_json::to_string(account).map_err(|_| Error::FailedToSaveConfig);
+    accounts
+        .iter()
+        .map(|(username, account)| Ok((username.clone(), json(account)?)))
+        .collect()
 }
 
 fn save_error(err: sqlx::Error) -> Error {
@@ -56,13 +193,14 @@ async fn stored_rows(executor: impl SqliteExecutor<'_>) -> Result<StoredRows, Er
     Ok(rows.into_iter().collect())
 }
 
-fn parse(stored: &StoredRows) -> Result<Accounts, Error> {
+fn parse(keys: Option<&ClusterKeys>, stored: &StoredRows) -> Result<Accounts, Error> {
     let mut accounts = HashMap::with_capacity(stored.len());
     for (username, data) in stored {
-        let account = serde_json::from_str(data).map_err(|err| {
+        let mut account = serde_json::from_str(data).map_err(|err| {
             error!(%username, %err, "corrupted account record in database");
             Error::FailedToLoadAccounts
         })?;
+        open_seed(keys, username, &mut account);
         accounts.insert(username.clone(), account);
     }
     Ok(accounts)
@@ -85,15 +223,20 @@ async fn delete_removed(
 
 async fn save_changed(
     connection: &mut SqliteConnection,
-    stored: &StoredRows,
+    keys: Option<&ClusterKeys>,
+    before: &StoredRows,
     accounts: &Accounts,
 ) -> Result<(), Error> {
     let now = crate::clock::unix_ms() as i64;
     for (username, account) in accounts {
-        let data = serde_json::to_string(account).map_err(|_| Error::FailedToSaveConfig)?;
-        if stored.get(username) == Some(&data) {
+        let plain = serde_json::to_string(account).map_err(|_| Error::FailedToSaveConfig)?;
+        if before.get(username) == Some(&plain) {
             continue;
         }
+        let data = stored_json(keys, username, account).map_err(|err| {
+            error!(%username, "cannot seal the TOTP seed of the account: {err:#}");
+            Error::FailedToSaveConfig
+        })?;
         sqlx::query(
             "INSERT INTO accounts (username, data, updated_at) VALUES (?, ?, ?)
              ON CONFLICT(username) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
@@ -108,8 +251,22 @@ async fn save_changed(
     Ok(())
 }
 
+/// Whether a copy of the database file holds `text`, also in its WAL.
+#[cfg(test)]
+pub(super) fn file_holds(dir: &std::path::Path, text: &str) -> anyhow::Result<bool> {
+    let mut bytes = std::fs::read(dir.join(crate::config::DATABASE_FILE))?;
+    let wal = dir.join(format!("{}-wal", crate::config::DATABASE_FILE));
+    if wal.exists() {
+        bytes.extend(std::fs::read(wal)?);
+    }
+    Ok(bytes
+        .windows(text.len())
+        .any(|part| part == text.as_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::file_holds;
     use crate::config::account::{current_totp_code, new_account};
     use crate::config::sqlite::SqliteStorage;
     use crate::config::storage::Storage as _;
@@ -208,6 +365,94 @@ mod tests {
             insecure: false,
         };
         storage.verify_account(request, None).await
+    }
+
+    async fn stored_row(storage: &SqliteStorage, name: &str) -> anyhow::Result<String> {
+        let row = sqlx::query_scalar("SELECT data FROM accounts WHERE username = ?").bind(name);
+        Ok(row.fetch_one(storage.pool()).await?)
+    }
+
+    /// Source: a copy of the database alone must give nobody the second factor of an account.
+    /// The owner still signs in with a code of the seed.
+    #[tokio::test]
+    async fn the_database_holds_no_plain_totp_seed() -> anyhow::Result<()> {
+        let database = Database::new("sealed").await?;
+        let alice = database.alice().await?;
+        let seed = alice.totp.clone().unwrap_or_default();
+        assert!(!seed.is_empty());
+
+        let row = stored_row(&database.other, "alice").await?;
+        assert!(!row.contains(&seed), "the row holds the seed");
+        let answer = sign_in(database.other.clone(), alice).await;
+        assert!(matches!(answer, Ok(LoginResponse::Success)));
+        Ok(())
+    }
+
+    /// Source: releases up to 3.10.2 stored the seed as plain text, and the upgrade must close
+    /// that for the accounts that exist. The attack: a person reads the seed from a copy of the
+    /// database file, also from the free space that the old row left.
+    #[tokio::test]
+    async fn a_start_seals_the_seed_of_an_older_release() -> anyhow::Result<()> {
+        let unique = hex::encode(rand::random::<[u8; 8]>());
+        let dir = std::env::temp_dir().join(format!("r3v3rs3-accounts-upgrade-{unique}"));
+        let old = SqliteStorage::open(&dir).await?;
+        let account = new_account("old-password", true)?;
+        let seed = account.totp.clone().unwrap_or_default();
+        let mut connection = old.pool().acquire().await?;
+        write(&mut connection, "alice", Some(&account)).await?;
+        drop(connection);
+        old.pool().close().await;
+
+        let storage = Arc::new(SqliteStorage::open(&dir).await?);
+        let row = stored_row(&storage, "alice").await;
+        let answer = sign_in(storage.clone(), account).await;
+        storage.pool().close().await;
+        let holds = file_holds(&dir, &seed);
+        std::fs::remove_dir_all(&dir)?;
+
+        assert!(!row?.contains(&seed), "the row holds the seed");
+        assert!(matches!(answer, Ok(LoginResponse::Success)));
+        assert!(!holds?, "the database file holds the seed");
+        Ok(())
+    }
+
+    /// Two saves that write the accounts: a new account, and a change of every account.
+    async fn add_bob_and_demote_all(storage: &SqliteStorage) -> anyhow::Result<()> {
+        storage
+            .add_account("bob", "bob-password", false, Role::Viewer)
+            .await?;
+        let demoted = storage.edit_accounts(Box::new(|accounts| {
+            for account in accounts.values_mut() {
+                account.role = Role::Viewer;
+            }
+            Ok(true)
+        }));
+        assert!(demoted.await?);
+        Ok(())
+    }
+
+    /// Source: a key file that does not open the seed, for example the file of another server,
+    /// must not turn the second factor off and must not destroy the seed. The TOTP step is
+    /// refused, the accounts are still saved, and the seed opens again with its own key.
+    #[tokio::test]
+    async fn a_seed_that_does_not_open_stays_and_refuses_the_totp_step() -> anyhow::Result<()> {
+        let database = Database::new("key").await?;
+        let alice = database.alice().await?;
+        let key_file = database.dir.join(crate::config::KEY_FILE);
+        let key = std::fs::read_to_string(&key_file)?;
+        std::fs::write(&key_file, crate::keys::key_file::new_key_file()?)?;
+
+        let refused = sign_in(database.server.clone(), alice.clone()).await;
+        assert!(matches!(refused, Err(Error::InvalidLoginCredentials)));
+        add_bob_and_demote_all(&database.server).await?;
+
+        std::fs::write(&key_file, key)?;
+        let stored = database.alice().await?;
+        assert_eq!(stored.totp, alice.totp);
+        assert_eq!(stored.role, Role::Viewer);
+        let answer = sign_in(database.other.clone(), stored).await;
+        assert!(matches!(answer, Ok(LoginResponse::Success)));
+        Ok(())
     }
 
     /// Source: a password reset and a lower role take effect at once and stay. The attack: a

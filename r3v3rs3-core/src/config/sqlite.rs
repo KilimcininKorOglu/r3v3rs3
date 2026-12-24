@@ -174,6 +174,7 @@ impl SqliteStorage {
         migrate_legacy_files(&self.dir, &self.pool, &keys).await?;
         acme_rows::seal_plain_rows(&self.pool, &keys).await?;
         config_secrets::seal_plain_secrets(&self.pool, &keys).await?;
+        account_rows::seal_plain_seeds(&self.pool, &keys).await?;
         if let Err(err) = acme_rows::remove_plain_text(&self.dir, &self.pool).await {
             error!(
                 "failed to remove the plain text of the sealed secrets, the next start tries again: {err:#}"
@@ -182,7 +183,8 @@ impl SqliteStorage {
         Ok(())
     }
 
-    /// The keys for the secrets of the settings. Without them the other settings still load.
+    /// The keys for the secrets of the settings and the TOTP seeds of the accounts. Without them
+    /// the other settings and the accounts still load.
     async fn settings_keys(&self) -> Option<ClusterKeys> {
         self.secret_keys()
             .await
@@ -994,7 +996,8 @@ impl Storage for SqliteStorage {
         let mut account =
             account::new_account(password, totp).map_err(|_| Error::FailedToCreateAccount)?;
         account.role = role;
-        account_rows::edit(&self.pool, move |accounts| {
+        let keys = self.settings_keys().await;
+        account_rows::edit(&self.pool, keys.as_ref(), move |accounts| {
             if let Some(prev) = accounts.get(name) {
                 account.credentials_changed_at = account
                     .credentials_changed_at
@@ -1021,18 +1024,21 @@ impl Storage for SqliteStorage {
             .map_err(|_| Error::InvalidLoginCredentials)??;
             return Ok(response);
         }
-        account_rows::edit(&self.pool, move |accounts| {
+        let keys = self.settings_keys().await;
+        account_rows::edit(&self.pool, keys.as_ref(), move |accounts| {
             account::verify_and_update(accounts, request, public_url)
         })
         .await
     }
 
     async fn load_accounts(&self) -> Result<HashMap<String, Account>, Error> {
-        account_rows::load(&self.pool).await
+        let keys = self.settings_keys().await;
+        account_rows::load(&self.pool, keys.as_ref()).await
     }
 
     async fn edit_accounts(&self, edit: AccountEdit<'_>) -> Result<bool, Error> {
-        account_rows::edit(&self.pool, move |accounts| {
+        let keys = self.settings_keys().await;
+        account_rows::edit(&self.pool, keys.as_ref(), move |accounts| {
             edit(accounts).map(|changed| (changed, changed))
         })
         .await

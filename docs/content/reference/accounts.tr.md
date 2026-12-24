@@ -49,6 +49,7 @@ Her panel hesabının bir rolü vardır. Editör ve izleyici hesaplarının bir 
 - Yeni parola, hesabın passkey'lerini siler. Parolayı başka bir admin değiştirdiğinde de aynı kural geçerlidir. Böylece hesaba kendi passkey'ini ekleyen biri erişimini kaybeder. Passkey'lerinizi yeni parolayla yeniden ekleyin.
 - Kendi parolasını değiştiren hesap mevcut parolayı, TOTP açıksa TOTP kodunu da gönderir. Passkey ekleyen veya silen hesap için de aynı kural geçerlidir. Yanlış değer `400 invalid_login_credentials` alır ve başarısız giriş sayılır. Bu yüzden tekrarlanan yanlış değerler `429 too_many_login_attempts` alır.
 - Bir TOTP kodu yalnız bir kez çalışır. Az önce giriş yaptıysanız sonraki kodu bekleyin. Bu süre en fazla 30 saniyedir.
+- r3v3rs3, hesabın TOTP secret'ını `r3v3rs3.key` ile mühürler. Bu yüzden `r3v3rs3.db` dosyasının kopyası tek başına ikinci faktörü vermez. 3.10.2'den sonraki bir sürüm ilk açılışında, eski sürümün düz metin olarak sakladığı secret'ları mühürler. Anahtar dosyası bir secret'ı açamazsa hesap TOTP adımında reddedilir ve secret, onu açan anahtar için veritabanında kalır. 3.10.2 ve önceki sürümler mühürlü secret'ı okuyamaz. Bu yüzden eski bir sürüme dönüldüğünde TOTP kullanan hesap giriş yapamaz.
 - Silinen hesabın oturumları sona erer.
 
 Kullanıcı hesapları, parola hash'leri, geçiş anahtarları (passkey) ve API token'ları birleşik SQLite veritabanında (`r3v3rs3.db`) güvenli bir şekilde saklanır. Mevcut bir `accounts.toml` dosyası varsa başlangıçta otomatik olarak SQLite'a aktarılır ve migrasyonu yapılır.
