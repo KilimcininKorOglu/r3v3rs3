@@ -719,12 +719,21 @@ impl PlatformStore {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Whether an app runs on the target.
+    /// Whether an app runs on the target: as its target, as one of its replica targets, or as a
+    /// replica target of its running deployment, whose containers stay there until the next
+    /// deployment of the app.
     pub async fn target_has_apps(&self, id: ShortId) -> anyhow::Result<bool> {
-        let row = sqlx::query("SELECT 1 FROM apps WHERE target_id = ? LIMIT 1")
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT 1 FROM apps WHERE target_id = ?1
+                OR EXISTS (SELECT 1 FROM json_each(apps.spec, '$.targets') WHERE value = ?1)
+            UNION ALL
+            SELECT 1 FROM deployments WHERE status = 'running'
+                AND EXISTS (SELECT 1 FROM json_each(deployments.spec, '$.targets') WHERE value = ?1)
+            LIMIT 1",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.is_some())
     }
 
@@ -1280,6 +1289,26 @@ impl PlatformStore {
         .fetch_optional(&self.pool)
         .await?;
         row.map(|row| id_of(&row, "id")).transpose()
+    }
+
+    /// The replica targets in the spec of the running deployment of an app: `None` without a
+    /// running deployment, and an empty list for one that runs only on the target of the app.
+    pub async fn running_targets(&self, app: ShortId) -> anyhow::Result<Option<Vec<ShortId>>> {
+        let row = sqlx::query(
+            "SELECT json_extract(spec, '$.targets') AS targets FROM deployments
+            WHERE app_id = ? AND status = 'running' ORDER BY started_at DESC LIMIT 1",
+        )
+        .bind(app.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let targets: Option<String> = row.try_get("targets")?;
+        let targets = targets
+            .map(|list| serde_json::from_str(&list))
+            .transpose()?;
+        Ok(Some(targets.unwrap_or_default()))
     }
 
     /// The running deployment of every app, with the app name.

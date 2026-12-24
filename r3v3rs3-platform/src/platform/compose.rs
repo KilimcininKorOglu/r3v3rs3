@@ -254,13 +254,41 @@ impl Platform {
         app: ShortId,
     ) -> anyhow::Result<()> {
         let app_dir = self.compose_dir.join(app.to_string());
-        if !tokio::fs::try_exists(&app_dir).await? {
-            return Ok(());
+        if self.down_compose_project(backend, &app_dir, app).await? {
+            backend.compose.remove(&app_dir).await?;
+        }
+        Ok(())
+    }
+
+    /// Removes the Compose project of an app from a target that left the target list of the
+    /// app. The checkouts of the server stay, because the other targets run from them.
+    pub(super) async fn leave_compose_project(
+        &self,
+        backend: &Backend,
+        app: ShortId,
+    ) -> anyhow::Result<()> {
+        let app_dir = self.compose_dir.join(app.to_string());
+        if self.down_compose_project(backend, &app_dir, app).await? {
+            backend.compose.leave(&app_dir).await?;
+        }
+        Ok(())
+    }
+
+    /// Stops the Compose project of an app and removes its containers, its networks and its
+    /// built images. `false` for an app that never ran as a Compose app.
+    async fn down_compose_project(
+        &self,
+        backend: &Backend,
+        app_dir: &Path,
+        app: ShortId,
+    ) -> anyhow::Result<bool> {
+        if !tokio::fs::try_exists(app_dir).await? {
+            return Ok(false);
         }
         let name = project_name(app)?;
         backend.compose.down(&name).await?;
         backend.runtime.prune_project_images(&name, true).await?;
-        backend.compose.remove(&app_dir).await
+        Ok(true)
     }
 }
 

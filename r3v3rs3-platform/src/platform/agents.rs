@@ -467,6 +467,42 @@ mod tests {
         Ok(())
     }
 
+    /// A target in the `targets` list of an app runs a replica of the app, so the rule that a
+    /// target with apps is not deleted covers it like the first target of an app.
+    #[tokio::test]
+    async fn a_replica_target_of_an_app_is_not_deleted() -> anyhow::Result<()> {
+        let (platform, _dir) = agent_platform().await?;
+        let edge = platform.add_target(target_request("edge"), 1).await?.target;
+        let mut listed = request("shop");
+        listed.spec.targets = vec![LOCAL_TARGET.parse()?, edge.id];
+        let shop = platform.add_app(listed, 1).await?;
+        let err = platform.delete_target(edge.id).await.unwrap_err();
+        assert!(matches!(api_error(err), Error::TargetInUse { .. }));
+        assert_eq!(platform.target(edge.id).await?.name, "edge");
+
+        platform.update_app(shop.id, request("shop"), 2).await?;
+        assert_eq!(platform.delete_target(edge.id).await?.name, "edge");
+        Ok(())
+    }
+
+    /// The ids of the replica targets come from the API caller. An id that names no target must
+    /// be refused like an unknown first target, and nothing may be stored.
+    #[tokio::test]
+    async fn an_unknown_replica_target_is_refused() -> anyhow::Result<()> {
+        let (platform, _dir) = agent_platform().await?;
+        let mut listed = request("shop");
+        listed.spec.targets = vec![LOCAL_TARGET.parse()?, "bcd-fgh".parse()?];
+        let err = platform.add_app(listed.clone(), 1).await.unwrap_err();
+        assert!(matches!(api_error(err), Error::IdNotFound { .. }));
+        assert!(platform.apps().await?.is_empty());
+
+        let shop = platform.add_app(request("shop"), 1).await?;
+        let err = platform.update_app(shop.id, listed, 2).await.unwrap_err();
+        assert!(matches!(api_error(err), Error::IdNotFound { .. }));
+        assert!(platform.app(shop.id).await?.spec.targets.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn an_agent_enrolls_with_the_token_of_its_target() -> anyhow::Result<()> {
         let (command, _) = mpsc::channel(1);

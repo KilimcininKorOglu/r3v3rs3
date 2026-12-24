@@ -81,6 +81,12 @@ pub trait ComposeRunner: Send + Sync {
         remove_other_dirs(app_dir, keep).await
     }
 
+    /// Removes the checkouts of an app from the host of the runner when that host is not the
+    /// server. The checkouts in `app_dir` of the server stay.
+    async fn leave(&self, _app_dir: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Removes `app_dir` with every checkout of an app.
     async fn remove(&self, app_dir: &Path) -> anyhow::Result<()> {
         Ok(remove_dir(app_dir).await?)

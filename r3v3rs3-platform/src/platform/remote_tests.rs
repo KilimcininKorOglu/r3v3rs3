@@ -179,6 +179,98 @@ async fn an_offline_agent_keeps_the_route_and_fails_new_deployments() -> anyhow:
     Ok(())
 }
 
+/// Adds the connected agent target `west` and deploys the app of the setup on its own target
+/// and on `west`. Returns the agent of `west` and the request that stored the two targets.
+async fn deploy_on_two_targets(setup: &Setup) -> anyhow::Result<(TestAgent, AppRequest)> {
+    let west: ShortId = "bcd-fgh".parse()?;
+    let store = &setup.platform.store;
+    store.add_agent_target(west, "west", "hash-west", 1).await?;
+    let agent = TestAgent::connect(&setup.platform.agents, west);
+    agent.runtime.state().host_port = app_server().await?;
+    let mut both = AppRequest {
+        name: setup.app.name.clone(),
+        target: setup.app.target,
+        spec: setup.app.spec.clone(),
+    };
+    both.spec.targets = vec![setup.app.target, west];
+    let id = setup.app.id;
+    setup.platform.update_app(id, both.clone(), 2).await?;
+    let deployment = deploy(setup).await?;
+    assert_eq!(
+        deployment.status,
+        DeploymentStatus::Running,
+        "{deployment:?}"
+    );
+    assert_eq!(agent.runtime.names().len(), 1);
+    Ok((agent, both))
+}
+
+/// The containers of an app must not stay on a target that left its `targets` list. They run
+/// there until the next deployment, so the target counts as in use until then, and that
+/// deployment removes them.
+#[tokio::test]
+async fn the_next_deployment_removes_the_app_from_a_target_that_left_its_list() -> anyhow::Result<()>
+{
+    let setup = setup().await?;
+    let (west, mut request) = deploy_on_two_targets(&setup).await?;
+    let west_id = request.spec.targets[1];
+    request.spec.targets = Vec::new();
+    let id = setup.app.id;
+    setup.platform.update_app(id, request, 3).await?;
+    assert_eq!(west.runtime.names().len(), 1);
+    let in_use = setup.platform.delete_target(west_id).await;
+    assert!(matches!(
+        api_error(in_use.unwrap_err()),
+        Error::TargetInUse { .. }
+    ));
+
+    let second = deploy(&setup).await?;
+    assert_eq!(second.status, DeploymentStatus::Running, "{second:?}");
+    assert!(west.runtime.names().is_empty());
+    let container = format!("r3v3rs3-{id}-{}", second.id);
+    assert_eq!(setup.agent.runtime.names(), [container]);
+    assert_eq!(setup.platform.delete_target(west_id).await?.name, "west");
+    Ok(())
+}
+
+/// A Compose app leaves a target like an image app: its project goes down there and its files
+/// go from that agent. The checkout of the server must stay, because the other target of the
+/// app runs from it.
+#[tokio::test]
+async fn a_compose_app_leaves_a_target_and_keeps_the_checkout_of_the_server() -> anyhow::Result<()>
+{
+    let setup = setup_with(compose_request()?).await?;
+    let (west, mut request) = deploy_on_two_targets(&setup).await?;
+    request.spec.targets = Vec::new();
+    let id = setup.app.id;
+    setup.platform.update_app(id, request, 3).await?;
+    let second = deploy(&setup).await?;
+    assert_eq!(second.status, DeploymentStatus::Running, "{second:?}");
+    let calls = west.compose.state().calls.clone();
+    assert_eq!(calls.last(), Some(&format!("down r3v3rs3-{id}")));
+    assert!(!west.dir.join(id.to_string()).exists());
+    let app_dir = setup.platform.compose_dir.join(id.to_string());
+    assert!(app_dir.join(second.id.to_string()).is_dir());
+    let container = format!("r3v3rs3-{id}-{}", second.id);
+    assert_eq!(setup.agent.runtime.names(), [container]);
+    Ok(())
+}
+
+/// The deletion of an app must leave no container on any target, also not on a target that
+/// left the `targets` list after the last deployment.
+#[tokio::test]
+async fn a_deleted_app_leaves_nothing_on_a_target_that_left_its_list() -> anyhow::Result<()> {
+    let setup = setup().await?;
+    let (west, mut request) = deploy_on_two_targets(&setup).await?;
+    request.spec.targets = Vec::new();
+    let id = setup.app.id;
+    setup.platform.update_app(id, request, 3).await?;
+    setup.platform.delete_app(id).await?;
+    assert!(west.runtime.names().is_empty());
+    assert!(setup.agent.runtime.names().is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_deleted_app_leaves_nothing_on_the_agent() -> anyhow::Result<()> {
     let setup = setup().await?;

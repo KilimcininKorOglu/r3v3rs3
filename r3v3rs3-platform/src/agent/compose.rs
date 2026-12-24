@@ -253,13 +253,17 @@ impl ComposeRunner for RemoteCompose {
         remove_other_dirs(app_dir, keep).await
     }
 
-    async fn remove(&self, app_dir: &Path) -> anyhow::Result<()> {
+    async fn leave(&self, app_dir: &Path) -> anyhow::Result<()> {
         let app = app_dir
             .file_name()
             .and_then(|name| name.to_str())
             .context("the app directory has no name")?
             .parse()?;
-        self.call(&AgentRequest::ComposeRemove { app }).await?;
+        self.call(&AgentRequest::ComposeRemove { app }).await
+    }
+
+    async fn remove(&self, app_dir: &Path) -> anyhow::Result<()> {
+        self.leave(app_dir).await?;
         Ok(crate::build::remove_dir(app_dir).await?)
     }
 }

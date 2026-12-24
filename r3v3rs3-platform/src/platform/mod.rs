@@ -658,18 +658,20 @@ impl Platform {
         Err(anyhow!("no free app id"))
     }
 
-    /// Locks an app that `target` moves to another target, which only an app without a
-    /// deployment can do.
+    /// Locks an app whose targets the request changes, so no job of the app reads them halfway.
+    /// Only an app without a deployment can move to another target; its replica targets can
+    /// change, and the next deployment leaves the removed ones.
     async fn lock_for_target(
         &self,
         current: &AppEntry,
-        target: ShortId,
+        request: &AppRequest,
     ) -> anyhow::Result<Option<deploy::AppLock>> {
-        if target == current.target {
+        let moved = request.target != current.target;
+        if !moved && request.spec.targets == current.spec.targets {
             return Ok(None);
         }
         let lock = self.lock_app(current)?;
-        if !self.store.deployments(current.id, 1).await?.is_empty() {
+        if moved && !self.store.deployments(current.id, 1).await?.is_empty() {
             return Err(Error::AppTargetFixed {
                 name: current.name.to_string(),
             }
@@ -693,7 +695,7 @@ impl Platform {
         request.spec.preview_of = current.spec.preview_of.clone();
         request.spec.replica_of = current.spec.replica_of;
         let hook = self.check_request_for(Some(id), &request).await?;
-        let _lock = self.lock_for_target(&current, request.target).await?;
+        let _lock = self.lock_for_target(&current, &request).await?;
         let proxy_changed = self.check_live_fields(&current, &request).await?;
         let app = AppEntry {
             id,
@@ -831,11 +833,31 @@ impl Platform {
 
     async fn cleanup_app_targets(&self, app: &AppEntry, id: ShortId) -> anyhow::Result<()> {
         if !self.store.deployments(id, 1).await?.is_empty() {
-            for target in app.spec.targets_or_default(app.target) {
+            let mut targets = app.spec.targets_or_default(app.target);
+            // The running deployment can still have containers on a target that left the list.
+            for target in self.running_targets(id, app.target).await? {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+            for target in targets {
                 self.remove_app_resources(&self.backend(target), id).await?;
             }
         }
         Ok(())
+    }
+
+    /// The targets that hold the containers of the running deployment of an app.
+    async fn running_targets(
+        &self,
+        app: ShortId,
+        primary: ShortId,
+    ) -> anyhow::Result<Vec<ShortId>> {
+        Ok(match self.store.running_targets(app).await? {
+            Some(targets) if targets.is_empty() => vec![primary],
+            Some(targets) => targets,
+            None => Vec::new(),
+        })
     }
 
     /// Checks for image updates of an app.
@@ -1525,8 +1547,10 @@ impl Platform {
     ) -> anyhow::Result<Option<app_hooks::HookTarget>> {
         request.spec.validate()?;
         self.check_host_port(request.spec.host_port, app_id).await?;
-        if !self.store.has_target(request.target).await? {
-            return Err(not_found(request.target));
+        for target in std::iter::once(&request.target).chain(&request.spec.targets) {
+            if !self.store.has_target(*target).await? {
+                return Err(not_found(*target));
+            }
         }
         Self::check_env_groups(&self.store, &request.spec.env_groups).await?;
         Self::check_boundaries(&self.store, &request.spec, app_id).await?;
@@ -2407,6 +2431,28 @@ mod tests {
 
         let updated = platform.update_app(shop.id, malicious_request, 2).await?;
         assert!(updated.spec.replica_of.is_none());
+        Ok(())
+    }
+
+    /// A deployment job reads the target list of its app while it runs. A change of the list
+    /// must wait for that job (`409 app_busy`) and must store nothing.
+    #[tokio::test]
+    async fn a_change_of_the_replica_targets_waits_for_the_job_of_the_app() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let shop = platform.add_app(request("shop"), 1).await?;
+        let lock = platform.lock_app(&shop)?;
+        let mut listed = request("shop");
+        listed.spec.targets = vec![LOCAL_TARGET.parse()?];
+        let refused = platform.update_app(shop.id, listed.clone(), 2).await;
+        assert!(matches!(
+            api_error(refused.unwrap_err()),
+            Error::AppBusy { .. }
+        ));
+        assert!(platform.app(shop.id).await?.spec.targets.is_empty());
+
+        drop(lock);
+        let updated = platform.update_app(shop.id, listed.clone(), 3).await?;
+        assert_eq!(updated.spec.targets, listed.spec.targets);
         Ok(())
     }
 

@@ -127,6 +127,9 @@ struct Changes {
     stopped: Vec<(ShortId, Vec<ContainerName>)>,
     /// The Compose deployment whose services the new one replaces.
     previous: Option<PreviousCompose>,
+    /// The targets of the running deployment that the new one does not use. Their containers go
+    /// once the new deployment serves.
+    left: Vec<ShortId>,
 }
 
 /// Runs a step until it ends or `cancel` fires, which drops the step at its current await.
@@ -644,6 +647,8 @@ impl Platform {
             // The deployment serves already, so only the log shows the failed end of its job.
             error!(app = %job.app, deployment = %job.deployment, "failed to end the deployment: {err:#}");
         }
+        // After the drain time of `remove_replaced`, like the old containers of the kept targets.
+        self.leave_targets(job, &changes.left).await;
         if job.spec.database.is_some() && job.spec.project_id.is_none() {
             self.restore_tenants(job.app).await;
         }
@@ -656,6 +661,9 @@ impl Platform {
     /// Starts the new container and marks the deployment running once it passed its health
     /// check. `changes` names what an error leaves to take back.
     async fn start_and_serve(&self, job: &Job, changes: &mut Changes) -> anyhow::Result<()> {
+        let kept = job.spec.targets_or_default(job.app_target);
+        changes.left = self.running_targets(job.app, job.app_target).await?;
+        changes.left.retain(|target| !kept.contains(target));
         match &job.image {
             JobImage::Compose(source) => self.start_compose(job, source, changes).await?,
             _ => self.start_container(job, changes).await?,
@@ -1579,6 +1587,21 @@ impl Platform {
         self.store.end_deployment(job.deployment, unix_ms()).await
     }
 
+    /// Removes the app from the targets that left its target list.
+    async fn leave_targets(&self, job: &Job, left: &[ShortId]) {
+        for &target in left {
+            if let Err(err) = self.leave_target(&self.backend(target), job.app).await {
+                // The deployment serves already, so only the log shows the failed cleanup.
+                error!(app = %job.app, target = %target, "failed to remove the app from a target that left its list: {err:#}");
+            }
+        }
+    }
+
+    async fn leave_target(&self, backend: &Backend, app: ShortId) -> anyhow::Result<()> {
+        self.leave_compose_project(backend, app).await?;
+        self.remove_runtime_resources(&*backend.runtime, app).await
+    }
+
     /// Removes the containers of the earlier deployments, also those of another source kind
     /// after a change of the app source.
     async fn remove_old(
@@ -1626,8 +1649,16 @@ impl Platform {
         backend: &Backend,
         app: ShortId,
     ) -> anyhow::Result<()> {
-        let runtime = &*backend.runtime;
         self.remove_compose_project(backend, app).await?;
+        self.remove_runtime_resources(&*backend.runtime, app).await
+    }
+
+    /// Removes the containers, the network and the built images of an app.
+    async fn remove_runtime_resources(
+        &self,
+        runtime: &dyn ContainerRuntime,
+        app: ShortId,
+    ) -> anyhow::Result<()> {
         self.remove_containers(runtime, app, None).await?;
         runtime.remove_network(&app_network(app)?).await?;
         self.remove_builds(runtime, app).await

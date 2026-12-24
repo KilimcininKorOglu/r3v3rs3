@@ -902,7 +902,8 @@ Master ile bağlı her Agent arasında r3v3rs3, çoklanmış (multiplexed) mTLS 
 
 Bir uygulama, aynı anda birden fazla agent hedefi ve yerel hedef üzerinde replikalar halinde dağıtılabilir:
 
-- `AppSpec` içinde `targets` alanına hedef ID'leri listesi verilir (örn. `["local", "edge-1", "edge-2"]`).
+- `AppSpec` içinde `targets` alanına hedef ID'leri listesi verilir (örn. `["local", "edge-1", "edge-2"]`). Her ID var olan bir hedefi göstermelidir: bilinmeyen bir ID `404 id_not_found` ile reddedilir. Uygulamanın bir işi sürerken listeyi değiştirmek `409 app_busy` yanıtını verir.
+- Bir uygulamanın listesindeki hedef silinemez (`409 target_in_use`). Bir hedefi listeden çıkardığınızda uygulamanın container'ları sonraki deployment'a kadar o hedefte kalır. O deployment container'ları siler ve hedef o zamana kadar kullanımda sayılır. O deployment sırasında hedefin agent'ı çevrimdışıysa container'lar hedefte kalır ve sunucu log'u başarısız temizliği yazar.
 - İsteğe bağlı olarak `load_balancing` (`round_robin`, `least_conn`, `random`, `first` veya `client_ip_hash`) ve `sticky` çerez oturumu (sticky session) ayarları seçilebilir.
 - Bir deployment çalıştığında, master tüm belirtilen hedeflerde imajı hazırlar, konteyneri başlatır ve sağlık kontrollerini bekler.
 - Uzak agent portları master üzerinde loopback forwarder ile eşlenir ve master'ın ters proxysi seçilen yük dengeleme algoritmasıyla trafiği tüm etkin replikalar arasında otomatik dengeler.

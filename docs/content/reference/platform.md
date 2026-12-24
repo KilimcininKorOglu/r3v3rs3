@@ -902,7 +902,8 @@ Between the master and each connected agent, r3v3rs3 continually monitors the he
 
 An app can deploy replicas across multiple agent targets and the local target simultaneously:
 
-- In `AppSpec`, set `targets` to a list of target IDs (e.g. `["local", "edge-1", "edge-2"]`).
+- In `AppSpec`, set `targets` to a list of target IDs (e.g. `["local", "edge-1", "edge-2"]`). Every ID must name a target: an unknown ID is refused with `404 id_not_found`. While a job of the app runs, a change of the list answers `409 app_busy`.
+- A target in the list of an app cannot be deleted (`409 target_in_use`). When you remove a target from the list, the containers of the app stay on it until the next deployment. That deployment removes them, and the target counts as in use until then. If the agent of that target is offline during that deployment, the containers stay on it and the server log names the failed cleanup.
 - Optionally specify `load_balancing` (`round_robin`, `least_conn`, `random`, `first`, or `client_ip_hash`) and `sticky` cookie session settings.
 - When a deployment runs, the master prepares the image, runs the container, and waits for health checks across all specified targets.
 - Remote agent ports forward over loopback to the master, and the master's reverse proxy automatically balances traffic across all active replicas using the chosen load balancing algorithm.
