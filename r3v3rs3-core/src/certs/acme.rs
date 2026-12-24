@@ -1,5 +1,5 @@
 use crate::{
-    cdn::fetch::{HttpClient as FetchClient, build_client},
+    cdn::fetch::{HttpClient as FetchClient, build_guarded_client},
     certs::{
         Cert,
         alpn::TlsAlpnChallenge,
@@ -25,7 +25,9 @@ use r3v3rs3_api::{
     cert::{CertKind, CertMetadata},
     id::ShortId,
 };
-use r3v3rs3_api::{acme::AcmeRequest, error::Error, subject_name::SubjectName};
+use r3v3rs3_api::{
+    acme::AcmeRequest, error::Error, subject_name::SubjectName, webhook::is_cloud_metadata_host,
+};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 use serde_derive::{Deserialize, Serialize};
 use std::{
@@ -63,6 +65,13 @@ impl<H: HttpClient> HttpClient for AcmeHttpClient<H> {
                 "ACME requests need an https URL",
             ))));
         }
+        // The directory of the ACME server names the other URLs, so each request is checked.
+        let host = req.uri().host().map(url::Host::parse);
+        if !matches!(host, Some(Ok(host)) if !is_cloud_metadata_host(&host)) {
+            return Box::pin(std::future::ready(Err(instant_acme::Error::Str(
+                "the ACME server names a forbidden host",
+            ))));
+        }
         req.headers_mut().insert(USER_AGENT, self.agent.clone());
         self.inner.request(req)
     }
@@ -97,7 +106,7 @@ impl HttpClient for HyperAcmeClient {
 
 async fn acme_http_client() -> anyhow::Result<Box<dyn HttpClient>> {
     Ok(Box::new(AcmeHttpClient {
-        inner: HyperAcmeClient(build_client().await?),
+        inner: HyperAcmeClient(build_guarded_client().await?),
         agent: HeaderValue::from_str(&crate::release::user_agent("r3v3rs3")?)?,
     }))
 }
@@ -829,6 +838,22 @@ mod tests {
         assert!(ok);
         assert_eq!(headers.len(), 1);
         assert_eq!(headers[0][USER_AGENT], "r3v3rs3/test");
+    }
+
+    /// The attack: the directory of an ACME server names the metadata service of the cloud server
+    /// as one of its URLs.
+    #[tokio::test]
+    async fn a_cloud_metadata_url_is_refused_before_it_is_sent() {
+        for host in [
+            "169.254.169.254",
+            "[::ffff:169.254.169.254]",
+            "[fd00:ec2::254]",
+            "metadata.google.internal",
+        ] {
+            let (ok, headers) = send(&format!("https://{host}/new-order")).await;
+            assert!(!ok, "{host}");
+            assert!(headers.is_empty(), "{host}");
+        }
     }
 
     #[tokio::test]

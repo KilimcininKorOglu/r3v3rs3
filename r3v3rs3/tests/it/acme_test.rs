@@ -128,10 +128,18 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// request without asking the ACME server.
 #[tokio::test]
 async fn a_silent_acme_server_does_not_hold_up_the_admin_api() -> anyhow::Result<()> {
+    with_panel(check_silent_acme_server).await
+}
+
+/// Runs the check against the admin API of a server with the accounts `admin` and `editor`.
+async fn with_panel(
+    check: impl AsyncFnOnce(SocketAddr) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join(format!("r3v3rs3-silent-acme-{}", ShortId::new()));
     std::fs::create_dir_all(&dir)?;
     let storage = TestStorage::builder()
         .account("admin", "secret", Role::Admin, None)
+        .account("editor", "secret", Role::Editor, None)
         .build();
     DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
     let addr = alloc_tcp_port().await?.socket_addr();
@@ -147,7 +155,7 @@ async fn a_silent_acme_server_does_not_hold_up_the_admin_api() -> anyhow::Result
         channels.accounts,
     ));
     wait_for_listener(addr).await?;
-    let result = check_silent_acme_server(addr).await;
+    let result = check(addr).await;
     event.send(ServerEvent::Shutdown)?;
     task.await??;
     std::fs::remove_dir_all(&dir)?;
@@ -175,6 +183,110 @@ async fn check_silent_acme_server(addr: SocketAddr) -> anyhow::Result<()> {
     assert_eq!(list.status(), 200);
     assert_eq!(list.json::<Value>().await?, json!([]));
     waiting.abort();
+    Ok(())
+}
+
+/// The session of an account in the admin API.
+struct Session {
+    addr: SocketAddr,
+    cookie: String,
+}
+
+impl Session {
+    async fn of(addr: SocketAddr, account: &str) -> anyhow::Result<Self> {
+        let cookie = common::session_cookie(addr, account, "secret").await?;
+        Ok(Self { addr, cookie })
+    }
+
+    /// Sends JSON to a path of the admin API.
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: &Value,
+    ) -> anyhow::Result<reqwest::Response> {
+        let url = format!("http://{}/api{path}", self.addr);
+        let request = reqwest::Client::new().request(method, url);
+        answer(request.header("cookie", &self.cookie).json(body)).await
+    }
+}
+
+/// The requirement: only an admin may point the server at an address of its own network, and the
+/// metadata service of a cloud server is closed to every account.
+/// Source: OWASP Server-Side Request Forgery Prevention.
+#[tokio::test]
+async fn an_editor_cannot_send_acme_requests_into_the_network_of_the_server() -> anyhow::Result<()>
+{
+    with_panel(async |addr| {
+        let (internal, _) = silent_acme_server().await?;
+        let port = internal.local_addr()?.port();
+        let editor = Session::of(addr, "editor").await?;
+        let admin = Session::of(addr, "admin").await?;
+        check_internal_acme_server(&editor, port).await?;
+        check_internal_dns_provider(&editor, &admin, port).await?;
+        let contact = timeout(Duration::from_millis(300), internal.accept()).await;
+        assert!(contact.is_err(), "the internal server got a connection");
+        Ok(())
+    })
+    .await
+}
+
+async fn check_internal_acme_server(editor: &Session, port: u16) -> anyhow::Result<()> {
+    let post = reqwest::Method::POST;
+    for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]"] {
+        let request = http_01_request("example.com", &format!("https://{host}:{port}/directory"))?;
+        let body = serde_json::to_value(request)?;
+        let refused = editor.send(post.clone(), "/acme", &body).await?;
+        assert_eq!(refused.status(), 403, "{host}");
+    }
+
+    // The provider of the request itself follows the same rule. RFC 6761 reserves `invalid`.
+    let provider = DnsProvider::Local(LocalProvider::Webhook {
+        url: format!("http://127.0.0.1:{port}/hook"),
+        token: String::new(),
+    });
+    let mut inline = request(vec!["example.com".parse()?], DNS_01, Some(provider));
+    inline.server_url = "https://acme.invalid/directory".to_string();
+    let body = serde_json::to_value(inline)?;
+    let refused = editor.send(post, "/acme", &body).await?;
+    assert_eq!(refused.status(), 403);
+    Ok(())
+}
+
+fn cloudflare_at(api_url: &str) -> Value {
+    let provider = json!({ "provider": "cloudflare", "api_token": "t", "api_url": api_url });
+    json!({ "name": api_url, "dns_provider": provider })
+}
+
+async fn check_internal_dns_provider(
+    editor: &Session,
+    admin: &Session,
+    port: u16,
+) -> anyhow::Result<()> {
+    use reqwest::Method;
+    let path = "/dns_credentials";
+    let internal = cloudflare_at(&format!("http://127.0.0.1:{port}"));
+    let refused = editor.send(Method::POST, path, &internal).await?;
+    assert_eq!(refused.status(), 403);
+    let metadata = cloudflare_at("https://169.254.169.254");
+    let refused = admin.send(Method::POST, path, &metadata).await?;
+    assert_eq!(refused.status(), 400);
+
+    // An admin runs its own service there, and an editor may still rename the credential.
+    let created = admin.send(Method::POST, path, &internal).await?;
+    assert_eq!(created.status(), 200);
+    let id = created.json::<Value>().await?["id"].clone();
+    let entry = format!("{path}/{}", id.as_str().context("no credential id")?);
+    let replaced = editor.send(Method::PUT, &entry, &internal).await?;
+    assert_eq!(replaced.status(), 403);
+    let renamed = json!({ "name": "renamed" });
+    let renamed = editor.send(Method::PUT, &entry, &renamed).await?;
+    assert_eq!(renamed.status(), 200);
+
+    let list = editor.send(Method::GET, path, &Value::Null).await?;
+    let list = list.json::<Value>().await?;
+    let expected = json!([{ "id": id, "name": "renamed", "provider": "cloudflare" }]);
+    assert_eq!(list, expected);
     Ok(())
 }
 

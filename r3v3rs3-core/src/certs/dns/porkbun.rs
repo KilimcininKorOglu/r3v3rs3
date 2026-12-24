@@ -1,6 +1,6 @@
 use super::{
     RecordApi,
-    api::{ApiClient, ApiRequest, id_text, strings},
+    api::{ApiClient, ApiRequest, bounded_message, id_text, strings},
     domain_zone, relative_name,
 };
 use anyhow::{anyhow, bail};
@@ -37,7 +37,12 @@ impl Porkbun {
         let response = self.api.json(request).await?;
         let status = response["status"].as_str().unwrap_or_default();
         if !status.eq_ignore_ascii_case("success") {
-            bail!("POST {path} returned {status}: {}", response["message"]);
+            let message = response["message"].as_str().unwrap_or_default();
+            bail!(
+                "POST {path} returned {}: {}",
+                bounded_message(status),
+                bounded_message(message)
+            );
         }
         Ok(response)
     }

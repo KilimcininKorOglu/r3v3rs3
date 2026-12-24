@@ -2718,7 +2718,7 @@ impl McpServer {
 
     /// Create an ACME certificate request.
     #[tool(
-        description = "Create an ACME request that obtains a certificate and renews it automatically. `request` is the body of POST /api/acme: `server_url` (the CA directory, for example Let's Encrypt), `contacts`, `identifiers` (the domain names), `challenge_type` (`http-01` needs port 80, `tls-alpn-01` needs port 443, `dns-01` is required for wildcards and needs `dns_credential` from `list_dns_credentials` or an inline `dns_provider`), optional `dns_alias` and `eab`, and `renewal_days`. The first order starts in the background; follow it with `list_acme` and `list_certs`. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Create an ACME request that obtains a certificate and renews it automatically. `request` is the body of POST /api/acme: `server_url` (the CA directory, for example Let's Encrypt), `contacts`, `identifiers` (the domain names), `challenge_type` (`http-01` needs port 80, `tls-alpn-01` needs port 443, `dns-01` is required for wildcards and needs `dns_credential` from `list_dns_credentials` or an inline `dns_provider`), optional `dns_alias` and `eab`, and `renewal_days`. The first order starts in the background; follow it with `list_acme` and `list_certs`. Needs a token with the edit scope and an admin account or an editor without a proxy list. Only an admin account may name a `server_url` or a provider address inside the network of the server."
     )]
     async fn create_acme(
         &self,
@@ -2946,7 +2946,7 @@ impl McpServer {
 
     /// Create a named DNS credential.
     #[tool(
-        description = "Create a named DNS credential that ACME `dns-01` requests reference by id. `request` is the body of POST /api/dns_credentials: `name` and `dns_provider` (for example {\"provider\": \"cloudflare\", \"api_token\": \"...\"}). The secret is sealed and never returned. Needs a token with the edit scope and an admin account."
+        description = "Create a named DNS credential that ACME `dns-01` requests reference by id. `request` is the body of POST /api/dns_credentials: `name` and `dns_provider` (for example {\"provider\": \"cloudflare\", \"api_token\": \"...\"}). The secret is sealed and never returned. Needs a token with the edit scope and an admin account or an editor without a proxy list. Only an admin account may name a provider address inside the network of the server."
     )]
     async fn create_dns_credential(
         &self,
@@ -2967,7 +2967,7 @@ impl McpServer {
 
     /// Rename a named DNS credential or replace its secrets.
     #[tool(
-        description = "Change a named DNS credential (`id`). `request` holds the new `name` and, only when the secrets change, a new `dns_provider`; without `dns_provider` the stored secrets stay. Needs a token with the edit scope and an admin account."
+        description = "Change a named DNS credential (`id`). `request` holds the new `name` and, only when the secrets change, a new `dns_provider`; without `dns_provider` the stored secrets stay. Needs a token with the edit scope and an admin account or an editor without a proxy list. Only an admin account may name a provider address inside the network of the server."
     )]
     async fn update_dns_credential(
         &self,

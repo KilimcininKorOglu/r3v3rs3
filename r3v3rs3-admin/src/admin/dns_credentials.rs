@@ -1,3 +1,4 @@
+use super::acme::ensure_public_addresses;
 use super::openapi::{ErrorResponses, NotFoundResponse};
 use super::{AppError, AppState};
 use crate::accounts::Caller;
@@ -11,6 +12,7 @@ use axum::{
 };
 use r3v3rs3_api::{
     acme::{DnsCredentialInfo, DnsCredentialRequest},
+    error::Error,
     id::ShortId,
 };
 
@@ -46,6 +48,17 @@ pub async fn get(
     Ok(Json(state.call(&caller, GetDnsCredential { id }).await?))
 }
 
+/// Checks the addresses of the new credentials. A request without them keeps the stored ones.
+async fn ensure_public_provider(
+    caller: &Caller,
+    request: &DnsCredentialRequest,
+) -> Result<(), Error> {
+    match &request.dns_provider {
+        Some(provider) => ensure_public_addresses(caller, &provider.custom_addresses()).await,
+        None => Ok(()),
+    }
+}
+
 /// Creates a named DNS credential.
 #[utoipa::path(
     post,
@@ -60,6 +73,7 @@ pub async fn add(
     Extension(caller): Extension<Caller>,
     Json(request): Json<DnsCredentialRequest>,
 ) -> Result<Json<Box<DnsCredentialInfo>>, AppError> {
+    ensure_public_provider(&caller, &request).await?;
     Ok(Json(
         state.call(&caller, AddDnsCredential { request }).await?,
     ))
@@ -81,6 +95,7 @@ pub async fn put(
     Path(id): Path<ShortId>,
     Json(request): Json<DnsCredentialRequest>,
 ) -> Result<Json<Box<()>>, AppError> {
+    ensure_public_provider(&caller, &request).await?;
     Ok(Json(
         state
             .call(&caller, UpdateDnsCredential { id, request })

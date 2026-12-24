@@ -8,18 +8,30 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, header::CONTENT_TYPE, header::USER_AGENT};
 use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
+    client::legacy::{
+        Client,
+        connect::{
+            HttpConnector,
+            dns::{GaiResolver, Name},
+        },
+    },
     rt::TokioExecutor,
 };
 use ipnet::IpNet;
-use r3v3rs3_api::{cdn::CdnProvider, cidr::parse_cidr};
+use r3v3rs3_api::{cdn::CdnProvider, cidr::parse_cidr, webhook::is_cloud_metadata_ip};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::sync::mpsc;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tower_service::Service;
 use tracing::{error, info, warn};
 
 /// How often the ranges are downloaded.
@@ -122,7 +134,7 @@ const SOURCES: &[Source] = &[
     },
 ];
 
-pub type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub type HttpClient = Client<HttpsConnector<HttpConnector<OutboundResolver>>, Full<Bytes>>;
 
 pub struct FetchResult {
     pub ranges: CdnRanges,
@@ -225,8 +237,57 @@ fn google_cloud_ranges() -> anyhow::Result<Vec<IpNet>> {
         .collect()
 }
 
+/// Resolves host names with the resolver of the system.
+#[derive(Clone)]
+pub struct OutboundResolver {
+    system: GaiResolver,
+    refuse_metadata: bool,
+}
+
+impl Service<Name> for OutboundResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.system.poll_ready(cx)
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let lookup = self.system.call(name);
+        let refuse_metadata = self.refuse_metadata;
+        Box::pin(async move {
+            let addrs: Vec<_> = lookup.await?.collect();
+            if refuse_metadata {
+                ensure_no_metadata(&addrs)?;
+            }
+            Ok(addrs.into_iter())
+        })
+    }
+}
+
+fn ensure_no_metadata(addrs: &[SocketAddr]) -> io::Result<()> {
+    if addrs.iter().any(|addr| is_cloud_metadata_ip(addr.ip())) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the host name leads to a cloud metadata service",
+        ));
+    }
+    Ok(())
+}
+
 /// Builds an HTTPS client that trusts the native root certificates.
 pub async fn build_client() -> anyhow::Result<HttpClient> {
+    client_with(false).await
+}
+
+/// The client of [`build_client`] for an address that an account set. It connects to no host name
+/// that leads to a cloud metadata service. The caller checks a URL that names an IP address.
+pub async fn build_guarded_client() -> anyhow::Result<HttpClient> {
+    client_with(true).await
+}
+
+async fn client_with(refuse_metadata: bool) -> anyhow::Result<HttpClient> {
     let native = tokio::task::spawn_blocking(rustls_native_certs::load_native_certs).await?;
     for err in native.errors {
         warn!(%err, "failed to load a native root certificate");
@@ -243,7 +304,12 @@ pub async fn build_client() -> anyhow::Result<HttpClient> {
     let config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    Ok(Client::builder(TokioExecutor::new()).build(HttpsConnector::new(Arc::new(config))))
+    let resolver = OutboundResolver {
+        system: GaiResolver::new(),
+        refuse_metadata,
+    };
+    let connector = HttpsConnector::new_with_resolver(Arc::new(config), resolver);
+    Ok(Client::builder(TokioExecutor::new()).build(connector))
 }
 
 fn build_request(source: &Source) -> anyhow::Result<Request<Full<Bytes>>> {
@@ -394,6 +460,18 @@ mod tests {
     fn skips_invalid_entries() {
         let nets = parse_list("10.0.0.0/8\nnot-an-ip\n", Format::Lines).unwrap();
         assert_eq!(nets.len(), 1);
+    }
+
+    /// The attack: a public host name whose DNS record holds the address of the metadata service.
+    #[test]
+    fn a_name_that_leads_to_a_metadata_service_is_refused() -> anyhow::Result<()> {
+        let public: SocketAddr = "192.0.2.1:443".parse()?;
+        assert!(ensure_no_metadata(&[public]).is_ok());
+        for address in ["169.254.169.254:443", "[::ffff:169.254.169.254]:443"] {
+            let answer = [public, address.parse()?];
+            assert!(ensure_no_metadata(&answer).is_err(), "{address}");
+        }
+        Ok(())
     }
 
     #[test]

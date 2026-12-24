@@ -144,7 +144,9 @@ pub async fn client(
     provider: &DnsProvider,
     acme_exec: &AcmeExecConfig,
 ) -> anyhow::Result<Box<dyn DnsClient>> {
-    let http = crate::cdn::fetch::build_client().await?;
+    // An entry of an older release or of a restored backup did not pass the check of a new entry.
+    provider.validate()?;
+    let http = crate::cdn::fetch::build_guarded_client().await?;
     match provider {
         DnsProvider::Token(provider) => token_client(http, provider),
         DnsProvider::Keyed(provider) => keyed_client(http, provider),

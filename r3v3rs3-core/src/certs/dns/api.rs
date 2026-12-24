@@ -35,13 +35,66 @@ pub fn strings(items: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// The body of a successful response, or an error with the status and the start of the body.
+/// The body of a successful response, or an error with the status and the message of the API. The
+/// error goes into the log that every account reads, and the address of the API is a setting, so
+/// the error never holds the body itself.
 fn success_body(target: &str, status: StatusCode, body: Bytes) -> anyhow::Result<Bytes> {
-    if !status.is_success() {
-        let text = String::from_utf8_lossy(&body[..body.len().min(MAX_ERROR_BODY)]);
-        bail!("{target} returned {status}: {text}");
+    if status.is_success() {
+        return Ok(body);
     }
-    Ok(body)
+    match error_message(&body) {
+        Some(message) => bail!("{target} returned {status}: {message}"),
+        None => bail!("{target} returned {status}"),
+    }
+}
+
+/// The names of the message in the error responses of the provider APIs.
+const MESSAGE_KEYS: [&str; 6] = [
+    "message",
+    "error_description",
+    "detail",
+    "reason",
+    "error",
+    "errors",
+];
+
+/// The message of a JSON or XML error response.
+fn error_message(body: &[u8]) -> Option<String> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(fields)) => MESSAGE_KEYS
+            .iter()
+            .find_map(|key| json_message(fields.get(*key)?))
+            .map(bounded_message),
+        Ok(_) => None,
+        Err(_) => xml_message(std::str::from_utf8(body).ok()?).map(bounded_message),
+    }
+}
+
+fn json_message(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(text) => Some(text),
+        Value::Array(items) => items.iter().find_map(json_message),
+        Value::Object(fields) => MESSAGE_KEYS
+            .iter()
+            .find_map(|key| json_message(fields.get(*key)?)),
+        _ => None,
+    }
+}
+
+/// The text of the `Message` element, which the error responses of AWS hold.
+fn xml_message(body: &str) -> Option<&str> {
+    let (_, rest) = body.split_once("<Message>")?;
+    let (message, _) = rest.split_once("</Message>")?;
+    Some(message)
+}
+
+/// A message of a provider API as an error shows it.
+pub(super) fn bounded_message(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_ERROR_MESSAGE)
+        .collect()
 }
 
 /// The body as JSON. An empty body is `null`.
@@ -88,8 +141,8 @@ impl TokenCache {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_SIZE: usize = 4 * 1024 * 1024;
-/// Bytes of an error response that the error message keeps.
-const MAX_ERROR_BODY: usize = 300;
+/// Characters of the message of an API that an error keeps.
+const MAX_ERROR_MESSAGE: usize = 300;
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 pub(crate) const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
 
@@ -202,8 +255,8 @@ impl ApiClient {
     }
 
     /// Sends the request and returns the body of a successful response.
-    /// The error message holds the method, the path, the status and the start of the body,
-    /// never the request headers.
+    /// The error message holds the method, the path, the status and the message of the API,
+    /// never the request headers or the body.
     pub async fn send(&self, request: ApiRequest) -> anyhow::Result<Bytes> {
         let (target, status, body) = self.exchange(request).await?;
         success_body(&target, status, body)
@@ -326,6 +379,45 @@ impl ApiClient {
 mod tests {
     use super::*;
     use hyper::header::HeaderValue;
+
+    fn error_of(body: &str) -> String {
+        let body = Bytes::from(body.to_string());
+        match success_body("GET /zones", StatusCode::BAD_REQUEST, body) {
+            Ok(_) => String::new(),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    /// The attack: an account points a provider at an internal service and reads the answer of
+    /// that service in the log. An operator still needs the message of a real provider API.
+    #[test]
+    fn an_error_holds_the_message_of_the_api_and_never_the_body() {
+        let prefix = "GET /zones returned 400 Bad Request";
+        let hidden = [
+            "<html>internal-secret</html>",
+            r#"{"password":"internal-secret"}"#,
+            r#"{"message":{"password":"internal-secret"}}"#,
+            r#"["internal-secret"]"#,
+            r#""internal-secret""#,
+            "",
+        ];
+        for body in hidden {
+            assert_eq!(error_of(body), prefix, "{body}");
+        }
+
+        let shown = [
+            r#"{"errors":[{"code":10000,"message":"bad token"}],"x":"internal-secret"}"#,
+            r#"{"error":{"message":"bad token"}}"#,
+            r#"{"error":"invalid_grant","error_description":"bad token"}"#,
+            "<Error><Code>X</Code><Message>bad token</Message></Error>",
+        ];
+        for body in shown {
+            assert_eq!(error_of(body), format!("{prefix}: bad token"), "{body}");
+        }
+        let long = format!(r#"{{"message":"a\nb{}"}}"#, "x".repeat(5000));
+        let error = error_of(&long);
+        assert!(error.contains(": abx") && error.len() < 400, "{error}");
+    }
 
     #[test]
     fn parse_valid_retry_after_seconds() {

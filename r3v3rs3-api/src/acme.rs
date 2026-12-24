@@ -1,4 +1,6 @@
-use crate::{error::Error, id::ShortId, subject_name::SubjectName};
+use crate::{
+    error::Error, id::ShortId, subject_name::SubjectName, webhook::is_cloud_metadata_host,
+};
 use base64::{Engine as _, engine::general_purpose};
 use serde_default::DefaultFromSerde;
 use serde_derive::{Deserialize, Serialize};
@@ -545,7 +547,10 @@ fn validate_rfc2136(server: &str, key_secret: &str) -> Result<(), Error> {
         .rsplit_once(':')
         .filter(|(host, _)| !host.is_empty())
         .and_then(|(_, port)| port.parse::<u16>().ok());
-    if !matches!(port, Some(port) if port > 0) {
+    let host = url::Url::parse(&format!("https://{}", server.trim()));
+    let forbidden =
+        matches!(&host, Ok(url) if url.host().is_some_and(|h| is_cloud_metadata_host(&h)));
+    if forbidden || !matches!(port, Some(port) if port > 0) {
         return Err(Error::AcmeDnsProviderInvalid {
             field: "server".to_string(),
         });
@@ -609,11 +614,15 @@ impl LocalProvider {
     }
 }
 
-/// Whether a webhook URL uses HTTPS, or HTTP on a loopback address.
+/// Whether a webhook URL uses HTTPS, or HTTP on a loopback address. The metadata service of a
+/// cloud server hands out credentials, so its address is never allowed.
 pub fn webhook_url_allowed(url: &str) -> bool {
     let Ok(url) = url::Url::parse(url.trim()) else {
         return false;
     };
+    if url.host().is_some_and(|h| is_cloud_metadata_host(&h)) {
+        return false;
+    }
     match (url.scheme(), url.host()) {
         ("https", Some(_)) => true,
         ("http", Some(url::Host::Domain(host))) => host.eq_ignore_ascii_case("localhost"),
@@ -667,7 +676,57 @@ impl DnsProvider {
             Self::Local(LocalProvider::Rfc2136 {
                 server, key_secret, ..
             }) => validate_rfc2136(server, key_secret),
-            _ => Ok(()),
+            _ => self.validate_api_urls(),
+        }
+    }
+
+    /// The credentials of the provider go to these addresses, so they follow the webhook rule.
+    fn validate_api_urls(&self) -> Result<(), Error> {
+        let mut urls = self.api_urls().into_iter();
+        match urls.find(|(_, url)| !webhook_url_allowed(url)) {
+            Some((field, _)) => Err(Error::AcmeDnsProviderInvalid {
+                field: field.to_string(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The fields that replace the address of a provider API, with their values.
+    fn api_urls(&self) -> Vec<(&'static str, &str)> {
+        let (api_url, auth_url) = match self {
+            Self::Token(provider) => (&provider.api_url, &None),
+            Self::Keyed(
+                KeyedProvider::Route53 { api_url, .. }
+                | KeyedProvider::Porkbun { api_url, .. }
+                | KeyedProvider::Ovh { api_url, .. },
+            ) => (api_url, &None),
+            Self::Cloud(
+                CloudProvider::Azure {
+                    api_url, auth_url, ..
+                }
+                | CloudProvider::GoogleCloud {
+                    api_url, auth_url, ..
+                },
+            ) => (api_url, auth_url),
+            Self::Local(_) => (&None, &None),
+        };
+        let api_url = api_url.as_deref().map(|url| ("api_url", url));
+        let auth_url = auth_url.as_deref().map(|url| ("auth_url", url));
+        api_url.into_iter().chain(auth_url).collect()
+    }
+
+    /// The addresses that the settings name, as URLs. An address that r3v3rs3 knows itself, such
+    /// as the API of the provider, is not among them.
+    pub fn custom_addresses(&self) -> Vec<String> {
+        match self {
+            Self::Local(LocalProvider::Webhook { url, .. }) => vec![url.trim().to_string()],
+            Self::Local(LocalProvider::Rfc2136 { server, .. }) => {
+                vec![format!("https://{}", server.trim())]
+            }
+            _ => {
+                let urls = self.api_urls().into_iter();
+                urls.map(|(_, url)| url.trim().to_string()).collect()
+            }
         }
     }
 
@@ -1105,6 +1164,58 @@ mod test {
         let mut http_entry = acme(&["shop.client.com"], HTTP_01);
         http_entry.dns_alias = Some("auth.r3v3rs3.com".to_string());
         assert!(http_entry.validate().is_err());
+    }
+
+    fn token_provider(token: &str, api_url: &str) -> DnsProvider {
+        DnsProvider::Token(TokenProvider {
+            provider: TokenApi::Cloudflare,
+            api_token: token.to_string(),
+            api_url: Some(api_url.to_string()),
+        })
+    }
+
+    /// The attacks: the token of the provider crosses the network in plain text, or a request
+    /// reaches the metadata service of a cloud server, which hands out credentials.
+    #[test]
+    fn a_provider_api_url_is_https_or_loopback_and_never_the_metadata_service() {
+        let refused = [
+            "http://api.example.com",
+            "http://10.0.0.5",
+            "ftp://api.example.com",
+            "api.example.com",
+            "",
+            "https://169.254.169.254/latest",
+            "https://[::ffff:169.254.169.254]/latest",
+            "https://[fd00:ec2::254]/latest",
+            "https://metadata.google.internal./computeMetadata",
+        ];
+        for url in refused {
+            let result = token_provider("token", url).validate();
+            assert!(
+                matches!(&result, Err(Error::AcmeDnsProviderInvalid { field }) if field == "api_url"),
+                "{url}: {result:?}"
+            );
+        }
+        for url in [
+            "https://api.example.com/v4",
+            "http://127.0.0.1:8080",
+            "http://[::1]",
+        ] {
+            assert!(token_provider("token", url).validate().is_ok(), "{url}");
+        }
+
+        let azure = DnsProvider::Cloud(CloudProvider::Azure {
+            tenant_id: "t".into(),
+            client_id: "c".into(),
+            client_secret: "s".into(),
+            subscription_id: "u".into(),
+            api_url: None,
+            auth_url: Some("http://login.example.com".into()),
+        });
+        assert!(matches!(
+            azure.validate(),
+            Err(Error::AcmeDnsProviderInvalid { field }) if field == "auth_url"
+        ));
     }
 
     #[test]

@@ -12,6 +12,7 @@ use r3v3rs3_api::traffic::{
     AccessLogEntry, AccessLogQuery, ActiveConnectionInfo, HeaderEntry, RequestReplayRequest,
     RequestReplayResponse, TrafficGeoDistribution,
 };
+use r3v3rs3_api::webhook::{is_cloud_metadata_domain, is_cloud_metadata_ip};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::SocketAddr;
 use tokio_stream::wrappers::BroadcastStream;
@@ -143,21 +144,6 @@ fn is_hop_by_hop_header(name: &str) -> bool {
     )
 }
 
-fn is_cloud_metadata(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 169 && b == 254
-        }
-        std::net::IpAddr::V6(v6) => {
-            // The metadata service of AWS answers on this address, which is not link-local.
-            const AWS: std::net::Ipv6Addr =
-                std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
-            v6 == AWS || v6.is_unicast_link_local()
-        }
-    }
-}
-
 fn is_restricted_ipv4(v4: std::net::Ipv4Addr) -> bool {
     let [a, b, ..] = v4.octets();
     matches!(a, 0 | 10)
@@ -167,19 +153,13 @@ fn is_restricted_ipv4(v4: std::net::Ipv4Addr) -> bool {
 }
 
 fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
-    if is_cloud_metadata(ip) || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+    if is_cloud_metadata_ip(ip) || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
     match ip {
         std::net::IpAddr::V4(v4) => is_restricted_ipv4(v4),
         std::net::IpAddr::V6(v6) => (v6.octets()[0] & 0xfe) == 0xfc,
     }
-}
-
-fn is_cloud_metadata_domain(domain: &str) -> bool {
-    let lower = domain.to_ascii_lowercase();
-    let trimmed = lower.trim_end_matches('.');
-    trimmed == "metadata.google.internal" || trimmed == "instance-data"
 }
 
 fn is_blocked_domain(domain: &str) -> bool {
@@ -281,7 +261,7 @@ fn validate_domain_target(domain: &str, allow_internal: bool) -> Result<(), AppE
 fn validate_ip_target(ip: std::net::IpAddr, allow_internal: bool) -> Result<(), AppError> {
     // `::ffff:a.b.c.d` reaches the IPv4 address `a.b.c.d`.
     let ip = ip.to_canonical();
-    if is_cloud_metadata(ip) {
+    if is_cloud_metadata_ip(ip) {
         return Err(invalid_replay(
             "access to cloud metadata services is forbidden",
         ));

@@ -2,7 +2,6 @@ use super::super::cookie::{cookie_values, remove_cookie};
 use super::super::origin;
 use super::session::{ENDPOINT_PREFIX, safe_redirect};
 use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
-use crate::cdn::fetch::HttpClient;
 use crate::hyper_tls::client::HttpsConnector;
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use base64::Engine;
@@ -17,7 +16,10 @@ use hyper::{
         LOCATION, PRAGMA, SET_COOKIE,
     },
 };
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::TokioExecutor,
+};
 use r3v3rs3_api::app::is_loopback_host;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::policy::{OidcAuth, default_oidc_scopes, is_email_allowed};
@@ -42,7 +44,7 @@ const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Debug)]
 pub struct OidcAuthenticator {
     config: OidcAuth,
-    client: HttpClient,
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     sessions: Arc<SessionService>,
     binding: String,
 }

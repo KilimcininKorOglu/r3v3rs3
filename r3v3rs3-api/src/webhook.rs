@@ -436,6 +436,47 @@ fn matches_blocked_suffix(host: &str) -> bool {
     SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
 }
 
+/// Whether an address belongs to the metadata service of a cloud server, which hands out the
+/// credentials of the server to every program that can reach it.
+pub fn is_cloud_metadata_ip(ip: std::net::IpAddr) -> bool {
+    // `::ffff:a.b.c.d` reaches the IPv4 address `a.b.c.d`.
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            // The metadata service of AWS answers on this address, which is not link-local.
+            const AWS: std::net::Ipv6Addr =
+                std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+            v6 == AWS || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Whether a host name belongs to the metadata service of a cloud server.
+pub fn is_cloud_metadata_domain(domain: &str) -> bool {
+    let lower = domain.to_ascii_lowercase();
+    matches!(
+        lower.trim_end_matches('.'),
+        "metadata.google.internal" | "instance-data"
+    )
+}
+
+/// Whether a host is the metadata service of a cloud server.
+pub fn is_cloud_metadata_host<S: AsRef<str>>(host: &url::Host<S>) -> bool {
+    match host {
+        url::Host::Ipv4(ip) => is_cloud_metadata_ip((*ip).into()),
+        url::Host::Ipv6(ip) => is_cloud_metadata_ip((*ip).into()),
+        url::Host::Domain(domain) => is_cloud_metadata_domain(domain.as_ref()),
+    }
+}
+
+/// Whether an address is not publicly routable.
+pub fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => is_private_or_restricted_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_private_or_restricted_ipv6(v6),
+    }
+}
+
 pub fn is_restricted_host(host: &url::Host<&str>) -> bool {
     match host {
         url::Host::Ipv4(ip) => is_private_or_restricted_ipv4(*ip),

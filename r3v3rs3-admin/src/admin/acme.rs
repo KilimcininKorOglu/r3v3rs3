@@ -1,6 +1,6 @@
 use super::openapi::{ErrorResponses, NotFoundResponse};
 use super::{AppError, AppState};
-use crate::accounts::Caller;
+use crate::accounts::{Caller, Permission};
 use crate::certs::{acme::AcmeAccount, cname::verify_acme_cname_instruction};
 use crate::server::rpc::acme::{
     AddAcme, CheckAcme, DeleteAcme, GetAcme, GetAcmeCnameInstructions, GetAcmeList, RequestAcme,
@@ -14,7 +14,9 @@ use r3v3rs3_api::{
     acme::{AcmeCnameInstruction, AcmeConfig, AcmeInfo, AcmeRequest},
     error::Error,
     id::ShortId,
+    webhook::{is_restricted_host, is_restricted_ip},
 };
+use std::time::Duration;
 
 /// Lists the ACME requests.
 #[utoipa::path(
@@ -73,9 +75,52 @@ pub(super) async fn create_entry(
     request: AcmeRequest,
 ) -> Result<Box<()>, Error> {
     let acme = request.acme.clone();
+    let mut addresses = vec![request.server_url.clone()];
+    addresses.extend(acme.dns_provider.iter().flat_map(|p| p.custom_addresses()));
+    ensure_public_addresses(caller, &addresses).await?;
     state.call(caller, CheckAcme { acme }).await?;
     let account = AcmeAccount::create(request).await?;
     state.call(caller, AddAcme { account }).await
+}
+
+/// Longest wait for the addresses of a host name that an account sets.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Refuses an address inside the network of the server to an account that is no admin, because
+/// the server sends requests to it. An admin runs an ACME server or a DNS webhook there.
+pub(super) async fn ensure_public_addresses(
+    caller: &Caller,
+    addresses: &[String],
+) -> Result<(), Error> {
+    if caller.authorize(Permission::Admin).is_ok() {
+        return Ok(());
+    }
+    caller.authorize(Permission::Edit)?;
+    for address in addresses {
+        if is_internal_address(address).await {
+            return Err(Error::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a URL leads into the network of the server. A URL that has no readable host counts too.
+async fn is_internal_address(address: &str) -> bool {
+    let Ok(url) = url::Url::parse(address.trim()) else {
+        return true;
+    };
+    let name = match url.host() {
+        Some(host) if is_restricted_host(&host) => return true,
+        Some(url::Host::Domain(name)) => name,
+        host => return host.is_none(),
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+    let lookup = tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((name, port)));
+    // A name without an address leads nowhere, and the request to it fails on its own.
+    match lookup.await {
+        Ok(Ok(mut addrs)) => addrs.any(|addr| is_restricted_ip(addr.ip())),
+        _ => false,
+    }
 }
 
 /// The CNAME records of an ACME entry with the result of their DNS check. Only this request waits

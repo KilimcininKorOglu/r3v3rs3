@@ -48,7 +48,7 @@ impl Ovh {
         let response = self.api.json(request).await?;
         let server_time = response
             .as_i64()
-            .ok_or_else(|| anyhow!("OVH returned no time: {response}"))?;
+            .ok_or_else(|| anyhow!("OVH returned no time"))?;
         self.clock_offset.get_or_init(|| server_time - now);
         Ok(server_time)
     }

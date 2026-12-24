@@ -177,6 +177,17 @@ Webhook sağlayıcısı TXT kayıtlarını bir DNS barındırma servisinin API's
 
 Webhook URL'i HTTPS kullanmalıdır. HTTP yalnız loopback adresinde kullanılabilir, örneğin `http://127.0.0.1:8080/acme`.
 
+### Ağınızın içindeki adresler
+
+ACME sunucusuna ve DNS sağlayıcısına giden istekleri sunucunun kendisi gönderir. Şu kurallar `server_url`, DNS sağlayıcısının `api_url` ve `auth_url` değerleri, webhook URL'i ve RFC 2136 sunucusu için geçerlidir:
+
+- Sunucunun kendi adresini veya özel ağdaki bir adresi yalnız admin hesabı yazabilir. Kendi step-ca sunucunuz ve kendi DNS webhook'unuz buna örnektir. Editör hesabı 403 alır. r3v3rs3, kayıt sırasında alan adını da çözümler ve IP adreslerini denetler.
+- Var olan bir kayıt çalışmaya devam eder. Editör, böyle bir adresi olan kimlik bilgisinin adını değiştirebilir.
+- `api_url` ve `auth_url` HTTPS kullanmalıdır. HTTP yalnız loopback adresinde kullanılabilir. Başka bir HTTP adresi taşıyan eski kayıt artık çalışmaz.
+- Bulut sunucularının metadata servisini (örneğin `169.254.169.254`) hiçbir hesap kullanamaz.
+
+DNS sağlayıcısı bir isteği reddederse log'a yanıtın tamamı yazılmaz. Yalnız durum kodu ve sağlayıcının hata mesajı yazılır.
+
 ### DNS exec
 
 Exec sağlayıcısı her TXT değeri için r3v3rs3 host'unda bir program çalıştırır:

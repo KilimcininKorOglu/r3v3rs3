@@ -177,6 +177,17 @@ The webhook provider sends the TXT records to a service of your own instead of t
 
 The webhook URL must use HTTPS. HTTP is allowed only for a loopback address, for example `http://127.0.0.1:8080/acme`.
 
+### Addresses inside your network
+
+The server itself sends the requests to the ACME server and to the DNS provider. These rules apply to `server_url`, to the `api_url` and `auth_url` of a DNS provider, to the webhook URL and to the RFC 2136 server:
+
+- Only an admin account may set an address of the server itself or of a private network, for example your own step-ca server or DNS webhook. An editor gets 403. r3v3rs3 also resolves a host name and checks its addresses when the entry is saved.
+- An entry that already exists keeps working. An editor can still rename a credential that has such an address.
+- `api_url` and `auth_url` must use HTTPS. HTTP is allowed only for a loopback address. An older entry with another HTTP address no longer works.
+- No account can use the metadata service of a cloud server, for example `169.254.169.254`.
+
+When a DNS provider refuses a request, the log holds the status and the error message of the provider, not the whole response.
+
 ### DNS exec
 
 The exec provider runs a program on the r3v3rs3 host for each TXT value:
