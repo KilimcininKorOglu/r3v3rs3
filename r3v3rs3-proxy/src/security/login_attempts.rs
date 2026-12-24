@@ -18,7 +18,8 @@ pub fn bounded_key(key: &LoginAttemptKey) -> LoginAttemptKey {
     if key.1.len() <= MAX_LOGIN_USERNAME_LEN {
         key.clone()
     } else {
-        (key.0, key.1[..MAX_LOGIN_USERNAME_LEN].to_string())
+        let end = key.1.floor_char_boundary(MAX_LOGIN_USERNAME_LEN);
+        (key.0, key.1[..end].to_string())
     }
 }
 
@@ -305,6 +306,25 @@ mod tests {
 
         attempts.release(&key("admin"));
         assert!(attempts.acquire(&key("admin"), 2, reset, now));
+    }
+
+    /// The attack: a client without an account sends an oversized username whose bytes put the
+    /// length limit inside a character. The sign-in must count the failure and block the client,
+    /// not end with a panic.
+    #[test]
+    fn a_long_multibyte_username_is_counted() {
+        let reset = Duration::from_secs(60);
+        let now = Instant::now();
+        for name in [
+            format!("a{}", "ş".repeat(MAX_LOGIN_USERNAME_LEN)),
+            "€".repeat(MAX_LOGIN_USERNAME_LEN),
+            "😀".repeat(MAX_LOGIN_USERNAME_LEN),
+        ] {
+            let mut attempts = LoginAttempts::default();
+            assert!(attempts.acquire(&key(&name), 1, reset, now));
+            attempts.record_failure(key(&name), 1, reset, now);
+            assert!(attempts.is_blocked(&key(&name), reset, now));
+        }
     }
 
     #[test]
