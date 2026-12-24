@@ -2445,13 +2445,39 @@ impl Platform {
         let Some(slot) = scheduled_slot_ms(&config.schedule, now) else {
             return Ok(());
         };
+        self.check_database_backups(slot, now, &config).await
+    }
+
+    /// Checks every managed database for its due backup of `slot`. A database whose check
+    /// fails does not stop the check of the other ones.
+    async fn check_database_backups(
+        &self,
+        slot: i64,
+        now: i64,
+        config: &BackupConfig,
+    ) -> anyhow::Result<()> {
         for app in self.apps().await? {
             if app.spec.database.is_none() {
                 continue;
             }
-            self.check_app_backup(&app, slot, now, &config).await?;
+            if let Err(err) = self.check_app_backup(&app, slot, now, config).await {
+                self.backup_check_failed(&app, slot, now, &err).await;
+            }
         }
         Ok(())
+    }
+
+    /// Records a failed backup check of a database like a failed backup, so the same error is
+    /// logged again only when the next try is due and not at every round.
+    async fn backup_check_failed(&self, app: &AppEntry, slot: i64, now: i64, err: &anyhow::Error) {
+        // A database that was deleted during the round has no backup to take.
+        if !self.is_backup_due(app.id, slot, now)
+            || matches!(self.store.app(app.id).await, Ok(None))
+        {
+            return;
+        }
+        tracing::error!(database = %app.name, err = format!("{err:#}"), "the scheduled backup check failed");
+        self.record_backup_failure(app.id, slot, now);
     }
 
     async fn check_app_backup(
@@ -3999,6 +4025,44 @@ mod tests {
         assert!(
             !platform.is_backup_due(db.id, slot, slot),
             "the backup was not tried"
+        );
+        Ok(())
+    }
+
+    /// A managed database, as the store holds it.
+    async fn database(platform: &Platform, name: &str, now: u64) -> anyhow::Result<AppEntry> {
+        let mut db = platform
+            .add_app(crate::platform::tests::request(name), now)
+            .await?;
+        // The engine catalog is not installed in the test, so the spec goes in directly.
+        db.spec.database = Some("postgres".into());
+        platform.store.update_app(&db).await?;
+        Ok(db)
+    }
+
+    /// The backups of each database are its own: a backup directory that cannot be read, here
+    /// a file where the directory belongs, must not cost the databases after it their
+    /// scheduled backup. The round visits the databases in the order of their names.
+    #[tokio::test]
+    async fn an_unreadable_backup_directory_stops_no_other_database() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let broken = database(&platform, "a-db", 1).await?;
+        let healthy = database(&platform, "b-db", 2).await?;
+        let dir = platform.backup_dir(broken.id).await?;
+        tokio::fs::create_dir_all(dir.parent().context("the directory has no parent")?).await?;
+        tokio::fs::write(&dir, b"not a directory").await?;
+        let slot = 1_000_000_000i64;
+        let config = platform.backup_config().await?;
+
+        let round = platform.check_database_backups(slot, slot, &config).await;
+        assert!(round.is_ok(), "the round stopped: {round:?}");
+        assert!(
+            !platform.is_backup_due(healthy.id, slot, slot),
+            "the backup of the database after the broken one was not tried"
+        );
+        assert!(
+            !platform.is_backup_due(broken.id, slot, slot + 30_000),
+            "the failed check is tried again at the next round"
         );
         Ok(())
     }
