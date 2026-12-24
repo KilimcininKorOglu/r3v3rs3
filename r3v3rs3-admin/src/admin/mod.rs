@@ -1545,6 +1545,9 @@ pub fn content_disposition_attachment(filename: &str, default_fallback: &str) ->
     format!("attachment; filename=\"{safe_name}\"")
 }
 
+/// The longest time that the admin API waits for the server loop.
+const SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Clone)]
 pub struct AppState {
     pub sender: mpsc::Sender<ServerCommand>,
@@ -1561,12 +1564,32 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Runs an RPC method for the account of a request.
+    /// Runs an RPC method for the account of a request. It fails after [`SERVER_TIMEOUT`]. A
+    /// method that the server already took can still run after that.
     pub async fn call<T>(&self, caller: &Caller, method: T) -> Result<Box<T::Output>, Error>
     where
         T: RpcMethod,
     {
+        tokio::time::timeout(SERVER_TIMEOUT, self.wait_for_answer(caller, method))
+            .await
+            .unwrap_or(Err(Error::FailedToInvokeRpc))
+    }
+
+    /// Sends a command that has no answer to the server.
+    pub async fn send(&self, command: ServerCommand) -> Result<(), Error> {
+        self.sender
+            .send_timeout(command, SERVER_TIMEOUT)
+            .await
+            .map_err(|_| Error::FailedToInvokeRpc)
+    }
+
+    async fn wait_for_answer<T>(&self, caller: &Caller, method: T) -> Result<Box<T::Output>, Error>
+    where
+        T: RpcMethod,
+    {
         let mut data = self.data.lock().await;
+        // The calls that timed out or whose client left wait for no answer any more.
+        data.rpc_callbacks.retain(|_, tx| !tx.is_closed());
         let id = data.rpc_counter;
         data.rpc_counter += 1;
 
@@ -1816,6 +1839,46 @@ mod tests {
         let (result, command) = ended?;
         assert!(matches!(command, Some(ServerCommand::CallMethod { .. })));
         assert!(matches!(result, Err(Error::FailedToInvokeRpc)));
+        Ok(())
+    }
+
+    /// Longer than any request may wait for a server that does not answer.
+    const STALLED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// The requirement: a server loop that hangs must not hold an admin request for ever. The
+    /// first call fills the command channel, so the second one waits for a free place.
+    #[tokio::test]
+    async fn calls_to_a_stalled_server_fail() -> anyhow::Result<()> {
+        let (sender, commands) = mpsc::channel(1);
+        let (state, dir) = state_with(sender).await?;
+        tokio::time::pause();
+        let calls =
+            async { tokio::join!(state.call_system(GetConfig), state.call_system(GetConfig)) };
+        let ended = tokio::time::timeout(STALLED_TIMEOUT, calls).await;
+        drop(commands);
+        std::fs::remove_dir_all(&dir)?;
+        let (sent, waiting) = ended?;
+        assert!(matches!(sent, Err(Error::FailedToInvokeRpc)));
+        assert!(matches!(waiting, Err(Error::FailedToInvokeRpc)));
+        Ok(())
+    }
+
+    /// The requirement: clients that leave while a server loop hangs must not fill the memory
+    /// with calls that nobody waits for.
+    #[tokio::test]
+    async fn abandoned_calls_do_not_pile_up() -> anyhow::Result<()> {
+        let (sender, commands) = mpsc::channel(1);
+        let (state, dir) = state_with(sender).await?;
+        tokio::time::pause();
+        for _ in 0..10 {
+            let call = state.call_system(GetConfig);
+            let left = tokio::time::timeout(std::time::Duration::from_secs(1), call).await;
+            assert!(left.is_err());
+        }
+        let waiting = state.data.lock().await.rpc_callbacks.len();
+        drop(commands);
+        std::fs::remove_dir_all(&dir)?;
+        assert!(waiting <= 1, "{waiting} abandoned calls are left");
         Ok(())
     }
 

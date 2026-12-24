@@ -582,7 +582,7 @@
   "error.failed_to_fetch_log": "Log alınamadı.",
   "error.failed_to_generate_self_signed_certificate": "Kendinden imzalı sertifika oluşturulamadı.",
   "error.failed_to_hash_password": "Parola hash'lenemedi.",
-  "error.failed_to_invoke_rpc": "RPC çağrılamadı.",
+  "error.failed_to_invoke_rpc": "Sunucu yanıt vermedi. Gönderdiğiniz değişiklik yine de uygulanabilir.",
   "error.release_version_not_set": "Sunucu binary'sinin sürüm bilgisi ayarlanmamış.",
   "error.failed_to_list_network_interfaces": "Ağ arayüzleri listelenemedi.",
   "error.failed_to_load_accounts": "Hesaplar yüklenemedi.",

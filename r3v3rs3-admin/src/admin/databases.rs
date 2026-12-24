@@ -63,10 +63,8 @@ pub async fn refresh_engines(
             Error::FailedToRefreshEngines
         })?;
     state
-        .sender
         .send(crate::command::ServerCommand::SetEngines { catalog })
-        .await
-        .map_err(|_| Error::FailedToInvokeRpc)?;
+        .await?;
     let record = AuditRecord::new(AuditAction::RefreshDatabaseEngines);
     state
         .record_audit(&caller.username, caller.client, record)

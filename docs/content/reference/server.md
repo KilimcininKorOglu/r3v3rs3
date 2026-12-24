@@ -177,6 +177,8 @@ r3v3rs3 provides unauthenticated health probe endpoints designed for container o
 - `GET /healthz`: Liveness probe. Returns HTTP `200 OK` with `{"status":"ok"}` whenever the admin HTTP server is running. Used by orchestrators to know when to restart a stalled container.
 - `GET /readyz`: Readiness probe. Verifies that the internal server event loop is responsive and that database storage is connected and operational. Returns HTTP `200 OK` with `{"status":"ready"}` when ready to receive traffic, or HTTP `503 Service Unavailable` with `{"status":"not_ready","message":"..."}` during startup, database failure, or internal deadlock.
 
+An admin API request waits at most 30 seconds for the server event loop. After that it fails with `503 failed_to_invoke_rpc`. The server can still apply a change that it already received, so read the setting again before you repeat the request.
+
 ### Prometheus Anomaly Alerts & Notification Center
 
 r3v3rs3 includes an autonomous real-time anomaly detection engine that monitors live Prometheus traffic and runtime metrics, triggers alerts, dispatches webhooks, and surfaces critical issues in the built-in **Notification Center**:

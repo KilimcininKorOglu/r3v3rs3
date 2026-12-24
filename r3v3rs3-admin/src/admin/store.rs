@@ -44,11 +44,7 @@ pub async fn refresh(
         }
     };
 
-    state
-        .sender
-        .send(ServerCommand::SetAppStore { catalog })
-        .await
-        .map_err(|_| Error::FailedToInvokeRpc)?;
+    state.send(ServerCommand::SetAppStore { catalog }).await?;
     let record = AuditRecord::new(AuditAction::RefreshStore);
     state
         .record_audit(&caller.username, caller.client, record)

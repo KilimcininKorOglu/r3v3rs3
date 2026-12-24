@@ -52,12 +52,10 @@ pub async fn refresh(
     cdn::set_last_errors(result.errors.clone());
     let status = cdn::status_of(&result.ranges, CdnRangesSource::Downloaded, result.errors);
     state
-        .sender
         .send(ServerCommand::SetCdnRanges {
             ranges: result.ranges,
         })
-        .await
-        .map_err(|_| Error::FailedToInvokeRpc)?;
+        .await?;
     let record = AuditRecord::new(AuditAction::RefreshCdnRanges);
     state
         .record_audit(&caller.username, caller.client, record)

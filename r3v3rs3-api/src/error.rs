@@ -671,7 +671,10 @@ impl Error {
             | Self::DatabaseInUse { .. }
             | Self::ErrorPageThemeInUse { .. }
             | Self::QuarantineAllowedIp { .. } => 409,
-            Self::AgentOffline { .. } | Self::PlatformDisabled | Self::PlatformFailed => 503,
+            Self::AgentOffline { .. }
+            | Self::PlatformDisabled
+            | Self::PlatformFailed
+            | Self::FailedToInvokeRpc => 503,
             Self::NotificationFailed { .. }
             | Self::GitProviderFailed { .. }
             | Self::FailedToRefreshAppStore
@@ -683,7 +686,6 @@ impl Error {
             | Self::CtCheckFailed { .. } => 502,
             Self::FailedToFetchLog
             | Self::FailedToSaveConfig
-            | Self::FailedToInvokeRpc
             | Self::ReleaseVersionNotSet
             | Self::FailedToHashPassword
             | Self::FailedToLoadAccounts
@@ -714,6 +716,8 @@ mod tests {
         );
         assert_eq!(Error::UpgradeFailed.status_code(), 500);
         assert_eq!(Error::FailedToSaveConfig.status_code(), 500);
+        // The server cannot handle the request at the moment (RFC 9110 section 15.6.4).
+        assert_eq!(Error::FailedToInvokeRpc.status_code(), 503);
         assert_eq!(Error::FailedToRefreshAppStore.status_code(), 502);
         assert_eq!(Error::Unauthorized.status_code(), 401);
         assert_eq!(Error::Forbidden.status_code(), 403);
