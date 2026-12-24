@@ -851,6 +851,9 @@ pub enum DrCommand {
         /// Do not replicate the snapshot to remote S3 storage.
         #[arg(long)]
         no_s3: bool,
+        /// Add the local database and volume backups of the server. The bundle grows by their size.
+        #[arg(long)]
+        include_backups: bool,
     },
     /// Restores a full disaster recovery snapshot by backup ID.
     Restore {
@@ -2541,8 +2544,13 @@ async fn run_backup_all(api: &api_client::ApiClient, cmd: BackupCommand) -> anyh
 async fn run_dr(api: &api_client::ApiClient, cmd: DrCommand) -> anyhow::Result<()> {
     match cmd {
         DrCommand::List => api.list_dr_backups().await,
-        DrCommand::Create { passphrase, no_s3 } => {
-            api.create_dr_backup(Some(&passphrase), !no_s3).await
+        DrCommand::Create {
+            passphrase,
+            no_s3,
+            include_backups,
+        } => {
+            api.create_dr_backup(Some(&passphrase), !no_s3, include_backups)
+                .await
         }
         DrCommand::Restore {
             backup_id,

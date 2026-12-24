@@ -65,6 +65,8 @@ Standart JSON yapılandırma yedeklerinden farklı olarak, **Felaket Kurtarma Pa
 
 - **Tüm Durum Dahil**: `r3v3rs3.db` (tüm ayarları, portları, proxy'leri, erişim listelerini, ACME sertifikalarını, kullanıcı hesaplarını, uygulamaları, dağıtımları, veritabanlarını ve ortam değişkenlerini barındıran birleşik SQLite veritabanı), bu veritabanını açan şifreleme anahtarları (`r3v3rs3.key` ve varsa `r3v3rs3.key.old` ile `r3v3rs3.key.new`), kümeleme mühür anahtarları (`keys/`), TLS sertifikaları ve özel anahtarları (`certs/`) ve varsa eski yedek dosyaları eksiksiz olarak arşivlenir.
 - **AES-256-GCM Şifreleme**: Paket, zorunlu bir parolayla AES-256-GCM standardında şifrelenir. Anahtarı Argon2id, rastgele bir tuzla bu paroladan türetir. Sunucu paketi küçük parçalar hâlinde okur, şifreler ve geri yükler, bu yüzden büyük bir paket daha fazla bellek kullanmaz. Bu sürümün oluşturduğu paketi yalnızca 3.10.3 ve sonraki sürümler açar. Eski sürümlerin oluşturduğu paketler de geri yüklenir. Ancak sunucu, eski bir paketi açarken tamamını bellekte tutar ve 512 MiB'tan büyük olanı reddeder. Parolasız bir yedekleme veya geri yükleme isteği `400 disaster_recovery_passphrase_required` ile reddedilir.
+- **İzleme Ayarları Dahil**: Uyarı kuralları (`anomaly_rules.json`) ve Certificate Transparency izleyicisi (`ct_monitor.json`) her zaman pakete girer.
+- **İsteğe Bağlı Yerel Yedekler**: Yerel veritabanı yedekleri, log arşivleri ve volume yedekleri (yapılandırma dizinindeki `backups/` dizini) varsayılan olarak pakete girmez. Sunucunun diski kaybolursa onlar da kaybolur. Yedek ayarlarında bir S3, SFTP veya rsync hedefi yapılandırın ya da bu yedekleri pakete ekleyin. Bunun için WebUI'da **Bu sunucudaki veritabanı ve volume yedeklerini de ekle** seçeneğini işaretleyin, CLI'da `--include-backups`, API'de ve MCP'de `include_backups` kullanın. Paket bu yedeklerin boyutu kadar büyür. Diskte 1 GiB'tan az boş alan kalacaksa yedekleme reddedilir. Geri yükleme, bu yedekleri sunucudaki mevcut yedeklere ekler. Bunun için `backups/` dizini, yapılandırma diziniyle aynı dosya sisteminde olmalıdır. Çalışan volume'lerin verisi hiçbir zaman pakete girmez.
 - **Sunucu Durumu Yoksa Reddedilir**: Yapılandırma dizininde sunucu durumu yoksa (örneğin yanlış bir yol verildiyse) veya veritabanının anahtar dosyası eksikse yedekleme hata verir, çünkü böyle bir paketi hiçbir sunucu geri yükleyemez.
 - **Uygulamadan Önce Denetim**: Geri yükleme, paketi önce yapılandırma dizininde yalnızca sunucu hesabının okuyabildiği bir dizine açar ve içindeki veritabanını denetler. Yanlış parola, bozuk paket veya sunucu durumunu içermeyen paket reddedilir ve sunucunun hiçbir dosyası değişmez. Yedeklemede de geri yüklemede de sabit bir boyut sınırı yoktur. Geri yükleme, paketin açık boyutu kadar boş disk alanı gerektirir. Paketi siz yüklüyorsanız paket dosyası kadar alan da gerekir. Diskte 64 MiB'tan az boş alan kalacaksa geri yükleme durur.
 - **Kendini Yeniden Başlatma**: WebUI, `r3` CLI, API veya MCP üzerinden yapılan bir geri yüklemeden sonra sunucu isteği yanıtlar ve kendini yeniden başlatır. Önce süren istekleri bitirir ve bunun için en fazla `shutdown_graceful_timeout` kadar bekler. Ardından geri yüklenen durum, veritabanı açılmadan önce eskisinin yerine geçer. Portlar, geri yüklemenin bitmesinden sunucu yeniden açılana kadar kapalı kalır. Uygulamaların container'ları çalışmaya devam eder.
@@ -89,6 +91,9 @@ $ r3 dr list
 
 # Şifreli snapshot paketi oluştur ve uzak S3 depolamasına eşitle
 $ r3 dr create --passphrase "gizli-parolam"
+
+# Yerel veritabanı ve volume yedeklerini de ekle
+$ r3 dr create --passphrase "gizli-parolam" --include-backups
 
 # Bir snapshot ID'sinden platform durumunu geri yükle
 $ r3 dr restore <id> --passphrase "gizli-parolam"
@@ -125,7 +130,7 @@ CLI üzerinden anlık felaket kurtarma yedeği alma:
 $ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "gizli-parolam"
 ```
 
-Sunucu bu sırada çalışmaya devam edebilir. Paketi yedek ayarlarındaki S3 bucket'ına, `{prefix}/disaster-recovery/` altına da kopyalamak için `--upload-s3` ekleyin. Bu seçenekle, bucket yapılandırılmamışsa veya yükleme başarısız olursa komut hata verir. Başarısız bir yüklemeden sonra yerel paket kalır.
+Sunucu bu sırada çalışmaya devam edebilir. Paketi yedek ayarlarındaki S3 bucket'ına, `{prefix}/disaster-recovery/` altına da kopyalamak için `--upload-s3` ekleyin. Bu seçenekle, bucket yapılandırılmamışsa veya yükleme başarısız olursa komut hata verir. Başarısız bir yüklemeden sonra yerel paket kalır. Yerel veritabanı ve volume yedeklerini de eklemek için `--include-backups` kullanın.
 
 ### REST API
 

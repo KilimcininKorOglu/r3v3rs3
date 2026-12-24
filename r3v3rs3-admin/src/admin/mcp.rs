@@ -882,6 +882,8 @@ pub struct CreateDrBackupParams {
     pub passphrase: String,
     /// Whether to replicate the backup to configured S3 storage.
     pub upload_s3: Option<bool>,
+    /// Whether to add the local database and volume backups of the server.
+    pub include_backups: Option<bool>,
 }
 
 /// The arguments of `restore_disaster_recovery_backup`.
@@ -6443,7 +6445,7 @@ impl McpServer {
 
     /// Create a full system disaster recovery backup snapshot.
     #[tool(
-        description = "Pack the whole server state into one AES-256-GCM encrypted disaster recovery bundle: settings, ports, proxies, access lists, certificates, accounts, the platform database and the platform secrets key. `passphrase` encrypts it; keep it safe, because the bundle cannot be restored without it. `upload_s3` (default true) also copies the bundle to the S3 bucket of the backup settings; without a bucket the bundle stays local. When the copy fails, the tool returns the error and the local bundle stays in `list_disaster_recovery_backups`. Returns the new bundle entry. Needs a token with the edit scope and an admin account."
+        description = "Pack the whole server state into one AES-256-GCM encrypted disaster recovery bundle: settings, ports, proxies, access lists, certificates, accounts, the platform database and the platform secrets key. `passphrase` encrypts it; keep it safe, because the bundle cannot be restored without it. `upload_s3` (default true) also copies the bundle to the S3 bucket of the backup settings; without a bucket the bundle stays local. When the copy fails, the tool returns the error and the local bundle stays in `list_disaster_recovery_backups`. `include_backups` (default false) adds the local database backups, log archives and volume backups of the server; the bundle grows by their size, and a disk without that room refuses it. Returns the new bundle entry. Needs a token with the edit scope and an admin account."
     )]
     async fn create_disaster_recovery_backup(
         &self,
@@ -6455,6 +6457,7 @@ impl McpServer {
         let request = r3v3rs3_api::platform::CreateDisasterRecoveryRequest {
             passphrase: Some(params.passphrase),
             upload_s3: params.upload_s3.unwrap_or(true),
+            include_backups: params.include_backups.unwrap_or_default(),
         };
         let backup = super::disaster_recovery::create(
             axum::extract::State(self.state.clone()),

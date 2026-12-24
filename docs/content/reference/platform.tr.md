@@ -1121,6 +1121,7 @@ Yönetim altındaki **Webhook'lar** sayfası, giden olay bildirim hedeflerini y�
 #### 2. Platform Felaket Kurtarma (.r3bundle)
 - **Şifreli Platform Yedekleri**: `r3v3rs3.db` veritabanı, ana şifreleme anahtarları (`r3v3rs3.key` ve varsa önceki anahtar ile bitmemiş bir yenilemenin anahtarı), küme mühür anahtarları, TLS sertifikaları, hesaplar ve uygulama tanımlarını içeren tek paketli, AES-256-GCM ile şifrelenmiş `.r3bundle` snapshot'ları oluşturma.
 - **Uzak S3 Replikasyonu**: Yedek ayarlarında yapılandırılan uzak S3 bulut depolamasına felaket kurtarma paketlerini otomatik olarak yükleme.
+- **İsteğe Bağlı Yerel Yedekler**: Sunucudaki veritabanı ve volume yedekleri pakete girmez, bu yüzden sunucunun diskiyle birlikte kaybolur. Bunları eklemek için **Bu sunucudaki veritabanı ve volume yedeklerini de ekle** seçeneğini işaretleyin ya da uzak bir yedek hedefi yapılandırın. Ayrıntılar için [Yapılandırma ve veri depolama](@/reference/storage.tr.md) sayfasına bakın.
 - **Snapshot Yönetim Tablosu**: Snapshot ID'si, zaman damgası, boyutu, arşivlenen dosya sayısı ve S3 yükleme rozetini inceleme; standart eylem simgeleriyle indirme, geri yükleme veya silme işlemlerini yürütme.
 - **Yükle ve Geri Yükle**: Bir `.r3bundle` paket dosyasını yükleyip zorunlu parolasıyla tüm platform durumunu tek adımda geri yükleme. Her geri yüklemeden sonra sunucu, geri yüklenen durumu kullanmak için kendini yeniden başlatır.
 

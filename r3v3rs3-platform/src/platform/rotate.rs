@@ -919,7 +919,8 @@ mod tests {
 
     async fn backup(dir: &Path) -> anyhow::Result<Vec<u8>> {
         let path = dir.join("backup.r3bundle");
-        crate::platform::disaster_recovery::write_bundle(dir, &path, "restore-passphrase").await?;
+        crate::platform::disaster_recovery::write_bundle(dir, &path, "restore-passphrase", false)
+            .await?;
         Ok(std::fs::read(path)?)
     }
 

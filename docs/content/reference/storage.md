@@ -65,6 +65,8 @@ Unlike standard JSON configuration backups, **Disaster Recovery Snapshots** (`.r
 
 - **Complete State Included**: Contains `r3v3rs3.db` (unified SQLite database with all settings, ports, proxies, access lists, ACME certificates, user accounts, apps, deployments, databases, and environment variables), the encryption keys that open it (`r3v3rs3.key` and, when they exist, `r3v3rs3.key.old` and `r3v3rs3.key.new`), cluster sealing keys (`keys/`), TLS certificates and private keys (`certs/`), and legacy backup files if present.
 - **AES-256-GCM Encryption**: Encrypted with a required user-defined passphrase, from which Argon2id derives the key with a random salt. The server reads, encrypts and restores a bundle in small pieces, so a large bundle does not use more memory. A bundle made by this release opens only on release 3.10.3 or newer. Bundles made by older releases still restore, but the server holds such a bundle in memory while it opens it and refuses one larger than 512 MiB. A backup or restore request without a passphrase is refused with `400 disaster_recovery_passphrase_required`.
+- **Monitor Settings Included**: The alert rules (`anomaly_rules.json`) and the Certificate Transparency monitor (`ct_monitor.json`) are always in the bundle.
+- **Local Backups on Request**: The local database backups, log archives and volume backups (the `backups/` directory of the config directory) are not in the bundle by default. If the disk of the server is lost, they are lost too. Configure an S3, SFTP or rsync target in the backup settings, or add them to the bundle: check **Include the database and volume backups on this server** in the WebUI, or use `--include-backups`, or `include_backups` in the API and MCP. The bundle then grows by their size, and the backup is refused when less than 1 GiB of the disk would stay free. A restore adds them to the backups that are already on the server. The `backups/` directory must then be on the same file system as the config directory. The data of the running volumes is never in the bundle.
 - **Refused Without Server State**: A backup fails when the config directory holds no server state (for example a wrong path), or holds a database without its key file, because no server could restore such a bundle.
 - **Checked Before It Applies**: A restore first unpacks the bundle into a directory inside the config directory that only the server account can read, and opens the database in it. A wrong passphrase, a damaged bundle or a bundle without the server state is refused, and no file of the server changes. Neither a backup nor a restore has a fixed size limit. A restore needs free disk space for the unpacked bundle, and for the bundle file itself when you upload it. It stops when less than 64 MiB would stay free.
 - **Restarts Itself**: After a restore from the WebUI, the `r3` CLI, the API or MCP, the server answers the request and restarts itself. It first finishes the running requests, for at most `shutdown_graceful_timeout`. The restored state then replaces the old one before the database is opened. The ports are closed from the end of the restore until the server is up again. The containers of the apps keep running.
@@ -89,6 +91,9 @@ $ r3 dr list
 
 # Create an encrypted snapshot and replicate to remote S3
 $ r3 dr create --passphrase "my-secret-passphrase"
+
+# Also add the local database and volume backups
+$ r3 dr create --passphrase "my-secret-passphrase" --include-backups
 
 # Restore platform state from a snapshot ID
 $ r3 dr restore <id> --passphrase "my-secret-passphrase"
@@ -125,7 +130,7 @@ To create a disaster recovery backup via CLI:
 $ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "my-secret-passphrase"
 ```
 
-The server can keep running. Add `--upload-s3` to also copy the bundle to `{prefix}/disaster-recovery/` in the S3 bucket of the backup settings. With this flag the command fails when no bucket is configured or the upload fails. After a failed upload the local bundle stays.
+The server can keep running. Add `--upload-s3` to also copy the bundle to `{prefix}/disaster-recovery/` in the S3 bucket of the backup settings. With this flag the command fails when no bucket is configured or the upload fails. After a failed upload the local bundle stays. Add `--include-backups` to add the local database and volume backups.
 
 ### REST API
 

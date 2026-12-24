@@ -1275,6 +1275,7 @@
   "settings.dr_passphrase": "Passphrase",
   "settings.dr_passphrase_placeholder": "Enter passphrase to encrypt/decrypt",
   "settings.dr_upload_s3": "Upload to remote S3 storage",
+  "settings.dr_include_backups": "Include the database and volume backups on this server",
   "settings.dr_restore_confirm": "Are you sure you want to restore this disaster recovery bundle? It replaces the current settings, accounts and platform data. The server then restarts itself, and its ports stay closed until it is up again.",
   "settings.dr_restore_success": "Disaster recovery bundle restored. The server restarts itself to load it. Reload this page when the server is up again.",
   "settings.dr_s3_badge": "S3 Replicated",

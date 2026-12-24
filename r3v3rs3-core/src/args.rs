@@ -67,6 +67,10 @@ pub struct DisasterRecoveryBackupCliArgs {
     /// Copy the backup to the S3 bucket of the backup settings; fails without a bucket
     #[clap(long, default_value_t = false)]
     pub upload_s3: bool,
+
+    /// Add the local database and volume backups of this server; the bundle grows by their size
+    #[clap(long, default_value_t = false)]
+    pub include_backups: bool,
 }
 
 #[derive(Args)]

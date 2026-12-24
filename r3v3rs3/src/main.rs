@@ -798,6 +798,7 @@ async fn cli_backup_action(
         cli_args.output.as_deref(),
         &passphrase,
         cli_args.upload_s3,
+        cli_args.include_backups,
     )
     .await?;
     println!("Disaster recovery backup created successfully:");

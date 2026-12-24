@@ -1211,6 +1211,7 @@ fn disaster_recovery_tab(props: &SubTabProps) -> Html {
     let backups = use_state(|| None::<DrBackups>);
     let passphrase = use_state(String::new);
     let upload_s3 = use_state(|| true);
+    let include_backups = use_state(|| false);
     let is_creating = use_state(|| false);
     let is_restoring = use_state(|| false);
     let can_edit = props.can_edit;
@@ -1235,6 +1236,7 @@ fn disaster_recovery_tab(props: &SubTabProps) -> Html {
         let is_creating = is_creating.clone();
         let passphrase = passphrase.clone();
         let upload_s3 = upload_s3.clone();
+        let include_backups = include_backups.clone();
         let load_backups = load_backups.clone();
         Callback::from(move |_: MouseEvent| {
             if *is_creating {
@@ -1247,6 +1249,7 @@ fn disaster_recovery_tab(props: &SubTabProps) -> Html {
             let body = CreateDisasterRecoveryRequest {
                 passphrase: if pass.is_empty() { None } else { Some(pass) },
                 upload_s3: *upload_s3,
+                include_backups: *include_backups,
             };
             spawn_local(async move {
                 execute_dr_create(locale, body, load_backups).await;
@@ -1276,6 +1279,13 @@ fn disaster_recovery_tab(props: &SubTabProps) -> Html {
         })
     };
 
+    let options = html! {
+        <>
+            { dr_option(locale.t("settings.dr_upload_s3"), &upload_s3) }
+            { dr_option(locale.t("settings.dr_include_backups"), &include_backups) }
+        </>
+    };
+
     html! {
         <div class="space-y-6">
             <div class={classes!(CARD, "p-5", "space-y-4")}>
@@ -1288,7 +1298,7 @@ fn disaster_recovery_tab(props: &SubTabProps) -> Html {
                     </p>
                 </div>
                 if can_edit {
-                    { render_dr_controls(locale, &passphrase, &upload_s3, &is_creating, &is_restoring, on_create, on_upload_file) }
+                    { render_dr_controls(locale, &passphrase, options, &is_creating, &is_restoring, on_create, on_upload_file) }
                 }
                 { render_dr_table(locale, &backups, &passphrase, can_edit, &load_backups) }
             </div>
@@ -1343,10 +1353,31 @@ async fn handle_dr_restore_upload(locale: Locale, file: web_sys::File, passphras
     }
 }
 
+fn dr_option(label: &'static str, state: &UseStateHandle<bool>) -> Html {
+    let onchange = {
+        let state = state.clone();
+        Callback::from(move |e: Event| {
+            let input: HtmlInputElement = e.target_unchecked_into();
+            state.set(input.checked());
+        })
+    };
+    html! {
+        <label class="inline-flex items-center gap-2 text-sm text-neutral-700 dark:text-neutral-300 cursor-pointer">
+            <input
+                type="checkbox"
+                checked={**state}
+                {onchange}
+                class="rounded border-neutral-300 dark:border-neutral-600 text-primary-600 focus:ring-primary-500"
+            />
+            {label}
+        </label>
+    }
+}
+
 fn render_dr_controls(
     locale: Locale,
     passphrase: &UseStateHandle<String>,
-    upload_s3: &UseStateHandle<bool>,
+    options: Html,
     is_creating: &UseStateHandle<bool>,
     is_restoring: &UseStateHandle<bool>,
     on_create: Callback<MouseEvent>,
@@ -1357,13 +1388,6 @@ fn render_dr_controls(
         Callback::from(move |e: Event| {
             let input: HtmlInputElement = e.target_unchecked_into();
             passphrase.set(input.value());
-        })
-    };
-    let on_s3_change = {
-        let upload_s3 = upload_s3.clone();
-        Callback::from(move |e: Event| {
-            let input: HtmlInputElement = e.target_unchecked_into();
-            upload_s3.set(input.checked());
         })
     };
 
@@ -1378,15 +1402,7 @@ fn render_dr_controls(
                     class={INPUT_CLASS}
                 />
             </div>
-            <label class="inline-flex items-center gap-2 text-sm text-neutral-700 dark:text-neutral-300 cursor-pointer">
-                <input
-                    type="checkbox"
-                    checked={**upload_s3}
-                    onchange={on_s3_change}
-                    class="rounded border-neutral-300 dark:border-neutral-600 text-primary-600 focus:ring-primary-500"
-                />
-                {locale.t("settings.dr_upload_s3")}
-            </label>
+            { options }
             <Button kind={ButtonKind::Success} onclick={on_create} disabled={**is_creating}>
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />

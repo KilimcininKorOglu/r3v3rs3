@@ -882,7 +882,7 @@ mod tests {
         std::fs::rename(large, dir.0.join("certs/large.pem")).unwrap();
 
         use crate::platform::{disaster_recovery, dr_replica::replicate_dr_backup};
-        let mut entry = disaster_recovery::create_dr_backup(&dir.0, Some("passphrase"))
+        let mut entry = disaster_recovery::create_dr_backup(&dir.0, Some("passphrase"), false)
             .await
             .unwrap();
         replicate_dr_backup(&dir.0, &mut entry, &platform)
@@ -911,7 +911,8 @@ mod tests {
         use crate::platform::tests::{platform, set_s3};
         let (platform, dir) = platform().await.unwrap();
         let output = dir.0.join("copy.r3bundle");
-        let backup = async || run_cli_backup(&dir.0, Some(&output), "passphrase", true).await;
+        let backup =
+            async || run_cli_backup(&dir.0, Some(&output), "passphrase", true, false).await;
 
         let err = backup().await.unwrap_err();
         assert!(err.to_string().contains("S3"), "{err:#}");

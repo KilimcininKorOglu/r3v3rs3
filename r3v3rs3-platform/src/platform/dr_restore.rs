@@ -89,8 +89,28 @@ pub async fn stage_restore(
     open_staged_state(&staged.staging.0).await?;
     for file in relative_files(&staged.staging.0)? {
         validate_no_symlinks_in_path(&staged.config_dir, &file)?;
+        ensure_same_file_system(&staged.config_dir, &file)?;
     }
     Ok(staged)
+}
+
+/// Refuses a file whose directory is a mount of another file system, such as a disk for the
+/// backups. The start of the server moves the files with a rename, which cannot reach it, so the
+/// server would not start again.
+fn ensure_same_file_system(config_dir: &Path, file: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = fs::metadata(config_dir)?.dev();
+    for parent in file.ancestors().skip(1) {
+        let dir = config_dir.join(parent);
+        if dir.is_dir() {
+            anyhow::ensure!(
+                fs::metadata(&dir)?.dev() == root,
+                "{} is on another file system, so the restore cannot replace its files",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn unpack_bundle(

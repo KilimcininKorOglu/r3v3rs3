@@ -457,6 +457,10 @@ pub struct CreateDisasterRecoveryRequest {
     /// Whether to replicate the backup to configured S3 storage.
     #[serde(default = "default_true")]
     pub upload_s3: bool,
+    /// Whether to add the local database and volume backups of the server. The bundle grows by
+    /// their size.
+    #[serde(default)]
+    pub include_backups: bool,
 }
 
 /// Request to restore platform state from a disaster recovery backup.

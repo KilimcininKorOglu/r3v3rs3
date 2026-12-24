@@ -56,7 +56,8 @@ pub async fn create(
 ) -> Result<Json<DisasterRecoveryBackupEntry>, AppError> {
     caller.authorize_platform(Permission::Admin)?;
     let config_dir = state.data.lock().await.app_info.config_path.clone();
-    let mut entry = create_dr_backup(&config_dir, request.passphrase.as_deref())
+    let passphrase = request.passphrase.as_deref();
+    let mut entry = create_dr_backup(&config_dir, passphrase, request.include_backups)
         .await
         .map_err(platform_error)?;
     let summary = format!("{} files, {} bytes", entry.files_count, entry.size);

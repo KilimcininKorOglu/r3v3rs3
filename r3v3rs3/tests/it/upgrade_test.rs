@@ -360,7 +360,7 @@ async fn back_up_then_save_ports(
     dir: &std::path::Path,
     ports: &[PortEntry],
 ) -> anyhow::Result<String> {
-    let backup = create_dr_backup(dir, Some("passphrase")).await?;
+    let backup = create_dr_backup(dir, Some("passphrase"), false).await?;
     let storage = SqliteStorage::open(dir).await?;
     storage.save_ports(ports).await?;
     storage.pool().close().await;

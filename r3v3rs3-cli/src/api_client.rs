@@ -1802,10 +1802,12 @@ impl ApiClient {
         &self,
         passphrase: Option<&str>,
         upload_s3: bool,
+        include_backups: bool,
     ) -> anyhow::Result<()> {
         let payload = r3v3rs3_api::platform::CreateDisasterRecoveryRequest {
             passphrase: passphrase.map(str::to_string),
             upload_s3,
+            include_backups,
         };
         let res = self
             .request(

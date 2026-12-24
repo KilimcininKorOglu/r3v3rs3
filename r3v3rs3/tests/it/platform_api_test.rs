@@ -1158,6 +1158,40 @@ async fn dr_backup(addr: SocketAddr, admin: &str) -> anyhow::Result<String> {
     Ok(format!("{DR_BACKUPS}/{id}/restore"))
 }
 
+async fn dr_files(addr: SocketAddr, admin: &str, options: Value) -> anyhow::Result<u64> {
+    let mut request = json!({"passphrase": DR_PASSPHRASE, "upload_s3": false});
+    if let Some(include) = options.get("include_backups") {
+        request["include_backups"] = include.clone();
+    }
+    let (status, text) = send(addr, Method::POST, DR_BACKUPS, admin, Some(request)).await?;
+    assert_eq!(status, 200, "{text}");
+    let entry: Value = serde_json::from_str(&text)?;
+    Ok(entry["files_count"].as_u64().expect("a number of files"))
+}
+
+/// The requirement: the operator decides whether a bundle holds the local backups, because they
+/// can be large. A request that does not name them leaves them out.
+#[tokio::test]
+async fn a_dr_backup_holds_the_local_backups_on_request() -> anyhow::Result<()> {
+    let dir = TempDir::new("platform-dr-local")?;
+    let storage = platform_storage(&dir.0).await?;
+    let backups = dir.0.join("backups/bcd-fgh");
+    with_admin(&dir.0, storage, async |addr| {
+        let admin = session_cookie(addr, "admin", "admin-secret").await?;
+        let with = json!({"include_backups": true});
+        let before = dr_files(addr, &admin, with.clone()).await?;
+        std::fs::create_dir_all(&backups)?;
+        std::fs::write(backups.join("one.dump.gz"), "dump")?;
+        assert_eq!(dr_files(addr, &admin, with).await?, before + 1);
+
+        let without = dr_files(addr, &admin, json!({"include_backups": false})).await?;
+        assert!(without <= before);
+        assert_eq!(dr_files(addr, &admin, json!({})).await?, without);
+        Ok(())
+    })
+    .await
+}
+
 async fn dr_backup_with_s3(addr: SocketAddr, admin: &str) -> anyhow::Result<(u16, Value)> {
     let request = json!({"passphrase": DR_PASSPHRASE});
     let (status, text) = send(addr, Method::POST, DR_BACKUPS, admin, Some(request)).await?;

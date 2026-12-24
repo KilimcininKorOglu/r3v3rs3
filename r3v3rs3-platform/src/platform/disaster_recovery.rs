@@ -4,6 +4,7 @@
 //! ports, proxies, access lists, ACME certificates, user accounts, platform.db (SQLite database),
 //! platform secrets key, and cluster sealing keys into an AES-256-GCM encrypted `.r3bundle`.
 
+use super::backup::BACKUP_DIR;
 use super::dr_bundle::BundleWriter;
 use super::dr_replica::{read_s3_target, upload_bundle};
 use super::dr_restore::{
@@ -46,6 +47,8 @@ const ROOT_CONFIG_FILES: &[&str] = &[
     "acme.toml",
     "accounts.toml",
     "notifications.json",
+    "anomaly_rules.json",
+    "ct_monitor.json",
 ];
 
 const SUBDIRS: &[&str] = &["certs", "keys"];
@@ -142,6 +145,81 @@ async fn read_root_file(path: &Path, snapshot: &Path) -> anyhow::Result<Option<C
     }
 }
 
+/// A file of the local database and volume backups.
+struct BackupFile {
+    /// The path relative to the config directory.
+    name: PathBuf,
+    size: u64,
+}
+
+/// `None` when a backup job or its retention removed the path meanwhile.
+fn if_present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+/// Tells whether a running job still writes the entry. Every job uses a temporary name for that
+/// (`Scratch`, `temp_beside` and `write_atomic`).
+fn is_unfinished(name: &str) -> bool {
+    name.starts_with(".tmp-") || (name.starts_with('.') && name.ends_with(".tmp"))
+}
+
+/// The finished entries of a backup directory. The links that an upgrade left under the old app
+/// names stay out, because their files are listed under the app ids.
+fn backup_entries(dir: &Path) -> anyhow::Result<Vec<fs::DirEntry>> {
+    let entries =
+        if_present(fs::read_dir(dir)).with_context(|| format!("cannot list {}", dir.display()))?;
+    let mut finished = entries
+        .into_iter()
+        .flatten()
+        .collect::<std::io::Result<Vec<_>>>()?;
+    finished.retain(|entry| {
+        let is_content = entry
+            .file_type()
+            .is_ok_and(|kind| kind.is_dir() || kind.is_file());
+        is_content && !is_unfinished(&entry.file_name().to_string_lossy())
+    });
+    Ok(finished)
+}
+
+/// The files of the local backups.
+fn backup_files(config_dir: &Path) -> anyhow::Result<Vec<BackupFile>> {
+    let mut files = Vec::new();
+    let mut open = vec![PathBuf::from(BACKUP_DIR)];
+    while let Some(dir) = open.pop() {
+        for entry in backup_entries(&config_dir.join(&dir))? {
+            let name = dir.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                open.push(name);
+            } else if let Some(meta) = if_present(entry.metadata())? {
+                let size = meta.len();
+                files.push(BackupFile { name, size });
+            }
+        }
+    }
+    // A manifest names a backup, so it comes after the content: a backup that is deleted
+    // meanwhile leaves no manifest without its content.
+    files.sort_by_key(|file| file.name.extension().is_some_and(|ext| ext == "json"));
+    Ok(files)
+}
+
+/// The local backups for a bundle at `dest`. They are compressed already, so the bundle grows by
+/// their size, and a disk without that room refuses the backup before it starts.
+fn backups_that_fit(
+    config_dir: &Path,
+    dest: &Path,
+    include_backups: bool,
+) -> anyhow::Result<Vec<BackupFile>> {
+    if !include_backups {
+        return Ok(Vec::new());
+    }
+    let files = backup_files(config_dir)?;
+    DiskRoom::new(parent_dir(dest))?.fits(files.iter().map(|file| file.size).sum())?;
+    Ok(files)
+}
+
 /// The archive of a bundle. It reads each file in pieces while it writes.
 struct Pack<W: Write> {
     tar: tar::Builder<W>,
@@ -199,11 +277,26 @@ impl<W: Write> Pack<W> {
         }
     }
 
-    fn add_subdirs(&mut self, config_dir: &Path) -> anyhow::Result<()> {
+    fn add_state(&mut self, root: Vec<(String, Content)>, config_dir: &Path) -> anyhow::Result<()> {
+        for (name, content) in root {
+            self.add_content(&name, content)?;
+        }
         for subdir in SUBDIRS {
             let dir = config_dir.join(subdir);
             if dir.is_dir() {
                 self.add_dir(subdir, &dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_backups(&mut self, config_dir: &Path, backups: &[BackupFile]) -> anyhow::Result<()> {
+        for BackupFile { name, .. } in backups {
+            let path = config_dir.join(name);
+            let file = if_present(fs::File::open(&path))
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            if let Some(file) = file {
+                self.add(&name.to_string_lossy(), file.metadata()?.len(), file)?;
             }
         }
         Ok(())
@@ -216,17 +309,17 @@ fn pack_bundle(
     config_dir: &Path,
     dest: &Path,
     passphrase: &str,
+    include_backups: bool,
 ) -> anyhow::Result<usize> {
+    let backups = backups_that_fit(config_dir, dest, include_backups)?;
     let bundle = BundleWriter::new(fs::File::create(dest)?, passphrase)?;
     let mut pack = Pack {
         tar: tar::Builder::new(GzEncoder::new(bundle, Compression::default())),
         mtime: crate::clock::unix_ms() / 1000,
         files: 0,
     };
-    for (name, content) in root {
-        pack.add_content(&name, content)?;
-    }
-    pack.add_subdirs(config_dir)?;
+    pack.add_state(root, config_dir)?;
+    pack.add_backups(config_dir, &backups)?;
     let file = pack.tar.into_inner()?.finish()?.finish()?;
     file.sync_all()?;
     Ok(pack.files)
@@ -240,11 +333,12 @@ pub(super) struct WrittenBundle {
 }
 
 /// Writes the state of the server as a bundle to `dest`, which appears only complete. The
-/// passphrase must not be blank.
+/// passphrase must not be blank. `include_backups` adds the local database and volume backups.
 pub(super) async fn write_bundle(
     config_dir: &Path,
     dest: &Path,
     passphrase: &str,
+    include_backups: bool,
 ) -> anyhow::Result<WrittenBundle> {
     ensure_server_state(config_dir)?;
     let snapshots = SnapshotDir::create(config_dir).await?;
@@ -255,7 +349,8 @@ pub(super) async fn write_bundle(
     // The thread keeps both directories, because it goes on when the request is dropped.
     let (files_count, _out) = tokio::task::spawn_blocking(move || {
         let _snapshots = snapshots;
-        let packed = pack_bundle(root, &config_dir, &out.path("bundle"), &passphrase);
+        let temp = out.path("bundle");
+        let packed = pack_bundle(root, &config_dir, &temp, &passphrase, include_backups);
         packed.map(|files_count| (files_count, out))
     })
     .await??;
@@ -327,7 +422,7 @@ fn is_allowed_dr_path(path: &Path) -> bool {
             || is_database_sidecar(&first_str, "-wal")
             || is_database_sidecar(&first_str, "-shm")
     } else {
-        SUBDIRS.contains(&first_str.as_ref())
+        first_str == BACKUP_DIR || SUBDIRS.contains(&first_str.as_ref())
     }
 }
 
@@ -482,6 +577,7 @@ pub fn dr_dir(config_dir: &Path) -> PathBuf {
 pub async fn create_dr_backup(
     config_dir: &Path,
     passphrase: Option<&str>,
+    include_backups: bool,
 ) -> anyhow::Result<DisasterRecoveryBackupEntry> {
     let pass = required_passphrase(passphrase)?;
     let id = dr_backup_id();
@@ -491,7 +587,7 @@ pub async fn create_dr_backup(
         .as_secs() as i64;
 
     let bundle_path = dr_dir(config_dir).join(format!("{id}.r3bundle"));
-    let bundle = write_bundle(config_dir, &bundle_path, pass).await?;
+    let bundle = write_bundle(config_dir, &bundle_path, pass, include_backups).await?;
 
     let entry = DisasterRecoveryBackupEntry {
         id,
@@ -607,6 +703,7 @@ pub async fn run_cli_backup(
     output: Option<&Path>,
     passphrase: &str,
     upload_s3: bool,
+    include_backups: bool,
 ) -> anyhow::Result<(DisasterRecoveryBackupEntry, PathBuf)> {
     let pass = passphrase.trim();
     if pass.is_empty() {
@@ -627,7 +724,7 @@ pub async fn run_cli_backup(
         Some(p) => p.to_path_buf(),
         None => dr_dir(config_dir).join(format!("{id}.r3bundle")),
     };
-    let bundle = write_bundle(config_dir, &dest_path, pass).await?;
+    let bundle = write_bundle(config_dir, &dest_path, pass, include_backups).await?;
     if let Some(s3) = &s3 {
         upload_bundle(s3, &id, &dest_path)
             .await
@@ -705,7 +802,7 @@ mod tests {
     async fn collect_bundle_files(dir: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
         let out = Scratch::new(&format!("collect_{:08x}", rand::random::<u32>()));
         let bundle = out.path().join("state.r3bundle");
-        write_bundle(dir, &bundle, PASS).await?;
+        write_bundle(dir, &bundle, PASS, false).await?;
         let mut tar = tar::Archive::new(GzDecoder::new(open_bundle(&bundle, PASS)?));
         let mut files = Vec::new();
         for entry in tar.entries()? {
@@ -739,7 +836,9 @@ mod tests {
         let large = fs::File::create(certs.join("large.pem")).unwrap();
         large.set_len(SIZE).unwrap();
         let bundle = source.path().join("large.r3bundle");
-        let written = write_bundle(source.path(), &bundle, PASS).await.unwrap();
+        let written = write_bundle(source.path(), &bundle, PASS, false)
+            .await
+            .unwrap();
 
         let target = Scratch::new("large_target");
         let staged = stage_restore(target.path(), &bundle, Some(PASS))
@@ -763,7 +862,9 @@ mod tests {
         fs::create_dir(&snapshots).unwrap();
         fs::write(snapshots.join("r3v3rs3.db"), b"left by a killed backup").unwrap();
         let bundle = source.path().join("state.r3bundle");
-        write_bundle(source.path(), &bundle, PASS).await.unwrap();
+        write_bundle(source.path(), &bundle, PASS, false)
+            .await
+            .unwrap();
         fs::remove_file(bundle).unwrap();
         // SQLite creates an empty WAL and its index when it reads the database of a stopped server.
         let sqlite = ["r3v3rs3.db-wal", "r3v3rs3.db-shm"];
@@ -788,7 +889,7 @@ mod tests {
             .collect();
         let writes = bundles
             .iter()
-            .map(|bundle| write_bundle(source.path(), bundle, PASS));
+            .map(|bundle| write_bundle(source.path(), bundle, PASS, false));
         for written in futures::future::join_all(writes).await {
             written.unwrap();
         }
@@ -812,10 +913,83 @@ mod tests {
         for source in [&empty, &certs_only, &without_key] {
             let before = all_files(source.path());
             let entries = fs::read_dir(source.path()).unwrap().count();
-            let result = run_cli_backup(source.path(), None, PASS, false).await;
+            let result = run_cli_backup(source.path(), None, PASS, false, false).await;
             assert!(result.is_err(), "{} made a backup", source.path().display());
             assert!(all_files(source.path()) == before);
             assert_eq!(fs::read_dir(source.path()).unwrap().count(), entries);
+        }
+    }
+
+    fn write_file(dir: &Path, name: &str, content: &str) {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    /// The files of `dir` below `backups/`.
+    fn backups_in(dir: &Path) -> Vec<(String, String)> {
+        all_files(dir)
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("backups/"))
+            .map(|(name, content)| (name, String::from_utf8(content).unwrap()))
+            .collect()
+    }
+
+    async fn restored(source: &Path, target: &Path, include_backups: bool) {
+        let bundle = source.join("state.r3bundle");
+        write_bundle(source, &bundle, PASS, include_backups)
+            .await
+            .unwrap();
+        run_cli_restore(&bundle, target, PASS).await.unwrap();
+    }
+
+    /// The requirement: a bundle holds the local database and volume backups only when the
+    /// operator asks for them. A restore adds them to the backups of the target. The files that a
+    /// running job still writes are no backups.
+    #[tokio::test]
+    async fn the_local_backups_are_in_the_bundle_only_on_request() {
+        let backups = [
+            ("backups/.id-layout", "id"),
+            ("backups/bcd-fgh/wal/1.wal.gz", "log"),
+            ("backups/bcd-fgh/one.dump.gz", "dump"),
+            ("backups/bcd-fgh/one.json", "manifest"),
+            ("backups/volumes/bcd-fgh/data/two.tar.gz", "volume"),
+        ]
+        .map(|(name, content)| (name.to_string(), content.to_string()));
+        let source = stopped_state("backups_source", "bundled").await;
+        for (name, content) in &backups {
+            write_file(source.path(), name, content);
+        }
+        write_file(source.path(), "backups/.tmp-1-2-3/dump", "unfinished");
+        write_file(source.path(), "backups/bcd-fgh/.two.json.tmp", "unfinished");
+        // An upgrade links the old app name to the directory of the app id.
+        std::os::unix::fs::symlink("bcd-fgh", source.path().join("backups/shop")).unwrap();
+
+        let target = Scratch::new("backups_target");
+        write_file(target.path(), "backups/xyz-bcd/own.json", "own");
+        let own = backups_in(target.path());
+        restored(source.path(), target.path(), false).await;
+        assert_eq!(backups_in(target.path()), own);
+
+        restored(source.path(), target.path(), true).await;
+        let mut expected = [backups.to_vec(), own].concat();
+        expected.sort();
+        assert_eq!(backups_in(target.path()), expected);
+    }
+
+    /// The requirement: a restore brings back every setting. The alert rules and the certificate
+    /// monitor keep theirs in files of their own.
+    #[tokio::test]
+    async fn a_bundle_restores_the_monitor_settings() {
+        let source = stopped_state("monitor_source", "bundled").await;
+        let target = Scratch::new("monitor_target");
+        for name in ["anomaly_rules.json", "ct_monitor.json"] {
+            write_file(source.path(), name, name);
+        }
+        restored(source.path(), target.path(), false).await;
+        for name in ["anomaly_rules.json", "ct_monitor.json"] {
+            let content = fs::read_to_string(target.path().join(name)).unwrap_or_default();
+            assert_eq!(content, name);
         }
     }
 
@@ -826,7 +1000,9 @@ mod tests {
         let source = Scratch::new("config_files");
         fs::write(source.path().join("config.toml"), b"").unwrap();
         let bundle = source.path().join("state.r3bundle");
-        write_bundle(source.path(), &bundle, PASS).await.unwrap();
+        write_bundle(source.path(), &bundle, PASS, false)
+            .await
+            .unwrap();
         let target = Scratch::new("config_files_target");
         run_cli_restore(&bundle, target.path(), PASS).await.unwrap();
         assert!(target.path().join("r3v3rs3.db").is_file());
@@ -1228,6 +1404,9 @@ mod tests {
         let state = collect_bundle_files(source.path()).await.unwrap();
         let mut bad_path = state.clone();
         bad_path.push(("cron.d/evil".to_string(), b"evil".to_vec()));
+        // A file in the place of the backup directory would stop every later backup.
+        let mut bad_backups = state.clone();
+        bad_backups.push(("backups".to_string(), b"evil".to_vec()));
         let without_key: Vec<_> = state
             .into_iter()
             .filter(|(n, _)| n.ends_with(".db"))
@@ -1236,7 +1415,7 @@ mod tests {
         let target = stopped_state("refused_target", "live").await;
         let before = all_files(target.path());
 
-        for files in [bad_path, without_key, certs_only, Vec::new()] {
+        for files in [bad_path, bad_backups, without_key, certs_only, Vec::new()] {
             let names: Vec<_> = files.iter().map(|(name, _)| name.clone()).collect();
             for version in [2, 3] {
                 let result = restore_files(version, &files, target.path()).await;
