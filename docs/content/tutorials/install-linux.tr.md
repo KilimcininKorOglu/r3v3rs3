@@ -77,12 +77,26 @@ Script `/etc/systemd/system/r3-server.service` dosyasını yazar:
 
 ```ini
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+User=r3v3rs3
+Group=r3v3rs3
+SupplementaryGroups=docker
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=/etc/r3v3rs3 /var/log/r3v3rs3 /usr/local/bin -/var/lib/docker/containers
 Environment=R3V3RS3_CONFIG_DIR=/etc/r3v3rs3
 Environment=R3V3RS3_LOG_DIR=/var/log/r3v3rs3
 Environment=R3V3RS3_WEBUI=127.0.0.1:46492
 Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/local/bin/r3-server start
+ExecReload=/bin/kill -USR2 $MAINPID
 KillSignal=SIGINT
 Restart=on-failure
 RestartSec=5
@@ -91,7 +105,7 @@ LimitNOFILE=1048576
 
 `KillSignal=SIGINT` satırı önemlidir: r3-server SIGINT ile düzgün kapanır. `LimitNOFILE=1048576` file descriptor limitini yükseltir, çünkü her bağlantı bir tane ister. `MALLOC_ARENA_MAX=2` satırı glibc'yi iki malloc arenasıyla sınırlar. Bu satır olmadan glibc her yoğun thread'e ayrı bir arena verir ve her arenada serbest bırakılan belleği tutar. Bu yüzden uzun süre çalışan bir sunucu, kullandığından fazla bellek tutar.
 
-Servis root olarak çalışır, bu yüzden r3-server 1024 altındaki bir portu ek ayar olmadan bağlar.
+Servis root olarak değil, script'in oluşturduğu `r3v3rs3` sistem kullanıcısıyla çalışır. `CAP_NET_BIND_SERVICE`, r3-server'ın 1024 altındaki bir portu ek ayar olmadan açmasını sağlar.
 
 ## Adım 3: Paneli açın
 
