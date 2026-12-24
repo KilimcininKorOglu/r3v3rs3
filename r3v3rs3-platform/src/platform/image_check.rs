@@ -408,8 +408,9 @@ pub async fn auto_deploy_if_needed(
     }
 
     info!(app = %app.name, "triggering auto-deployment for updated image");
+    let trigger = DeploymentTrigger::Auto;
     platform
-        .deploy(app.id, "auto_update", DeploymentTrigger::Auto)
+        .deploy_automatic(app.id, "auto_update", trigger, "image auto-update")
         .await?;
     Ok(())
 }

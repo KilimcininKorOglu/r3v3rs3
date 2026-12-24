@@ -796,4 +796,56 @@ mod tests {
         );
         Ok(())
     }
+
+    /// The required behavior: a stop is final until a person starts or deploys the app. The
+    /// scheduler reads the app before it takes the lock, so a stop can end in between. The
+    /// approval step itself then finds the app stopped: the deployment stays pending, the app
+    /// stays stopped and its lock is free.
+    #[tokio::test]
+    async fn a_window_approval_keeps_an_app_stopped_that_was_stopped_meanwhile()
+    -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let pending = stopped_app_with_pending_deployment(&setup).await?;
+        let approved = setup.platform.approve_window_deployment(pending).await?;
+        assert!(
+            approved.is_none(),
+            "the deployment of a stopped app started"
+        );
+
+        let entry = setup.platform.store.deployment(pending).await?;
+        let entry = entry.context("the deployment is gone")?;
+        assert_eq!(
+            entry.status,
+            r3v3rs3_api::platform::DeploymentStatus::PendingApproval
+        );
+        let app = setup.platform.app(entry.app).await?;
+        assert!(app.stopped, "the approval cleared the stop mark");
+        setup.platform.lock_app(&app)?;
+        Ok(())
+    }
+
+    /// The same for a deployment that an image auto-update starts after its own check of the
+    /// stop mark: no deployment is added, the app stays stopped and its lock is free.
+    #[tokio::test]
+    async fn an_automatic_deployment_keeps_an_app_stopped_that_was_stopped_meanwhile()
+    -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let id = stopped_auto_deploy_app(&setup).await?;
+        let before = setup.platform.store.deployments(id, 10).await?.len();
+        let trigger = DeploymentTrigger::Auto;
+        let started = setup
+            .platform
+            .deploy_automatic(id, "auto_update", trigger, "image auto-update")
+            .await?;
+        assert!(started.is_none(), "a deployment of a stopped app started");
+
+        assert_eq!(
+            setup.platform.store.deployments(id, 10).await?.len(),
+            before
+        );
+        let app = setup.platform.app(id).await?;
+        assert!(app.stopped, "the deployment cleared the stop mark");
+        setup.platform.lock_app(&app)?;
+        Ok(())
+    }
 }

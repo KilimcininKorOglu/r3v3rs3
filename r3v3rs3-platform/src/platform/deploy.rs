@@ -504,10 +504,73 @@ impl Platform {
         id: ShortId,
         _username: &str,
     ) -> anyhow::Result<DeploymentEntry> {
+        let (entry, app, lock) = self.lock_pending_deployment(id).await?;
+        self.approve_locked(lock, entry, app).await
+    }
+
+    /// Approves a pending deployment whose deploy window opened, which no person asked for.
+    /// Returns `None` and leaves the deployment pending when the app is stopped: the caller read
+    /// the app before the lock, so a stop that ended in between must keep the app stopped.
+    pub(super) async fn approve_window_deployment(
+        self: &Arc<Self>,
+        id: ShortId,
+    ) -> anyhow::Result<Option<DeploymentEntry>> {
+        let (entry, app, lock) = self.lock_pending_deployment(id).await?;
+        if self.skips_stopped(&app, &format!("window deployment {id}")) {
+            self.release_skipped(lock, app.id).await;
+            return Ok(None);
+        }
+        self.approve_locked(lock, entry, app).await.map(Some)
+    }
+
+    /// Takes the app of a pending deployment, and reads the app as it is under the lock.
+    async fn lock_pending_deployment(
+        &self,
+        id: ShortId,
+    ) -> anyhow::Result<(DeploymentEntry, AppEntry, AppLock)> {
         let entry = self.deployment(id).await?;
         ensure_pending_approval(id, entry.status)?;
         let app = self.app(entry.app).await?;
         let lock = self.lock_app(&app)?;
+        let app = self.app(entry.app).await?;
+        Ok((entry, app, lock))
+    }
+
+    /// Gives back the lock of an automatic job that a stopped app skipped, and lets a push that
+    /// was queued behind the lock run: it reads the stop mark itself.
+    pub(super) async fn release_skipped(self: &Arc<Self>, lock: AppLock, app: ShortId) {
+        drop(lock);
+        self.clone().run_queued_hook(app).await;
+    }
+
+    /// Starts a deployment that no person asked for, such as an image auto-update. Returns
+    /// `None` when the app is stopped. The app is read under its lock, so a stop that ended
+    /// after the check of the caller keeps the app stopped.
+    pub(super) async fn deploy_automatic(
+        self: &Arc<Self>,
+        id: ShortId,
+        username: &str,
+        trigger: DeploymentTrigger,
+        job: &str,
+    ) -> anyhow::Result<Option<DeploymentEntry>> {
+        let app = self.app(id).await?;
+        let lock = self.lock_app(&app)?;
+        let app = self.app(id).await?;
+        if self.skips_stopped(&app, job) {
+            self.release_skipped(lock, id).await;
+            return Ok(None);
+        }
+        let started = self.deploy_app_locked(lock, &app, username, trigger, None);
+        started.await.map(Some)
+    }
+
+    async fn approve_locked(
+        self: &Arc<Self>,
+        lock: AppLock,
+        entry: DeploymentEntry,
+        app: AppEntry,
+    ) -> anyhow::Result<DeploymentEntry> {
+        let id = entry.id;
         let (spec, env) = self.load_deployment_snapshot(id).await?;
         let job = self.build_approval_job(&entry, &app, spec, env)?;
         if !self.store.approve_deployment(id, unix_ms()).await? {

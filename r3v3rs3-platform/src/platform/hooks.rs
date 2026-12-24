@@ -1222,6 +1222,12 @@ impl Platform {
             }
             super::deploy::LockOrQueued::Lock(lock) => lock,
         };
+        // The app as it is under the lock: a stop that ended after the check above set its mark.
+        let app = self.app(id).await?;
+        if self.skips_stopped(&app, "webhook deployment") {
+            self.release_skipped(lock, id).await;
+            return Ok(skipped_stopped());
+        }
         let deployment = self
             .deploy_app_locked(
                 lock,

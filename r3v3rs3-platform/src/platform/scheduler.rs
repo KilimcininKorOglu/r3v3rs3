@@ -76,7 +76,7 @@ impl Platform {
                 let this = self.clone();
                 let dep_id = dep.id;
                 tokio::spawn(async move {
-                    if let Err(err) = this.approve_deployment(dep_id, "scheduler").await {
+                    if let Err(err) = this.approve_window_deployment(dep_id).await {
                         tracing::warn!(err = format!("{err:#}"), %dep_id, "window deployment auto-approval failed");
                     }
                 });
