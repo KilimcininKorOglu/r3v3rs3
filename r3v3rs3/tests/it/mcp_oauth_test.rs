@@ -5163,6 +5163,48 @@ async fn mcp_mutation_tools_enforce_edit_scope() -> anyhow::Result<()> {
     .await
 }
 
+/// Source: tenant isolation (OWASP A01, broken access control): an account with a proxy list
+/// manages only its proxies, and the app store catalog belongs to the platform, which such an
+/// account cannot use. The REST route refuses it, so the tool of the same operation must too.
+#[tokio::test]
+async fn an_account_with_a_proxy_list_reads_no_app_store_over_mcp() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-store-scope")?;
+    with_admin(&dir.0, |addr| async move {
+        create_scoped_viewer(addr).await?;
+        let refused = store_answer(addr, "scoped").await;
+        let err = refused.err().map(|err| err.to_string());
+        assert!(
+            err.as_deref().is_some_and(|err| err.contains("forbidden")),
+            "{err:?}"
+        );
+        // An account without a proxy list still reads the catalog.
+        assert!(!store_answer(addr, "editor").await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+/// Creates the viewer `scoped`, whose proxy list holds one proxy.
+async fn create_scoped_viewer(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = mcp_client(addr, &access_token(&addr).await?).await?;
+    let upstream = url::Url::parse("http://127.0.0.1:9/")?;
+    let proxy = create_grpc_proxy(&admin, &upstream).await?;
+    let scoped = json!({ "username": "scoped", "password": "password", "role": "viewer",
+                         "proxies": [proxy] });
+    mcp_call(&admin, "create_account", scoped).await?;
+    admin.cancel().await?;
+    Ok(())
+}
+
+/// The answer of `get_store` to a read grant of the account.
+async fn store_answer(addr: SocketAddr, username: &str) -> anyhow::Result<String> {
+    let token = access_token_for_scope(&addr, username, "password", "read").await?;
+    let client = mcp_client(addr, &token).await?;
+    let answer = mcp_call(&client, "get_store", json!({})).await;
+    client.cancel().await?;
+    answer
+}
+
 /// Source: least privilege (OAuth 2.0 Security BCP, RFC 9700, section 2.3): a grant without the
 /// `edit` scope acts as a viewer, also when an admin approved it. The audit log, the account
 /// list and the server settings are for admins only, so a read-only client must not read them.
