@@ -5824,7 +5824,7 @@ impl McpServer {
 
     /// Get database backup storage configuration.
     #[tool(
-        description = "Show the backup settings of the managed databases: the daily backup time (`schedule`, `HH:MM`), how many backups to keep, the S3, SFTP and rsync copy targets, restore testing and the heartbeat URL. Secret keys and passwords come back empty. Takes no arguments. Read-only; any account without a proxy list."
+        description = "Show the backup settings of the managed databases: the daily backup time (`schedule`, `HH:MM`), how many backups to keep, the S3, SFTP and rsync copy targets, restore testing and the heartbeat URL. Secret keys and passwords come back empty, and the heartbeat URL comes back as `<scheme>://<host>/[REDACTED]`, because its path or query is the token of the monitor. Takes no arguments. Read-only; any account without a proxy list."
     )]
     async fn get_backup_config(
         &self,
@@ -5836,23 +5836,13 @@ impl McpServer {
             .platform(&caller, Permission::Read)
             .await
             .map_err(any_error)?;
-        let mut config = platform.backup_config().await.map_err(any_error)?;
-        if let Some(s3) = config.s3.as_mut() {
-            s3.secret_key.clear();
-        }
-        if let Some(sftp) = config.sftp.as_mut() {
-            sftp.password.clear();
-            sftp.key.clear();
-        }
-        if let Some(rsync) = config.rsync.as_mut() {
-            rsync.password.clear();
-        }
-        json_result(config)
+        let config = platform.backup_config().await.map_err(any_error)?;
+        json_result(config.without_secrets())
     }
 
     /// Update database backup storage settings.
     #[tool(
-        description = "Replace the whole backup configuration with `config` (start from `get_backup_config`; omitted fields fall back to their defaults). An empty secret key or password keeps the stored one. Needs a token with the edit scope and an admin account or an editor without a proxy list."
+        description = "Replace the whole backup configuration with `config` (start from `get_backup_config`; omitted fields fall back to their defaults). An empty secret key or password keeps the stored one, and the heartbeat URL as `get_backup_config` shows it keeps the stored URL; send the whole URL to change it. Needs a token with the edit scope and an admin account or an editor without a proxy list."
     )]
     async fn update_backup_config(
         &self,

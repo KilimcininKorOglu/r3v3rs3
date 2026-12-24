@@ -201,6 +201,52 @@ pub struct BackupConfig {
     pub heartbeat_url: Option<String>,
 }
 
+impl BackupConfig {
+    /// The settings as the API shows them: no secret key, no password, and the heartbeat URL
+    /// as its scheme, host and port only, because the path or the query of such a URL is the
+    /// token of the monitor.
+    pub fn without_secrets(mut self) -> Self {
+        if let Some(s3) = self.s3.as_mut() {
+            s3.secret_key.clear();
+        }
+        if let Some(sftp) = self.sftp.as_mut() {
+            sftp.password.clear();
+            sftp.key.clear();
+        }
+        if let Some(rsync) = self.rsync.as_mut() {
+            rsync.password.clear();
+        }
+        self.heartbeat_url = self.heartbeat_url.as_deref().map(shown_heartbeat);
+        self
+    }
+
+    /// Puts the stored heartbeat URL back when the request holds the form that
+    /// [`BackupConfig::without_secrets`] shows for it, so a client can save what it read.
+    pub fn keep_shown_heartbeat(&mut self, stored: &Self) {
+        if let (Some(sent), Some(old)) = (&self.heartbeat_url, &stored.heartbeat_url)
+            && *sent == shown_heartbeat(old)
+        {
+            self.heartbeat_url = Some(old.clone());
+        }
+    }
+
+    /// Whether the heartbeat URL still holds the mark of a hidden value, so it is not a URL
+    /// that the scheduler can call.
+    pub fn heartbeat_is_hidden(&self) -> bool {
+        let url = self.heartbeat_url.as_deref();
+        url.is_some_and(|url| url.contains(crate::url_secrets::REDACTED))
+    }
+}
+
+/// The heartbeat URL without its userinfo, path, query and fragment.
+fn shown_heartbeat(url: &str) -> String {
+    let hidden = crate::url_secrets::REDACTED;
+    match url::Url::parse(url.trim()).map(|url| url.origin()) {
+        Ok(origin) if origin.is_tuple() => format!("{}/{hidden}", origin.ascii_serialization()),
+        _ => hidden.to_string(),
+    }
+}
+
 impl Default for BackupConfig {
     fn default() -> Self {
         Self {
@@ -2980,6 +3026,98 @@ pub struct AppDashboardSummary {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A monitor such as Healthchecks.io puts its token in the path or the query of the ping
+    /// URL, and whoever holds it can send forged pings. An account that only reads the backup
+    /// settings must get none of it, and no secret key or password either.
+    #[test]
+    fn the_shown_backup_settings_hold_no_heartbeat_token_and_no_secret() {
+        let stored = BackupConfig {
+            s3: Some(S3Config {
+                secret_key: "s3-secret".into(),
+                ..Default::default()
+            }),
+            sftp: Some(SftpConfig {
+                password: "sftp-password".into(),
+                key: "sftp-key".into(),
+                ..Default::default()
+            }),
+            rsync: Some(RsyncConfig {
+                password: "rsync-password".into(),
+                ..Default::default()
+            }),
+            heartbeat_url: Some(
+                "https://user:url-password@hc.example.com:8443/path-token?key=query-token#frag"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let shown = stored.clone().without_secrets();
+        let json = serde_json::to_string(&shown).unwrap();
+        let secrets = [
+            "s3-secret",
+            "sftp-password",
+            "sftp-key",
+            "rsync-password",
+            "url-password",
+            "path-token",
+            "query-token",
+            "frag",
+        ];
+        for secret in secrets {
+            assert!(!json.contains(secret), "{secret} in {json}");
+        }
+        // The host stays, so an operator sees which monitor is set.
+        assert_eq!(
+            shown.heartbeat_url.as_deref(),
+            Some("https://hc.example.com:8443/[REDACTED]")
+        );
+
+        // A value that is no URL can be a bare token.
+        let bare = BackupConfig {
+            heartbeat_url: Some("bare-token".into()),
+            ..Default::default()
+        };
+        let shown = bare.without_secrets();
+        assert_eq!(shown.heartbeat_url.as_deref(), Some("[REDACTED]"));
+    }
+
+    /// A client saves the settings that it read. The shown heartbeat URL must then give the
+    /// stored one back, and only that one: the shown form of another host stays hidden, so the
+    /// caller is told instead of a ping going to a URL that names no monitor.
+    #[test]
+    fn a_shown_heartbeat_url_gives_only_its_own_stored_url_back() {
+        let stored = BackupConfig {
+            heartbeat_url: Some("https://hc.example.com/path-token".into()),
+            ..Default::default()
+        };
+        let mut same = stored.clone().without_secrets();
+        same.keep_shown_heartbeat(&stored);
+        assert_eq!(same.heartbeat_url, stored.heartbeat_url);
+        assert!(!same.heartbeat_is_hidden());
+
+        let mut other = BackupConfig {
+            heartbeat_url: Some("https://evil.example/[REDACTED]".into()),
+            ..Default::default()
+        };
+        other.keep_shown_heartbeat(&stored);
+        assert_eq!(
+            other.heartbeat_url.as_deref(),
+            Some("https://evil.example/[REDACTED]")
+        );
+        assert!(other.heartbeat_is_hidden());
+
+        let mut new = BackupConfig {
+            heartbeat_url: Some("https://hc.example.com/new-token".into()),
+            ..Default::default()
+        };
+        new.keep_shown_heartbeat(&stored);
+        assert_eq!(
+            new.heartbeat_url.as_deref(),
+            Some("https://hc.example.com/new-token")
+        );
+        assert!(!new.heartbeat_is_hidden());
+    }
 
     #[test]
     fn prune_intervals_read_hours_days_and_legacy_seconds() {

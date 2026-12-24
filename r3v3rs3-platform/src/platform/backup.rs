@@ -457,6 +457,9 @@ fn validate_backup_policy(config: &BackupConfig) -> anyhow::Result<()> {
     if config.keep == 0 {
         bail!("keep must be at least 1");
     }
+    if config.heartbeat_is_hidden() {
+        bail!("the heartbeat URL holds the mark of a hidden value; send the whole URL");
+    }
     Ok(())
 }
 
@@ -483,6 +486,7 @@ impl Platform {
     /// without secrets; they live sealed in their own rows.
     pub async fn set_backup_config(&self, mut config: BackupConfig) -> anyhow::Result<()> {
         let stored = self.backup_config().await?;
+        config.keep_shown_heartbeat(&stored);
         validate_backup_policy(&config)
             .and_then(|()| validate_backup_targets(&config, &stored))
             .map_err(|err| Error::InvalidBackupConfig {
@@ -3464,6 +3468,38 @@ mod tests {
             };
             platform.set_backup_config(config).await?;
         }
+        Ok(())
+    }
+
+    /// The API shows the heartbeat URL without its token. A client that saves what it read
+    /// must keep the stored URL, and the shown form of a URL that is not stored must be
+    /// refused with the stored settings unchanged: the scheduler would ping a URL that names
+    /// no monitor, and the dead man's switch would report a failure for every good backup.
+    #[tokio::test]
+    async fn saving_the_shown_heartbeat_url_keeps_the_stored_one() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let stored = BackupConfig {
+            heartbeat_url: Some("https://hc.example.com/path-token".into()),
+            ..Default::default()
+        };
+        platform.set_backup_config(stored.clone()).await?;
+
+        let shown = platform.backup_config().await?.without_secrets();
+        assert_ne!(shown.heartbeat_url, stored.heartbeat_url);
+        platform.set_backup_config(shown).await?;
+        assert_eq!(platform.backup_config().await?, stored);
+
+        let other = BackupConfig {
+            heartbeat_url: Some("https://other.example.com/[REDACTED]".into()),
+            ..Default::default()
+        };
+        let refused = platform.set_backup_config(other).await;
+        assert!(is_invalid_backup_config(&refused), "{refused:?}");
+        assert_eq!(platform.backup_config().await?, stored);
+
+        let cleared = BackupConfig::default();
+        platform.set_backup_config(cleared.clone()).await?;
+        assert_eq!(platform.backup_config().await?, cleared);
         Ok(())
     }
 

@@ -199,7 +199,8 @@ pub async fn test_backup(
     Ok(Json(report))
 }
 
-/// The backup settings. The answer carries no secret keys or passwords.
+/// The backup settings. The answer carries no secret keys or passwords, and the heartbeat URL
+/// only as its scheme, host and port.
 #[utoipa::path(
     get,
     path = "/",
@@ -212,21 +213,12 @@ pub async fn get_config(
     Extension(caller): Extension<Caller>,
 ) -> Result<Json<BackupConfig>, AppError> {
     let platform = state.platform(&caller, Permission::Read).await?;
-    let mut config = platform.backup_config().await.map_err(platform_error)?;
-    if let Some(s3) = config.s3.as_mut() {
-        s3.secret_key = String::new();
-    }
-    if let Some(sftp) = config.sftp.as_mut() {
-        sftp.password = String::new();
-        sftp.key = String::new();
-    }
-    if let Some(rsync) = config.rsync.as_mut() {
-        rsync.password = String::new();
-    }
-    Ok(Json(config))
+    let config = platform.backup_config().await.map_err(platform_error)?;
+    Ok(Json(config.without_secrets()))
 }
 
-/// Replaces the backup settings. An empty secret key or password keeps the stored one.
+/// Replaces the backup settings. An empty secret key or password keeps the stored one, and so
+/// does the heartbeat URL in the form that the settings show it.
 #[utoipa::path(
     put,
     path = "/",
