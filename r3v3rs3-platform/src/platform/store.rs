@@ -834,14 +834,33 @@ impl PlatformStore {
 
     /// Replaces the name, the target and the spec of an app.
     pub async fn update_app(&self, app: &AppEntry) -> anyhow::Result<Write> {
+        self.write_app(app, None).await
+    }
+
+    /// [`Self::update_app`] for a writer that read the app when its `updated_at` was `read_at`.
+    /// It writes only while that still holds, and answers `NotFound` when another write came
+    /// first, so a job never puts an old copy of the settings over a newer one.
+    pub async fn update_app_unchanged(
+        &self,
+        app: &AppEntry,
+        read_at: u64,
+    ) -> anyhow::Result<Write> {
+        self.write_app(app, Some(read_at)).await
+    }
+
+    async fn write_app(&self, app: &AppEntry, read_at: Option<u64>) -> anyhow::Result<Write> {
+        let read_at = read_at.map(sql_int);
         let result = sqlx::query(
-            "UPDATE apps SET name = ?, target_id = ?, spec = ?, updated_at = ? WHERE id = ?",
+            "UPDATE apps SET name = ?, target_id = ?, spec = ?, updated_at = ?
+            WHERE id = ? AND (? IS NULL OR updated_at = ?)",
         )
         .bind(app.name.as_str())
         .bind(app.target.to_string())
         .bind(serde_json::to_string(&app.spec)?)
         .bind(sql_int(app.updated_at))
         .bind(app.id.to_string())
+        .bind(read_at)
+        .bind(read_at)
         .execute(&self.pool)
         .await;
         written(result.map(|done| match done.rows_affected() {
@@ -1860,6 +1879,32 @@ mod tests {
         let mut app2 = app("ghj-klm", "app2");
         app2.spec.host_port = Some(15432);
         assert_eq!(store.insert_app(&app2).await?, Write::HostPortTaken);
+        Ok(())
+    }
+
+    /// A job reads an app, works for a while and then writes it back. When another write
+    /// landed in between, the job holds an old copy: its write must change nothing, or it
+    /// puts the old settings over the newer ones.
+    #[tokio::test]
+    async fn a_write_from_an_old_read_changes_nothing() -> anyhow::Result<()> {
+        let (store, _path) = store().await?;
+        let read = app("abc-def", "shop");
+        store.insert_app(&read).await?;
+        let mut edited = read.clone();
+        edited.spec.port = 8080;
+        edited.updated_at = read.updated_at + 1;
+        assert_eq!(store.update_app(&edited).await?, Write::Done);
+
+        let mut job = read.clone();
+        job.spec.port = 9090;
+        job.updated_at = read.updated_at + 2;
+        let stale = store.update_app_unchanged(&job, read.updated_at).await?;
+        assert_eq!(stale, Write::NotFound);
+        assert_eq!(store.app(read.id).await?, Some(edited.clone()));
+
+        let fresh = store.update_app_unchanged(&job, edited.updated_at).await?;
+        assert_eq!(fresh, Write::Done);
+        assert_eq!(store.app(read.id).await?, Some(job));
         Ok(())
     }
 

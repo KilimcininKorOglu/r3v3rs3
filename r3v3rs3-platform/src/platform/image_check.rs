@@ -12,9 +12,7 @@ use hyper::{
 };
 use r3v3rs3_api::container::ImageRef;
 use r3v3rs3_api::id::ShortId;
-use r3v3rs3_api::platform::{
-    AppEntry, AppRequest, AppSource, DeploymentTrigger, ImageUpdateStatus,
-};
+use r3v3rs3_api::platform::{AppEntry, AppSource, DeploymentTrigger, ImageUpdateStatus};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -396,25 +394,17 @@ pub async fn auto_deploy_if_needed(
     if !app.spec.auto_deploy || !status.update_available {
         return Ok(());
     }
-    if platform.skips_stopped(app, "image auto-update") {
+    // The registry answered for the image of `app`, which was read before the check. The
+    // stored app is read again, so a setting that changed during the check stays.
+    let current = platform.app(app.id).await?;
+    if !still_wants(&current, app) || platform.skips_stopped(&current, "image auto-update") {
         return Ok(());
     }
-    let AppSource::Image { image } = &app.spec.source else {
+    if let Some(image) = newer_image(&current, status)
+        && !save_image(platform, current, image).await?
+    {
+        info!(app = %app.name, "the app changed during the image check, no auto-deployment");
         return Ok(());
-    };
-
-    if let Some(latest_tag) = &status.latest_tag {
-        let new_ref_str = format!("{}:{}", image.repository(), latest_tag);
-        if let Ok(new_ref) = new_ref_str.parse::<ImageRef>() {
-            let mut spec = app.spec.clone();
-            spec.source = AppSource::Image { image: new_ref };
-            let request = AppRequest {
-                name: app.name.clone(),
-                target: app.target,
-                spec,
-            };
-            platform.update_app(app.id, request, unix_ms()).await?;
-        }
     }
 
     info!(app = %app.name, "triggering auto-deployment for updated image");
@@ -422,6 +412,37 @@ pub async fn auto_deploy_if_needed(
         .deploy(app.id, "auto_update", DeploymentTrigger::Auto)
         .await?;
     Ok(())
+}
+
+/// Whether the stored app still asks for the automatic update that `checked` was checked for:
+/// the same image, with auto-deploy on.
+fn still_wants(current: &AppEntry, checked: &AppEntry) -> bool {
+    matches!(current.spec.source, AppSource::Image { .. })
+        && current.spec.source == checked.spec.source
+        && current.spec.auto_deploy
+}
+
+/// The image of the app with the newer tag that the check found.
+fn newer_image(app: &AppEntry, status: &ImageUpdateStatus) -> Option<ImageRef> {
+    let AppSource::Image { image } = &app.spec.source else {
+        return None;
+    };
+    let tag = status.latest_tag.as_ref()?;
+    format!("{}:{tag}", image.repository()).parse().ok()
+}
+
+/// Saves `image` as the image of the app and changes no other setting. `false` tells that the
+/// app was written after `app` was read, so nothing was saved.
+async fn save_image(
+    platform: &Platform,
+    mut app: AppEntry,
+    image: ImageRef,
+) -> anyhow::Result<bool> {
+    let read_at = app.updated_at;
+    app.spec.source = AppSource::Image { image };
+    app.updated_at = unix_ms().max(read_at + 1);
+    let write = platform.store.update_app_unchanged(&app, read_at).await?;
+    Ok(write == super::store::Write::Done)
 }
 
 async fn check_all_apps(platform: &Arc<Platform>) {

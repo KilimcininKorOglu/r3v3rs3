@@ -576,6 +576,64 @@ mod tests {
         Ok(())
     }
 
+    /// A running app with auto-deploy, as the image check read it before it asked the registry.
+    async fn checked_auto_deploy_app(setup: &Setup) -> anyhow::Result<AppEntry> {
+        let (id, name) = deployed(&setup.platform, None).await?;
+        setup.runtime.set(&name, true, &[(80, 40001)]);
+        let mut app = setup.platform.app(id).await?;
+        app.spec.auto_deploy = true;
+        setup.platform.store.update_app(&app).await?;
+        setup.platform.app(id).await
+    }
+
+    /// The registry holds the tag `1.28` of the image of `checked`.
+    async fn find_newer_tag(platform: &Arc<Platform>, checked: &AppEntry) -> anyhow::Result<()> {
+        let status: r3v3rs3_api::platform::ImageUpdateStatus = serde_json::from_value(
+            serde_json::json!({ "update_available": true, "latest_tag": "1.28", "checked_at": 1 }),
+        )?;
+        super::super::image_check::auto_deploy_if_needed(platform, checked, &status).await
+    }
+
+    /// The image check reads an app, asks the registry and then saves the newer tag. An edit
+    /// of the administrator that lands while the registry answers must stay: the automatic
+    /// update changes the image and nothing else.
+    #[tokio::test]
+    async fn an_image_auto_update_keeps_an_edit_made_during_the_check() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let checked = checked_auto_deploy_app(&setup).await?;
+        let mut edited = checked.clone();
+        edited.spec.port = 8080;
+        edited.updated_at += 1;
+        setup.platform.store.update_app(&edited).await?;
+
+        find_newer_tag(&setup.platform, &checked).await?;
+        let stored = setup.platform.app(checked.id).await?;
+        assert_eq!(stored.spec.port, 8080, "the edit was lost");
+        let image = "nginx:1.28".parse()?;
+        assert_eq!(stored.spec.source, AppSource::Image { image });
+        Ok(())
+    }
+
+    /// The administrator moves the app to another image while the registry answers. The tag
+    /// that the check found belongs to the old image, so it must not be saved or deployed.
+    #[tokio::test]
+    async fn an_image_auto_update_leaves_an_app_that_changed_its_image() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let checked = checked_auto_deploy_app(&setup).await?;
+        let mut edited = checked.clone();
+        let image: r3v3rs3_api::container::ImageRef = "caddy:2".parse()?;
+        edited.spec.source = AppSource::Image { image };
+        edited.updated_at += 1;
+        setup.platform.store.update_app(&edited).await?;
+
+        find_newer_tag(&setup.platform, &checked).await?;
+        let stored = setup.platform.app(checked.id).await?;
+        assert_eq!(stored.spec.source, edited.spec.source);
+        let deployments = setup.platform.store.deployments(checked.id, 10).await?;
+        assert_eq!(deployments.len(), 1, "the old image was deployed");
+        Ok(())
+    }
+
     /// The image check found a newer image of the app.
     async fn auto_update(platform: &Arc<Platform>, id: ShortId) -> anyhow::Result<()> {
         let status: r3v3rs3_api::platform::ImageUpdateStatus = serde_json::from_value(
