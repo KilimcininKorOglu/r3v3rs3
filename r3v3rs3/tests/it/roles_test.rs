@@ -519,6 +519,66 @@ async fn forward_auth_ssrf_destinations_are_restricted() -> anyhow::Result<()> {
     .await
 }
 
+/// A proxy whose route `/admin` asks the auth service at `url`.
+fn route_forward_proxy(url: &str) -> Proxy {
+    let mut proxy = http_proxy("http://127.0.0.1:2/");
+    if let ProxyKind::Http(http) = &mut proxy.kind {
+        let mut route = http_route("/admin", "http://127.0.0.1:2/", None);
+        route.auth = Some(AuthPolicy::Forward(Box::new(ForwardAuth {
+            url: url.parse().unwrap(),
+            response_headers: vec!["X-Auth-User".into()],
+            timeout: Duration::from_secs(5),
+        })));
+        http.routes.push(route);
+    }
+    proxy
+}
+
+/// The proxies as the server keeps them, without their run time status.
+async fn stored_proxies(channels: &mut ServerChannels) -> anyhow::Result<Vec<(ShortId, Proxy)>> {
+    let entries = call_as(channels, caller(Role::Admin, None), GetProxyList).await??;
+    Ok(entries.into_iter().map(|e| (e.id, e.proxy)).collect())
+}
+
+/// Source: OWASP Server-Side Request Forgery Prevention. The authentication of a route replaces
+/// that of the proxy, so an account with a proxy list must not reach the services of the server
+/// through it either, and no account may reach the metadata service of the cloud provider.
+#[tokio::test]
+async fn the_forward_auth_url_of_a_route_is_restricted() -> anyhow::Result<()> {
+    let web_id: ShortId = "web".parse().unwrap();
+    with_server(restricted_storage(), |mut channels| async move {
+        let editor = caller(Role::Editor, web_only());
+        let admin = caller(Role::Admin, None);
+        let before = stored_proxies(&mut channels).await?;
+
+        let metadata = route_forward_proxy("http://169.254.169.254/latest/meta-data");
+        for url in [
+            "http://127.0.0.1:4180/",
+            "http://localhost/",
+            "http://[::1]/",
+        ] {
+            let local = route_forward_proxy(url);
+            assert_add_rejected(&mut channels, editor.clone(), local.clone()).await;
+            assert_update_rejected(&mut channels, editor.clone(), web_id, local).await;
+        }
+        assert_add_rejected(&mut channels, editor.clone(), metadata.clone()).await;
+        assert_add_rejected(&mut channels, admin.clone(), metadata).await;
+        assert_eq!(stored_proxies(&mut channels).await?, before);
+
+        let public = UpdateProxy {
+            entry: (web_id, route_forward_proxy("https://auth.example.com/")).into(),
+        };
+        call_as(&mut channels, editor, public).await??;
+        let local = AddProxy {
+            entry: route_forward_proxy("http://127.0.0.1:4180/"),
+            owner: None,
+        };
+        call_as(&mut channels, admin, local).await??;
+        Ok(())
+    })
+    .await
+}
+
 async fn status(
     client: &Client,
     addr: SocketAddr,

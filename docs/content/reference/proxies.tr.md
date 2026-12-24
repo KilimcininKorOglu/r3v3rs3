@@ -728,6 +728,8 @@ r3v3rs3 her istemci isteğinde doğrulama URL'ine bir `GET` isteği gönderir. B
 
 Doğrulama isteği, upstream istekleriyle aynı kök sertifikalara güvenir. Proxy'nin istemci sertifikasını da gönderir. Ayrıntılar için "Upstream istemci sertifikaları" bölümüne bakın.
 
+Proxy'nin ve route'un doğrulama URL'i bir cloud metadata adresi olamaz, örneğin `169.254.169.254`. Proxy listesi olan bir hesap, doğrulama URL'i sunucunun kendisini gösteren bir proxy'yi de kaydedemez. Loopback adresleri, `localhost` ve `.local` ile biten adlar sunucunun kendisi sayılır.
+
 ```toml
 [my-app]
 protocol = "http"

@@ -728,6 +728,8 @@ For each client request, r3v3rs3 sends a `GET` request to the auth URL. The auth
 
 The auth request trusts the same root certificates as the upstream requests. It sends the client certificate of the proxy, see "Upstream Client Certificates".
 
+The auth URL of a proxy and of a route cannot name a cloud metadata address, for example `169.254.169.254`. An account with a proxy list also cannot save a proxy whose auth URL names the server itself: a loopback address, `localhost` or a `.local` name.
+
 ```toml
 [my-app]
 protocol = "http"

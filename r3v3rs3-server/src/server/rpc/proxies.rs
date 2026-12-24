@@ -496,11 +496,20 @@ fn ensure_transparent_reachable(proxy: &Proxy, state: &ServerState) -> Result<()
     }
 }
 
+/// Checks the forward auth URL of the proxy and of each route, because the authentication of a
+/// route replaces that of the proxy.
 fn ensure_forward_auth_allowed(proxy: &Proxy, caller: &Caller) -> Result<(), Error> {
     let ProxyKind::Http(http) = &proxy.kind else {
         return Ok(());
     };
-    let AuthPolicy::Forward(forward) = &http.auth else {
+    let routes = http.routes.iter().filter_map(|route| route.auth.as_ref());
+    std::iter::once(&http.auth)
+        .chain(routes)
+        .try_for_each(|policy| ensure_auth_url_allowed(policy, caller))
+}
+
+fn ensure_auth_url_allowed(policy: &AuthPolicy, caller: &Caller) -> Result<(), Error> {
+    let AuthPolicy::Forward(forward) = policy else {
         return Ok(());
     };
     let host = forward.url.0.host_str().unwrap_or_default();
