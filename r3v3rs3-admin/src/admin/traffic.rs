@@ -12,6 +12,8 @@ use r3v3rs3_api::traffic::{
     AccessLogEntry, AccessLogQuery, ActiveConnectionInfo, HeaderEntry, RequestReplayRequest,
     RequestReplayResponse, TrafficGeoDistribution,
 };
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use std::net::SocketAddr;
 use tokio_stream::wrappers::BroadcastStream;
 
 /// Returns recent HTTP access logs matching the query filters, newest first.
@@ -195,36 +197,67 @@ fn is_blocked_domain(domain: &str) -> bool {
     SUFFIXES.iter().any(|suffix| trimmed.ends_with(suffix))
 }
 
-async fn validate_resolved_addrs(
-    host: &str,
-    port: u16,
-    allow_internal: bool,
-) -> Result<(), AppError> {
-    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
-        for socket_addr in addrs {
-            validate_ip_target(socket_addr.ip(), allow_internal)?;
-        }
+/// The DNS answer that passed the destination check. The client of a replay connects only to
+/// these addresses, so a second DNS answer cannot send it elsewhere.
+#[derive(Debug)]
+struct CheckedAddrs(Result<Vec<SocketAddr>, String>);
+
+impl Resolve for CheckedAddrs {
+    fn resolve(&self, _name: Name) -> Resolving {
+        let answer = match &self.0 {
+            Ok(addrs) => Ok(Box::new(addrs.clone().into_iter()) as Addrs),
+            Err(err) => Err(err.clone().into()),
+        };
+        Box::pin(std::future::ready(answer))
     }
-    Ok(())
 }
 
-async fn validate_replay_target(parsed: &url::Url, allow_internal: bool) -> Result<(), AppError> {
+async fn system_lookup(host: String, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+    Ok(addrs.collect())
+}
+
+/// Refuses a forbidden destination and returns the addresses that the replay may connect to.
+/// A failed lookup is not a refusal: it makes the request fail like any other connection error.
+async fn check_replay_target<F, Fut>(
+    parsed: &url::Url,
+    allow_internal: bool,
+    lookup: F,
+) -> Result<CheckedAddrs, AppError>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
+{
+    validate_replay_target(parsed, allow_internal)?;
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        // The client does not resolve an IP address.
+        return Ok(CheckedAddrs(Ok(Vec::new())));
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let answer = lookup(domain.to_string(), port).await;
+    for addr in answer.iter().flatten() {
+        validate_ip_target(addr.ip(), allow_internal)?;
+    }
+    Ok(CheckedAddrs(answer.map_err(|err| err.to_string())))
+}
+
+fn validate_replay_target(parsed: &url::Url, allow_internal: bool) -> Result<(), AppError> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(AppError::Anyhow(anyhow::anyhow!(
             "only http and https schemes are supported for replay"
         )));
     }
-    let domain = match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => return validate_ip_target(ip.into(), allow_internal),
-        Some(url::Host::Ipv6(ip)) => return validate_ip_target(ip.into(), allow_internal),
-        Some(url::Host::Domain(domain)) => domain,
-        None => {
-            return Err(AppError::Anyhow(anyhow::anyhow!(
-                "missing host in replay URL"
-            )));
-        }
-    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => validate_ip_target(ip.into(), allow_internal),
+        Some(url::Host::Ipv6(ip)) => validate_ip_target(ip.into(), allow_internal),
+        Some(url::Host::Domain(domain)) => validate_domain_target(domain, allow_internal),
+        None => Err(AppError::Anyhow(anyhow::anyhow!(
+            "missing host in replay URL"
+        ))),
+    }
+}
 
+fn validate_domain_target(domain: &str, allow_internal: bool) -> Result<(), AppError> {
     if is_cloud_metadata_domain(domain) {
         return Err(AppError::Anyhow(anyhow::anyhow!(
             "access to cloud metadata services is forbidden"
@@ -236,9 +269,7 @@ async fn validate_replay_target(parsed: &url::Url, allow_internal: bool) -> Resu
             "replay destination targets an internal domain"
         )));
     }
-
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    validate_resolved_addrs(domain, port, allow_internal).await
+    Ok(())
 }
 
 fn validate_ip_target(ip: std::net::IpAddr, allow_internal: bool) -> Result<(), AppError> {
@@ -273,28 +304,45 @@ pub async fn replay(
     caller
         .authorize(Permission::Admin)
         .map_err(AppError::from)?;
-    let parsed_url = url::Url::parse(&request.url)
-        .map_err(|e| AppError::Anyhow(anyhow::anyhow!("invalid replay URL: {e}")))?;
-    validate_replay_target(&parsed_url, request.allow_internal).await?;
+    send_replay(request, system_lookup).await.map(Json)
+}
 
+/// Builds the client of one replay. A proxy of the environment or a redirect would connect to an
+/// address that did not pass `check_replay_target`, so the client uses neither.
+fn replay_client(
+    request: &RequestReplayRequest,
+    addrs: CheckedAddrs,
+) -> Result<reqwest::Client, AppError> {
     let timeout =
         std::time::Duration::from_millis(request.timeout_ms.unwrap_or(10_000).clamp(500, 30_000));
-    let start = std::time::Instant::now();
-    // The address that a redirect names did not pass `validate_replay_target`.
-    let mut client_builder = reqwest::Client::builder()
+    reqwest::Client::builder()
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
-    if request.insecure_skip_verify {
-        client_builder = client_builder.danger_accept_invalid_certs(true);
-    }
-    let client = client_builder
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(addrs)
+        .danger_accept_invalid_certs(request.insecure_skip_verify)
         .build()
-        .map_err(|e| AppError::Anyhow(e.into()))?;
+        .map_err(|e| AppError::Anyhow(e.into()))
+}
+
+async fn send_replay<F, Fut>(
+    request: RequestReplayRequest,
+    lookup: F,
+) -> Result<RequestReplayResponse, AppError>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
+{
+    let parsed_url = url::Url::parse(&request.url)
+        .map_err(|e| AppError::Anyhow(anyhow::anyhow!("invalid replay URL: {e}")))?;
+    let addrs = check_replay_target(&parsed_url, request.allow_internal, lookup).await?;
+    let client = replay_client(&request, addrs)?;
+    let start = std::time::Instant::now();
 
     let method =
         reqwest::Method::from_bytes(request.method.as_bytes()).unwrap_or(reqwest::Method::GET);
 
-    let mut builder = client.request(method, &request.url);
+    let mut builder = client.request(method, parsed_url);
     for h in &request.headers {
         if !is_hop_by_hop_header(&h.name) {
             builder = builder.header(&h.name, &h.value);
@@ -314,23 +362,23 @@ pub async fn replay(
                 .map(|(k, v)| HeaderEntry::new(k.as_str(), v.to_str().unwrap_or_default()))
                 .collect();
             let body = res.text().await.unwrap_or_default();
-            Ok(Json(RequestReplayResponse {
+            Ok(RequestReplayResponse {
                 status,
                 latency_ms,
                 headers,
                 body,
                 error: None,
-            }))
+            })
         }
         Err(err) => {
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-            Ok(Json(RequestReplayResponse {
+            Ok(RequestReplayResponse {
                 status: 502,
                 latency_ms,
                 headers: Vec::new(),
                 body: String::new(),
                 error: Some(err.to_string()),
-            }))
+            })
         }
     }
 }
@@ -412,52 +460,111 @@ pub async fn priority_stats(
 mod tests {
     use super::*;
 
+    /// Starts a server on the loopback address that answers every request with its `Host` header.
+    async fn echo_host_server() -> SocketAddr {
+        // The server installs the provider at start; another test may have installed it already.
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+            let host = headers.get(axum::http::header::HOST);
+            host.map(|value| value.as_bytes().to_vec())
+                .unwrap_or_default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    fn replay_of(url: String) -> RequestReplayRequest {
+        RequestReplayRequest {
+            method: "GET".to_string(),
+            url,
+            headers: Vec::new(),
+            body: None,
+            timeout_ms: Some(5_000),
+            allow_internal: true,
+            insecure_skip_verify: false,
+        }
+    }
+
+    /// Source: OWASP SSRF Prevention (DNS pinning). A second lookup can return another address
+    /// than the one that was checked, so the request goes to the checked address itself. The
+    /// name exists only in the lookup of the test (RFC 6761 section 6.2 reserves `.test`).
     #[tokio::test]
-    async fn cloud_metadata_is_always_forbidden() {
+    async fn a_replay_connects_to_the_address_that_was_checked() {
+        let server = echo_host_server().await;
+        let port = server.port();
+        let request = replay_of(format!("http://replay.test:{port}/"));
+        let answer = send_replay(request, |host, asked_port| async move {
+            assert_eq!((host.as_str(), asked_port), ("replay.test", port));
+            Ok(vec![server])
+        })
+        .await
+        .map_err(|err| err.to_string())
+        .unwrap();
+        assert_eq!(answer.status, 200, "{answer:?}");
+        assert_eq!(answer.body, format!("replay.test:{port}"));
+    }
+
+    /// Source: OWASP SSRF Prevention. An address that could not be checked must not be used:
+    /// `localhost` resolves for everyone else, so only the refusal keeps the server unreached.
+    #[tokio::test]
+    async fn a_replay_is_not_sent_when_the_lookup_of_the_check_fails() {
+        let port = echo_host_server().await.port();
+        let request = replay_of(format!("http://localhost:{port}/"));
+        let failed = |_, _| std::future::ready(Err(std::io::Error::other("lookup failed")));
+        let answer = send_replay(request, failed)
+            .await
+            .map_err(|err| err.to_string())
+            .unwrap();
+        assert_eq!(answer.status, 502, "{answer:?}");
+        assert!(answer.body.is_empty(), "{answer:?}");
+        assert!(answer.error.is_some(), "{answer:?}");
+    }
+
+    #[test]
+    fn cloud_metadata_is_always_forbidden() {
         let meta_v4 = url::Url::parse("http://169.254.169.254/latest/meta-data").unwrap();
-        assert!(validate_replay_target(&meta_v4, false).await.is_err());
-        assert!(validate_replay_target(&meta_v4, true).await.is_err());
+        assert!(validate_replay_target(&meta_v4, false).is_err());
+        assert!(validate_replay_target(&meta_v4, true).is_err());
 
         let meta_domain =
             url::Url::parse("http://metadata.google.internal/computeMetadata/v1").unwrap();
-        assert!(validate_replay_target(&meta_domain, false).await.is_err());
-        assert!(validate_replay_target(&meta_domain, true).await.is_err());
+        assert!(validate_replay_target(&meta_domain, false).is_err());
+        assert!(validate_replay_target(&meta_domain, true).is_err());
     }
 
-    #[tokio::test]
-    async fn internal_and_loopback_destinations_require_allow_internal() {
+    #[test]
+    fn internal_and_loopback_destinations_require_allow_internal() {
         let loopback = url::Url::parse("http://127.0.0.1:8080/metrics").unwrap();
-        assert!(validate_replay_target(&loopback, false).await.is_err());
-        assert!(validate_replay_target(&loopback, true).await.is_ok());
+        assert!(validate_replay_target(&loopback, false).is_err());
+        assert!(validate_replay_target(&loopback, true).is_ok());
 
         let private_ip = url::Url::parse("http://10.0.1.5:8080/status").unwrap();
-        assert!(validate_replay_target(&private_ip, false).await.is_err());
-        assert!(validate_replay_target(&private_ip, true).await.is_ok());
+        assert!(validate_replay_target(&private_ip, false).is_err());
+        assert!(validate_replay_target(&private_ip, true).is_ok());
 
         let local_domain = url::Url::parse("http://localhost:3000/").unwrap();
-        assert!(validate_replay_target(&local_domain, false).await.is_err());
-        assert!(validate_replay_target(&local_domain, true).await.is_ok());
+        assert!(validate_replay_target(&local_domain, false).is_err());
+        assert!(validate_replay_target(&local_domain, true).is_ok());
     }
 
-    #[tokio::test]
-    async fn public_destinations_are_allowed() {
+    #[test]
+    fn public_destinations_are_allowed() {
         for url in [
             "https://93.184.216.34/test",
             "https://[2606:4700::1111]/test",
         ] {
             let public_url = url::Url::parse(url).unwrap();
-            assert!(
-                validate_replay_target(&public_url, false).await.is_ok(),
-                "{url}"
-            );
+            assert!(validate_replay_target(&public_url, false).is_ok(), "{url}");
         }
     }
 
     /// Source: RFC 3986 section 3.2.2 (an IPv6 address stands in brackets in a URL) and RFC 4291
     /// section 2.5.5.2 (`::ffff:a.b.c.d` is the IPv4 address `a.b.c.d`). Another spelling of a
     /// refused address must not open it (OWASP SSRF Prevention).
-    #[tokio::test]
-    async fn an_ipv6_literal_does_not_bypass_the_destination_check() {
+    #[test]
+    fn an_ipv6_literal_does_not_bypass_the_destination_check() {
         let mut accepted = Vec::new();
         for (url, allow_internal) in [
             ("http://[::1]:8080/", false),
@@ -469,10 +576,7 @@ mod tests {
             ("http://[fe80::1]/", true),
         ] {
             let parsed = url::Url::parse(url).unwrap();
-            if validate_replay_target(&parsed, allow_internal)
-                .await
-                .is_ok()
-            {
+            if validate_replay_target(&parsed, allow_internal).is_ok() {
                 accepted.push(url);
             }
         }
@@ -483,6 +587,6 @@ mod tests {
         assert!(validate_ip_target(mapped, true).is_err());
 
         let loopback = url::Url::parse("http://[::1]:8080/").unwrap();
-        assert!(validate_replay_target(&loopback, true).await.is_ok());
+        assert!(validate_replay_target(&loopback, true).is_ok());
     }
 }
