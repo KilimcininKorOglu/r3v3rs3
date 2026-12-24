@@ -295,19 +295,67 @@ async fn shared_compression_dictionary_serving_and_dcz_encoding() -> anyhow::Res
     .await
 }
 
+/// Requests the dictionary of a proxy with the access settings of `proxy` and returns the answer.
+async fn dictionary_answer(proxy: HttpProxy) -> anyhow::Result<(u16, HeaderMap, String)> {
+    let port = alloc_tcp_port().await?;
+    let proxy = HttpProxy {
+        routes: vec![http_route("/", "http://127.0.0.1:9", None)],
+        upgrade_insecure: false,
+        // Without an algorithm the compression is off and no dictionary is served at all.
+        compression: Compression {
+            algorithms: vec![CompressionAlgorithm::Zstd],
+            dictionaries: vec![users_dictionary()],
+            ..Default::default()
+        },
+        ..proxy
+    };
+    let config = TestStorage::builder()
+        .ports(vec![http_port_entry("plain", &port)])
+        .proxies(vec![http_proxy_entry("proxy1", "plain", proxy)])
+        .build();
+    let answer = Arc::new(Mutex::new(None));
+    let slot = answer.clone();
+    with_server(config, |_| async move {
+        let url = port.http_url("/.well-known/dict/users.dict");
+        let resp = reqwest::Client::new().get(url).send().await?;
+        let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+        *slot.lock().unwrap() = Some((status, headers, resp.text().await?));
+        Ok(())
+    })
+    .await?;
+    let answer = answer.lock().unwrap().take();
+    answer.context("the dictionary request got no answer")
+}
+
+/// A refused client gets the refusal of the route and nothing of the dictionary.
+fn assert_no_dictionary(answer: &(u16, HeaderMap, String), refusal: u16) {
+    let (status, headers, body) = answer;
+    assert_eq!(*status, refusal);
+    assert!(headers.get("use-as-dictionary").is_none());
+    assert!(!body.contains(DICT_RAW));
+}
+
 /// Source: access control comes before content (OWASP A01, broken access control). A dictionary
-/// holds content of the site, so a client that the IP filter or the authentication of the route
-/// refuses must get that refusal and not the dictionary.
+/// holds content of the site, so a client that the IP filter of the route refuses must get that
+/// refusal and not the dictionary.
 #[tokio::test]
-async fn a_refused_client_gets_no_dictionary() -> anyhow::Result<()> {
-    use r3v3rs3_api::policy::{AuthPolicy, BasicAuth, IpFilter};
+async fn a_client_that_the_ip_filter_refuses_gets_no_dictionary() -> anyhow::Result<()> {
     let filtered = HttpProxy {
-        ip_filter: IpFilter {
+        ip_filter: r3v3rs3_api::policy::IpFilter {
             deny: vec!["127.0.0.0/8".parse()?],
             ..Default::default()
         },
         ..Default::default()
     };
+    assert_no_dictionary(&dictionary_answer(filtered).await?, 403);
+    Ok(())
+}
+
+/// Source: as above, for the authentication of the route: a client without credentials gets the
+/// challenge (RFC 9110 section 15.5.2) and not the dictionary.
+#[tokio::test]
+async fn a_client_without_credentials_gets_no_dictionary() -> anyhow::Result<()> {
+    use r3v3rs3_api::policy::{AuthPolicy, BasicAuth};
     let protected = HttpProxy {
         auth: AuthPolicy::Basic(BasicAuth {
             realm: "Protected".into(),
@@ -316,33 +364,7 @@ async fn a_refused_client_gets_no_dictionary() -> anyhow::Result<()> {
         }),
         ..Default::default()
     };
-    for (proxy, refusal) in [(filtered, 403), (protected, 401)] {
-        let port = alloc_tcp_port().await?;
-        let proxy = HttpProxy {
-            routes: vec![http_route("/", "http://127.0.0.1:9", None)],
-            upgrade_insecure: false,
-            // Without an algorithm the compression is off and no dictionary is served at all.
-            compression: Compression {
-                algorithms: vec![CompressionAlgorithm::Zstd],
-                dictionaries: vec![users_dictionary()],
-                ..Default::default()
-            },
-            ..proxy
-        };
-        let config = TestStorage::builder()
-            .ports(vec![http_port_entry("plain", &port)])
-            .proxies(vec![http_proxy_entry("proxy1", "plain", proxy)])
-            .build();
-        with_server(config, |_| async move {
-            let url = port.http_url("/.well-known/dict/users.dict");
-            let resp = reqwest::Client::new().get(url).send().await?;
-            assert_eq!(resp.status(), refusal);
-            assert!(resp.headers().get("use-as-dictionary").is_none());
-            assert!(!resp.text().await?.contains(DICT_RAW));
-            Ok(())
-        })
-        .await?;
-    }
+    assert_no_dictionary(&dictionary_answer(protected).await?, 401);
     Ok(())
 }
 
