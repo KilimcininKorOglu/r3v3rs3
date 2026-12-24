@@ -3633,12 +3633,21 @@ async fn dr_bundle(base: &str, token: &str) -> anyhow::Result<Vec<u8>> {
     Ok(bundle.bytes().await?.to_vec())
 }
 
+/// Writes the database and the key of a server into `dir`. The test server keeps its state in
+/// memory, and a disaster recovery backup needs a state that a restore can open.
+async fn write_server_state(dir: &Path) -> anyhow::Result<()> {
+    let storage = r3v3rs3::config::sqlite::SqliteStorage::open(dir).await?;
+    storage.pool().close().await;
+    Ok(())
+}
+
 /// A wrong passphrase and a file that is no intact bundle are errors of the client (RFC 9110
 /// 15.5.1, 400 Bad Request), and the answer has to say so. An operator who gets a 500 looks for
 /// the fault in the server.
 #[tokio::test]
 async fn a_dr_upload_that_does_not_open_is_refused_as_bad_request() -> anyhow::Result<()> {
     let dir = TempDir::new("mcp-dr-refused")?;
+    write_server_state(&dir.0).await?;
     // Random content does not shrink, so the bundle has more than one encrypted chunk.
     let certs = dir.0.join("certs");
     std::fs::create_dir_all(&certs)?;
@@ -3764,6 +3773,7 @@ async fn assert_dr_download_matches(
 #[tokio::test]
 async fn the_dr_download_saves_the_whole_bundle() -> anyhow::Result<()> {
     let dir = TempDir::new("cli-dr-download")?;
+    write_server_state(&dir.0).await?;
     with_admin_config(&dir.0, mcp_config(), |addr| async move {
         let token = access_token(&addr).await?;
         let binary = client_binary()?;

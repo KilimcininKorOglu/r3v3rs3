@@ -58,6 +58,25 @@ pub(super) fn is_state_file(name: &str) -> bool {
     ROOT_CONFIG_FILES.contains(&name) && (name.ends_with(".db") || name.ends_with(".toml"))
 }
 
+/// Refuses a directory whose backup no server could restore: one without server state, such as a
+/// wrong path, and one that lost the key of its database. A release before the database had no key.
+fn ensure_server_state(config_dir: &Path) -> anyhow::Result<()> {
+    let holds = |name: &&str| config_dir.join(name).is_file();
+    let mut state = ROOT_CONFIG_FILES.iter().filter(|name| is_state_file(name));
+    anyhow::ensure!(
+        state.any(holds),
+        "{} holds no server state",
+        config_dir.display()
+    );
+    let has_key = [KEY_FILE, "platform.key"].iter().any(holds);
+    anyhow::ensure!(
+        has_key || !DATABASES.iter().any(holds),
+        "{} holds a database without its key file {KEY_FILE}",
+        config_dir.display()
+    );
+    Ok(())
+}
+
 /// The content of a file at the root of the bundle.
 enum Content {
     Bytes(Vec<u8>),
@@ -221,6 +240,7 @@ pub(super) async fn write_bundle(
     dest: &Path,
     passphrase: &str,
 ) -> anyhow::Result<WrittenBundle> {
+    ensure_server_state(config_dir)?;
     let snapshots = SnapshotDir::create(config_dir).await?;
     let root = read_root_files(config_dir, &snapshots.dir.0).await?;
     let out = Scratch::new(parent_dir(dest)).await?;
@@ -787,6 +807,39 @@ mod tests {
         }
     }
 
+    /// The requirement: a reported backup can be restored. A wrong directory and a database whose
+    /// key is lost make no backup and stay as they are.
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_restored_makes_no_backup() {
+        let empty = Scratch::new("no_state");
+        let certs_only = Scratch::new("certs_only");
+        fs::create_dir(certs_only.path().join("certs")).unwrap();
+        fs::write(certs_only.path().join("certs/site.pem"), b"CERT").unwrap();
+        let without_key = stopped_state("lost_key", "bundled").await;
+        fs::remove_file(without_key.path().join("r3v3rs3.key")).unwrap();
+        for source in [&empty, &certs_only, &without_key] {
+            let before = all_files(source.path());
+            let entries = fs::read_dir(source.path()).unwrap().count();
+            let result = run_cli_backup(source.path(), None, PASS, false).await;
+            assert!(result.is_err(), "{} made a backup", source.path().display());
+            assert!(all_files(source.path()) == before);
+            assert_eq!(fs::read_dir(source.path()).unwrap().count(), entries);
+        }
+    }
+
+    /// Releases before the database kept the state in config files and had no key. Their backup
+    /// restores, so the check of the state must not refuse it.
+    #[tokio::test]
+    async fn a_state_of_config_files_makes_a_backup_that_restores() {
+        let source = Scratch::new("config_files");
+        fs::write(source.path().join("config.toml"), b"").unwrap();
+        let bundle = source.path().join("state.r3bundle");
+        write_bundle(source.path(), &bundle, PASS).await.unwrap();
+        let target = Scratch::new("config_files_target");
+        run_cli_restore(&bundle, target.path(), PASS).await.unwrap();
+        assert!(target.path().join("r3v3rs3.db").is_file());
+    }
+
     /// The requirement: an upload that a killed process left goes at the next start. The start
     /// removes the files of an upload that is still open here.
     #[tokio::test]
@@ -965,6 +1018,7 @@ mod tests {
         // Create a dummy .db-shm file and config.toml
         fs::write(temp_dir.join("r3v3rs3.db-shm"), b"dummy shm").unwrap();
         fs::write(temp_dir.join("config.toml"), b"key = 'val'").unwrap();
+        fs::write(temp_dir.join("r3v3rs3.key"), b"dummy key").unwrap();
 
         let files = collect_bundle_files(&temp_dir).await.unwrap();
         let filenames: Vec<String> = files.into_iter().map(|(name, _)| name).collect();
@@ -1005,6 +1059,7 @@ mod tests {
     async fn the_bundled_database_holds_rows_still_in_the_wal() {
         let temp_dir = Scratch::new("wal_rows");
         let db_path = temp_dir.path().join("r3v3rs3.db");
+        fs::write(temp_dir.path().join("r3v3rs3.key"), b"dummy key").unwrap();
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
             .create_if_missing(true)
@@ -1054,7 +1109,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_file_fails_the_backup() {
         use std::os::unix::fs::PermissionsExt as _;
-        let temp_dir = Scratch::new("unreadable");
+        let temp_dir = stopped_state("unreadable", "bundled").await;
         let certs = temp_dir.path().join("certs");
         fs::create_dir_all(&certs).unwrap();
         let key = certs.join("site.key");
