@@ -214,31 +214,36 @@ async fn validate_replay_target(parsed: &url::Url, allow_internal: bool) -> Resu
             "only http and https schemes are supported for replay"
         )));
     }
-    let host_str = parsed
-        .host_str()
-        .ok_or_else(|| AppError::Anyhow(anyhow::anyhow!("missing host in replay URL")))?;
+    let domain = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => return validate_ip_target(ip.into(), allow_internal),
+        Some(url::Host::Ipv6(ip)) => return validate_ip_target(ip.into(), allow_internal),
+        Some(url::Host::Domain(domain)) => domain,
+        None => {
+            return Err(AppError::Anyhow(anyhow::anyhow!(
+                "missing host in replay URL"
+            )));
+        }
+    };
 
-    if let Ok(ip) = host_str.parse::<std::net::IpAddr>() {
-        return validate_ip_target(ip, allow_internal);
-    }
-
-    if is_cloud_metadata_domain(host_str) {
+    if is_cloud_metadata_domain(domain) {
         return Err(AppError::Anyhow(anyhow::anyhow!(
             "access to cloud metadata services is forbidden"
         )));
     }
 
-    if is_blocked_domain(host_str) && !allow_internal {
+    if is_blocked_domain(domain) && !allow_internal {
         return Err(AppError::Anyhow(anyhow::anyhow!(
             "replay destination targets an internal domain"
         )));
     }
 
     let port = parsed.port_or_known_default().unwrap_or(80);
-    validate_resolved_addrs(host_str, port, allow_internal).await
+    validate_resolved_addrs(domain, port, allow_internal).await
 }
 
 fn validate_ip_target(ip: std::net::IpAddr, allow_internal: bool) -> Result<(), AppError> {
+    // `::ffff:a.b.c.d` reaches the IPv4 address `a.b.c.d`.
+    let ip = ip.to_canonical();
     if is_cloud_metadata(ip) {
         return Err(AppError::Anyhow(anyhow::anyhow!(
             "access to cloud metadata services is forbidden"
@@ -436,7 +441,48 @@ mod tests {
 
     #[tokio::test]
     async fn public_destinations_are_allowed() {
-        let public_url = url::Url::parse("https://93.184.216.34/test").unwrap();
-        assert!(validate_replay_target(&public_url, false).await.is_ok());
+        for url in [
+            "https://93.184.216.34/test",
+            "https://[2606:4700::1111]/test",
+        ] {
+            let public_url = url::Url::parse(url).unwrap();
+            assert!(
+                validate_replay_target(&public_url, false).await.is_ok(),
+                "{url}"
+            );
+        }
+    }
+
+    /// Source: RFC 3986 section 3.2.2 (an IPv6 address stands in brackets in a URL) and RFC 4291
+    /// section 2.5.5.2 (`::ffff:a.b.c.d` is the IPv4 address `a.b.c.d`). Another spelling of a
+    /// refused address must not open it (OWASP SSRF Prevention).
+    #[tokio::test]
+    async fn an_ipv6_literal_does_not_bypass_the_destination_check() {
+        let mut accepted = Vec::new();
+        for (url, allow_internal) in [
+            ("http://[::1]:8080/", false),
+            ("http://[::]:8080/", false),
+            ("http://[fd00::5]/", false),
+            ("http://[::ffff:127.0.0.1]:8080/", false),
+            ("http://[::ffff:10.0.1.5]/", false),
+            ("http://[::ffff:169.254.169.254]/latest/meta-data/", true),
+            ("http://[fe80::1]/", true),
+        ] {
+            let parsed = url::Url::parse(url).unwrap();
+            if validate_replay_target(&parsed, allow_internal)
+                .await
+                .is_ok()
+            {
+                accepted.push(url);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+
+        // A DNS answer can hold the mapped form too.
+        let mapped = "::ffff:169.254.169.254".parse().unwrap();
+        assert!(validate_ip_target(mapped, true).is_err());
+
+        let loopback = url::Url::parse("http://[::1]:8080/").unwrap();
+        assert!(validate_replay_target(&loopback, true).await.is_ok());
     }
 }
