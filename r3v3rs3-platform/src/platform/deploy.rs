@@ -86,6 +86,10 @@ struct PreviousCompose {
     deployment: ShortId,
     source: ComposeBuild,
     port: u16,
+    /// The spec of the deployment and the target of the app, which name its database.
+    spec: AppSpec,
+    app_target: ShortId,
+    /// The variables without the connection of the database, which each target adds.
     env: Vec<EnvVar>,
     container: ContainerName,
     targets: Vec<ShortId>,
@@ -141,7 +145,23 @@ pub(super) async fn until_cancelled<T>(
     result.unwrap_or_else(|| Err(anyhow!(CANCELLED)))
 }
 
+/// The app of a deployment as the user of a database.
+struct DatabaseUser<'a> {
+    app: ShortId,
+    /// The target of the app, where its database must run too.
+    target: ShortId,
+    spec: &'a AppSpec,
+}
+
 impl Job {
+    fn database_user(&self) -> DatabaseUser<'_> {
+        DatabaseUser {
+            app: self.app,
+            target: self.app_target,
+            spec: &self.spec,
+        }
+    }
+
     /// Fails after a cancellation. A step that must not stop halfway checks it before its start.
     fn ensure_active(&self) -> anyhow::Result<()> {
         ensure!(!self.cancel.is_cancelled(), CANCELLED);
@@ -775,10 +795,12 @@ impl Platform {
         source: &ComposeBuild,
         changes: &mut Changes,
     ) -> anyhow::Result<()> {
-        let env = self.effective_env(job).await?;
+        let app_env = self.effective_env(job).await?;
         changes.previous = self.previous_compose(job.app).await;
+        let user = job.database_user();
         for target in job.spec.targets_or_default(job.app_target) {
             let backend = self.backend(target);
+            let env = self.compose_env(&app_env, &user, &*backend.runtime).await?;
             let compose = ComposeJob {
                 runner: &*backend.compose,
                 app: job.app,
@@ -786,6 +808,7 @@ impl Platform {
                 port: job.spec.port,
                 source,
                 env: &env,
+                shared_network: job.spec.uses_database.is_some(),
                 container: &job.container,
             };
             self.start_services(job, target, &compose, changes).await?;
@@ -841,6 +864,8 @@ impl Platform {
             deployment: prev_id,
             source,
             port: prev_spec.port,
+            spec: prev_spec,
+            app_target: app_entry.target,
             env,
             container,
             targets,
@@ -862,19 +887,51 @@ impl Platform {
         Ok(())
     }
 
+    /// The variables of a Compose deployment on one target: those of the app and the connection
+    /// of its database. A variable of the connection replaces one of the app with its name.
+    async fn compose_env(
+        &self,
+        app_env: &[EnvVar],
+        user: &DatabaseUser<'_>,
+        runtime: &dyn ContainerRuntime,
+    ) -> anyhow::Result<Vec<EnvVar>> {
+        let mut env = app_env.to_vec();
+        merge_env_vars(&mut env, self.database_env(user, runtime).await?);
+        Ok(env)
+    }
+
+    /// Starts the services of the previous deployment on one target again.
+    async fn restore_previous(
+        &self,
+        app: ShortId,
+        prev: &PreviousCompose,
+        backend: &Backend,
+    ) -> anyhow::Result<()> {
+        let user = DatabaseUser {
+            app,
+            target: prev.app_target,
+            spec: &prev.spec,
+        };
+        let env = self
+            .compose_env(&prev.env, &user, &*backend.runtime)
+            .await?;
+        let compose = ComposeJob {
+            runner: &*backend.compose,
+            app,
+            deployment: prev.deployment,
+            port: prev.port,
+            source: &prev.source,
+            env: &env,
+            shared_network: prev.spec.uses_database.is_some(),
+            container: &prev.container,
+        };
+        self.restore_services(&compose, prev.stopped).await
+    }
+
     async fn rollback_previous_compose(&self, app: ShortId, prev: &PreviousCompose) {
         for &target in &prev.targets {
             let backend = self.backend(target);
-            let compose = ComposeJob {
-                runner: &*backend.compose,
-                app,
-                deployment: prev.deployment,
-                port: prev.port,
-                source: &prev.source,
-                env: &prev.env,
-                container: &prev.container,
-            };
-            if let Err(err) = self.restore_services(&compose, prev.stopped).await {
+            if let Err(err) = self.restore_previous(app, prev, &backend).await {
                 error!(
                     app = %app,
                     deployment = %prev.deployment,
@@ -1151,7 +1208,8 @@ impl Platform {
         network: &NetworkName,
     ) -> anyhow::Result<ContainerSpec> {
         let mut env = self.effective_env(job).await?;
-        env.extend(self.database_env(job, runtime).await?);
+        let user = job.database_user();
+        env.extend(self.database_env(&user, runtime).await?);
         // The archive is derived at deploy time, so a database that ran before archiving gets
         // it on its next deployment without a change of its stored spec.
         let archive = super::wal::archives(job.spec.database.as_deref(), job.app_target);
@@ -1325,10 +1383,10 @@ impl Platform {
     /// its replicas by their host names and container ports.
     async fn database_env(
         &self,
-        job: &Job,
+        user: &DatabaseUser<'_>,
         runtime: &dyn ContainerRuntime,
     ) -> anyhow::Result<Vec<EnvVar>> {
-        let Some(db_id) = job.spec.uses_database else {
+        let Some(db_id) = user.spec.uses_database else {
             return Ok(Vec::new());
         };
         let db = self.app(db_id).await?;
@@ -1337,14 +1395,14 @@ impl Platform {
         };
         let info = r3v3rs3_api::platform::engine_info(&engine)
             .ok_or_else(|| anyhow!("the engine {} is not in the database catalog", engine))?;
-        if db.target != job.app_target {
+        if db.target != user.target {
             bail!(
                 "the database {} runs on another target than the app",
                 db.name
             );
         }
         ensure_database_running(runtime, db_id, &db.name).await?;
-        let credentials = self.database_credentials(&db, job, &info).await?;
+        let credentials = self.database_credentials(&db, user, &info).await?;
         let replicas = self.running_replicas(db_id, runtime).await;
         let primary = (app_host(db_id), db.spec.port);
         connection_env(connection_values(&info, &primary, &credentials, &replicas))
@@ -1355,22 +1413,22 @@ impl Platform {
     async fn database_credentials(
         &self,
         db: &AppEntry,
-        job: &Job,
+        user: &DatabaseUser<'_>,
         info: &r3v3rs3_api::platform::EngineInfo,
     ) -> anyhow::Result<super::tenant::Credentials> {
         if super::tenant::is_shared(db) {
-            let tenant =
-                super::tenant::tenant_name(job.app, job.spec.project_id, job.spec.environment_id);
+            let (project, environment) = (user.spec.project_id, user.spec.environment_id);
+            let tenant = super::tenant::tenant_name(user.app, project, environment);
             return self.ensure_tenant(db.id, &tenant).await;
         }
-        Self::check_database_scope(db, job)?;
+        Self::check_database_scope(db, user)?;
         let password = self.open_password(db.id, info).await?;
         Ok(super::tenant::Credentials::root(info, password))
     }
 
-    fn check_database_scope(db: &AppEntry, job: &Job) -> anyhow::Result<()> {
-        if db.spec.project_id != job.spec.project_id
-            || db.spec.environment_id != job.spec.environment_id
+    fn check_database_scope(db: &AppEntry, user: &DatabaseUser<'_>) -> anyhow::Result<()> {
+        if db.spec.project_id != user.spec.project_id
+            || db.spec.environment_id != user.spec.environment_id
         {
             bail!(
                 "the database {} belongs to a different project or environment",
@@ -2973,6 +3031,83 @@ mod tests {
         let err = platform.delete_app(db_id).await.unwrap_err();
         let err = err.downcast::<Error>().context("an api error")?;
         assert!(matches!(err, Error::DatabaseInUse { .. }), "{err}");
+        Ok(())
+    }
+
+    /// The Compose app `stack` of `compose_request` on a platform whose database `main-db` runs
+    /// with the root password `s3cret`. Both belong to one project environment, so the app
+    /// connects as root. Returns the setup and the id of the database.
+    async fn setup_compose_with_database() -> anyhow::Result<(Setup, ShortId)> {
+        catalog();
+        let setup = setup_with(compose_request()?).await?;
+        let scope = test_project(&setup.platform, "Shop").await?;
+        let (db, _) = running_database(&setup.platform, scope).await?;
+        let mut stack = AppRequest {
+            name: setup.app.name.clone(),
+            target: setup.app.target,
+            spec: setup.app.spec.clone(),
+        };
+        (stack.spec.project_id, stack.spec.environment_id) = scope;
+        stack.spec.uses_database = Some(db.id);
+        setup.platform.update_app(setup.app.id, stack, 3).await?;
+        Ok((setup, db.id))
+    }
+
+    /// The `DATABASE_URL` of `main-db`: the database answers to its host name on the shared
+    /// network, on its container port.
+    fn database_url(db: ShortId) -> (String, String) {
+        let url = format!("postgres://postgres:s3cret@{}:5432/postgres", app_host(db));
+        ("DATABASE_URL".to_string(), url)
+    }
+
+    /// `uses_database` gives an app the connection of its database. A Compose app must get it
+    /// like an image app: as variables that its Compose file can interpolate and that its
+    /// traffic service receives, with that service on the shared network, where the database
+    /// answers. The values stay out of the override file, which is on the disk.
+    #[tokio::test]
+    async fn a_compose_deployment_gets_the_connection_of_its_database() -> anyhow::Result<()> {
+        let (setup, db) = setup_compose_with_database().await?;
+        let entry = deploy(&setup).await?;
+        assert_eq!(entry.status, DeploymentStatus::Running, "{entry:?}");
+        let env = setup.compose.state().env.clone();
+        assert!(env.contains(&database_url(db)));
+        assert!(env.contains(&("POSTGRES_HOST".to_string(), app_host(db))));
+
+        let written = std::fs::read(checkout_dir(&setup, &entry).join(OVERRIDE_FILE))?;
+        let text = String::from_utf8(written)?;
+        assert!(!text.contains("s3cret"));
+        let document: serde_json::Value =
+            serde_json::from_str(&text.replacen("!override ", "", 1))?;
+        let web = &document["services"]["web"];
+        let names = web["environment"]
+            .as_array()
+            .context("the variable names")?;
+        assert!(names.contains(&"DATABASE_URL".into()), "{names:?}");
+        assert!(web["networks"].get(SHARED_NETWORK).is_some(), "{web}");
+        Ok(())
+    }
+
+    /// A failed deployment starts the services of the previous one again. They must get the
+    /// connection of the database again, or the restored app runs without its database.
+    #[tokio::test]
+    async fn the_restored_compose_services_keep_the_connection_of_their_database()
+    -> anyhow::Result<()> {
+        let (setup, db) = setup_compose_with_database().await?;
+        let first = deploy(&setup).await?;
+        assert_eq!(first.status, DeploymentStatus::Running, "{first:?}");
+
+        setup.runtime.state().host_port = app_server(503).await?;
+        let failed = deploy(&setup).await?;
+        assert_eq!(failed.status, DeploymentStatus::Failed);
+        let project = project(&setup);
+        let calls = ["config", "up", "config", "up", "up"].map(|call| format!("{call} {project}"));
+        {
+            let compose = setup.compose.state();
+            assert_eq!(compose.calls, calls);
+            assert!(compose.env.contains(&database_url(db)));
+        }
+        let first = container_of(&setup, &first);
+        assert!(setup.runtime.names().contains(&first));
         Ok(())
     }
 

@@ -3,7 +3,7 @@
 //! changed services, so a Compose app deploys by recreate, not blue-green.
 
 use super::build::remove_dir;
-use super::deploy::{DEPLOYMENT_LABEL, until_cancelled};
+use super::deploy::{DEPLOYMENT_LABEL, SHARED_NETWORK, until_cancelled};
 use super::{Backend, Platform};
 use crate::agent::executor::RESOURCE_PREFIX;
 use crate::build::compose::{ComposeModel, ComposePort, ComposeProject, ComposeRunner};
@@ -74,6 +74,9 @@ pub(super) struct ComposeJob<'a> {
     pub port: u16,
     pub source: &'a ComposeBuild,
     pub env: &'a [EnvVar],
+    /// Whether the traffic service joins the shared network, where the database of the app
+    /// answers to its host name.
+    pub shared_network: bool,
     /// The name of the container of the traffic service.
     pub container: &'a ContainerName,
 }
@@ -185,7 +188,8 @@ impl Platform {
         let model = job
             .runner
             .config(&project(&name, dir, &files, job.env))
-            .await?;
+            .await
+            .map_err(|err| network_mode_error(job, err))?;
         check_ports(&model, &job.source.service, job.port)?;
         Ok(files)
     }
@@ -344,14 +348,15 @@ fn compose_file(checkout: &Path, file: Option<&RelPath>) -> anyhow::Result<PathB
 
 /// The file that gives the traffic service its container name, its labels, its port on
 /// 127.0.0.1 and the variables of the app. It names the variables only, so their values stay in
-/// the environment of the `docker` process and never reach the disk.
+/// the environment of the `docker` process and never reach the disk. An app with a database
+/// also gets the shared network for its traffic service.
 fn override_document(job: &ComposeJob<'_>) -> Value {
     let env = job
         .env
         .iter()
         .map(|var| Value::from(var.key.as_str()))
         .collect::<Vec<_>>();
-    let service = json!({
+    let mut service = json!({
         "container_name": job.container.as_str(),
         "labels": {
             APP_LABEL: job.app.to_string(),
@@ -360,9 +365,31 @@ fn override_document(job: &ComposeJob<'_>) -> Value {
         "ports": [format!("127.0.0.1::{}", job.port)],
         "environment": env,
     });
+    let mut document = Map::new();
+    if job.shared_network {
+        // A service with a `networks` key leaves the default network of its project, so the
+        // file names that network too: the other services reach the traffic service on it.
+        service["networks"] = json!({ "default": {}, SHARED_NETWORK: {} });
+        let shared = json!({ "external": true, "name": SHARED_NETWORK });
+        document.insert("networks".into(), json!({ SHARED_NETWORK: shared }));
+    }
     let mut services = Map::new();
     services.insert(job.source.service.to_string(), service);
-    json!({ "services": services })
+    document.insert("services".into(), Value::Object(services));
+    Value::Object(document)
+}
+
+/// Docker refuses a service that sets `network_mode` and gets the networks of the override
+/// file. Its message names neither the database nor that file, so this one names the cause.
+fn network_mode_error(job: &ComposeJob<'_>, err: anyhow::Error) -> anyhow::Error {
+    if !job.shared_network || !format!("{err:#}").contains("network_mode") {
+        return err;
+    }
+    err.context(format!(
+        "the service {} sets network_mode, so it cannot join the network of the database of \
+         the app; remove network_mode from the Compose file or the database from the app",
+        job.source.service
+    ))
 }
 
 /// The override document as YAML in the flow style. The `!override` tag replaces the ports of the
@@ -471,8 +498,64 @@ mod tests {
             port: 8080,
             source,
             env,
+            shared_network: false,
             container,
         })
+    }
+
+    /// The decision for a Compose app with a database: its traffic service joins the shared
+    /// network of the platform and keeps the default network of its project. Measured with
+    /// `docker compose config`: a `networks` key that names only the shared network takes the
+    /// service off the default network. An app without a database gets no `networks` key, so
+    /// its Compose file keeps its own networks.
+    #[test]
+    fn the_override_joins_the_shared_network_only_for_an_app_with_a_database() -> anyhow::Result<()>
+    {
+        let source = source(None)?;
+        let container = "r3v3rs3-bcd-fgh-jkl-mnp".parse()?;
+        let runner = crate::build::compose::DockerCompose::new("unix:///var/run/docker.sock");
+        let mut job = job(&runner, &source, &[], &container)?;
+        let document = override_document(&job);
+        assert!(document.get("networks").is_none(), "{document}");
+        assert!(document["services"]["web"].get("networks").is_none());
+
+        job.shared_network = true;
+        let document = override_document(&job);
+        let joined = json!({ "default": {}, "r3v3rs3-shared": {} });
+        assert_eq!(document["services"]["web"]["networks"], joined);
+        let external = json!({ "external": true, "name": "r3v3rs3-shared" });
+        assert_eq!(document["networks"], json!({ "r3v3rs3-shared": external }));
+        assert!(override_text(&job)?.contains("\"ports\":!override ["));
+        Ok(())
+    }
+
+    /// The message of `docker compose config` for a traffic service with `network_mode: host`
+    /// and the networks of the override file, as Docker Compose v5.5.0 printed it. The
+    /// deployment must name the database as the cause; another failure and an app without a
+    /// database keep their message.
+    #[test]
+    fn a_service_with_network_mode_names_the_database_of_the_app() -> anyhow::Result<()> {
+        const DOCKER: &str = "docker failed with exit status: 1: service web declares mutually \
+                              exclusive `network_mode` and `networks`: invalid compose project";
+        let source = source(None)?;
+        let container = "r3v3rs3-bcd-fgh-jkl-mnp".parse()?;
+        let runner = crate::build::compose::DockerCompose::new("unix:///var/run/docker.sock");
+        let mut job = job(&runner, &source, &[], &container)?;
+        let plain = format!("{:#}", network_mode_error(&job, anyhow::anyhow!(DOCKER)));
+        assert_eq!(plain, DOCKER);
+
+        job.shared_network = true;
+        let named = format!("{:#}", network_mode_error(&job, anyhow::anyhow!(DOCKER)));
+        assert!(
+            named.contains("the service web sets network_mode"),
+            "{named}"
+        );
+        assert!(named.contains("the database of the app"), "{named}");
+        assert!(named.ends_with(DOCKER), "{named}");
+        let other = "docker failed with exit status: 1: yaml: line 3: mapping values";
+        let kept = format!("{:#}", network_mode_error(&job, anyhow::anyhow!(other)));
+        assert_eq!(kept, other);
+        Ok(())
     }
 
     /// Writes the file `host` and a checkout whose `compose.yaml` is a link to it.
