@@ -18,8 +18,9 @@ use tracing::error;
     operation_id = "get_store",
     responses((status = 200, description = "The app store catalog.", body = StoreResponse), ErrorResponses)
 )]
-pub async fn get() -> Json<StoreResponse> {
-    Json(appstore::response())
+pub async fn get(Extension(caller): Extension<Caller>) -> Result<Json<StoreResponse>, AppError> {
+    caller.authorize_platform(Permission::Read)?;
+    Ok(Json(appstore::response()))
 }
 
 /// Downloads the app store catalog from the repository and applies it.

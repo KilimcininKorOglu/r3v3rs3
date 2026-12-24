@@ -3892,12 +3892,15 @@ impl McpServer {
 
     /// View the App Store catalog.
     #[tool(
-        description = "Show the App Store catalog: every one-click app with its catalog id, name, description, category, image or Compose source, container port and the environment template a Compose app asks for. Pass a catalog id to `install_store_app`. Takes no arguments. Read-only; any account can call it."
+        description = "Show the App Store catalog: every one-click app with its catalog id, name, description, category, image or Compose source, container port and the environment template a Compose app asks for. Pass a catalog id to `install_store_app`. Takes no arguments. Read-only; an account with a proxy list gets no access."
     )]
     async fn get_store(
         &self,
-        Extension(_parts): Extension<Parts>,
+        Extension(parts): Extension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
+        caller_of(&parts)?
+            .authorize_platform(crate::accounts::Permission::Read)
+            .map_err(any_error)?;
         let response = crate::appstore::response();
         json_result(response)
     }

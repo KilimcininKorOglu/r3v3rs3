@@ -263,6 +263,11 @@ async fn check_read_access(addr: SocketAddr, viewer: &str, scoped: &str) -> anyh
     );
     let (status, _) = send(addr, Method::GET, APPS, scoped, None).await?;
     assert_eq!(status, 403);
+    // The app store is a platform route (the reference names it among them), so the same
+    // refusal holds for its catalog.
+    let (status, _) = send(addr, Method::GET, "/api/store", scoped, None).await?;
+    assert_eq!(status, 403);
+    get(addr, "/api/store", viewer).await?;
     let body = Some(app("shop", "local"));
     let (status, _) = send(addr, Method::POST, APPS, viewer, body).await?;
     assert_eq!(status, 403);
