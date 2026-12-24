@@ -761,7 +761,7 @@ Each route with this authentication serves these endpoints below its path. For t
 | `.r3v3rs3/auth/login`  | `POST` | Checks the username, the password and the TOTP code, then sets the session cookie. |
 | `.r3v3rs3/auth/logout` | `POST` | Ends the session and removes the session cookie.                                   |
 
-Only a page of the same scheme, host and port can sign the visitor out. A sign-out request from any other page, also from a sibling subdomain, gets `403 Forbidden` and the session stays. On plain HTTP, a page with the `Referrer-Policy: no-referrer` header cannot sign the visitor out, because the browser then does not tell which site the request comes from. The `strict` security header profile sends this header. HTTPS sites are not affected.
+Only a page of the same scheme, host and port can sign the visitor out. A sign-out request from any other page, also from a sibling subdomain, gets `403 Forbidden` and the session stays. On plain HTTP, a page with the `Referrer-Policy: no-referrer` header cannot sign the visitor out, because the browser then does not tell which site the request comes from. The `strict` and `api_only` security header profiles send this header. HTTPS sites are not affected.
 
 The TOTP code is required only for accounts with TOTP. The session cookie `r3v3rs3_session` has the `HttpOnly` and `SameSite=Lax` attributes, and the `Secure` attribute on HTTPS and HTTP/3. It has no `Domain` attribute, and r3v3rs3 accepts a session only on the host where the client signed in. r3v3rs3 removes the session cookie before it sends the request to the upstream server.
 
