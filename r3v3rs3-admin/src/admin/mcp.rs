@@ -6832,7 +6832,7 @@ impl McpServer {
         let count = monitor
             .run_check(&self.state, params.domain.as_deref())
             .await
-            .map_err(|e| ErrorData::internal_error(format!("CT log check failed: {e}"), None))?;
+            .map_err(tool_error)?;
 
         let record = AuditRecord::new(AuditAction::CheckCtNow).summary(format!(
             "Triggered Certificate Transparency check via MCP, {count} new rogue certs found"

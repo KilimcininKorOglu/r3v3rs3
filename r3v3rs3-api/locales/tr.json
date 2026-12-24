@@ -653,6 +653,7 @@
   "error.compression_dictionary_not_found": "Sıkıştırma sözlüğü bulunamadı: {id}",
   "error.connection_not_found": "Aktif bağlantı bulunamadı: {id}",
   "error.ct_check_failed": "Sertifika Şeffaflığı denetimi başarısız: {reason}",
+  "error.ct_check_running": "Bir Sertifika Şeffaflığı denetimi zaten sürüyor. Bitmesini bekleyin.",
   "error.ct_entry_not_found": "Sertifika Şeffaflığı kaydı bulunamadı: {id}",
   "error.invalid_oidc_config": "Geçersiz OIDC ayarları: {reason}",
   "error.invalid_fixed_status": "Sabit yanıtın durum kodu 200, 400, 403, 404, 410, 429, 451, 500, 502 veya 503 olmalıdır: {status}",

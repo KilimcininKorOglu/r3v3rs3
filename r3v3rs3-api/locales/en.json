@@ -653,6 +653,7 @@
   "error.compression_dictionary_not_found": "Compression dictionary not found: {id}",
   "error.connection_not_found": "Active connection not found: {id}",
   "error.ct_check_failed": "Certificate Transparency check failed: {reason}",
+  "error.ct_check_running": "A Certificate Transparency check is already running. Wait until it ends.",
   "error.ct_entry_not_found": "Certificate Transparency entry not found: {id}",
   "error.invalid_oidc_config": "Invalid OIDC settings: {reason}",
   "error.invalid_fixed_status": "Fixed response status must be 200, 400, 403, 404, 410, 429, 451, 500, 502 or 503: {status}",

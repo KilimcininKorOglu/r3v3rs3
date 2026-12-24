@@ -13,8 +13,9 @@ use serde_derive::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tracing::warn;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tracing::{debug, warn};
 
 static CT_STATES: Mutex<Option<HashMap<PathBuf, Arc<CtMonitorState>>>> = Mutex::new(None);
 const MAX_ENTRIES_CAPACITY: usize = 500;
@@ -49,7 +50,8 @@ pub struct CtMonitorState {
     config: Mutex<CtMonitorConfig>,
     entries: Mutex<Vec<CtLogEntry>>,
     status: Mutex<CtMonitorStatus>,
-    last_runtime_check: Mutex<Option<Instant>>,
+    /// The one permit of the running check. A check that ends early gives it back too.
+    check_permit: Semaphore,
 }
 
 impl CtMonitorState {
@@ -76,7 +78,7 @@ impl CtMonitorState {
             config: Mutex::new(config),
             entries: Mutex::new(entries),
             status: Mutex::new(status),
-            last_runtime_check: Mutex::new(None),
+            check_permit: Semaphore::new(1),
         }
     }
 
@@ -104,6 +106,9 @@ impl CtMonitorState {
         let entries = self.entries.lock().unwrap();
         st.active_rogue_alerts_count = count_active_rogues(&entries);
         st.total_entries_count = entries.len();
+        if self.check_permit.available_permits() == 0 {
+            st.last_check_status = "checking".to_string();
+        }
         st
     }
 
@@ -135,25 +140,25 @@ impl CtMonitorState {
         Ok(())
     }
 
+    /// Queries the CT log and returns the number of new rogue certificates. Only one check runs at
+    /// a time; a second one gets [`Error::CtCheckRunning`].
     pub async fn run_check(
         &self,
         state: &AppState,
         specific_domain: Option<&str>,
     ) -> Result<usize, Error> {
+        let _permit = self
+            .check_permit
+            .try_acquire()
+            .map_err(|_| Error::CtCheckRunning)?;
         let config = self.get_config();
         let domains = collect_target_domains(state, &config, specific_domain).await;
         if domains.is_empty() {
             return Ok(0);
         }
 
-        self.update_status_checking(&domains);
-        let client = match build_http_client() {
-            Ok(c) => c,
-            Err(e) => {
-                *self.last_runtime_check.lock().unwrap() = None;
-                return Err(Error::CtCheckFailed { reason: e });
-            }
-        };
+        self.status.lock().unwrap().monitored_domains = domains.clone();
+        let client = build_http_client().map_err(|reason| Error::CtCheckFailed { reason })?;
 
         let mut newly_discovered_rogues = Vec::new();
         let mut fetch_errors = Vec::new();
@@ -175,12 +180,18 @@ impl CtMonitorState {
         self.finalize_status(now_unix, &fetch_errors, &config);
         self.persist_to_disk();
 
-        dispatch_rogue_notifications(state, &newly_discovered_rogues).await;
-        if !fetch_errors.is_empty() && newly_discovered_rogues.is_empty() {
-            dispatch_failure_notification(state, &fetch_errors.join(", ")).await;
-        }
+        let new_rogues = newly_discovered_rogues.len();
+        // The entries are known from now on, so no later check reports them again. A task of its
+        // own sends the alerts also when the caller of this check leaves.
+        let state = state.clone();
+        tokio::spawn(async move {
+            dispatch_rogue_notifications(&state, &newly_discovered_rogues).await;
+            if !fetch_errors.is_empty() && newly_discovered_rogues.is_empty() {
+                dispatch_failure_notification(&state, &fetch_errors.join(", ")).await;
+            }
+        });
 
-        Ok(newly_discovered_rogues.len())
+        Ok(new_rogues)
     }
 
     fn integrate_entries(&self, found: Vec<CtLogEntry>) -> Vec<CtLogEntry> {
@@ -206,22 +217,6 @@ impl CtMonitorState {
         new_rogues
     }
 
-    fn update_status_checking(&self, domains: &[String]) {
-        let mut st = self.status.lock().unwrap();
-        st.last_check_status = "checking".to_string();
-        st.monitored_domains = domains.to_vec();
-        *self.last_runtime_check.lock().unwrap() = Some(Instant::now());
-    }
-
-    pub fn is_check_in_progress(&self) -> bool {
-        if let Some(started_at) = *self.last_runtime_check.lock().unwrap()
-            && started_at.elapsed() < Duration::from_secs(600)
-        {
-            return true;
-        }
-        false
-    }
-
     fn finalize_status(&self, now: i64, errors: &[String], config: &CtMonitorConfig) {
         let mut st = self.status.lock().unwrap();
         st.last_check_at = Some(now);
@@ -234,7 +229,6 @@ impl CtMonitorState {
             st.last_check_status = "partial_error".to_string();
             st.last_error = Some(errors.join("; "));
         }
-        *self.last_runtime_check.lock().unwrap() = None;
     }
 
     fn persist_to_disk(&self) {
@@ -535,10 +529,6 @@ async fn check_scheduled_tick(state: &AppState, config_dir: &Path) {
         return;
     }
 
-    if monitor.is_check_in_progress() {
-        return;
-    }
-
     let status = monitor.get_status();
     let now = current_unix_timestamp();
     let should_run = match status.next_check_at {
@@ -546,14 +536,15 @@ async fn check_scheduled_tick(state: &AppState, config_dir: &Path) {
         None => true,
     };
 
-    if should_run {
-        let _ = monitor.run_check(state, None).await;
+    if should_run && let Err(err) = monitor.run_check(state, None).await {
+        debug!(error = %err, "the scheduled CT check did not run; the next tick tries again");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// A CT log server that answers `[]` after `delay`, on a local port.
     async fn slow_ct_log(delay: Duration) -> CtMonitorConfig {
@@ -646,22 +637,6 @@ mod tests {
             let next = monitor.get_status().next_check_at.unwrap();
             assert!(next >= now + earliest, "{interval}: {next}");
         }
-    }
-
-    #[test]
-    fn test_is_check_in_progress() {
-        let unique = hex::encode(rand::random::<[u8; 8]>());
-        let temp_dir = std::env::temp_dir().join(format!("ct-test-{unique}"));
-        let monitor = CtMonitorState::new(temp_dir.clone());
-        assert!(!monitor.is_check_in_progress());
-
-        *monitor.last_runtime_check.lock().unwrap() = Some(Instant::now());
-        assert!(monitor.is_check_in_progress());
-
-        *monitor.last_runtime_check.lock().unwrap() = None;
-        assert!(!monitor.is_check_in_progress());
-
-        let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]

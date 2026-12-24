@@ -433,6 +433,7 @@ mod tests {
                 id: "conn".parse().unwrap(),
             },
             Error::CtCheckFailed { reason: text() },
+            Error::CtCheckRunning,
             Error::CtEntryNotFound { id: text() },
         ]
     }

@@ -12,10 +12,17 @@ use reqwest::{Client, StatusCode};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
-use common::{TestStorage, admin_session_cookie, alloc_tcp_port, wait_for_listener};
+use common::{TestStorage, admin_session_cookie, alloc_tcp_port, wait_for_listener, wait_until};
 
 struct TempDir(PathBuf);
 
@@ -177,6 +184,176 @@ async fn test_ct_check_and_dismiss_flow() -> anyhow::Result<()> {
         let status: CtMonitorStatus = res.json().await?;
         assert_eq!(status.active_rogue_alerts_count, 0);
 
+        Ok(())
+    })
+    .await
+}
+
+/// A CT log that holds every query until the test releases it.
+struct HeldLog {
+    url: String,
+    queries: Arc<AtomicUsize>,
+    release: Arc<Semaphore>,
+}
+
+impl HeldLog {
+    async fn start() -> anyhow::Result<Self> {
+        r3v3rs3_api::ct::allow_local_ct_urls_for_tests();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let log = Self {
+            url: format!("http://{}/?q={{domain}}", listener.local_addr()?),
+            queries: Arc::default(),
+            release: Arc::new(Semaphore::new(0)),
+        };
+        let (queries, release) = (log.queries.clone(), log.release.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(answer_when_released(
+                    stream,
+                    queries.clone(),
+                    release.clone(),
+                ));
+            }
+        });
+        Ok(log)
+    }
+
+    fn queries(&self) -> usize {
+        self.queries.load(Ordering::SeqCst)
+    }
+
+    /// Lets every held and later query answer.
+    fn release(&self) {
+        self.release.add_permits(100);
+    }
+}
+
+/// Answers one query with an empty log after the release. A caller that left closes the
+/// connection, so a failed write is no error here.
+async fn answer_when_released(
+    mut stream: TcpStream,
+    queries: Arc<AtomicUsize>,
+    release: Arc<Semaphore>,
+) -> anyhow::Result<()> {
+    let mut request = [0u8; 1024];
+    anyhow::ensure!(stream.read(&mut request).await? > 0, "no query arrived");
+    queries.fetch_add(1, Ordering::SeqCst);
+    release.acquire().await?.forget();
+    let answer = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]";
+    stream.write_all(answer.as_bytes()).await?;
+    Ok(())
+}
+
+/// The CT part of the admin API, as the signed-in administrator.
+#[derive(Clone)]
+struct CtApi {
+    client: Client,
+    base: String,
+    cookie: String,
+}
+
+impl CtApi {
+    /// Signs in and makes `log` the CT log of the monitor.
+    async fn start(addr: SocketAddr, log: &HeldLog, domains: &[&str]) -> anyhow::Result<Self> {
+        let api = Self {
+            // A check that waits for the held log must fail the test, not hang it.
+            client: Client::builder().timeout(Duration::from_secs(10)).build()?,
+            base: format!("http://{addr}/api/certs/ct"),
+            cookie: admin_session_cookie(addr).await?,
+        };
+        let config = CtMonitorConfig {
+            monitored_domains: domains.iter().map(|domain| domain.to_string()).collect(),
+            auto_discover_domains: false,
+            ct_api_url: Some(log.url.clone()),
+            ..Default::default()
+        };
+        let res = api
+            .client
+            .put(format!("{}/config", api.base))
+            .header(COOKIE, &api.cookie)
+            .json(&UpdateCtConfigRequest { config })
+            .send()
+            .await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        Ok(api)
+    }
+
+    async fn check(&self) -> reqwest::Result<StatusCode> {
+        let url = format!("{}/check?domain=example.com", self.base);
+        let request = self.client.post(url).header(COOKIE, &self.cookie);
+        Ok(request.send().await?.status())
+    }
+
+    /// Starts a check in a task and returns when its first query is at `log`.
+    async fn start_check(
+        &self,
+        log: &HeldLog,
+    ) -> anyhow::Result<JoinHandle<reqwest::Result<StatusCode>>> {
+        let api = self.clone();
+        let check = tokio::spawn(async move { api.check().await });
+        wait_until(|| async { Ok(log.queries() == 1) }, "the check never ran").await?;
+        Ok(check)
+    }
+
+    async fn status(&self) -> anyhow::Result<CtMonitorStatus> {
+        let request = self.client.get(format!("{}/status", self.base));
+        Ok(request
+            .header(COOKIE, &self.cookie)
+            .send()
+            .await?
+            .json()
+            .await?)
+    }
+
+    async fn is_checking(&self) -> anyhow::Result<bool> {
+        Ok(self.status().await?.last_check_status == "checking")
+    }
+}
+
+/// Source: overlapping checks multiply the queries against the public CT log and write the same
+/// state, so only one check runs at a time. A request that conflicts with the current state gets
+/// a 409 (RFC 9110 section 15.5.10).
+#[tokio::test]
+async fn a_second_ct_check_is_refused_while_one_runs() -> anyhow::Result<()> {
+    let dir = TempDir::new("ct-single")?;
+    let log = HeldLog::start().await?;
+    with_admin(&dir.0, |addr| async move {
+        let api = CtApi::start(addr, &log, &["example.com"]).await?;
+        let first = api.start_check(&log).await?;
+
+        assert_eq!(api.check().await?, StatusCode::CONFLICT);
+        assert_eq!(log.queries(), 1);
+        assert!(api.is_checking().await?);
+
+        log.release();
+        assert_eq!(first.await??, StatusCode::OK);
+        assert!(!api.is_checking().await?);
+        Ok(())
+    })
+    .await
+}
+
+/// Source: the scheduled monitor skips its checks while one runs. A caller that leaves in the
+/// middle of a check must not leave the monitor in that state.
+#[tokio::test]
+async fn a_ct_check_whose_caller_left_does_not_block_the_next_one() -> anyhow::Result<()> {
+    let dir = TempDir::new("ct-left")?;
+    let log = HeldLog::start().await?;
+    with_admin(&dir.0, |addr| async move {
+        let api = CtApi::start(addr, &log, &["example.com"]).await?;
+        let first = api.start_check(&log).await?;
+        assert!(api.is_checking().await?);
+
+        first.abort();
+        assert!(first.await.is_err_and(|err| err.is_cancelled()));
+        wait_until(
+            || async { Ok(!api.is_checking().await?) },
+            "the monitor still reports a check that nobody runs",
+        )
+        .await?;
+
+        log.release();
+        assert_eq!(api.check().await?, StatusCode::OK);
         Ok(())
     })
     .await

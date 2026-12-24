@@ -633,6 +633,9 @@ pub enum Error {
     #[error("certificate transparency check failed: {reason}")]
     CtCheckFailed { reason: String },
 
+    #[error("a certificate transparency check is already running")]
+    CtCheckRunning,
+
     #[error("certificate transparency entry not found: {id}")]
     CtEntryNotFound { id: String },
 }
@@ -663,6 +666,7 @@ impl Error {
             | Self::AppNameExists { .. }
             | Self::AppBusy { .. }
             | Self::UpgradeRunning
+            | Self::CtCheckRunning
             | Self::TargetNameExists { .. }
             | Self::GitConnectionNameExists { .. }
             | Self::GitConnectionNotConnected { .. }
