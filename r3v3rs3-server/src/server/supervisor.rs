@@ -5,6 +5,7 @@
 //! changes, and asks for its status as a heartbeat. The server of the master opens and closes the
 //! sockets.
 
+use crate::args::LogArgs;
 use crate::command::ServerCommand;
 use crate::fdmanifest::ListenerFd;
 use crate::ipc::{
@@ -43,12 +44,20 @@ const STOP_MARGIN: Duration = Duration::from_secs(2);
 /// How often the master looks whether a worker that it stops has ended.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The program of the worker process and what it gets on its command line.
+pub struct WorkerProgram {
+    pub exe: std::path::PathBuf,
+    /// Names the configuration and the log directory.
+    pub app_info: AppInfo,
+    /// The log settings of the master, so the worker writes to the same files.
+    pub logging: LogArgs,
+}
+
 /// Runs the supervisor until the master shuts down and the worker finished its requests.
 pub fn run(
     bus_tx: broadcast::Sender<ServerEvent>,
     command: mpsc::Sender<ServerCommand>,
-    exe: std::path::PathBuf,
-    app_info: AppInfo,
+    program: WorkerProgram,
 ) -> impl Future<Output = anyhow::Result<()>> + Send {
     // The caller waits for this future at the stop, so a stop before its first poll must not get
     // lost.
@@ -59,7 +68,7 @@ pub fn run(
         // The loop reads no event while it starts a worker or waits out the backoff, which takes up
         // to a minute.
         let result = tokio::select! {
-            result = supervise(&mut worker, events, bus_tx, command, exe, app_info) => result,
+            result = supervise(&mut worker, events, bus_tx, command, program) => result,
             () = stop => Ok(()),
         };
         worker.stop().await;
@@ -211,8 +220,7 @@ async fn supervise(
     mut events: broadcast::Receiver<ServerEvent>,
     bus_tx: broadcast::Sender<ServerEvent>,
     command: mpsc::Sender<ServerCommand>,
-    exe: std::path::PathBuf,
-    app_info: AppInfo,
+    program: WorkerProgram,
 ) -> anyhow::Result<()> {
     // The workers serve the ports, so this process stops accepting.
     command.send(ServerCommand::SuspendListeners).await?;
@@ -225,7 +233,7 @@ async fn supervise(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if worker.child.is_none() {
-            spawn_worker(worker, &exe, &app_info, &command, &mut backoff).await;
+            spawn_worker(worker, &program, &command, &mut backoff).await;
             continue;
         }
         let runs = tokio::select! {
@@ -374,13 +382,12 @@ async fn forward_order(
 /// the loop tries again. Only an answer of the worker resets the backoff.
 async fn spawn_worker(
     worker: &mut Worker,
-    exe: &std::path::Path,
-    app_info: &AppInfo,
+    program: &WorkerProgram,
     command: &mpsc::Sender<ServerCommand>,
     backoff: &mut Duration,
 ) {
     info!("starting a worker");
-    match start_worker(exe, app_info, command).await {
+    match start_worker(program, command).await {
         Ok(started) => *worker = started,
         Err(err) => {
             error!(%err, "failed to start a worker, retrying");
@@ -477,8 +484,7 @@ impl Drop for KillOnDrop {
 /// Starts the worker process and the tasks that drive its channel. The state of the master is the
 /// first message, and the ping after it tells when the worker uses it.
 async fn start_worker(
-    exe: &std::path::Path,
-    app_info: &AppInfo,
+    program: &WorkerProgram,
     command: &mpsc::Sender<ServerCommand>,
 ) -> anyhow::Result<Worker> {
     let snapshot = snapshot(command)
@@ -486,7 +492,7 @@ async fn start_worker(
         .context("the server did not answer the configuration request")?;
     let (ipc, worker_half) = UnixStream::pair()?;
     let writer = ipc.try_clone()?;
-    let child = worker_command(exe, app_info, worker_half.as_raw_fd())
+    let child = worker_command(program, worker_half.as_raw_fd())
         .spawn()
         .map(KillOnDrop)
         .context("failed to spawn the worker")?;
@@ -516,12 +522,9 @@ async fn start_worker(
 }
 
 /// Builds the worker process command that reads its IPC socket on descriptor 3.
-fn worker_command(
-    exe: &std::path::Path,
-    app_info: &AppInfo,
-    ipc_fd: std::os::fd::RawFd,
-) -> std::process::Command {
-    let mut command = std::process::Command::new(exe);
+fn worker_command(program: &WorkerProgram, ipc_fd: std::os::fd::RawFd) -> std::process::Command {
+    let app_info = &program.app_info;
+    let mut command = std::process::Command::new(&program.exe);
     command
         .args([
             "worker",
@@ -532,6 +535,7 @@ fn worker_command(
             "--log-dir",
             &app_info.log_path.display().to_string(),
         ])
+        .args(program.logging.to_flags())
         .stdin(std::process::Stdio::null());
     // SAFETY: between fork and exec the closure calls only dup2 and fcntl, which are
     // async-signal-safe, and it allocates nothing.
@@ -618,6 +622,15 @@ mod tests {
     use super::*;
     use crate::fdmanifest::ListenerProto;
     use r3v3rs3_api::app::AppConfig;
+
+    /// The worker program `exe` with `dir` as its configuration and log directory.
+    fn program(exe: std::path::PathBuf, dir: &std::path::Path) -> WorkerProgram {
+        WorkerProgram {
+            exe,
+            app_info: crate::config::app_info("0.0.0-test", dir, dir),
+            logging: LogArgs::default(),
+        }
+    }
 
     /// A configuration with one HTTP-01 challenge.
     fn config(token: &str) -> WorkerConfig {
@@ -732,9 +745,8 @@ mod tests {
         let (events, _) = broadcast::channel(4);
         let (command, mut commands) = mpsc::channel(4);
         let exe = std::path::PathBuf::from("/nonexistent/r3-server");
-        let dir = std::path::Path::new("/nonexistent");
-        let app_info = crate::config::app_info("0.0.0-test", dir, dir);
-        let supervisor = tokio::spawn(run(events.clone(), command, exe, app_info));
+        let program = program(exe, std::path::Path::new("/nonexistent"));
+        let supervisor = tokio::spawn(run(events.clone(), command, program));
         // The start of the worker fails after this answer.
         while let Some(command) = commands.recv().await {
             if let ServerCommand::WorkerConfigSnapshot { reply } = command {
@@ -797,8 +809,7 @@ mod tests {
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
             let (events, _) = broadcast::channel(4);
             let (command, commands) = mpsc::channel(4);
-            let app_info = crate::config::app_info("0.0.0-test", &dir, &dir);
-            let supervisor = tokio::spawn(run(events.clone(), command, exe, app_info));
+            let supervisor = tokio::spawn(run(events.clone(), command, program(exe, &dir)));
             Self {
                 dir,
                 events,

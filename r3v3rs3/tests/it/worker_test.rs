@@ -421,7 +421,18 @@ pub(crate) async fn supervise(
     proxy_port: common::TestPort,
     storage: common::TestStorage,
 ) -> anyhow::Result<Supervised> {
+    supervise_logging(name, proxy_port, storage, Default::default()).await
+}
+
+/// Like [`supervise`], with the log settings of the master.
+async fn supervise_logging(
+    name: &str,
+    proxy_port: common::TestPort,
+    storage: common::TestStorage,
+    logging: r3v3rs3::args::LogArgs,
+) -> anyhow::Result<Supervised> {
     use r3v3rs3::server::Server;
+    use r3v3rs3::server::supervisor::WorkerProgram;
 
     let log_dir = std::env::temp_dir().join(format!("r3v3rs3-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&log_dir)?;
@@ -433,8 +444,11 @@ pub(crate) async fn supervise(
     let supervisor = r3v3rs3::server::supervisor::run(
         channels.event.clone(),
         channels.command.clone(),
-        std::path::PathBuf::from(env!("CARGO_BIN_EXE_r3-server")),
-        app_info,
+        WorkerProgram {
+            exe: env!("CARGO_BIN_EXE_r3-server").into(),
+            app_info,
+            logging,
+        },
     );
     // The runtime state of the worker flows into the event stream of the master: the worker
     // announces its configuration over the IPC channel once it serves.
@@ -986,6 +1000,69 @@ async fn check_unquarantine_serves(
         served(url, "203.0.113.82").await,
         "the unquarantined client was refused"
     );
+    Ok(())
+}
+
+/// Whether a file of the directory whose name starts with `prefix` holds the text.
+fn log_file_holds(dir: &std::path::Path, prefix: &str, text: &str) -> anyhow::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(prefix)
+            && std::fs::read_to_string(entry.path())?.contains(text)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Waits up to 10 seconds until the log file holds the text, because the worker writes its files
+/// from a thread of its own.
+async fn wait_for_log(dir: &std::path::Path, prefix: &str, text: &str) -> anyhow::Result<()> {
+    for _ in 0..100 {
+        if log_file_holds(dir, prefix, text)? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("no {prefix} file holds {text:?}")
+}
+
+/// Requirement: the log settings of the server hold for every process of it. The worker serves the
+/// port, so its access log goes into the file of `--access-log` in the format of `--log-format`,
+/// and what it logs about the port is on the log page, which reads `log.db`. The master of this
+/// test runs inside the test, so only the worker writes to this log directory.
+#[tokio::test]
+async fn a_worker_writes_to_the_logs_of_the_master() -> anyhow::Result<()> {
+    let proxy_port = alloc_tcp_port().await?;
+    let proxy = http_proxy_with(Default::default()).await?;
+    let storage = common::TestStorage::builder()
+        .ports(vec![common::http_port_entry("test", &proxy_port)])
+        .proxies(vec![common::http_proxy_entry("test2", "test", proxy)])
+        .build();
+    let logging = r3v3rs3::args::LogArgs {
+        log: Some("server.log".into()),
+        access_log: Some("requests.log".into()),
+        log_format: r3v3rs3::log::LogFormat::Json,
+        ..Default::default()
+    };
+    let master = supervise_logging("wlogs", proxy_port, storage, logging).await?;
+    let url = master.url()?.join("/seen-by-the-worker")?;
+    assert!(served(&url, "198.51.100.84").await, "the worker is down");
+
+    let checked = check_worker_logs(&master.log_dir).await;
+    master.stop().await?;
+    checked
+}
+
+async fn check_worker_logs(log_dir: &std::path::Path) -> anyhow::Result<()> {
+    wait_for_log(log_dir, "server.log.", "the worker starts").await?;
+    wait_for_log(log_dir, "requests.log.", "/seen-by-the-worker").await?;
+    // Every line of the JSON format is one JSON object.
+    assert!(log_file_holds(log_dir, "requests.log.", "{\"timestamp\"")?);
+    let reader = r3v3rs3::admin::logs::LogReader::new(&log_dir.join("log.db")).await?;
+    let rows = reader.fetch_system_log("test", None, None, None).await?;
+    assert!(!rows.is_empty(), "the log page shows nothing of the worker");
     Ok(())
 }
 

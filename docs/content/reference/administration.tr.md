@@ -151,6 +151,8 @@ Log dizini bu dosyaları ve log sayfasıyla denetim kaydının veritabanı olan 
 
 Log seviyesini değiştirmek için `R3V3RS3_LOG_LEVEL`, `R3V3RS3_ACCESS_LOG_LEVEL` ortam değişkenlerini veya `--log-level`, `--access-log-level` komut satırı seçeneklerini kullanın. Varsayılan seviye `info` olur. `off` log'u kapatır. `R3V3RS3_LOG_FORMAT` veya `--log-format` iki log için `text` (varsayılan) veya `json` biçimini seçer.
 
+Worker modunda worker, master'ın log ayarlarını alır. Aynı dosyalara ve aynı `log.db` dosyasına yazar. Bu yüzden log sayfası, worker'ın bir port veya proxy için yazdığı log'ları da gösterir.
+
 İki log da proxy'den geçen isteğin veya upstream sunucunun URL'sini gösterirken secret'ların yerine `[REDACTED]` yazar. Host'tan önceki kullanıcı adı ve parola ile sorgu dizgisinde [adı secret sayılan](#webui-trafik-akisi-paneli) her alanın değeri gizlenir. Proxy durumu, sağlık kontrolü hataları ve sunucu sağlığıyla ilgili log satırları [sorgudaki her değeri](@/reference/proxies.tr.md#sunucu-url-lerindeki-secret-lar) gizler.
 
 ## Gerçek Zamanlı Trafik Akışı ve Canlı Erişim Logu

@@ -151,6 +151,8 @@ The log directory holds these files and `log.db`, the database of the log page a
 
 Set the log level with the `R3V3RS3_LOG_LEVEL`, `R3V3RS3_ACCESS_LOG_LEVEL` environment variable or the `--log-level`, `--access-log-level` command-line option. The default level is `info`, and `off` turns a log off. `R3V3RS3_LOG_FORMAT` or `--log-format` selects `text` (the default) or `json` for both logs.
 
+With worker mode, the worker gets the log settings of the master. It writes to the same files and to the same `log.db`, so the log page also shows what the worker logs about a port or a proxy.
+
 Both logs show the URL of a proxied request or of an upstream server with `[REDACTED]` in the place of its secrets: the user name and the password before the host, and every field with a [secret name](#webui-traffic-view) in the query string. The proxy status, its health check errors and the log lines about the health of a server hide [every value of the query](@/reference/proxies.md#secrets-in-server-urls).
 
 ## Live Access Log Streaming & Traffic Inspection

@@ -1,6 +1,6 @@
 use crate::log::LogFormat;
-use clap::{Args, Parser, Subcommand};
-use std::{net::SocketAddr, path::PathBuf};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::{ffi::OsString, net::SocketAddr, path::PathBuf};
 use tracing_subscriber::filter::LevelFilter;
 
 #[derive(Parser)]
@@ -138,18 +138,14 @@ pub struct WorkerArgs {
     #[clap(long, short = 'd', value_name = "DIR", env = "R3V3RS3_LOG_DIR")]
     pub log_dir: Option<PathBuf>,
 
-    #[clap(
-        long,
-        short,
-        value_name = "LEVEL",
-        default_value = "info",
-        env = "R3V3RS3_LOG_LEVEL"
-    )]
-    pub log_level: LevelFilter,
+    #[command(flatten)]
+    pub logging: LogArgs,
 }
 
-#[derive(Args)]
-pub struct StartArgs {
+/// Where the server writes its logs, and which lines. The master hands its own values to the
+/// worker, so both write to the same files.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct LogArgs {
     #[clap(long, value_name = "FILE", env = "R3V3RS3_LOG")]
     pub log: Option<PathBuf>,
 
@@ -182,6 +178,46 @@ pub struct StartArgs {
         env = "R3V3RS3_LOG_FORMAT"
     )]
     pub log_format: LogFormat,
+}
+
+impl Default for LogArgs {
+    fn default() -> Self {
+        Self {
+            log: None,
+            access_log: None,
+            log_level: LevelFilter::INFO,
+            access_log_level: LevelFilter::INFO,
+            log_format: LogFormat::Text,
+        }
+    }
+}
+
+impl LogArgs {
+    /// The command line flags that give another process the same settings.
+    pub fn to_flags(&self) -> Vec<OsString> {
+        let mut flags = vec![
+            format!("--log-level={}", self.log_level).into(),
+            format!("--access-log-level={}", self.access_log_level).into(),
+        ];
+        if let Some(format) = self.log_format.to_possible_value() {
+            flags.push(format!("--log-format={}", format.get_name()).into());
+        }
+        let files = [("--log=", &self.log), ("--access-log=", &self.access_log)];
+        for (name, file) in files {
+            if let Some(file) = file {
+                let mut flag = OsString::from(name);
+                flag.push(file);
+                flags.push(flag);
+            }
+        }
+        flags
+    }
+}
+
+#[derive(Args)]
+pub struct StartArgs {
+    #[command(flatten)]
+    pub logging: LogArgs,
 
     #[clap(
         long,

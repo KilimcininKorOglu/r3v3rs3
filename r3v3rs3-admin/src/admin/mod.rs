@@ -87,7 +87,7 @@ mod git;
 mod grpc;
 pub(crate) mod health;
 mod hooks;
-mod logs;
+pub mod logs;
 mod mcp;
 mod metrics;
 mod oauth;

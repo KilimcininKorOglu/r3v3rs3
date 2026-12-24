@@ -7,8 +7,7 @@ use r3v3rs3::agent::client::{AgentClient, AgentTiming};
 use r3v3rs3::agent::compose::AgentCompose;
 use r3v3rs3::agent::executor::Executor;
 use r3v3rs3::agent::token::EnrollmentToken;
-use r3v3rs3::args::StartArgs;
-use r3v3rs3::args::{AgentArgs, Command};
+use r3v3rs3::args::{AgentArgs, Command, LogArgs, StartArgs};
 use r3v3rs3::build::compose::DockerCompose;
 use r3v3rs3::command::ServerCommand;
 use r3v3rs3::config::new_appinfo;
@@ -17,6 +16,7 @@ use r3v3rs3::config::storage::Storage;
 use r3v3rs3::log::DatabaseLayer;
 use r3v3rs3::platform::dr_restore::{apply_pending_restore, discard_uploads, has_pending_restore};
 use r3v3rs3::runtime::docker::DockerCli;
+use r3v3rs3::server::supervisor::WorkerProgram;
 use r3v3rs3::server::upgrade::{Handover, Inherited, ProcessRequest, UPGRADE_IPC_FD};
 use r3v3rs3::server::{Server, ServerChannels};
 use r3v3rs3_api::app::{AppConfig, AppInfo};
@@ -117,13 +117,10 @@ async fn agent(args: AgentArgs) -> anyhow::Result<()> {
 
 /// Serves the listeners that a master process hands over over the IPC socket.
 async fn worker(args: r3v3rs3::args::WorkerArgs) -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(args.log_level)
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
     let config_dir = get_config_dir(args.config_dir)?;
     let log_dir = get_log_dir(args.log_dir)?;
     r3v3rs3::server::worker::ensure_dirs(&config_dir, &log_dir)?;
+    let _log_guards = init_logging(&args.logging, &log_dir).await?;
     info!("the worker starts");
     let stopped = stop_signal_without_master()?;
     tokio::select! {
@@ -164,17 +161,17 @@ async fn read_local_config(config_dir: &Path) -> anyhow::Result<AppConfig> {
 type LogGuards = (Option<WorkerGuard>, Option<WorkerGuard>);
 
 /// Starts the log file, the access log file and the log database.
-async fn init_logging(args: &mut StartArgs, log_dir: &Path) -> anyhow::Result<LogGuards> {
+async fn init_logging(args: &LogArgs, log_dir: &Path) -> anyhow::Result<LogGuards> {
     let (log, log_guard) = r3v3rs3::log::create_layer(
         log_dir,
-        args.log.take(),
+        args.log.clone(),
         "r3v3rs3.log",
         args.log_level,
         args.log_format,
     )?;
     let (access_log, access_guard) = r3v3rs3::log::create_layer(
         log_dir,
-        args.access_log.take(),
+        args.access_log.clone(),
         "access.log",
         args.access_log_level,
         args.log_format,
@@ -272,7 +269,7 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
         channels.command.clone(),
         server.update_check_interval(),
     );
-    let supervisor = spawn_supervisor(&app_info, &local, &channels)?;
+    let supervisor = spawn_supervisor(&app_info, args.logging, &local, &channels)?;
     // The workers serve the ports, so the worker master hands no ports to a new process, and an
     // upgrade restarts it. The listener of the WebUI travels with the ports of a master upgrade,
     // so the new process serves the panel without a bind that the old one holds. A process that
@@ -389,7 +386,7 @@ async fn prepare(
 )> {
     let log_dir = get_log_dir(args.log_dir.take())?;
     fs::create_dir_all(&log_dir)?;
-    let log_guards = init_logging(args, &log_dir).await?;
+    let log_guards = init_logging(&args.logging, &log_dir).await?;
 
     let config_dir = get_config_dir(args.config_dir.take())?;
     fs::create_dir_all(&config_dir)?;
@@ -534,18 +531,20 @@ async fn inherit(webui: SocketAddr) -> anyhow::Result<InheritedState> {
 /// worker finished its requests at the stop.
 fn spawn_supervisor(
     app_info: &AppInfo,
+    logging: LogArgs,
     local: &r3v3rs3_api::app::AppConfig,
     channels: &ServerChannels,
 ) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
     if local.worker_mode != r3v3rs3_api::app::WorkerMode::Workers {
         return Ok(None);
     }
-    let supervisor = r3v3rs3::server::supervisor::run(
-        channels.event.clone(),
-        channels.command.clone(),
-        std::env::current_exe()?,
-        app_info.clone(),
-    );
+    let program = WorkerProgram {
+        exe: std::env::current_exe()?,
+        app_info: app_info.clone(),
+        logging,
+    };
+    let supervisor =
+        r3v3rs3::server::supervisor::run(channels.event.clone(), channels.command.clone(), program);
     Ok(Some(tokio::spawn(async move {
         if let Err(err) = supervisor.await {
             error!(%err, "the worker supervisor stopped");
