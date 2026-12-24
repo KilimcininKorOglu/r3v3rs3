@@ -1053,6 +1053,8 @@ Cache'teki yanıtları temizlemek için:
 - Doğrudan proxy adresine HTTP `PURGE` metodu ile istek (ör. `curl -X PURGE https://app.example.com/data.json`). Proxy bu isteği yalnız iki durumda kabul eder: route'ta bir kimlik doğrulama vardır ve istek bunu geçmiştir ya da istemci adresi bir loopback adresidir. Güvenilen bir proxy veya CDN üzerinden gelen istek güvenilir sayılmaz, çünkü güvenilen proxy internetteki her istemcinin isteğini iletir. Diğer istemciler `403 Forbidden` alır.
 - Veya WebUI proxy listesindeki "Temizle" linkine tıklayın.
 
+Temizleme sırasında süren bir istek yanıtını alır, ancak r3v3rs3 bu yanıtı saklamaz.
+
 Saklanan yanıtlar, cache ayarları değişene veya sunucu yeniden başlatılana kadar bellekte kalır.
 
 ```toml

@@ -725,6 +725,81 @@ async fn a_response_that_forbids_stale_use_is_revalidated_first() -> anyhow::Res
     .await
 }
 
+/// Holds every second request of the upstream server until the test releases it.
+#[derive(Default)]
+struct Gate {
+    requests: AtomicUsize,
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Gate {
+    async fn answer(&self) -> ([(&'static str, &'static str); 1], &'static str) {
+        if self
+            .requests
+            .fetch_add(1, Ordering::SeqCst)
+            .is_multiple_of(2)
+        {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
+        ([("cache-control", "max-age=60")], "ok")
+    }
+}
+
+async fn gated_upstream(gate: Arc<Gate>) -> anyhow::Result<url::Url> {
+    let app = Router::new().fallback(move || {
+        let gate = gate.clone();
+        async move { gate.answer().await }
+    });
+    serve_http_upstream(app).await
+}
+
+/// Sends the request. Returns the `X-Cache` header and the whole body of the response.
+async fn answer_of(request: reqwest::RequestBuilder) -> anyhow::Result<(Option<String>, String)> {
+    let resp = request.send().await?;
+    let state = x_cache(&resp).map(str::to_string);
+    Ok((state, resp.text().await?))
+}
+
+/// Purges the cache while the upstream server holds a request, then releases the request.
+async fn purge_while_held(
+    channels: &mut ServerChannels,
+    gate: &Gate,
+    path: Option<String>,
+) -> anyhow::Result<()> {
+    let limit = std::time::Duration::from_secs(5);
+    tokio::time::timeout(limit, gate.arrived.notified()).await?;
+    let id = "pxcache".parse()?;
+    call(channels, PurgeProxyCache { id, path }).await??;
+    gate.release.notify_one();
+    Ok(())
+}
+
+/// The requirement: after a purge, no client gets a response that the upstream server made before
+/// it. A request that already runs during the purge must not put its response back.
+#[tokio::test]
+async fn a_purge_also_covers_the_requests_that_still_run() -> anyhow::Result<()> {
+    let gate = Arc::new(Gate::default());
+    let upstream = gated_upstream(gate.clone()).await?;
+    let port = alloc_tcp_port().await?;
+    let storage = cached_storage(&port, &upstream, CacheConfig::default())?;
+    with_server(storage, |mut channels| async move {
+        let client = reqwest::Client::new();
+        for (url, path) in [("/whole", None), ("/part", Some("/part".to_string()))] {
+            let running = tokio::spawn(answer_of(get_path(&client, &port, url)));
+            purge_while_held(&mut channels, &gate, path).await?;
+            running.await??;
+            for expected in ["MISS", "HIT"] {
+                let (state, _) = answer_of(get_path(&client, &port, url)).await?;
+                assert_eq!(state.as_deref(), Some(expected), "{url}");
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// An upstream server that sends one chunk of a chunked body and closes the connection sends
 /// an incomplete message (RFC 9112 section 8). A cache must not store the part it received, so
 /// the next request goes to the upstream server again.

@@ -1053,6 +1053,8 @@ To remove stored responses:
 - Send an HTTP `PURGE` request directly to the proxy URL (e.g. `curl -X PURGE https://app.example.com/data.json`). The proxy accepts it only when the route has an authentication that the request passed, or when the client address is a loopback address. A request through a trusted proxy or CDN does not count as trusted, because the trusted proxy forwards every internet client; other clients get `403 Forbidden`.
 - Or click "Purge" in the proxy list of the WebUI.
 
+A request that is still running during a purge gets its response, but r3v3rs3 does not store that response.
+
 The stored responses stay in memory while the cache settings do not change. A restart or a change of the cache settings removes them.
 
 ```toml

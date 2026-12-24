@@ -47,6 +47,9 @@ pub struct HttpCache {
     share: Option<CacheShare>,
     revalidating: Mutex<HashSet<String>>,
     in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    /// The number of purges of this cache. A purge and an insert hold the lock, so a response of a
+    /// request that started before a purge cannot come back after it.
+    purge_count: Mutex<u64>,
 }
 
 impl fmt::Debug for HttpCache {
@@ -95,7 +98,26 @@ impl HttpCache {
             share,
             revalidating: Mutex::new(HashSet::new()),
             in_flight: Mutex::new(HashMap::new()),
+            purge_count: Mutex::new(0),
         }
+    }
+
+    /// Stores the response of a request that started when the cache had seen `purge_count` purges.
+    /// Returns false, and stores nothing, when a purge ran since then.
+    fn insert(&self, key: &str, entry: Arc<CachedResponse>, purge_count: u64) -> bool {
+        let current = lock(&self.purge_count);
+        if *current != purge_count {
+            return false;
+        }
+        self.entries.insert(key.to_string(), entry);
+        true
+    }
+
+    /// Removes every stored response.
+    fn purge_all(&self) {
+        let mut purge_count = lock(&self.purge_count);
+        *purge_count += 1;
+        self.entries.invalidate_all();
     }
 
     fn start_flight(self: &Arc<Self>, key: &str) -> Flight {
@@ -117,6 +139,8 @@ impl HttpCache {
     /// Removes every stored response whose URI path equals or starts with `path`.
     pub fn purge_path(&self, path: &str) -> usize {
         let trimmed = path.trim();
+        let mut purge_count = lock(&self.purge_count);
+        *purge_count += 1;
         let mut count = 0;
         for (key, _) in self.entries.iter() {
             let key_path = extract_key_path(&key);
@@ -159,6 +183,7 @@ impl HttpCache {
         key: &str,
         entry: &CachedResponse,
         headers: &HeaderMap,
+        purge_count: u64,
     ) -> Arc<CachedResponse> {
         let refreshed = Arc::new(merge_304_headers(
             entry,
@@ -166,18 +191,8 @@ impl HttpCache {
             self.config.default_ttl,
             true,
         ));
-        self.entries.insert(key.to_string(), refreshed.clone());
+        self.insert(key, refreshed.clone(), purge_count);
         refreshed
-    }
-
-    fn store_entry(&self, key: &str, head: StoredHead, body: Bytes) -> Arc<CachedResponse> {
-        let entry = Arc::new(CachedResponse {
-            head,
-            body,
-            stored_at: Instant::now(),
-        });
-        self.entries.insert(key.to_string(), entry.clone());
-        entry
     }
 }
 
@@ -258,7 +273,7 @@ impl CacheRegistry {
             *last = (*last).max(at);
         }
         if let Some(cache) = self.caches.get(&id) {
-            cache.entries.invalidate_all();
+            cache.purge_all();
             if let Some(share) = &cache.share {
                 share.purge(at);
             }
@@ -439,6 +454,8 @@ pub struct CacheRequest {
     unsafe_method: bool,
     host: String,
     path: String,
+    /// The purges of the cache when the request started.
+    purge_count: u64,
 }
 
 impl CacheRequest {
@@ -472,6 +489,7 @@ impl CacheRequest {
             unsafe_method,
             host,
             path,
+            purge_count: *lock(&cache.purge_count),
         })
     }
 
@@ -510,8 +528,9 @@ impl CacheRequest {
         if !entry.matches(&self.headers) {
             return None;
         }
-        self.cache.entries.insert(self.key.clone(), entry.clone());
-        Some(entry)
+        self.cache
+            .insert(&self.key, entry.clone(), self.purge_count)
+            .then_some(entry)
     }
 
     /// Sends a stored response. A client with a matching validator receives 304 Not Modified.
@@ -559,7 +578,8 @@ impl CacheRequest {
 
     /// Updates the stored response with the headers of a 304 Not Modified response.
     fn refresh(&self, entry: &CachedResponse, headers: &HeaderMap) -> Arc<CachedResponse> {
-        self.cache.refresh_entry(&self.key, entry, headers)
+        self.cache
+            .refresh_entry(&self.key, entry, headers, self.purge_count)
     }
 
     fn revalidate_background(
@@ -588,6 +608,7 @@ impl CacheRequest {
         let authorized = self.authorized;
         let head = self.head;
         let req_headers = self.headers.clone();
+        let purge_count = self.purge_count;
         tokio::spawn(async move {
             let _guard = RevalidationGuard {
                 cache: cache.clone(),
@@ -602,6 +623,7 @@ impl CacheRequest {
                 authorized,
                 head,
                 req_headers,
+                purge_count,
             };
             run_background_revalidation(task).await;
         });
@@ -632,6 +654,7 @@ impl CacheRequest {
             key: self.key.clone(),
             guard,
             chunked: is_chunked(res.headers()),
+            purge_count: self.purge_count,
         };
         res.map(|inner| BoxBody::new(RecordingBody { inner, recorder }))
     }
@@ -713,6 +736,7 @@ struct RevalidationTask {
     authorized: bool,
     head: bool,
     req_headers: HeaderMap,
+    purge_count: u64,
 }
 
 fn merge_304_headers(
@@ -770,8 +794,12 @@ async fn run_background_revalidation(task: RevalidationTask) {
     };
     if res.status() == StatusCode::NOT_MODIFIED {
         if is_storable_304(res.headers(), task.authorized) {
-            task.cache
-                .refresh_entry(&task.key, &task.stored_entry, res.headers());
+            task.cache.refresh_entry(
+                &task.key,
+                &task.stored_entry,
+                res.headers(),
+                task.purge_count,
+            );
         }
         return;
     }
@@ -795,7 +823,13 @@ async fn run_background_revalidation(task: RevalidationTask) {
             initial_age: Duration::ZERO,
             freshness,
         };
-        task.cache.store_entry(&task.key, head, bytes);
+        let entry = CachedResponse {
+            head,
+            body: bytes,
+            stored_at: Instant::now(),
+        };
+        task.cache
+            .insert(&task.key, Arc::new(entry), task.purge_count);
     }
 }
 
@@ -1101,6 +1135,7 @@ struct Recorder {
     key: String,
     guard: Option<FlightGuard>,
     chunked: bool,
+    purge_count: u64,
 }
 
 impl Recorder {
@@ -1151,11 +1186,12 @@ impl Recorder {
             body: std::mem::take(&mut self.buffer).freeze(),
             stored_at: Instant::now(),
         });
-        let key = std::mem::take(&mut self.key);
-        if let Some(share) = &self.cache.share {
-            share_response(share, &key, &entry);
+        let stored = self
+            .cache
+            .insert(&self.key, entry.clone(), self.purge_count);
+        if let Some(share) = self.cache.share.as_ref().filter(|_| stored) {
+            share_response(share, &self.key, &entry);
         }
-        self.cache.entries.insert(key, entry);
         if let Some(guard) = guard {
             guard.finish();
         }
@@ -1459,6 +1495,7 @@ mod tests {
                     unsafe_method: false,
                     host: String::new(),
                     path: String::new(),
+                    purge_count: 0,
                 };
                 wait_for_flight(&req, notify).await
             } else {
@@ -1505,6 +1542,7 @@ mod tests {
             unsafe_method: false,
             host: String::new(),
             path: String::new(),
+            purge_count: 0,
         };
         let stored = CachedResponse {
             head: StoredHead {
@@ -1548,6 +1586,7 @@ mod tests {
             unsafe_method: false,
             host: String::new(),
             path: String::new(),
+            purge_count: 0,
         };
         let res = Response::builder()
             .status(StatusCode::OK)
@@ -1583,6 +1622,7 @@ mod tests {
             key: "chunked-key".into(),
             guard: None,
             chunked: true,
+            purge_count: 0,
         };
 
         recorder.record(&Frame::data(Bytes::from_static(b"extra overflow")));
@@ -1606,6 +1646,7 @@ mod tests {
             key: "truncated-key".into(),
             guard: None,
             chunked: true,
+            purge_count: 0,
         };
         let frames = futures::stream::iter([
             Ok(Frame::data(Bytes::from_static(b"truncated"))),
