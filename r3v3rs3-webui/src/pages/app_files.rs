@@ -553,14 +553,11 @@ fn upload(ctx: &Ctx, event: Event) {
     let ctx = ctx.clone();
     wasm_bindgen_futures::spawn_local(async move {
         let sent = async {
-            let buffer = file
-                .array_buffer()
-                .await
-                .map_err(|_| ctx.locale.t("common.file_read_failed").to_string())?;
+            // The file itself is the body, so the browser reads it from the disk while it sends it.
             let request = Request::put(&format!("{API_ENDPOINT}/apps/{}/files", ctx.app_id))
                 .header("content-type", "application/octet-stream")
                 .query([("path", target.as_str())])
-                .body(js_sys::Uint8Array::new(&buffer))
+                .body(file)
                 .map_err(|err| format_network_error(ctx.locale, &err))?;
             send_ok(ctx.locale, request).await
         };
@@ -774,16 +771,12 @@ fn import_archive(ctx: &Ctx, volume: &str, event: Event) {
     let ctx = ctx.clone();
     wasm_bindgen_futures::spawn_local(async move {
         let sent = async {
-            let buffer = file
-                .array_buffer()
-                .await
-                .map_err(|_| ctx.locale.t("common.file_read_failed").to_string())?;
             let request = Request::post(&format!(
                 "{API_ENDPOINT}/apps/{}/volumes/{volume}/archive",
                 ctx.app_id
             ))
             .header("content-type", "application/gzip")
-            .body(js_sys::Uint8Array::new(&buffer))
+            .body(file)
             .map_err(|err| format_network_error(ctx.locale, &err))?;
             send_ok(ctx.locale, request).await
         };
