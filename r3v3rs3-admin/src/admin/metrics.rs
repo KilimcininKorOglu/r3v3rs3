@@ -81,19 +81,9 @@ pub async fn verify_metrics(
             request.extensions_mut().insert(caller);
             return next.run(request).await;
         }
-        let username = {
-            let data = state.data.lock().await;
-            let enabled = data.config.mcp.enabled;
-            enabled
-                .then(|| data.mcp.verify(token))
-                .flatten()
-                .map(|grant| grant.username().to_string())
-        };
-        let Some(username) = username else {
-            return StatusCode::UNAUTHORIZED.into_response();
-        };
-        let record = crate::sessions::SessionRecord::new(&username);
-        let Some(caller) = state.accounts.borrow().caller(&record) else {
+        // The same check as the admin API: a grant from before the last change of the account
+        // is refused, and a grant without the edit scope gets the rights of a viewer.
+        let Ok((caller, _)) = super::auth::bearer_caller(&state, token).await else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
         request.extensions_mut().insert(caller);

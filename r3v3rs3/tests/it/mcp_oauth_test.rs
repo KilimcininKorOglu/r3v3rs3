@@ -4247,6 +4247,39 @@ async fn changing_password_revokes_mcp_access_token() -> anyhow::Result<()> {
     .await
 }
 
+/// The status of `GET /api/metrics` with the access token.
+async fn metrics_status(addr: SocketAddr, access: &str) -> anyhow::Result<StatusCode> {
+    let res = Client::new()
+        .get(format!("http://{addr}/api/metrics"))
+        .bearer_auth(access)
+        .send()
+        .await?;
+    Ok(res.status())
+}
+
+/// Source: a credential change ends the grants of the account (OAuth 2.0 Security BCP, RFC 9700,
+/// revocation after a compromise). The metrics endpoint reads the same token as the admin API,
+/// so it must refuse what the admin API refuses: the counters name every proxy of the server.
+#[tokio::test]
+async fn changing_password_revokes_the_metrics_access_of_a_grant() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-metrics-revoke")?;
+    with_admin(&dir.0, |addr| async move {
+        let (access, _) = obtain_tokens_in_flow(addr).await?;
+        assert_eq!(metrics_status(addr, &access).await?, StatusCode::OK);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let cookie = session(&Client::new(), &addr).await?;
+        change_admin_password(addr, &cookie).await?;
+
+        assert_eq!(
+            metrics_status(addr, &access).await?,
+            StatusCode::UNAUTHORIZED
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn consent_rejects_cross_origin_request() -> anyhow::Result<()> {
     let dir = TempDir::new("mcp-csrf-origin")?;

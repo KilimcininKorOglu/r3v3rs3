@@ -1074,7 +1074,10 @@ fn apply_scope_to_caller(mut caller: Caller, scope: &str) -> Caller {
     caller
 }
 
-async fn bearer_caller(state: &AppState, token: &str) -> Result<(Caller, Credential), Error> {
+pub(crate) async fn bearer_caller(
+    state: &AppState,
+    token: &str,
+) -> Result<(Caller, Credential), Error> {
     let (username, created_at, scope) = {
         let data = state.data.lock().await;
         if !data.config.mcp.enabled {
