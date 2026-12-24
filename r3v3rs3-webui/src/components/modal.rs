@@ -42,8 +42,10 @@ pub struct ModalProps {
     pub children: Html,
 }
 
+/// `!m-0` keeps the `space-y-*` margin of a parent away, which would leave the top of the page
+/// uncovered.
 const OVERLAY: &str =
-    "fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm";
+    "fixed inset-0 !m-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm";
 const PANEL: &str = "w-full flex flex-col bg-white dark:bg-neutral-800 border border-neutral-300 dark:border-neutral-700 rounded-xl shadow-xl max-h-[90vh] text-neutral-900 dark:text-neutral-100";
 const HEADER: &str = "flex items-center justify-between gap-4 px-5 py-4 border-b border-neutral-200 dark:border-neutral-700";
 const BODY: &str = "px-5 py-4 overflow-y-auto";
