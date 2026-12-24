@@ -1896,7 +1896,8 @@ impl ServerState {
     }
 
     /// Orders the targets of one ACME entry at once, regardless of the renewal time and of a
-    /// previous failure. An inactive entry is ordered too, because the caller asks for it.
+    /// previous failure. An inactive entry is ordered too, because the caller asks for it. A
+    /// target whose order runs already gets no second one.
     pub async fn request_acme_now(&mut self, id: ShortId) -> Result<(), Error> {
         let entry = self
             .acmes
@@ -1909,9 +1910,9 @@ impl ServerState {
                 targets.push(target);
             }
         }
-        self.acme_schedule.reset(&targets);
-        for target in &targets {
-            self.acme_schedule.start(target.clone());
+        targets.retain(|target| self.acme_schedule.start_now(target));
+        if targets.is_empty() {
+            return Ok(());
         }
         self.spawn_acme_orders(
             targets

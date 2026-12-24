@@ -44,12 +44,16 @@ impl AcmeSchedule {
         }
     }
 
-    /// Forgets the state of the targets, so an explicit request orders them again at once.
-    pub fn reset(&mut self, targets: &[AcmeTarget]) {
-        for target in targets {
-            self.in_progress.remove(target);
-            self.retry_after.remove(target);
+    /// Starts the order of an explicit request, whatever the renewal time and the wait after a
+    /// failure say. Returns false, and starts nothing, when the target has a running order:
+    /// that order answers the request.
+    pub fn start_now(&mut self, target: &AcmeTarget) -> bool {
+        if self.in_progress.contains(target) {
+            return false;
         }
+        self.retry_after.remove(target);
+        self.in_progress.insert(target.clone());
+        true
     }
 
     pub fn is_idle(&self) -> bool {
@@ -95,13 +99,32 @@ mod test {
         assert!(schedule.is_due(&target(), None, now + RETRY_AFTER_FAILURE));
     }
 
+    /// An explicit request does not wait for the retry time of a failed order.
     #[test]
-    fn a_reset_target_is_due_again_at_once() {
+    fn an_explicit_request_orders_a_failed_target_at_once() {
         let mut schedule = a_failed_schedule(Instant::now());
         assert!(!schedule.is_due(&target(), None, Instant::now()));
 
-        schedule.reset(&[target()]);
-        assert!(schedule.is_due(&target(), None, Instant::now()));
+        assert!(schedule.start_now(&target()));
+        assert!(!schedule.is_idle());
+    }
+
+    /// Two orders of one target at the same time answer the same challenges and store two
+    /// certificates, and a certificate authority counts both against its rate limit. So an
+    /// explicit request for a target with a running order starts no second one, and the
+    /// running order still ends the target once.
+    #[test]
+    fn an_explicit_request_starts_no_second_order_of_a_target() {
+        let mut schedule = AcmeSchedule::default();
+        let now = Instant::now();
+        schedule.start(target());
+
+        assert!(!schedule.start_now(&target()));
+        assert!(!schedule.is_due(&target(), None, now));
+
+        schedule.finish(&target(), true, now);
+        assert!(schedule.is_idle());
+        assert!(schedule.start_now(&target()));
     }
 
     /// A schedule with one target that just failed its order.
