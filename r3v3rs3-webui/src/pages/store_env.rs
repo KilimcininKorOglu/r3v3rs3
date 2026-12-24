@@ -2,6 +2,7 @@
 
 use super::accounts::{HINT_CLASS, INPUT_CLASS, LABEL_CLASS};
 use crate::API_ENDPOINT;
+use crate::dialog::{self, Icon};
 use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::store::StoreEnv;
 use web_sys::HtmlInputElement;
@@ -119,23 +120,28 @@ fn auto_generate_secrets(
                 overwrite: false,
             };
             let path = format!("{API_ENDPOINT}/compose/env/generate");
-            if let Ok(resp) = crate::pages::settings::post_json::<
+            let generated = crate::pages::settings::post_json::<
                 r3v3rs3_api::compose_env::ResolveEnvTemplateResponse,
             >(locale, gloo_net::http::Request::post(&path), &req_body)
-            .await
-            {
-                let mut updated = (*values_state).clone();
-                for resolved in resp.entries {
-                    let Some(val) = resolved.value else { continue };
-                    if let Some(item) = updated
-                        .iter_mut()
-                        .find(|i| i.env.key == resolved.key.as_str())
-                    {
-                        item.value = val;
-                    }
+            .await;
+            let resp = match generated {
+                Ok(resp) => resp,
+                Err(err) => {
+                    dialog::message(locale, &err, Icon::Error).await;
+                    return;
                 }
-                values_state.set(updated);
+            };
+            let mut updated = (*values_state).clone();
+            for resolved in resp.entries {
+                let Some(val) = resolved.value else { continue };
+                if let Some(item) = updated
+                    .iter_mut()
+                    .find(|i| i.env.key == resolved.key.as_str())
+                {
+                    item.value = val;
+                }
             }
+            values_state.set(updated);
         });
     })
 }

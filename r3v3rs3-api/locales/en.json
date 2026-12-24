@@ -2054,6 +2054,7 @@
   "apps.log_hint": "The last {lines} lines of stdout and stderr.",
   "apps.log_refresh": "Refresh",
   "apps.log_live": "Live",
+  "apps.log_live_failed": "The live log connection was lost. The log is now read again at intervals. Click Paused to connect again.",
   "apps.log_paused": "Paused",
   "apps.log_auto_scroll": "Auto-scroll",
   "apps.log_search": "Filter logs...",

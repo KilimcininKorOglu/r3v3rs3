@@ -13,6 +13,7 @@ use crate::i18n::use_locale;
 use crate::store::SessionStore;
 use gloo_net::http::Request;
 use gloo_timers::callback::Interval;
+use r3v3rs3_api::container::LogVacuumResult;
 use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{AppEntry, AppLog, ComposeServiceStatus};
@@ -69,7 +70,7 @@ pub fn app_log_view(props: &Props) -> Html {
         });
     }
 
-    use_log_stream_effect(id, signed_in, &live, &page, locale, &selected_service);
+    let live_failed = use_log_stream_effect(id, signed_in, &live, &page, locale, &selected_service);
     use_auto_scroll_effect(&pre_ref, &auto_scroll, &page);
 
     let refresh = {
@@ -85,6 +86,7 @@ pub fn app_log_view(props: &Props) -> Html {
         page: &page,
         pre_ref,
         live: &live,
+        live_failed,
         auto_scroll: &auto_scroll,
         search: &search,
         selected_service: &selected_service,
@@ -129,6 +131,8 @@ fn use_auto_scroll_effect(
     });
 }
 
+/// Follows the log over a WebSocket while `live` is on, else reads it at intervals. A lost
+/// connection turns `live` off. Returns whether that happened since `live` was last turned on.
 #[hook]
 fn use_log_stream_effect(
     id: ShortId,
@@ -137,16 +141,29 @@ fn use_log_stream_effect(
     page: &UseStateHandle<Loaded>,
     locale: Locale,
     selected_service: &UseStateHandle<Option<String>>,
-) {
+) -> bool {
+    let failed = use_state_eq(|| false);
+    let live_failed = *failed;
     let (page, live) = (page.clone(), live.clone());
     let service = (**selected_service).clone();
+    let on_lost = {
+        let (failed, live) = (failed.clone(), live.clone());
+        Callback::from(move |()| {
+            failed.set(true);
+            live.set(false);
+        })
+    };
     use_effect_with(
         (*live, signed_in, service),
         move |&(live_active, signed_in, ref svc)| {
             let (mut ws_cleanup, mut interval_cleanup) = (None, None);
             if signed_in {
                 if live_active {
-                    ws_cleanup = start_live_tail(id, page.clone(), svc.as_deref());
+                    failed.set(false);
+                    ws_cleanup = start_live_tail(id, page.clone(), svc.as_deref(), &on_lost);
+                    if ws_cleanup.is_none() {
+                        on_lost.emit(());
+                    }
                 } else {
                     let p = page.clone();
                     let s = svc.clone();
@@ -157,12 +174,16 @@ fn use_log_stream_effect(
             }
             move || {
                 if let Some(socket) = ws_cleanup {
+                    // This close is no lost connection.
+                    socket.set_onclose(None);
+                    socket.set_onmessage(None);
                     let _ = socket.close();
                 }
                 drop(interval_cleanup);
             }
         },
     );
+    live_failed
 }
 
 struct ContentProps<'a> {
@@ -171,6 +192,7 @@ struct ContentProps<'a> {
     page: &'a Loaded,
     pre_ref: NodeRef,
     live: &'a UseStateHandle<bool>,
+    live_failed: bool,
     auto_scroll: &'a UseStateHandle<bool>,
     search: &'a UseStateHandle<String>,
     selected_service: &'a UseStateHandle<Option<String>>,
@@ -195,6 +217,7 @@ fn log_box_view(page: &LogPage, props: ContentProps<'_>) -> Html {
         locale,
         pre_ref,
         live,
+        live_failed,
         auto_scroll,
         search,
         selected_service,
@@ -219,17 +242,14 @@ fn log_box_view(page: &LogPage, props: ContentProps<'_>) -> Html {
                 locale.t("apps.log_vacuum_confirm").to_string(),
                 async move {
                     let req = Request::post(&format!("{API_ENDPOINT}/apps/{app_id}/logs/vacuum"));
-                    if let Ok(res) =
-                        fetch_json::<r3v3rs3_api::container::LogVacuumResult>(locale, req).await
-                    {
-                        let freed = format_bytes(res.freed_bytes);
-                        dialog::message(
-                            locale,
-                            &locale.tf("apps.log_vacuum_success", &[("size", &freed)]),
-                            Icon::Success,
-                        )
-                        .await;
-                        refresh.emit(());
+                    match fetch_json::<LogVacuumResult>(locale, req).await {
+                        Ok(res) => {
+                            let freed = format_bytes(res.freed_bytes);
+                            let message = locale.tf("apps.log_vacuum_success", &[("size", &freed)]);
+                            dialog::message(locale, &message, Icon::Success).await;
+                            refresh.emit(());
+                        }
+                        Err(err) => dialog::message(locale, &err, Icon::Error).await,
                     }
                 },
             );
@@ -250,6 +270,9 @@ fn log_box_view(page: &LogPage, props: ContentProps<'_>) -> Html {
 
     html! {
         <>
+            if live_failed {
+                { failure_box(locale.t("apps.log_live_failed")) }
+            }
             { toolbar_view(toolbar_props) }
             if !search.is_empty() {
                 <p class="text-xs text-neutral-500 dark:text-neutral-400 my-1">
@@ -415,9 +438,15 @@ fn start_live_tail(
     id: ShortId,
     page: UseStateHandle<Loaded>,
     service: Option<&str>,
+    on_lost: &Callback<()>,
 ) -> Option<web_sys::WebSocket> {
     let url = ws_logs_url(id, service)?;
     let socket = web_sys::WebSocket::new(&url).ok()?;
+    // A refused handshake also ends with a close event.
+    let on_lost = on_lost.clone();
+    let on_close = Closure::<dyn FnMut()>::new(move || on_lost.emit(()));
+    socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+    on_close.forget();
     let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::wrap(Box::new(
         move |event: web_sys::MessageEvent| {
             if let Some(text) = event.data().as_string() {

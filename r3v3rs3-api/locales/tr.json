@@ -2054,6 +2054,7 @@
   "apps.log_hint": "stdout ve stderr'in son {lines} satırı.",
   "apps.log_refresh": "Yenile",
   "apps.log_live": "Canlı",
+  "apps.log_live_failed": "Canlı log bağlantısı kesildi. Log artık belirli aralıklarla yenileniyor. Yeniden bağlanmak için Duraklatıldı düğmesine tıklayın.",
   "apps.log_paused": "Duraklatıldı",
   "apps.log_auto_scroll": "Otomatik kaydır",
   "apps.log_search": "Logları filtrele...",

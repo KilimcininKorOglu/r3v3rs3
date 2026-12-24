@@ -1,6 +1,7 @@
 use crate::API_ENDPOINT;
 use crate::i18n::use_locale;
 use crate::pages::Route;
+use crate::pages::settings::{failure_box, fetch_json};
 use gloo_net::http::Request;
 use gloo_timers::callback::Interval;
 use r3v3rs3_api::anomaly::{AnomalyAlert, AnomalySeverity, SystemAnomaliesSnapshot};
@@ -22,7 +23,8 @@ pub fn notification_center(props: &Props) -> Html {
     let open = use_state(|| false);
     let is_dismissing = use_state(|| false);
 
-    use_polling_effect(snapshot.clone());
+    let error = use_state(|| Option::<String>::None);
+    use_polling_effect(locale, snapshot.clone(), error.clone());
 
     let toggle_open = {
         let open = open.clone();
@@ -41,39 +43,38 @@ pub fn notification_center(props: &Props) -> Html {
 
     let on_dismiss = create_dismiss_callback(locale, snapshot.clone(), is_dismissing.clone());
 
-    let active_anomalies = snapshot
-        .as_ref()
-        .map(|s| s.active_anomalies.clone())
-        .unwrap_or_default();
-    let active_count = active_anomalies.len();
+    let alerts = snapshot.as_ref().map(|s| s.active_anomalies.as_slice());
+    let active_count = alerts.map_or(0, <[_]>::len);
+    let body = render_dropdown_body(locale, alerts, error.as_deref());
 
     html! {
         <div class="relative flex items-stretch">
             { render_bell_button(&props.class, active_count, *open, toggle_open, locale) }
             if *open {
                 <div class="fixed inset-0 z-20" onclick={close_menu} />
-                { render_dropdown(locale, navigator, &active_anomalies, *is_dismissing, on_dismiss, open) }
+                <div class="absolute right-0 top-full z-30 mt-2 w-80 sm:w-96 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl overflow-hidden text-neutral-800 dark:text-neutral-100">
+                    { render_dropdown_header(locale, active_count, *is_dismissing, on_dismiss) }
+                    { body }
+                    { render_dropdown_footer(locale, navigator, open) }
+                </div>
             }
         </div>
     }
 }
 
 #[hook]
-fn use_polling_effect(snapshot: UseStateHandle<Option<SystemAnomaliesSnapshot>>) {
-    use_effect_with((), move |_| {
-        let snap = snapshot.clone();
-        spawn_local(async move {
-            fetch_anomalies(&snap).await;
-        });
-
-        let snap = snapshot.clone();
-        let interval = Interval::new(10_000, move || {
-            let snap = snap.clone();
-            spawn_local(async move {
-                fetch_anomalies(&snap).await;
-            });
-        });
-
+fn use_polling_effect(
+    locale: Locale,
+    snapshot: UseStateHandle<Option<SystemAnomaliesSnapshot>>,
+    error: UseStateHandle<Option<String>>,
+) {
+    use_effect_with(locale, move |&locale| {
+        let fetch = move || {
+            let (snapshot, error) = (snapshot.clone(), error.clone());
+            spawn_local(async move { fetch_anomalies(locale, &snapshot, &error).await });
+        };
+        fetch();
+        let interval = Interval::new(10_000, fetch);
         move || drop(interval)
     });
 }
@@ -140,23 +141,6 @@ fn render_bell_button(
     }
 }
 
-fn render_dropdown(
-    locale: Locale,
-    navigator: Option<Navigator>,
-    active_anomalies: &[AnomalyAlert],
-    is_dismissing: bool,
-    on_dismiss: Callback<MouseEvent>,
-    open: UseStateHandle<bool>,
-) -> Html {
-    html! {
-        <div class="absolute right-0 top-full z-30 mt-2 w-80 sm:w-96 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl overflow-hidden text-neutral-800 dark:text-neutral-100">
-            { render_dropdown_header(locale, active_anomalies.len(), is_dismissing, on_dismiss) }
-            { render_dropdown_body(locale, active_anomalies) }
-            { render_dropdown_footer(locale, navigator, open) }
-        </div>
-    }
-}
-
 fn render_dropdown_header(
     locale: Locale,
     count: usize,
@@ -187,10 +171,22 @@ fn render_dropdown_header(
     }
 }
 
-fn render_dropdown_body(locale: Locale, active_anomalies: &[AnomalyAlert]) -> Html {
+/// The alerts of the last successful read and the error of the last read. Without a successful
+/// read, the list never says that the system is normal.
+fn render_dropdown_body(
+    locale: Locale,
+    alerts: Option<&[AnomalyAlert]>,
+    error: Option<&str>,
+) -> Html {
+    let active_anomalies = alerts.unwrap_or_default();
     html! {
         <div class="max-h-80 overflow-y-auto divide-y divide-neutral-200 dark:divide-neutral-700 bg-white dark:bg-neutral-800">
-            if active_anomalies.is_empty() {
+            if let Some(message) = error {
+                <div class="p-3 text-xs">{ failure_box(message) }</div>
+            } else if alerts.is_none() {
+                <p class="p-6 text-xs text-center text-neutral-500 dark:text-neutral-400">{locale.t("common.loading")}</p>
+            }
+            if error.is_none() && alerts.is_some_and(<[_]>::is_empty) {
                 <div class="flex flex-col items-center justify-center p-6 text-center text-neutral-500 dark:text-neutral-400">
                     <svg xmlns="http://www.w3.org/2000/svg" class="w-8 h-8 mb-2 text-emerald-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
@@ -242,15 +238,19 @@ fn render_dropdown_footer(
     }
 }
 
-async fn fetch_anomalies(snapshot: &UseStateHandle<Option<SystemAnomaliesSnapshot>>) {
-    let res = Request::get(&format!("{API_ENDPOINT}/system/anomalies"))
-        .send()
-        .await;
-    if let Ok(response) = res
-        && response.ok()
-        && let Ok(data) = response.json::<SystemAnomaliesSnapshot>().await
-    {
-        snapshot.set(Some(data));
+/// Reads the anomalies. A failed read keeps the last list and shows its error.
+async fn fetch_anomalies(
+    locale: Locale,
+    snapshot: &UseStateHandle<Option<SystemAnomaliesSnapshot>>,
+    error: &UseStateHandle<Option<String>>,
+) {
+    let request = Request::get(&format!("{API_ENDPOINT}/system/anomalies"));
+    match fetch_json(locale, request).await {
+        Ok(data) => {
+            snapshot.set(Some(data));
+            error.set(None);
+        }
+        Err(message) => error.set(Some(message)),
     }
 }
 

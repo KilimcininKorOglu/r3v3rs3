@@ -10,7 +10,9 @@ use crate::components::modal::{Modal, ModalSize};
 use crate::dialog;
 use crate::i18n::use_locale;
 use crate::pages::resource_page::{AddIcon, row_actions};
-use crate::pages::settings::{Notice, fetch_json, notice_view, post_json, send_json, send_request};
+use crate::pages::settings::{
+    Notice, failure_box, fetch_json, notice_view, post_json, send_json, send_request,
+};
 use gloo_net::http::Request;
 use r3v3rs3_api::error_page_theme::ErrorPageTheme;
 use r3v3rs3_api::i18n::Locale;
@@ -114,18 +116,26 @@ fn error_page_theme_row(
     }
 }
 
+/// The themes, once read, or why they could not be read.
+type Loaded = Option<Result<Vec<ErrorPageTheme>, String>>;
+
 fn error_page_themes_table(
     locale: Locale,
-    list: &[ErrorPageTheme],
+    loaded: &Loaded,
     on_edit: &Callback<ErrorPageTheme>,
     on_delete: &Callback<(ShortId, String)>,
 ) -> Html {
+    let list = match loaded {
+        Some(Err(message)) => return failure_box(message),
+        Some(Ok(list)) => list.as_slice(),
+        None => &[],
+    };
     let rows = list
         .iter()
         .map(|theme| error_page_theme_row(locale, theme, on_edit, on_delete))
         .collect::<Vec<_>>();
     let content = ListContent {
-        loaded: true,
+        loaded: loaded.is_some(),
         empty: "settings.no_error_page_themes",
         columns: &COLUMNS,
         rows: &rows,
@@ -482,7 +492,7 @@ fn submit_theme_save(
 pub fn error_page_themes_card() -> Html {
     let locale = use_locale();
     let reload = use_state(|| 0);
-    let list = use_state(Vec::<ErrorPageTheme>::new);
+    let list = use_state(|| Loaded::None);
     let notice = use_state(|| Option::<Notice>::None);
     let modal = use_state(ThemeModalState::default);
 
@@ -490,14 +500,8 @@ pub fn error_page_themes_card() -> Html {
     let list_handle = list.clone();
     use_effect_with(reload_val, move |_| {
         wasm_bindgen_futures::spawn_local(async move {
-            if let Ok(entries) = fetch_json::<Vec<ErrorPageTheme>>(
-                locale,
-                Request::get(&format!("{API_ENDPOINT}/error-page-themes")),
-            )
-            .await
-            {
-                list_handle.set(entries);
-            }
+            let request = Request::get(&format!("{API_ENDPOINT}/error-page-themes"));
+            list_handle.set(Some(fetch_json(locale, request).await));
         });
     });
 

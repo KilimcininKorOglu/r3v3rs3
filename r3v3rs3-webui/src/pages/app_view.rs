@@ -22,7 +22,7 @@ use r3v3rs3_api::git_connection::GitConnectionEntry;
 use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{
-    AppEntry, AppRequest, AppSource, DeploymentEntry, EnvEntry, TargetEntry,
+    AppEntry, AppRequest, AppSource, DeploymentEntry, EnvEntry, EnvGroupSummary, TargetEntry,
 };
 use r3v3rs3_api::port::PortEntry;
 use r3v3rs3_api::store::StoreResponse;
@@ -488,27 +488,23 @@ fn load(
             Ok(list) => targets.set(list),
             Err(message) => notice.set(Some(Notice::Failed(message))),
         }
-        if let Ok(list) =
-            fetch_json::<Vec<AppEntry>>(locale, Request::get(&format!("{API_ENDPOINT}/databases")))
-                .await
-        {
-            databases.set(
+        let path = format!("{API_ENDPOINT}/databases");
+        match fetch_json::<Vec<AppEntry>>(locale, Request::get(&path)).await {
+            Ok(list) => databases.set(
                 list.into_iter()
                     .map(|app| (app.id, database_label(locale, &app)))
                     .collect(),
-            );
+            ),
+            Err(message) => notice.set(Some(Notice::Failed(message))),
         }
-        if let Ok(list) = fetch_json::<Vec<r3v3rs3_api::platform::EnvGroupSummary>>(
-            locale,
-            Request::get(&format!("{API_ENDPOINT}/env-groups")),
-        )
-        .await
-        {
-            env_groups.set(
+        let path = format!("{API_ENDPOINT}/env-groups");
+        match fetch_json::<Vec<EnvGroupSummary>>(locale, Request::get(&path)).await {
+            Ok(list) => env_groups.set(
                 list.into_iter()
                     .map(|group| (group.id, group.name))
                     .collect(),
-            );
+            ),
+            Err(message) => notice.set(Some(Notice::Failed(message))),
         }
         if can_edit {
             let path = format!("{API_ENDPOINT}/git/connections");

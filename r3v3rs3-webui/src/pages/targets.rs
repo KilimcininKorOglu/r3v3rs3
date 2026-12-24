@@ -9,7 +9,7 @@ use super::resource_page::{
     notice_view, open_on_click, reload_callback, save_result, saved_view, submit_callback,
     text_input, then_close, use_form_modal,
 };
-use super::settings::fetch_json;
+use super::settings::{failure_box, fetch_json};
 use crate::API_ENDPOINT;
 use crate::auth::use_ensure_auth;
 use crate::components::action_button::{ActionIconButton, ActionVariant};
@@ -775,26 +775,10 @@ fn input_handler(state: &UseStateHandle<String>) -> Callback<InputEvent> {
 fn prune_settings() -> Html {
     let locale = use_locale();
     let policy = use_state(PrunePolicy::default);
-    let loaded = use_state(|| false);
+    let loaded = use_state(|| Loaded::None);
     let notice = use_state(|| Option::<Notice<&'static str>>::None);
     let busy = use_state(|| false);
-
-    let policy_loaded = loaded.clone();
-    let policy_state = policy.clone();
-    use_effect_with((), move |()| {
-        if !*policy_loaded {
-            let policy_state = policy_state.clone();
-            let policy_loaded = policy_loaded.clone();
-            spawn_local(async move {
-                let request = Request::get(&format!("{API_ENDPOINT}/platform/prune"));
-                if let Ok(data) = fetch_json::<PrunePolicy>(locale, request).await {
-                    policy_state.set(data);
-                    policy_loaded.set(true);
-                }
-            });
-        }
-        || ()
-    });
+    use_saved_settings(locale, "/platform/prune", &policy, &loaded);
 
     let run_prune = run_prune_callback(locale, &busy, &policy);
     let vacuum_logs = vacuum_logs_callback(locale, &busy, &policy);
@@ -809,9 +793,44 @@ fn prune_settings() -> Html {
                 {locale.t("targets.prune_desc")}
             </p>
             { notice_view(&notice, |key| html! { {locale.t(key)} }) }
-            { prune_toggles_view(locale, &policy) }
-            { prune_stats_and_actions(locale, &policy, *busy, run_prune, vacuum_logs, save_policy) }
+            { loaded_view(&loaded, html! {
+                <>
+                    { prune_toggles_view(locale, &policy) }
+                    { prune_stats_and_actions(locale, &policy, *busy, run_prune, vacuum_logs, save_policy) }
+                </>
+            }) }
         </div>
+    }
+}
+
+/// Whether the saved settings of a card were read, or why not.
+type Loaded = Option<Result<(), String>>;
+
+/// Reads the saved settings of a card once.
+#[hook]
+fn use_saved_settings<T: serde::de::DeserializeOwned + 'static>(
+    locale: Locale,
+    path: &'static str,
+    settings: &UseStateHandle<T>,
+    loaded: &UseStateHandle<Loaded>,
+) {
+    let (settings, loaded) = (settings.clone(), loaded.clone());
+    use_effect_with((), move |()| {
+        spawn_local(async move {
+            let request = Request::get(&format!("{API_ENDPOINT}{path}"));
+            let read = fetch_json::<T>(locale, request).await;
+            loaded.set(Some(read.map(|saved| settings.set(saved))));
+        });
+    });
+}
+
+/// Shows the form only after the saved settings were read. A form with the default values would
+/// overwrite the saved ones.
+fn loaded_view(loaded: &Loaded, form: Html) -> Html {
+    match loaded {
+        None => html! {},
+        Some(Err(message)) => failure_box(message),
+        Some(Ok(())) => form,
     }
 }
 
@@ -1157,8 +1176,9 @@ async fn handle_prune_result(
 
 async fn refresh_prune_policy(locale: Locale, policy: UseStateHandle<PrunePolicy>) {
     let req = Request::get(&format!("{API_ENDPOINT}/platform/prune"));
-    if let Ok(updated) = fetch_json::<PrunePolicy>(locale, req).await {
-        policy.set(updated);
+    match fetch_json::<PrunePolicy>(locale, req).await {
+        Ok(updated) => policy.set(updated),
+        Err(err) => dialog::message(locale, &err, Icon::Error).await,
     }
 }
 
@@ -1202,26 +1222,10 @@ fn checkbox_toggle<T: Clone + 'static>(
 fn node_alert_settings() -> Html {
     let locale = use_locale();
     let rules = use_state(NodeAlertRules::default);
-    let loaded = use_state(|| false);
+    let loaded = use_state(|| Loaded::None);
     let busy = use_state(|| false);
     let notice = use_state(|| Option::<Notice<&'static str>>::None);
-
-    let rules_loaded = loaded.clone();
-    let rules_state = rules.clone();
-    use_effect_with((), move |()| {
-        if !*rules_loaded {
-            let rules_state = rules_state.clone();
-            let rules_loaded = rules_loaded.clone();
-            spawn_local(async move {
-                let request = Request::get(&format!("{API_ENDPOINT}/platform/node_alerts"));
-                if let Ok(data) = fetch_json::<NodeAlertRules>(locale, request).await {
-                    rules_state.set(data);
-                    rules_loaded.set(true);
-                }
-            });
-        }
-        || ()
-    });
+    use_saved_settings(locale, "/platform/node_alerts", &rules, &loaded);
 
     let save_rules = save_node_alerts_callback(locale, &busy, &rules, &notice);
 
@@ -1234,12 +1238,16 @@ fn node_alert_settings() -> Html {
                 {locale.t("targets.node_alerts_desc")}
             </p>
             { notice_view(&notice, |key| html! { {locale.t(key)} }) }
-            { node_alerts_form_view(locale, &rules) }
-            <div class="flex justify-end pt-4 mt-4 border-t border-neutral-200 dark:border-neutral-700">
-                <Button kind={ButtonKind::Primary} disabled={*busy} onclick={save_rules}>
-                    {locale.t("targets.node_alerts_save")}
-                </Button>
-            </div>
+            { loaded_view(&loaded, html! {
+                <>
+                    { node_alerts_form_view(locale, &rules) }
+                    <div class="flex justify-end pt-4 mt-4 border-t border-neutral-200 dark:border-neutral-700">
+                        <Button kind={ButtonKind::Primary} disabled={*busy} onclick={save_rules}>
+                            {locale.t("targets.node_alerts_save")}
+                        </Button>
+                    </div>
+                </>
+            }) }
         </div>
     }
 }
