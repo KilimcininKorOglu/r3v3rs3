@@ -2,7 +2,7 @@
 
 use super::Platform;
 use super::store::StoredWebhook;
-use crate::cdn::fetch::{HttpClient, build_client};
+use crate::cdn::fetch::{HttpClient, build_public_client};
 use crate::clock::unix_secs;
 use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
@@ -89,7 +89,9 @@ pub async fn test_webhook_url(
     secret: Option<&[u8]>,
     event: WebhookEvent,
 ) -> TestWebhookResponse {
-    let client = match build_client().await {
+    // The URL check reads only the text of the address. The client refuses a host name whose DNS
+    // answer leads into the network of the server, at the moment it connects.
+    let client = match build_public_client().await {
         Ok(c) => c,
         Err(err) => {
             return TestWebhookResponse {
@@ -245,7 +247,7 @@ async fn deliver_target_with_retries(
 }
 
 async fn deliver_to_all(targets: Vec<(String, String, Option<Vec<u8>>)>, payload: WebhookPayload) {
-    let client = match build_client().await {
+    let client = match build_public_client().await {
         Ok(c) => c,
         Err(err) => {
             error!(%err, "failed to build HTTP client for webhook delivery");
@@ -564,6 +566,39 @@ mod tests {
             .update_webhook(&stored, Some(Some(broken)))
             .await?;
         Ok((platform, dir, signed.id))
+    }
+
+    /// The attack: a host name that passes the check of the URL text and leads to an address of
+    /// the server (OWASP Server-Side Request Forgery Prevention, DNS names that resolve to an
+    /// internal address). `localhost` stands for such a name: this call does not run the check of
+    /// the URL text, so only the client can refuse it. The server here answers `200`, so a
+    /// delivery that reaches it reports a success.
+    #[tokio::test]
+    async fn a_delivery_connects_to_no_name_that_leads_to_the_server() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                stream
+                    .write_all(answer)
+                    .await
+                    .expect("the test server answers");
+            }
+        });
+
+        let url = format!("http://localhost:{port}/");
+        let answer = test_webhook_url(&url, None, WebhookEvent::TestPing).await;
+        assert!(!answer.success, "{}", answer.message);
+        assert_eq!(answer.status_code, None);
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        Ok(())
     }
 
     /// The receiver of a signed webhook checks the signature. An event for a webhook whose

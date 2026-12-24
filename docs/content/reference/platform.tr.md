@@ -779,6 +779,7 @@ Giden webhook'lar, yavaş uç noktaların neden olabileceği sıra başı engell
 - 2xx HTTP durum kodları başarılı gönderim sayılır.
 - Uç nokta yeniden denenebilir bir durum kodu (429 Too Many Requests veya 5xx sunucu hataları) döndürürse ya da ağ veya zaman aşımı hatası oluşursa, r3v3rs3 isteği en fazla 3 kez yeniden dener (1. deneme hemen, 2. deneme 1 saniye sonra, 3. deneme 2 saniye sonra).
 - Kalıcı istemci hataları (429 hariç HTTP 4xx) ve kısıtlanmış veya geçersiz hedef adresleri yeniden denenmez.
+- r3v3rs3 hedefi bağlanırken yeniden denetler: DNS yanıtı loopback, özel ağ, link-local veya cloud metadata adresi olan bir host adına istek göndermez. Test gönderimi bunu gönderim hatası olarak bildirir.
 
 ## Yönlendirme
 

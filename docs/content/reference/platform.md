@@ -779,6 +779,7 @@ Outbound webhooks are dispatched concurrently across endpoints to eliminate head
 - A 2xx HTTP response status is treated as successful delivery.
 - If an endpoint returns a retryable status code (429 Too Many Requests or 5xx server errors) or encounters network/timeout failures, r3v3rs3 retries the delivery up to 3 times (attempt 1 immediate, attempt 2 after 1 second, attempt 3 after 2 seconds).
 - Permanent client errors (HTTP 4xx except 429) and invalid or restricted destination URLs are not retried.
+- r3v3rs3 checks the destination again when it connects: it sends nothing to a host name whose DNS answer is a loopback, private, link-local or cloud metadata address. A test delivery reports this as a delivery error.
 
 ## Routing
 
