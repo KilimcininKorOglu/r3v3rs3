@@ -32,7 +32,7 @@ const CHUNK_LEN: usize = 1024 * 1024;
 /// The largest bundle of an older release that is read, because its content has to fit in memory.
 const MAX_OLD_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 
-const REFUSED: Error = Error::DisasterRecoveryBundleRefused;
+pub(super) const REFUSED: Error = Error::DisasterRecoveryBundleRefused;
 
 type Header = [u8; HEADER_LEN];
 

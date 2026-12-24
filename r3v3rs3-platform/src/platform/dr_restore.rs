@@ -7,10 +7,10 @@
 //!    the process opens the database. An interrupted run is completed by the next one.
 
 use super::disaster_recovery::{
-    DATABASES, RESTORE_RESERVE, existing_bundle, is_state_file, required_passphrase, unpack_tar_gz,
-    validate_no_symlinks_in_path,
+    DATABASES, RESTORE_RESERVE, ensure_server_state, existing_bundle, required_passphrase,
+    unpack_tar_gz, validate_no_symlinks_in_path,
 };
-use super::dr_bundle::{open_bundle, unwrap_refusal};
+use super::dr_bundle::{REFUSED, open_bundle, unwrap_refusal};
 use super::transfer::{DiskRoom, Scratch};
 use super::volume_backup::receive;
 use crate::audit::{AuditRecord, AuditStore as _, SqliteAuditStore};
@@ -172,15 +172,12 @@ pub async fn stage_backup_restore(
 /// Proves that the unpacked files hold a server state that opens.
 async fn open_staged_state(staging: &Path) -> anyhow::Result<()> {
     // Without this check the open below would create an empty database with a new key.
-    let has_state = relative_files(staging)?
-        .iter()
-        .any(|file| file.to_str().is_some_and(is_state_file));
-    anyhow::ensure!(
-        has_state,
-        "the disaster recovery bundle holds no server state"
-    );
-    // The open applies the WAL of an old bundle, moves the files of older releases into the
-    // database and refuses a database without its key.
+    ensure_server_state(staging).map_err(|reason| {
+        warn!("a disaster recovery bundle was refused: {reason:#}");
+        REFUSED
+    })?;
+    // The open applies the WAL of an old bundle and moves the files of older releases into the
+    // database.
     let storage = SqliteStorage::open(staging)
         .await
         .context("the database of the disaster recovery bundle does not open")?;

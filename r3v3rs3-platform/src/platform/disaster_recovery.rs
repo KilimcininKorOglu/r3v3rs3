@@ -62,9 +62,9 @@ pub(super) fn is_state_file(name: &str) -> bool {
     ROOT_CONFIG_FILES.contains(&name) && (name.ends_with(".db") || name.ends_with(".toml"))
 }
 
-/// Refuses a directory whose backup no server could restore: one without server state, such as a
-/// wrong path, and one that lost the key of its database. A release before the database had no key.
-fn ensure_server_state(config_dir: &Path) -> anyhow::Result<()> {
+/// Refuses a directory that no server could start from: one without server state, such as a wrong
+/// path, and one that lost the key of its database. A release before the database had no key.
+pub(super) fn ensure_server_state(config_dir: &Path) -> anyhow::Result<()> {
     let holds = |name: &&str| config_dir.join(name).is_file();
     let mut state = ROOT_CONFIG_FILES.iter().filter(|name| is_state_file(name));
     anyhow::ensure!(
@@ -769,6 +769,7 @@ mod tests {
     use super::*;
     use crate::config::sqlite::SqliteStorage;
     use futures::StreamExt as _;
+    use r3v3rs3_api::error::Error;
 
     #[test]
     fn test_dr_backup_id_validation() {
@@ -1425,6 +1426,32 @@ mod tests {
                     "{names:?} changed a file"
                 );
             }
+        }
+        assert_eq!(markers(target.path()).await, ["live"]);
+    }
+
+    /// The requirement: a bundle that holds no usable server state is a wrong file of the caller
+    /// (400), not a failure of the server (500).
+    #[tokio::test]
+    async fn a_bundle_without_a_usable_state_is_refused_by_name() {
+        let source = stopped_state("unusable_source", "bundled").await;
+        let without_key: Vec<_> = collect_bundle_files(source.path())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(n, _)| n.ends_with(".db"))
+            .collect();
+        assert_eq!(without_key.len(), 1);
+        let certs_only = vec![("certs/site.pem".to_string(), b"CERT".to_vec())];
+        let target = stopped_state("unusable_target", "live").await;
+
+        for files in [without_key, certs_only, Vec::new()] {
+            let refused = restore_files(3, &files, target.path()).await.unwrap_err();
+            let error = refused.downcast_ref::<Error>();
+            assert!(
+                matches!(error, Some(Error::DisasterRecoveryBundleRefused)),
+                "{refused:#}"
+            );
         }
         assert_eq!(markers(target.path()).await, ["live"]);
     }
