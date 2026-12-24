@@ -203,6 +203,7 @@ mod tests {
             Error::DatabaseInUse { name: text() },
             Error::BackupFailed { reason: text() },
             Error::RestoreFailed { reason: text() },
+            Error::ServerDiskFull { reserve: 1024 },
             Error::PitrTargetOutOfRange { reason: text() },
             Error::PitrUnsupported { engine: text() },
             Error::BackupNotFound { id: text() },

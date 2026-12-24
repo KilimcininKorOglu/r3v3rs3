@@ -601,6 +601,7 @@
   "error.database_in_use": "{name} veritabanını bir uygulama kullanıyor. Önce uygulamalarının bağlantısını kesin.",
   "error.backup_failed": "Yedekleme başarısız oldu: {reason}",
   "error.restore_failed": "Geri yükleme başarısız oldu: {reason}",
+  "error.server_disk_full": "Sunucuda yeterli boş disk alanı yok. En az {reserve} byte boş kalmalıdır.",
   "error.pitr_target_out_of_range": "Zaman noktasına geri dönüş hedefi aralık dışında: {reason}",
   "error.pitr_unsupported": "{engine} motoru için zaman noktasına geri dönüş kullanılamaz.",
   "error.backup_not_found": "{id} yedeği yok.",

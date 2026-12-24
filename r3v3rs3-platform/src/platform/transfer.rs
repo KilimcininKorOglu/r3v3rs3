@@ -8,6 +8,7 @@ use crate::config::file::sync_file;
 use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, ensure};
 use r3v3rs3_api::container::ContainerName;
+use r3v3rs3_api::error::Error;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -271,8 +272,8 @@ pub(super) const DISK_RESERVE: u64 = 1024 * 1024 * 1024;
 /// The bytes that a transfer may still write on the disk of a directory: its free space less a
 /// reserve. A transfer has no size limit of its own, so a decompression bomb or an oversized
 /// object stops here, before the disk of the server fills.
+#[derive(Clone)]
 pub(super) struct DiskRoom {
-    dir: PathBuf,
     reserve: u64,
     room: u64,
 }
@@ -283,28 +284,15 @@ impl DiskRoom {
     }
 
     pub(super) fn with_reserve(dir: &Path, reserve: u64) -> anyhow::Result<Self> {
-        let mut room = Self {
-            dir: dir.to_path_buf(),
-            reserve,
-            room: 0,
-        };
         let space = super::prune::get_disk_space(dir)
             .with_context(|| format!("the free space of {} cannot be read", dir.display()))?;
-        room.room = space.available_bytes.saturating_sub(reserve);
-        Ok(room)
+        let room = space.available_bytes.saturating_sub(reserve);
+        Ok(Self { reserve, room })
     }
 
     /// Fails when `n` bytes do not fit, without counting them.
     pub(super) fn fits(&self, n: u64) -> anyhow::Result<()> {
-        self.clone_room().take(n)
-    }
-
-    fn clone_room(&self) -> Self {
-        Self {
-            dir: self.dir.clone(),
-            reserve: self.reserve,
-            room: self.room,
-        }
+        self.clone().take(n)
     }
 
     /// Counts `n` more bytes, and fails when the disk would keep less than the reserve. The
@@ -314,9 +302,9 @@ impl DiskRoom {
     pub(super) fn take(&mut self, n: u64) -> anyhow::Result<()> {
         ensure!(
             n <= self.room,
-            "the transfer stopped: the disk of {} would keep less than {} bytes free",
-            self.dir.display(),
-            self.reserve
+            Error::ServerDiskFull {
+                reserve: self.reserve
+            }
         );
         self.room -= n;
         Ok(())
@@ -393,6 +381,16 @@ mod tests {
         assert!(err.to_string().contains("bytes free"), "{err}");
         ensure_free_space(&tmp, 1).unwrap();
         assert!(ensure_free_space(Path::new("/no/such/r3v3rs3/dir"), 1).is_err());
+    }
+
+    /// RFC 4918 section 11.5: 507 tells the client that the server has no room for the data. An
+    /// operator who gets a 500 cannot know that the disk is the reason.
+    #[test]
+    fn a_full_disk_is_reported_as_insufficient_storage() {
+        let mut room = DiskRoom::with_reserve(&std::env::temp_dir(), 0).unwrap();
+        let err = room.take(u64::MAX).unwrap_err().context("restore");
+        let err = err.downcast::<Error>().unwrap();
+        assert_eq!(err.status_code(), 507);
     }
 
     /// A container whose files live in memory. It runs the few shell commands of a transfer,

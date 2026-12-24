@@ -193,6 +193,11 @@ pub enum Error {
     #[error("the restore failed: {reason}")]
     RestoreFailed { reason: String },
 
+    #[error(
+        "the transfer stopped: the disk of the server would keep less than {reserve} bytes free"
+    )]
+    ServerDiskFull { reserve: u64 },
+
     #[error("point-in-time recovery target is out of range: {reason}")]
     PitrTargetOutOfRange { reason: String },
 
@@ -665,6 +670,8 @@ impl Error {
             | Self::TargetReadOnly { .. } => 403,
             Self::TooManyLoginAttempts | Self::IpBanned { .. } => 429,
             Self::CertFieldTooLarge { .. } => 413,
+            // RFC 4918 section 11.5: the server cannot store what the request needs.
+            Self::ServerDiskFull { .. } => 507,
             Self::AccountExists { .. }
             | Self::AppNameExists { .. }
             | Self::AppBusy { .. }
