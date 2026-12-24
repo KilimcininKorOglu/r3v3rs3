@@ -303,6 +303,25 @@ impl TestStorage {
         drop(held);
         Ok(())
     }
+
+    /// Sends the requests together while the storage holds up their checks, so no check ends
+    /// before every request reached its own. Returns the status codes in the order of the
+    /// requests.
+    pub async fn send_during_one_check(
+        &self,
+        requests: Vec<reqwest::RequestBuilder>,
+    ) -> anyhow::Result<Vec<u16>> {
+        let held = self.hold().await;
+        let sends = requests.into_iter().map(|request| request.send());
+        let sent = tokio::spawn(futures::future::join_all(sends));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+        let mut statuses = Vec::new();
+        for answer in sent.await? {
+            statuses.push(answer?.status().as_u16());
+        }
+        Ok(statuses)
+    }
 }
 
 #[async_trait::async_trait]

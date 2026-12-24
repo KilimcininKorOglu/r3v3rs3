@@ -314,6 +314,30 @@ impl SharedLoginAttempts {
         f(&mut self.lock().totp)
     }
 
+    /// Reserves the check of a TOTP code of the account, for the sign-in step `session` when the
+    /// code belongs to one. Returns `None` when the account or the step has no code left.
+    pub fn reserve_totp(
+        &self,
+        session: Option<&str>,
+        username: &str,
+        max_attempts: u32,
+        reset: Duration,
+        now: Instant,
+    ) -> Option<TotpReservation> {
+        let mut counters = self.lock();
+        let reserved = counters
+            .totp
+            .begin(session, username, max_attempts, reset, now);
+        reserved.then(|| TotpReservation {
+            attempts: self.clone(),
+            session: session.map(str::to_string),
+            username: username.to_string(),
+            max_attempts,
+            reset,
+            settled: false,
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, LoginCounters> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -364,6 +388,16 @@ impl Drop for LoginReservation {
     }
 }
 
+impl SessionCodes {
+    /// False for a used-up sign-in step whose count is old and that no check holds.
+    fn is_kept(&self, now: Instant) -> bool {
+        let fresh = self
+            .exhausted_at
+            .is_none_or(|at| now.saturating_duration_since(at) < EXHAUSTED_SESSION_RETENTION);
+        fresh || self.in_flight > 0
+    }
+}
+
 impl LoginAttempt {
     fn new(now: Instant) -> Self {
         Self {
@@ -391,13 +425,125 @@ impl LoginAttempt {
 
 pub const MAX_SESSION_TOTP_ATTEMPTS: u32 = 3;
 
+/// How long the count of a sign-in step that used up its codes stays. The caller deletes the step
+/// right after, and the count refuses the requests that arrive before that.
+const EXHAUSTED_SESSION_RETENTION: Duration = Duration::from_secs(60);
+
+/// The codes of one sign-in step: the wrong ones, and the ones whose check still runs.
+#[derive(Default)]
+struct SessionCodes {
+    failures: u32,
+    in_flight: u32,
+    exhausted_at: Option<Instant>,
+}
+
 #[derive(Default)]
 pub struct TotpAttempts {
-    sessions: HashMap<String, u32>,
+    sessions: HashMap<String, SessionCodes>,
     accounts: HashMap<String, LoginAttempt>,
 }
 
+/// A reserved check of a TOTP code. Without a result the drop gives it back, so a client that
+/// hangs up during the check does not use up the codes of the account.
+pub struct TotpReservation {
+    attempts: SharedLoginAttempts,
+    session: Option<String>,
+    username: String,
+    max_attempts: u32,
+    reset: Duration,
+    settled: bool,
+}
+
+impl TotpReservation {
+    /// The sign-in step that the code belongs to.
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// Counts a wrong code. Returns true when the sign-in step has no code left.
+    pub fn fail(mut self, now: Instant) -> bool {
+        self.settled = true;
+        let mut counters = self.attempts.lock();
+        let totp = &mut counters.totp;
+        totp.end(self.session.as_deref(), &self.username);
+        let (max, reset) = (self.max_attempts, self.reset);
+        match &self.session {
+            Some(session) => totp.record_failure(session, &self.username, max, reset, now),
+            None => {
+                totp.record_account_failure(&self.username, max, reset, now);
+                false
+            }
+        }
+    }
+
+    /// Forgets the wrong codes of the account, and of the sign-in step, after a right code.
+    pub fn succeed(mut self) {
+        self.settled = true;
+        let mut counters = self.attempts.lock();
+        let totp = &mut counters.totp;
+        totp.end(self.session.as_deref(), &self.username);
+        match &self.session {
+            Some(session) => totp.clear(session, &self.username),
+            None => totp.clear_account(&self.username),
+        }
+    }
+}
+
+impl Drop for TotpReservation {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut counters = self.attempts.lock();
+            counters.totp.end(self.session.as_deref(), &self.username);
+        }
+    }
+}
+
 impl TotpAttempts {
+    /// Reserves the check of one code in one step, so requests that arrive together cannot all
+    /// pass a count that none of them raised yet. Returns false when the wrong codes together
+    /// with the checks that still run reach the limit of the account or of the sign-in step.
+    fn begin(
+        &mut self,
+        session: Option<&str>,
+        username: &str,
+        max_account_attempts: u32,
+        reset: Duration,
+        now: Instant,
+    ) -> bool {
+        if self.is_account_blocked(username, reset, now) {
+            return false;
+        }
+        self.sessions.retain(|_, codes| codes.is_kept(now));
+        let account = self.accounts.get(username);
+        let account_used = account.map_or(0, |attempt| attempt.failures + attempt.in_flight);
+        let session_used = session
+            .and_then(|session| self.sessions.get(session))
+            .map_or(0, |codes| codes.failures + codes.in_flight);
+        if account_used >= max_account_attempts.max(1) || session_used >= MAX_SESSION_TOTP_ATTEMPTS
+        {
+            return false;
+        }
+        if let Some(session) = session {
+            self.sessions
+                .entry(session.to_string())
+                .or_default()
+                .in_flight += 1;
+        }
+        let account = self.accounts.entry(username.to_string());
+        account.or_insert(LoginAttempt::new(now)).in_flight += 1;
+        true
+    }
+
+    /// Gives a reserved check back.
+    fn end(&mut self, session: Option<&str>, username: &str) {
+        if let Some(account) = self.accounts.get_mut(username) {
+            account.in_flight = account.in_flight.saturating_sub(1);
+        }
+        if let Some(codes) = session.and_then(|session| self.sessions.get_mut(session)) {
+            codes.in_flight = codes.in_flight.saturating_sub(1);
+        }
+    }
+
     pub fn record_failure(
         &mut self,
         session_token: &str,
@@ -406,11 +552,11 @@ impl TotpAttempts {
         reset: Duration,
         now: Instant,
     ) -> bool {
-        let session_fails = self.sessions.entry(session_token.to_string()).or_insert(0);
-        *session_fails += 1;
-        let session_exhausted = *session_fails >= MAX_SESSION_TOTP_ATTEMPTS;
+        let codes = self.sessions.entry(session_token.to_string()).or_default();
+        codes.failures += 1;
+        let session_exhausted = codes.failures >= MAX_SESSION_TOTP_ATTEMPTS;
         if session_exhausted {
-            self.sessions.remove(session_token);
+            codes.exhausted_at = Some(now);
         }
         self.record_account_failure(username, max_account_attempts, reset, now);
         session_exhausted
@@ -671,5 +817,65 @@ mod tests {
 
         totp.record_failure("token_1", "admin", 1, reset, now);
         assert!(totp.is_account_blocked("admin", reset, now));
+    }
+
+    /// The attack: an attacker with the password sends many TOTP codes of one sign-in step at
+    /// the same time, before the check of any of them ends. A step allows
+    /// `MAX_SESSION_TOTP_ATTEMPTS` codes (the brute-force limit of RFC 6238 section 5.2), so
+    /// only that many checks may run, and after they fail no check starts.
+    #[test]
+    fn concurrent_codes_of_a_sign_in_step_cannot_pass_its_limit() {
+        let attempts = SharedLoginAttempts::default();
+        let reset = Duration::from_secs(60);
+        let now = Instant::now();
+        let reserve = || attempts.reserve_totp(Some("step"), "admin", 20, reset, now);
+
+        let running: Vec<_> = (0..10).filter_map(|_| reserve()).collect();
+        assert_eq!(running.len(), MAX_SESSION_TOTP_ATTEMPTS as usize);
+        let exhausted: Vec<bool> = running.into_iter().map(|code| code.fail(now)).collect();
+        assert_eq!(exhausted, [false, false, true]);
+        assert!(reserve().is_none(), "a used-up step checks one more code");
+    }
+
+    /// The same attack on the limit of the account: codes of many sign-in steps, and of a
+    /// signed-in session without a step, arrive together. The limit of the account holds over
+    /// all of them.
+    #[test]
+    fn concurrent_codes_of_an_account_cannot_pass_its_limit() {
+        let attempts = SharedLoginAttempts::default();
+        let reset = Duration::from_secs(60);
+        let now = Instant::now();
+
+        let steps = ["step-1", "step-2", "step-3", "step-4"];
+        let mut running: Vec<_> = steps
+            .iter()
+            .filter_map(|step| attempts.reserve_totp(Some(step), "admin", 3, reset, now))
+            .collect();
+        running.extend(attempts.reserve_totp(None, "admin", 3, reset, now));
+        assert_eq!(running.len(), 3);
+        for code in running {
+            code.fail(now);
+        }
+        assert!(attempts.totp(|totp| totp.is_account_blocked("admin", reset, now)));
+        let next = attempts.reserve_totp(Some("step-5"), "admin", 3, reset, now);
+        assert!(next.is_none(), "a blocked account checks one more code");
+    }
+
+    /// A client that hangs up during the check gives its code back, and a right code forgets
+    /// the wrong ones: both leave the account and the step with their full limit.
+    #[test]
+    fn a_dropped_or_right_code_uses_up_no_attempt() {
+        let attempts = SharedLoginAttempts::default();
+        let reset = Duration::from_secs(60);
+        let now = Instant::now();
+        let reserve = || attempts.reserve_totp(Some("step"), "admin", 3, reset, now);
+
+        for _ in 0..10 {
+            drop(reserve().expect("a dropped check used up a code"));
+        }
+        assert!(!reserve().expect("the step has codes left").fail(now));
+        reserve().expect("the step has codes left").succeed();
+        let running: Vec<_> = (0..10).filter_map(|_| reserve()).collect();
+        assert_eq!(running.len(), 3, "the right code did not reset the counts");
     }
 }

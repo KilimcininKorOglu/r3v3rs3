@@ -5,7 +5,7 @@ use crate::audit::AuditRecord;
 use crate::config::account::url_origin;
 use crate::origin::matches_origin_host;
 use crate::proxy::http::client_ip::ProxiedClient;
-use crate::security::login_attempts::{LoginAttemptKey, LoginReservation};
+use crate::security::login_attempts::{LoginAttemptKey, LoginReservation, TotpReservation};
 use crate::server::rpc::accounts::{
     DeletePasskey, Reauthenticate, ReauthenticateOutcome, Reauthenticated, RegisterPasskey,
 };
@@ -60,28 +60,44 @@ async fn verify_totp_preconditions(
     state: &AppState,
     token: Option<&str>,
     username: &str,
-) -> Result<SessionRecord, Error> {
+) -> Result<PreLogin, Error> {
     let Some(token) = token else {
         return Err(Error::InvalidLoginCredentials);
     };
     let Some(record) = verify_login_session(state, token, username).await else {
         return Err(Error::InvalidLoginCredentials);
     };
-    ensure_totp_allowed(state, username).await?;
-    Ok(record)
+    // After the check of the sign-in step, so a client without one holds no code of the account.
+    let totp = reserve_totp(state, Some(token), username).await?;
+    Ok(PreLogin {
+        record: Some(record),
+        totp: Some(totp),
+    })
 }
 
-/// Refuses an account that sent too many wrong TOTP codes, from any address.
-async fn ensure_totp_allowed(state: &AppState, username: &str) -> Result<(), Error> {
+/// What the checks before the credential check found.
+#[derive(Default)]
+struct PreLogin {
+    /// The sign-in step that a TOTP code completes.
+    record: Option<SessionRecord>,
+    /// The reserved check of the TOTP code.
+    totp: Option<TotpReservation>,
+}
+
+/// Reserves the check of a TOTP code of the account before the check runs, so requests that
+/// arrive together cannot pass the limit. Refuses an account, or a sign-in step, that has no
+/// code left: the wrong codes count from any address.
+async fn reserve_totp(
+    state: &AppState,
+    session: Option<&str>,
+    username: &str,
+) -> Result<TotpReservation, Error> {
     let data = state.data.lock().await;
+    let max = data.config.admin.max_login_attempts;
     let reset = data.config.admin.login_attempts_reset;
-    let blocked = data
-        .login_attempts
-        .totp(|totp| totp.is_account_blocked(username, reset, Instant::now()));
-    if blocked {
-        return Err(Error::TooManyLoginAttempts);
-    }
-    Ok(())
+    data.login_attempts
+        .reserve_totp(session, username, max, reset, Instant::now())
+        .ok_or(Error::TooManyLoginAttempts)
 }
 
 async fn verify_pre_login_conditions(
@@ -89,12 +105,11 @@ async fn verify_pre_login_conditions(
     jar: &CookieJar,
     request: &LoginRequest,
     attempt_key: &LoginAttemptKey,
-) -> Result<Option<SessionRecord>, Error> {
+) -> Result<PreLogin, Error> {
     let token = jar.get(ADMIN_SESSION_COOKIE).map(|c| c.value());
-    let mut login_record = None;
+    let mut pre_login = PreLogin::default();
     if let LoginMethod::Totp { .. } = &request.method {
-        let rec = verify_totp_preconditions(state, token, &attempt_key.1).await?;
-        login_record = Some(rec);
+        pre_login = verify_totp_preconditions(state, token, &attempt_key.1).await?;
     }
     if let LoginMethod::Passkey {
         ref client_data_json,
@@ -106,7 +121,7 @@ async fn verify_pre_login_conditions(
     {
         return Err(Error::InvalidLoginCredentials);
     }
-    Ok(login_record)
+    Ok(pre_login)
 }
 
 async fn cleanup_login_session(state: &AppState, token: &str, username: &str) {
@@ -118,18 +133,13 @@ async fn cleanup_login_session(state: &AppState, token: &str, username: &str) {
     let _ = backend.remove(SessionScope::Login, token).await;
 }
 
-async fn record_totp_failure(state: &AppState, token: &str, username: &str) {
-    let (exhausted, backend) = {
-        let data = state.data.lock().await;
-        let max = data.config.admin.max_login_attempts;
-        let reset = data.config.admin.login_attempts_reset;
-        let exhausted = data
-            .login_attempts
-            .totp(|totp| totp.record_failure(token, username, max, reset, Instant::now()));
-        (exhausted, data.sessions.clone())
-    };
-    if exhausted {
-        let _ = backend.remove(SessionScope::Login, token).await;
+/// Counts a wrong TOTP code, and ends the sign-in step that has no code left.
+async fn record_totp_failure(state: &AppState, totp: TotpReservation) {
+    let token = totp.session().map(str::to_string);
+    let exhausted = totp.fail(Instant::now());
+    if let Some(token) = token.filter(|_| exhausted) {
+        let (backend, _) = session_backend(state).await;
+        let _ = backend.remove(SessionScope::Login, &token).await;
     }
 }
 
@@ -280,31 +290,34 @@ pub async fn login(
     let attempt_key = (canonical_client_ip(client_ip), username.clone());
     let attempt = reserve_login_attempt(&state, &attempt_key).await?;
 
-    let is_totp = matches!(request.method, LoginMethod::Totp { .. });
     let login_cookie_token = jar.get(ADMIN_SESSION_COOKIE).map(|c| c.value().to_string());
 
-    let login_record = match verify_pre_login_conditions(&state, &jar, &request, &attempt_key).await
-    {
-        Ok(rec) => rec,
+    let pre_login = match verify_pre_login_conditions(&state, &jar, &request, &attempt_key).await {
+        Ok(pre_login) => pre_login,
         Err(err) => {
             record_refused_login(&state, attempt_key, attempt, None, &err).await;
             return Err(err.into());
         }
     };
+    let PreLogin {
+        record: login_record,
+        totp,
+    } = pre_login;
 
     let start_record = SessionRecord::new(&username);
     let is_secure = is_secure_connection(&state, &peer, &headers, proxied).await;
     let result = match state.call_system(VerifyAccount { request }).await {
         Ok(result) => result,
         Err(err) => {
-            let totp_session = login_cookie_token.as_deref().filter(|_| is_totp);
-            record_refused_login(&state, attempt_key, attempt, totp_session, &err).await;
+            record_refused_login(&state, attempt_key, attempt, totp, &err).await;
             return Err(err.into());
         }
     };
 
     let (scope, session_record) = match *result {
         LoginResponse::Success => {
+            // The sign-in step ends here, and its wrong codes with it. The reserved check of
+            // the code goes back when `totp` drops.
             if let Some(token) = &login_cookie_token {
                 cleanup_login_session(&state, token, &username).await;
             }
@@ -372,14 +385,14 @@ async fn record_refused_login(
     state: &AppState,
     key: LoginAttemptKey,
     attempt: LoginReservation,
-    totp_session: Option<&str>,
+    totp: Option<TotpReservation>,
     err: &Error,
 ) {
     if !matches!(err, Error::InvalidLoginCredentials) {
         return;
     }
-    if let Some(token) = totp_session {
-        record_totp_failure(state, token, &key.1).await;
+    if let Some(totp) = totp {
+        record_totp_failure(state, totp).await;
     }
     record_login_failure(state, key, attempt).await;
 }
@@ -411,31 +424,25 @@ pub(crate) async fn reauthenticate(
     }
     let client = caller.client.ok_or(Error::Unauthorized)?;
     let key = (canonical_client_ip(client), caller.username.clone());
-    ensure_totp_allowed(state, &key.1).await?;
+    // No sign-in step holds the code of an account that is signed in already.
+    let totp = reserve_totp(state, None, &key.1).await?;
     let attempt = reserve_login_attempt(state, &key).await?;
     let outcome = *state.call(caller, Reauthenticate { confirmation }).await?;
     match outcome {
         ReauthenticateOutcome::Confirmed(proof) => {
             attempt.succeed(Instant::now());
-            let data = state.data.lock().await;
-            data.ip_bans.clear(&key.0);
-            data.login_attempts.totp(|totp| totp.clear_account(&key.1));
+            totp.succeed();
+            state.data.lock().await.ip_bans.clear(&key.0);
             return Ok(proof);
         }
+        // The code was not checked, so the reserved check goes back when `totp` drops.
         ReauthenticateOutcome::WrongPassword => {}
-        ReauthenticateOutcome::WrongTotpCode => record_wrong_totp_code(state, &key.1).await,
+        ReauthenticateOutcome::WrongTotpCode => {
+            totp.fail(Instant::now());
+        }
     }
     record_login_failure(state, key, attempt).await;
     Err(Error::InvalidLoginCredentials)
-}
-
-/// Counts a wrong TOTP code of a signed-in account.
-async fn record_wrong_totp_code(state: &AppState, username: &str) {
-    let data = state.data.lock().await;
-    let max = data.config.admin.max_login_attempts;
-    let reset = data.config.admin.login_attempts_reset;
-    data.login_attempts
-        .totp(|totp| totp.record_account_failure(username, max, reset, Instant::now()));
 }
 
 /// The proof that an account update needs. Only a change of the own password needs one.

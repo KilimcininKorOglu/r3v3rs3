@@ -1,7 +1,14 @@
-use r3v3rs3::{admin::start_admin, config::new_appinfo, log::DatabaseLayer};
+use r3v3rs3::{
+    admin::start_admin,
+    config::{
+        account::{current_totp_code, new_account, next_totp_code},
+        new_appinfo,
+    },
+    log::DatabaseLayer,
+};
 use r3v3rs3_api::{
     app::AppConfig,
-    auth::{LoginMethod, LoginRequest},
+    auth::{Account, LoginMethod, LoginRequest, Role},
     error::Error,
 };
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
@@ -170,6 +177,108 @@ async fn a_sign_in_that_hangs_up_does_not_lock_the_account() -> anyhow::Result<(
     .await?;
 
     std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// A sign-in request with a TOTP code and the cookie of the password step.
+fn code_request(addr: SocketAddr, cookie: &str, code: &str) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
+        .post(format!("http://{addr}/api/login"))
+        .header(reqwest::header::COOKIE, cookie)
+        .json(&LoginRequest {
+            username: "owner".to_string(),
+            method: LoginMethod::Totp {
+                token: code.to_string(),
+            },
+            insecure: true,
+        })
+}
+
+/// A six-digit code that the account does not accept.
+fn wrong_code(owner: &Account) -> &'static str {
+    let accepted = [
+        current_totp_code(owner).expect("the account has a TOTP seed"),
+        next_totp_code(owner).expect("the account has a TOTP seed"),
+    ];
+    if accepted.iter().any(|code| code == "000000") {
+        "500000"
+    } else {
+        "000000"
+    }
+}
+
+/// The attack: a client that holds the password sends the codes of one sign-in step at the same
+/// time, so each request reads the count of the step before the check of another one raised it.
+/// A step allows three codes (the verifier limits the attempts, RFC 6238 section 5.2), and the
+/// codes whose check still runs count for that limit.
+#[tokio::test]
+async fn codes_sent_together_cannot_pass_the_limit_of_a_sign_in_step() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-admin-totp-race-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
+
+    let admin_port = alloc_tcp_port().await?;
+    let addr = admin_port.socket_addr();
+    let mut config = AppConfig::default();
+    config.admin.max_login_attempts = 10;
+    config.admin.login_attempts_reset = Duration::from_secs(60);
+    let owner = Account {
+        role: Role::Admin,
+        ..new_account("secret", true)?
+    };
+    let wrong = wrong_code(&owner);
+    let storage = TestStorage::builder()
+        .config(config)
+        .stored_account("owner", owner.clone())
+        .build();
+    let accounts = storage.clone();
+    let app_info = new_appinfo(&dir, &dir);
+    with_server(storage, |channels| async move {
+        tokio::spawn(start_admin(
+            app_info,
+            addr,
+            channels.command,
+            channels.callback,
+            channels.event.clone(),
+            channels.accounts.clone(),
+        ));
+        wait_for_listener(addr).await?;
+        check_codes_sent_together(addr, &accounts, &owner, wrong).await
+    })
+    .await?;
+
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Uses up two codes of a sign-in step of the owner, sends two more at the same time, and checks
+/// that only one of them was checked.
+async fn check_codes_sent_together(
+    addr: SocketAddr,
+    accounts: &TestStorage,
+    owner: &Account,
+    wrong: &str,
+) -> anyhow::Result<()> {
+    let set_cookie = login_response(addr, "owner", "secret").await?;
+    let cookie = set_cookie.split(';').next().unwrap_or_default().to_string();
+    // Two wrong codes, one after the other: the step has one code left.
+    for _ in 0..2 {
+        tokio::time::sleep(GOVERNOR_REPLENISH).await;
+        let refused = code_request(addr, &cookie, wrong).send().await?;
+        assert_eq!(refused.status().as_u16(), 400);
+    }
+
+    tokio::time::sleep(GOVERNOR_REPLENISH).await;
+    let together = (0..2).map(|_| code_request(addr, &cookie, wrong)).collect();
+    let mut statuses = accounts.send_during_one_check(together).await?;
+    statuses.sort_unstable();
+    assert_eq!(statuses, [400, 429], "the step checked a fourth code");
+
+    // The third wrong code ended the step, so a right code does not complete it.
+    tokio::time::sleep(GOVERNOR_REPLENISH).await;
+    let right = current_totp_code(owner).expect("the account has a TOTP seed");
+    let late = code_request(addr, &cookie, &right).send().await?;
+    assert_eq!(late.status().as_u16(), 400);
     Ok(())
 }
 
