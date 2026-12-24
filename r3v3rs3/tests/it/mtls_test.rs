@@ -418,10 +418,11 @@ impl AdminSession {
                 .header(COOKIE, &self.cookie)
                 .send()
         };
-        // The port uses the root certificate and the proxy uses the client certificate.
+        // The port uses the root certificate and the proxy uses the client certificate. The request
+        // conflicts with that state (RFC 9110 section 15.5.10).
         for id in [root_id, client_id] {
             let resp = delete_cert(id).await?;
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
             let body = resp.text().await?;
             assert!(body.contains("certificate_in_use"), "{id}: {body}");
         }

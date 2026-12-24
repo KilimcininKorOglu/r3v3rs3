@@ -510,7 +510,8 @@ async fn check_app_actions(
 }
 
 /// Stop, start and restart need the Edit permission without a proxy list. An app without a
-/// running deployment has no container to stop or start, and the editor learns why.
+/// running deployment has no container to stop or start: the request conflicts with the state of the
+/// app (RFC 9110 section 15.5.10), and the editor learns why.
 async fn check_lifecycle_access(
     addr: SocketAddr,
     [admin, viewer, scoped]: &[&str; 3],
@@ -523,7 +524,7 @@ async fn check_lifecycle_access(
             assert_eq!(status, 403, "{action}");
         }
         let (status, text) = send(addr, Method::POST, &path, admin, None).await?;
-        assert_eq!(status, 400, "{action}: {text}");
+        assert_eq!(status, 409, "{action}: {text}");
         assert!(text.contains("app_not_deployed"), "{action}: {text}");
     }
     assert_eq!(get(addr, item, admin).await?["stopped"], false);
