@@ -373,40 +373,52 @@ async fn https_proxy_automatic_upgrade() -> anyhow::Result<()> {
             .redirect(Policy::none())
             .add_root_certificate(ca.clone())
             .build()?;
-        let resp = client.get(proxy_port.http_url("/hello")).send().await?;
-        assert_eq!(resp.status(), 308);
-        assert_eq!(
-            resp.headers().get("Location").unwrap().to_str().unwrap(),
-            proxy_port.https_url("/hello").to_string()
-        );
+        redirects_to_https(&client, &proxy_port).await?;
 
         let client = reqwest::Client::builder()
             .redirect(Policy::none())
             .http1_only()
             .add_root_certificate(ca.clone())
             .build()?;
-        let resp = client.get(proxy_port.http_url("/hello")).send().await?;
-        assert_eq!(resp.status(), 308);
-        assert_eq!(
-            resp.headers().get("Location").unwrap().to_str().unwrap(),
-            proxy_port.https_url("/hello").to_string()
-        );
+        redirects_to_https(&client, &proxy_port).await?;
+        refuses_userinfo_in_host(&client, proxy_port.http_url("/hello")).await?;
 
         let client = reqwest::Client::builder()
             .redirect(Policy::none())
             .http2_prior_knowledge()
             .add_root_certificate(ca)
             .build()?;
-        let resp = client.get(proxy_port.http_url("/hello")).send().await?;
-        assert_eq!(resp.status(), 308);
-        assert_eq!(
-            resp.headers().get("Location").unwrap().to_str().unwrap(),
-            proxy_port.https_url("/hello").to_string()
-        );
-
-        Ok(())
+        redirects_to_https(&client, &proxy_port).await
     })
     .await
+}
+
+/// A plain HTTP request on the TLS port gets `308` to the same path over HTTPS.
+async fn redirects_to_https(client: &reqwest::Client, port: &TestPort) -> anyhow::Result<()> {
+    let resp = client.get(port.http_url("/hello")).send().await?;
+    assert_eq!(resp.status(), 308);
+    assert_eq!(
+        resp.headers().get("Location").unwrap().to_str().unwrap(),
+        port.https_url("/hello").to_string()
+    );
+    Ok(())
+}
+
+/// A forged `Host` with userinfo: the part before `@` is an address that the redirect accepts,
+/// and a browser goes to the name after it. RFC 9110 section 7.2 allows no userinfo in `Host`,
+/// so the request gets 400 and no redirect.
+async fn refuses_userinfo_in_host(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+) -> anyhow::Result<()> {
+    let resp = client
+        .get(url)
+        .header("Host", "127.0.0.1:443@evil.example")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.headers().get("Location").is_none());
+    Ok(())
 }
 
 #[tokio::test]

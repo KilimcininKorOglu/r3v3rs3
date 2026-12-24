@@ -82,6 +82,8 @@ curl -X POST http://localhost:8080/api/proxies/dry-run \
 
 "HTTP'yi Otomatik Olarak HTTPS'e Yönlendir" (`upgrade_insecure`, varsayılan `true`) düz HTTP isteğine `301` ile yanıt verir ve istemciyi aynı host ile yolun proxy'nin HTTPS portundaki adresine yönlendirir. HTTPS portu olmayan proxy yönlendirme yapmaz.
 
+`Host` header'ında kullanıcı adı veya parola bulunan bir istek, örneğin `Host: example.com@other.example`, her HTTP portunda `400 Bad Request` alır. Bu istek hiçbir route'a ve hiçbir yönlendirmeye ulaşmaz. Header yalnız bir host adı ve isteğe bağlı bir port içerir. Tarayıcı, `@` işaretinden sonraki kısmı yönlendirmenin host'u olarak okur.
+
 ## Ana alan adı
 
 HTTP / HTTPS proxy'sinin `canonical_domain` değeri ana alan adını belirler. Proxy'nin başka bir virtual host'una gelen istek, örneğin `www.example.com`, `301` ile ana alan adındaki aynı yola ve sorguya yönlendirilir. Böylece arama motorları tek bir adresi dizine ekler. Değer, proxy'nin `vhosts` listesindeki bir DNS adı olmalıdır. r3v3rs3 yalnızca bir wildcard veya regex virtual host üzerinden eşleşen adı reddeder. Wildcard değeri ve IP adresini de reddeder.

@@ -82,6 +82,8 @@ curl -X POST http://localhost:8080/api/proxies/dry-run \
 
 "Automatically Redirect HTTP to HTTPS" (`upgrade_insecure`, default `true`) answers a plain HTTP request with `301` to the same host and path on the HTTPS port of the proxy. A proxy without an HTTPS port does not redirect.
 
+A request whose `Host` header holds a user name or a password, for example `Host: example.com@other.example`, gets `400 Bad Request` on every HTTP port and reaches no route and no redirect. The header is a host name and an optional port only, and a browser would read the part after `@` as the host of a redirect.
+
 ## Main Domain
 
 `canonical_domain` of an HTTP / HTTPS proxy names its main domain. A request for another virtual host of the proxy, for example `www.example.com`, gets `301` to the same path and query on the main domain, so search engines index one address. The value must be one of the `vhosts` of the proxy, written as a DNS name. A name that matches only through a wildcard or a regex virtual host, a wildcard and an IP address are rejected.

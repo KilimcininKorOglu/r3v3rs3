@@ -358,6 +358,17 @@ async fn http_proxy_upgrade_insecure() -> anyhow::Result<()> {
                 .to_string(),
             proxy_port2.https_url("/hello").to_string()
         );
+
+        // RFC 9110 section 7.2 allows no userinfo in `Host`, and RFC 9112 section 3.2 answers
+        // an invalid `Host` with 400. A browser would follow a redirect built from this value
+        // to the name after `@`.
+        let forged = client
+            .get(url)
+            .header(HOST, "localhost@evil.example")
+            .send()
+            .await?;
+        assert_eq!(forged.status(), 400);
+        assert!(forged.headers().get("location").is_none());
         Ok(())
     })
     .await?;

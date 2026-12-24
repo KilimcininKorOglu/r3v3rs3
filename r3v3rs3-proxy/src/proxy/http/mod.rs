@@ -1252,6 +1252,11 @@ fn get_secure_uri(
         .and_then(|h| h.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| a.as_str()))
         .unwrap_or_default();
+    // A client reads the part after `@` as the host, so the checked name would not be the
+    // target of the redirect.
+    if host_str.contains('@') {
+        anyhow::bail!("userinfo in the host of the request");
+    }
     let host_only = host_str.split(':').next().unwrap_or(host_str);
     let host_clean = host_only.trim_start_matches('[').trim_end_matches(']');
     if !is_valid_secure_redirect_host(host_clean, router, local) {
@@ -1310,6 +1315,28 @@ fn header_host<B>(req: &Request<B>) -> Option<&str> {
         .get(HOST)
         .and_then(|h| h.to_str().ok())
         .and_then(split_host_port)
+}
+
+/// True when the `Host` header or the authority of the request target holds userinfo. The
+/// header is a host and an optional port (RFC 9110 section 7.2), and an `http` URI with
+/// userinfo is invalid (section 4.2.4). A client reads the part after `@` as the host, so a
+/// redirect built from `example.com@evil.example` would leave the proxy.
+fn host_has_userinfo<B>(req: &Request<B>) -> bool {
+    let host = req.headers().get(HOST);
+    let authority = req.uri().authority();
+    host.is_some_and(|host| host.as_bytes().contains(&b'@'))
+        || authority.is_some_and(|authority| authority.as_str().contains('@'))
+}
+
+/// The answer to a request that must not reach a route: `400` for an invalid `Host` header
+/// (RFC 9112 section 3.2), or the refusal of its early data.
+fn refuse_early<B>(req: &mut Request<B>, info: &RequestInfo<'_>) -> Option<Response<Full<Bytes>>> {
+    if host_has_userinfo(req) {
+        let mut response = Response::new(Full::new(Bytes::from("Bad Request\n")));
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        return Some(response);
+    }
+    validate_early_data(req, info)
 }
 
 fn is_domain_fronting<B>(req: &Request<B>, sni: Option<&str>) -> bool {
@@ -1448,7 +1475,7 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     normalize_request_path(&mut req);
-    if let Some(early_resp) = validate_early_data(&mut req, info) {
+    if let Some(early_resp) = refuse_early(&mut req, info) {
         return (
             ProxiedRequest::Respond(early_resp),
             ResponseRewriter::builder(),
@@ -2730,6 +2757,29 @@ mod tests {
         assert!(is_valid_secure_redirect_host("localhost", &router, local));
         assert!(is_valid_secure_redirect_host("127.0.0.1", &router, local));
         assert!(!is_valid_secure_redirect_host("evil.com", &router, local));
+    }
+
+    /// RFC 9110 section 7.2: `Host = uri-host [ ":" port ]`, so userinfo is never valid. The
+    /// forged values are the ones that passed the host check of a redirect: the name before
+    /// `@` is a virtual host or an IP address, and the client goes to the name after it.
+    #[test]
+    fn a_host_header_with_userinfo_is_recognized() {
+        let with_host = |host: &str| Request::builder().header(HOST, host).body(()).unwrap();
+        assert!(host_has_userinfo(&with_host("example.com@evil.example")));
+        assert!(host_has_userinfo(&with_host("127.0.0.1:443@evil.example")));
+        assert!(host_has_userinfo(&with_host("user:secret@example.com")));
+        assert!(!host_has_userinfo(&with_host("example.com")));
+        assert!(!host_has_userinfo(&with_host("example.com:8443")));
+        assert!(!host_has_userinfo(&with_host("[::1]:8443")));
+        assert!(!host_has_userinfo(&Request::builder().body(()).unwrap()));
+        // The authority of an HTTP/2 request or of an absolute request target.
+        let with_uri = |uri: &str| Request::builder().uri(uri).body(()).unwrap();
+        assert!(host_has_userinfo(&with_uri(
+            "https://example.com@evil.example/"
+        )));
+        assert!(!host_has_userinfo(&with_uri(
+            "https://example.com:8443/a@b"
+        )));
     }
 
     #[test]
