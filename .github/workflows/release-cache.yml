@@ -159,13 +159,16 @@ jobs:
       - name: Install cargo-binstall
         if: steps.crates.outputs.cache-hit != 'true'
         uses: cargo-bins/cargo-binstall@b874e25ea559687bec77e281e9b271aa1367b624 # v1.23.0
-      - name: Install zig and cargo-zigbuild
+      - name: Install zig
+        # No token in this step: a package from PyPI must not read the token of the job.
+        if: steps.crates.outputs.cache-hit != 'true'
+        run: python3 -m pip install --require-hashes -r .github/scripts/zig-requirements.txt
+      - name: Install cargo-zigbuild
+        # The token lifts the anonymous GitHub API rate limit of binstall.
         if: steps.crates.outputs.cache-hit != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 -m pip install ziglang==0.17.0
-          cargo binstall cargo-zigbuild@0.23.4 --locked --force -y
+        run: cargo binstall cargo-zigbuild@0.23.4 --locked --force -y
       - name: Build the server and the command line client for glibc 2.17
         # The cached crates do not embed the WebUI, so the empty dist directory of the
         # repository is enough here; the release embeds the real WebUI in r3v3rs3.
@@ -222,13 +225,16 @@ jobs:
       - name: Install cargo-binstall
         if: matrix.zigbuild
         uses: cargo-bins/cargo-binstall@b874e25ea559687bec77e281e9b271aa1367b624 # v1.23.0
-      - name: Install zig and cargo-zigbuild
+      - name: Install zig
+        # No token in this step: a package from PyPI must not read the token of the job.
+        if: matrix.zigbuild
+        run: python3 -m pip install --require-hashes -r .github/scripts/zig-requirements.txt
+      - name: Install cargo-zigbuild
+        # The token lifts the anonymous GitHub API rate limit of binstall.
         if: matrix.zigbuild
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 -m pip install ziglang==0.17.0
-          cargo binstall cargo-zigbuild@0.23.4 --locked --force -y
+        run: cargo binstall cargo-zigbuild@0.23.4 --locked --force -y
       - name: Cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:

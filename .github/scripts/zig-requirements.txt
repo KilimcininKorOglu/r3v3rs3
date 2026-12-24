@@ -1,0 +1,5 @@
+# The zig compiler of the release builds, for `pip install --require-hashes -r`. The hash is the
+# sha256 of the x86_64 Linux wheel in the PyPI metadata of this version
+# (https://pypi.org/pypi/ziglang/0.17.0/json); every job that installs it runs on x86_64 Linux.
+ziglang==0.17.0 \
+    --hash=sha256:97079827064a7492cce5541ceb438ae8003ce1e54e399676da2d62fb7a5dc08b
