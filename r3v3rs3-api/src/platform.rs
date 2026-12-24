@@ -390,6 +390,10 @@ pub struct KeyRotationReport {
     /// The accounts whose TOTP seed was sealed again.
     #[serde(default)]
     pub resealed_account_totp: u32,
+    /// The proxies, access lists and app proxy settings whose OIDC client secrets were sealed
+    /// again.
+    #[serde(default)]
+    pub resealed_oidc_secrets: u32,
 }
 
 /// A container registry credential entry for private image pulls.

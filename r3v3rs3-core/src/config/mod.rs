@@ -8,6 +8,7 @@ pub mod cache_share;
 pub mod config_secrets;
 pub mod file;
 pub mod memory;
+pub mod oidc_rows;
 pub mod rate_share;
 pub mod sqlite;
 pub mod storage;

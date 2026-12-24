@@ -7,6 +7,7 @@
 use super::storage::{AccountEdit, Storage};
 use super::{
     DATABASE_FILE, KEY_FILE, KEY_FILE_OLD, account, account_rows, acme_rows, config_secrets,
+    oidc_rows,
 };
 use crate::audit::AuditStore;
 use crate::cdn::CdnRanges;
@@ -175,6 +176,7 @@ impl SqliteStorage {
         acme_rows::seal_plain_rows(&self.pool, &keys).await?;
         config_secrets::seal_plain_secrets(&self.pool, &keys).await?;
         account_rows::seal_plain_seeds(&self.pool, &keys).await?;
+        oidc_rows::seal_plain_rows(&self.pool, &keys).await?;
         if let Err(err) = acme_rows::remove_plain_text(&self.dir, &self.pool).await {
             error!(
                 "failed to remove the plain text of the sealed secrets, the next start tries again: {err:#}"
@@ -183,8 +185,8 @@ impl SqliteStorage {
         Ok(())
     }
 
-    /// The keys for the secrets of the settings and the TOTP seeds of the accounts. Without them
-    /// the other settings and the accounts still load.
+    /// The keys for the secrets of the settings, the TOTP seeds of the accounts and the OIDC
+    /// client secrets. Without them the other settings, the accounts and the proxies still load.
     async fn settings_keys(&self) -> Option<ClusterKeys> {
         self.secret_keys()
             .await
@@ -689,10 +691,15 @@ async fn insert_cert_row(dir: &Path, pool: &SqlitePool, cert: &Cert) -> anyhow::
 }
 
 fn app_proxy_settings_row(
+    keys: Option<&ClusterKeys>,
     row: &sqlx::sqlite::SqliteRow,
 ) -> Result<(ShortId, AppProxySettings), Error> {
     let app: String = row.get(0);
-    let data: String = row.get(1);
+    let policy_row = oidc_rows::Row {
+        table: oidc_rows::APP_PROXY_SETTINGS.name,
+        id: &app,
+    };
+    let data = oidc_rows::opened(keys, policy_row, row.get(1));
     let parsed = app
         .parse::<ShortId>()
         .map_err(anyhow::Error::from)
@@ -747,21 +754,30 @@ impl Storage for SqliteStorage {
     }
 
     async fn save_proxies(&self, proxies: &[ProxyEntry]) -> Result<(), Error> {
+        let keys = self.settings_keys().await;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|_| Error::FailedToSaveConfig)?;
-        sync_proxies(&mut tx, proxies).await?;
+        sync_proxies(&mut tx, keys.as_ref(), proxies).await?;
         tx.commit().await.map_err(|_| Error::FailedToSaveConfig)?;
         Ok(())
     }
 
     async fn load_proxies(&self) -> Vec<ProxyEntry> {
-        load_json_list(&self.pool, "SELECT data FROM proxies ORDER BY rowid ASC").await
+        let keys = self.settings_keys().await;
+        load_policy_rows(
+            &self.pool,
+            keys.as_ref(),
+            &oidc_rows::PROXIES,
+            "SELECT id, data FROM proxies ORDER BY rowid ASC",
+        )
+        .await
     }
 
     async fn load_app_proxy_settings(&self) -> Result<HashMap<ShortId, AppProxySettings>, Error> {
+        let keys = self.settings_keys().await;
         sqlx::query("SELECT app_id, data FROM app_proxy_settings")
             .fetch_all(&self.pool)
             .await
@@ -770,7 +786,7 @@ impl Storage for SqliteStorage {
                 Error::FailedToLoadAppProxySettings
             })?
             .iter()
-            .map(app_proxy_settings_row)
+            .map(|row| app_proxy_settings_row(keys.as_ref(), row))
             .collect()
     }
 
@@ -779,10 +795,17 @@ impl Storage for SqliteStorage {
         app: ShortId,
         settings: &AppProxySettings,
     ) -> Result<(), Error> {
+        let id = app.to_string();
         let query = if settings.is_empty() {
             sqlx::query("DELETE FROM app_proxy_settings WHERE app_id = ?").bind(app.to_string())
         } else {
+            let keys = self.settings_keys().await;
             let json = serde_json::to_string(settings).map_err(|_| Error::FailedToSaveConfig)?;
+            let row = oidc_rows::Row {
+                table: oidc_rows::APP_PROXY_SETTINGS.name,
+                id: &id,
+            };
+            let json = policy_row_to_store(keys.as_ref(), row, None, &json)?.unwrap_or(json);
             sqlx::query(
                 "INSERT INTO app_proxy_settings (app_id, data, updated_at) VALUES (?, ?, ?)
                  ON CONFLICT(app_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
@@ -799,20 +822,24 @@ impl Storage for SqliteStorage {
     }
 
     async fn save_access_lists(&self, lists: &[AccessListEntry]) -> Result<(), Error> {
+        let keys = self.settings_keys().await;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|_| Error::FailedToSaveConfig)?;
-        sync_access_lists(&mut tx, lists).await?;
+        sync_access_lists(&mut tx, keys.as_ref(), lists).await?;
         tx.commit().await.map_err(|_| Error::FailedToSaveConfig)?;
         Ok(())
     }
 
     async fn load_access_lists(&self) -> Vec<AccessListEntry> {
-        load_json_list(
+        let keys = self.settings_keys().await;
+        load_policy_rows(
             &self.pool,
-            "SELECT data FROM access_lists ORDER BY rowid ASC",
+            keys.as_ref(),
+            &oidc_rows::ACCESS_LISTS,
+            "SELECT id, data FROM access_lists ORDER BY rowid ASC",
         )
         .await
     }
@@ -1129,6 +1156,55 @@ impl Storage for SqliteStorage {
 }
 
 async fn load_json_list<T: DeserializeOwned>(pool: &SqlitePool, query: &'static str) -> Vec<T> {
+    load_json_rows(pool, query, |row| row.get(0)).await
+}
+
+/// The rows of a table whose JSON can hold OIDC client secrets, with the secrets opened. The
+/// query selects the id and the JSON.
+async fn load_policy_rows<T: DeserializeOwned>(
+    pool: &SqlitePool,
+    keys: Option<&ClusterKeys>,
+    table: &oidc_rows::Table,
+    query: &'static str,
+) -> Vec<T> {
+    let opened = |stored: &sqlx::sqlite::SqliteRow| {
+        let id: String = stored.get(0);
+        let row = oidc_rows::Row {
+            table: table.name,
+            id: &id,
+        };
+        oidc_rows::opened(keys, row, stored.get(1))
+    };
+    load_json_rows(pool, query, opened).await
+}
+
+/// The JSON that the database gets for a row whose JSON can hold OIDC client secrets. `None`
+/// when the stored row already holds these settings.
+fn policy_row_to_store(
+    keys: Option<&ClusterKeys>,
+    row: oidc_rows::Row<'_>,
+    stored: Option<&String>,
+    json: &str,
+) -> Result<Option<String>, Error> {
+    if oidc_rows::is_unchanged(keys, row, stored, json) {
+        return Ok(None);
+    }
+    let sealed = oidc_rows::sealed(keys, row, json).map_err(|err| {
+        error!(
+            table = row.table,
+            id = row.id,
+            "cannot seal the OIDC client secret: {err:#}"
+        );
+        Error::FailedToSaveConfig
+    })?;
+    Ok(Some(sealed))
+}
+
+async fn load_json_rows<T: DeserializeOwned>(
+    pool: &SqlitePool,
+    query: &'static str,
+    data_of: impl Fn(&sqlx::sqlite::SqliteRow) -> String,
+) -> Vec<T> {
     let rows = sqlx::query(query)
         .fetch_all(pool)
         .await
@@ -1138,7 +1214,7 @@ async fn load_json_list<T: DeserializeOwned>(pool: &SqlitePool, query: &'static 
         });
     rows.into_iter()
         .map(|r| {
-            let data: String = r.get(0);
+            let data = data_of(&r);
             serde_json::from_str(&data).unwrap_or_else(|err| {
                 error!(query, %err, "corrupted or forward-incompatible JSON record in database");
                 panic!("failed to parse database record for {query}: {err}");
@@ -1240,6 +1316,7 @@ async fn delete_removed_proxies(
 
 async fn sync_proxies(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    keys: Option<&ClusterKeys>,
     proxies: &[ProxyEntry],
 ) -> Result<(), Error> {
     let existing = fetch_existing_proxies(tx).await?;
@@ -1250,9 +1327,13 @@ async fn sync_proxies(
     for entry in proxies {
         let id = entry.id.to_string();
         let json = serde_json::to_string(entry).map_err(|_| Error::FailedToSaveConfig)?;
-        if existing.get(&id).map(String::as_str) == Some(&json) {
+        let row = oidc_rows::Row {
+            table: oidc_rows::PROXIES.name,
+            id: &id,
+        };
+        let Some(json) = policy_row_to_store(keys, row, existing.get(&id), &json)? else {
             continue;
-        }
+        };
         sqlx::query(
             "INSERT INTO proxies (id, name, data, updated_at) VALUES (?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data, updated_at = excluded.updated_at",
@@ -1300,6 +1381,7 @@ async fn delete_removed_access_lists(
 
 async fn sync_access_lists(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    keys: Option<&ClusterKeys>,
     lists: &[AccessListEntry],
 ) -> Result<(), Error> {
     let existing = fetch_existing_access_lists(tx).await?;
@@ -1310,9 +1392,13 @@ async fn sync_access_lists(
     for entry in lists {
         let id = entry.id.to_string();
         let json = serde_json::to_string(entry).map_err(|_| Error::FailedToSaveConfig)?;
-        if existing.get(&id).map(String::as_str) == Some(&json) {
+        let row = oidc_rows::Row {
+            table: oidc_rows::ACCESS_LISTS.name,
+            id: &id,
+        };
+        let Some(json) = policy_row_to_store(keys, row, existing.get(&id), &json)? else {
             continue;
-        }
+        };
         sqlx::query(
             "INSERT INTO access_lists (id, name, data, updated_at) VALUES (?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data, updated_at = excluded.updated_at",

@@ -14,6 +14,7 @@ use super::connections::connection_aad;
 use super::store::StoredEnv;
 use super::{KEY_FILE, KEY_FILE_NEW, KEY_FILE_OLD, env_aad};
 use crate::config::file::{sync_dir, write_private};
+use crate::config::oidc_rows;
 use crate::keys::crypto::{ClusterKeys, KeyId};
 use crate::keys::key_file::{load_keys, new_key_file, parse_key_file};
 use anyhow::Context;
@@ -44,6 +45,7 @@ struct ResealedCounts {
     config_secrets: u32,
     deployment_env: u32,
     account_totp: u32,
+    oidc_secrets: u32,
 }
 
 /// The counts of the tables that the server keeps, also without the platform.
@@ -52,6 +54,7 @@ struct ServerCounts {
     acme_configs: u32,
     config_secrets: u32,
     account_totp: u32,
+    oidc_secrets: u32,
 }
 
 async fn reseal_server_tables(
@@ -69,6 +72,7 @@ async fn reseal_server_tables(
             .await
             .context("server_config_secrets")?,
         account_totp: reseal_account_totp(conn, keys).await.context("accounts")?,
+        oidc_secrets: reseal_oidc_secrets(conn, keys).await?,
     })
 }
 
@@ -135,6 +139,7 @@ async fn reseal_all_tables(
         acme_configs: server.acme_configs,
         config_secrets: server.config_secrets,
         account_totp: server.account_totp,
+        oidc_secrets: server.oidc_secrets,
     })
 }
 
@@ -267,6 +272,7 @@ fn rotation_report(new_key_id: String, counts: &ResealedCounts) -> KeyRotationRe
         resealed_config_secrets: counts.config_secrets,
         resealed_deployment_env: counts.deployment_env,
         resealed_account_totp: counts.account_totp,
+        resealed_oidc_secrets: counts.oidc_secrets,
     }
 }
 
@@ -708,6 +714,51 @@ async fn reseal_account_totp(
             .execute(&mut *conn)
             .await?;
         count += 1;
+    }
+    Ok(count)
+}
+
+/// Seals the OIDC client secrets of one table again. A row whose secrets no key opens keeps its
+/// value, because the other proxies still work.
+async fn reseal_oidc_table(
+    conn: &mut SqliteConnection,
+    keys: &ClusterKeys,
+    table: &oidc_rows::Table,
+) -> anyhow::Result<u32> {
+    if !table_exists(conn, table.name).await? {
+        return Ok(0);
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(table.select).fetch_all(&mut *conn).await?;
+    let mut count = 0;
+    for (id, data) in rows {
+        let resealed = match oidc_rows::reseal(keys, table, &id, &data) {
+            Ok(Some(resealed)) => resealed,
+            Ok(None) => continue,
+            Err(err) => {
+                let table = table.name;
+                error!(table, %id, "cannot seal the OIDC client secret with the new key: {err:#}");
+                continue;
+            }
+        };
+        sqlx::query(table.update)
+            .bind(resealed)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+async fn reseal_oidc_secrets(
+    conn: &mut SqliteConnection,
+    keys: &ClusterKeys,
+) -> anyhow::Result<u32> {
+    let mut count = 0;
+    for table in oidc_rows::TABLES {
+        count += reseal_oidc_table(conn, keys, table)
+            .await
+            .context(table.name)?;
     }
     Ok(count)
 }
@@ -1299,6 +1350,94 @@ mod tests {
         assert_eq!(stored, alice.totp);
         assert_eq!(report.resealed_account_totp, 1);
         Ok(())
+    }
+
+    fn oidc(client_id: &str, client_secret: &str) -> r3v3rs3_api::policy::AuthPolicy {
+        let oidc = r3v3rs3_api::policy::OidcAuth {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: client_id.into(),
+            client_secret: client_secret.into(),
+            scopes: vec!["openid".into()],
+            ..Default::default()
+        };
+        r3v3rs3_api::policy::AuthPolicy::Oidc(Box::new(oidc))
+    }
+
+    /// Source: an OIDC sign-in must work after any number of rotations, and the key directory
+    /// keeps only the current key and the one before it. So a client secret that a rotation
+    /// leaves out is lost after the second one. It covers the three places that hold one, and
+    /// the proxy settings of an app must not hold their secret as plain text either.
+    #[tokio::test]
+    async fn the_oidc_client_secrets_open_after_two_key_rotations() -> anyhow::Result<()> {
+        let (platform, dir) = platform().await?;
+        let (app, _) = populate_test_app_and_settings(&platform).await?;
+        let storage = SqliteStorage::open(&dir.0).await?;
+        let (proxies, lists, settings) = oidc_entries()?;
+        storage.save_proxies(&proxies).await?;
+        let row = saved_app_proxy_settings(&storage, &lists, app, &settings).await?;
+        assert!(!row.contains("app-client-secret"), "{row}");
+
+        let report = rotate_twice(&platform).await?;
+
+        let restarted = SqliteStorage::open(&dir.0).await?;
+        assert_eq!(restarted.load_proxies().await, proxies);
+        assert_eq!(restarted.load_access_lists().await, lists);
+        let stored = restarted.load_app_proxy_settings().await?;
+        assert_eq!(stored.get(&app), Some(&settings));
+        assert_eq!(report.resealed_oidc_secrets, 3);
+        Ok(())
+    }
+
+    /// Saves the access lists and the proxy settings of the app, and gives the JSON that the
+    /// database holds for the settings.
+    async fn saved_app_proxy_settings(
+        storage: &SqliteStorage,
+        lists: &[r3v3rs3_api::access_list::AccessListEntry],
+        app: ShortId,
+        settings: &r3v3rs3_api::app_proxy::AppProxySettings,
+    ) -> anyhow::Result<String> {
+        storage.save_access_lists(lists).await?;
+        storage.save_app_proxy_settings(app, settings).await?;
+        let row = sqlx::query_scalar("SELECT data FROM app_proxy_settings")
+            .fetch_one(storage.pool())
+            .await?;
+        Ok(row)
+    }
+
+    /// A proxy, an access list and the proxy settings of an app, each with its own OIDC client.
+    fn oidc_entries() -> anyhow::Result<(
+        Vec<r3v3rs3_api::proxy::ProxyEntry>,
+        Vec<r3v3rs3_api::access_list::AccessListEntry>,
+        r3v3rs3_api::app_proxy::AppProxySettings,
+    )> {
+        use r3v3rs3_api::access_list::{AccessList, AccessListEntry};
+        use r3v3rs3_api::app_proxy::AppProxySettings;
+        use r3v3rs3_api::proxy::{HttpProxy, Proxy, ProxyEntry, ProxyKind};
+
+        let http = HttpProxy {
+            auth: oidc("proxy-client", "proxy-client-secret"),
+            ..Default::default()
+        };
+        let proxy = Proxy {
+            active: true,
+            name: "site".into(),
+            ports: vec![],
+            kind: ProxyKind::Http(Box::new(http)),
+        };
+        let proxies = vec![ProxyEntry::from(("px1".parse()?, proxy))];
+        let lists = vec![AccessListEntry {
+            id: "al1".parse()?,
+            list: AccessList {
+                name: "Office".into(),
+                ip_filter: Default::default(),
+                auth: oidc("list-client", "list-client-secret"),
+            },
+        }];
+        let settings = AppProxySettings {
+            auth: Some(oidc("app-client", "app-client-secret")),
+            ..Default::default()
+        };
+        Ok((proxies, lists, settings))
     }
 
     /// Stores a deployment of the app with `env` as its copy of the environment.
