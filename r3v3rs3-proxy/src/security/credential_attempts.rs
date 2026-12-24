@@ -77,12 +77,11 @@ impl CredentialAttempts {
         self.settled.notified()
     }
 
-    /// Forgets the failures of the address for the account, and remembers the address. The
-    /// failures of the address for other accounts and of other addresses stay.
-    pub fn record_success(&self, key: &LoginAttemptKey, now: Instant) {
-        let mut counters = self.lock();
-        counters.pairs.clear(key);
-        counters.remember(key, now);
+    /// Remembers the address of a request whose credentials passed a check before. The failures
+    /// stay, because a browser sends its credentials with every request, and each one would
+    /// otherwise clear the count of a client that guesses behind the same address.
+    pub fn remember(&self, key: &LoginAttemptKey, now: Instant) {
+        self.lock().remember(key, now);
     }
 
     fn refusal(&self, counters: &Counters, key: &LoginAttemptKey, now: Instant) -> Option<Refusal> {
@@ -145,9 +144,13 @@ impl CredentialReservation<'_> {
             .record_failure(account, account_max, reset, now);
     }
 
-    /// Counts the attempt as a sign-in.
+    /// Counts the attempt as a sign-in: forgets the failures of the address for the account, and
+    /// remembers the address. The failures of the address for other accounts and of other
+    /// addresses stay.
     pub fn succeed(self, now: Instant) {
-        self.attempts.record_success(&self.key, now);
+        let mut counters = self.attempts.lock();
+        counters.pairs.clear(&self.key);
+        counters.remember(&self.key, now);
     }
 }
 

@@ -268,7 +268,7 @@ impl BasicAuthenticator {
             return Some(Err(ProxyError::TooManyRequests { retry_after }));
         }
         if digest.is_some_and(|digest| self.lock_verified().contains(digest)) {
-            self.attempts.record_success(key, now);
+            self.attempts.remember(key, now);
             return Some(Ok(None));
         }
         match self.attempts.reserve(key, now) {
@@ -710,6 +710,21 @@ mod tests {
         assert!(sign_in(&auth, OFFICE, "bob:right").await.is_ok());
         fail(&auth, OFFICE, "alice:wrong").await;
         assert_blocked(&auth, OFFICE, "alice:right").await;
+    }
+
+    /// The attack: a client behind the same address as a signed-in user guesses the password of that
+    /// user. The browser of the user sends the valid password with every request, which must not
+    /// clear the count of the guesses.
+    #[tokio::test]
+    async fn the_requests_of_a_signed_in_user_do_not_clear_the_failures() {
+        let auth = plain_authenticator("signed-in");
+        assert!(sign_in(&auth, OFFICE, "alice:right").await.is_ok());
+        for _ in 0..9 {
+            fail(&auth, OFFICE, "alice:wrong").await;
+        }
+        assert!(sign_in(&auth, OFFICE, "alice:right").await.is_ok());
+        fail(&auth, OFFICE, "alice:wrong").await;
+        assert_blocked(&auth, OFFICE, "alice:wrong").await;
     }
 
     /// The attack: guesses for one user from many addresses. The user closes for new addresses, but
