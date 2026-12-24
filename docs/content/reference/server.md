@@ -183,7 +183,7 @@ scrape_configs:
 r3v3rs3 provides unauthenticated health probe endpoints designed for container orchestrators (Kubernetes, Docker Swarm, Nomad), load balancers, and systemd watchdogs:
 
 - `GET /healthz`: Liveness probe. Returns HTTP `200 OK` with `{"status":"ok"}` whenever the admin HTTP server is running. Used by orchestrators to know when to restart a stalled container.
-- `GET /readyz`: Readiness probe. Verifies that the internal server event loop is responsive and that database storage is connected and operational. Returns HTTP `200 OK` with `{"status":"ready"}` when ready to receive traffic, or HTTP `503 Service Unavailable` with `{"status":"not_ready","message":"The server is not ready."}` during startup, database failure, or internal deadlock. The probe needs no sign-in, so only the server log names the reason.
+- `GET /readyz`: Readiness probe. Verifies that the internal server event loop is responsive and that database storage is connected and operational. Returns HTTP `200 OK` with `{"status":"ready"}` when ready to receive traffic, or HTTP `503 Service Unavailable` with `{"status":"not_ready","message":"The server is not ready."}` during startup, database failure, or internal deadlock, and when the deployment platform is enabled but did not start. The probe needs no sign-in, so only the server log names the reason.
 
 An admin API request waits at most 30 seconds for the server event loop. After that it fails with `503 failed_to_invoke_rpc`. The server can still apply a change that it already received, so read the setting again before you repeat the request.
 

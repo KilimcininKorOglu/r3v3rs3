@@ -1,4 +1,6 @@
 use super::AppState;
+use crate::platform::PlatformHandle;
+use crate::server::rpc::auth::GetSqlitePool;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -71,13 +73,18 @@ async fn check_server_loop(state: &AppState) -> Result<(), String> {
     }
 }
 
+/// Checks the database that the server and the platform share, also while the platform is off.
 async fn check_storage(state: &AppState) -> Result<(), String> {
-    let pool = {
-        let data = state.data.lock().await;
-        data.platform.pool()
-    };
-    if let Some(pool) = pool {
-        sqlx::query("SELECT 1")
+    if matches!(state.data.lock().await.platform, PlatformHandle::Failed) {
+        return Err("the deployment platform did not start".to_string());
+    }
+    let pool = state
+        .call_system(GetSqlitePool)
+        .await
+        .map_err(|err| format!("server state error: {err}"))?;
+    if let Some(pool) = *pool {
+        // `SELECT 1` does not read the database file.
+        sqlx::query("SELECT count(*) FROM sqlite_schema")
             .execute(&pool)
             .await
             .map(|_| ())

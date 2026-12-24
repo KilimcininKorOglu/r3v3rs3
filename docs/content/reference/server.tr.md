@@ -183,7 +183,7 @@ scrape_configs:
 r3v3rs3, container orkestratörleri (Kubernetes, Docker Swarm, Nomad), yük dengeleyiciler ve systemd servisleri için kimlik doğrulama gerektirmeyen standart sağlık probu endpoint'leri sunar:
 
 - `GET /healthz`: Liveness probu. Admin HTTP sunucusu çalıştığı sürece HTTP `200 OK` ve `{"status":"ok"}` döner. Orkestratörlerin kilitlenen bir container sürecini yeniden başlatması için kullanılır.
-- `GET /readyz`: Readiness probu. Dahili sunucu event loop döngüsünün yanıt verdiğini ve veritabanı depolama bağlantısının sağlıklı çalıştığını doğrular. Trafik kabul etmeye hazır olduğunda HTTP `200 OK` ve `{"status":"ready"}`, başlatma aşamasında, veritabanı kesintisinde veya dahili kilitlenmede HTTP `503 Service Unavailable` ve `{"status":"not_ready","message":"The server is not ready."}` döner. Bu probe oturum istemez, bu yüzden nedeni yalnız sunucu log'u gösterir.
+- `GET /readyz`: Readiness probu. Dahili sunucu event loop döngüsünün yanıt verdiğini ve veritabanı depolama bağlantısının sağlıklı çalıştığını doğrular. Trafik kabul etmeye hazır olduğunda HTTP `200 OK` ve `{"status":"ready"}`, başlatma aşamasında, veritabanı kesintisinde, dahili kilitlenmede veya etkin olan dağıtım platformu başlayamadığında HTTP `503 Service Unavailable` ve `{"status":"not_ready","message":"The server is not ready."}` döner. Bu probe oturum istemez, bu yüzden nedeni yalnız sunucu log'u gösterir.
 
 Admin API isteği, sunucunun event loop'unu en fazla 30 saniye bekler. Bu süre dolunca istek `503 failed_to_invoke_rpc` hatasıyla biter. Sunucu, daha önce aldığı bir değişikliği yine de uygulayabilir. Bu yüzden isteği yinelemeden önce ayarı yeniden okuyun.
 

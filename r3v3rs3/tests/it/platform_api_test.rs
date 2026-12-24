@@ -1391,6 +1391,44 @@ async fn prune_policy_get_and_update() -> anyhow::Result<()> {
     .await
 }
 
+/// The status of the readiness probe, which needs no sign-in.
+async fn readiness(addr: SocketAddr) -> anyhow::Result<u16> {
+    let answer = reqwest::get(format!("http://{addr}/readyz")).await?;
+    Ok(answer.status().as_u16())
+}
+
+/// The requirement: a load balancer sends no requests to a server whose database does not answer,
+/// also when the deployment platform is off, which is the default.
+#[tokio::test]
+async fn a_server_without_its_database_is_not_ready() -> anyhow::Result<()> {
+    let dir = TempDir::new("readiness-database")?;
+    let storage = SqliteStorage::open(&dir.0).await?;
+    let database = storage.pool().clone();
+    with_admin(&dir.0, storage, |addr| async move {
+        assert_eq!(readiness(addr).await?, 200);
+        database.close().await;
+        assert_eq!(readiness(addr).await?, 503);
+        Ok(())
+    })
+    .await
+}
+
+/// The requirement: a platform that is on but did not start serves no deployment, so the server is
+/// not ready. A file that is no database stops its start.
+#[tokio::test]
+async fn a_server_whose_platform_did_not_start_is_not_ready() -> anyhow::Result<()> {
+    let dir = TempDir::new("readiness-platform")?;
+    std::fs::write(dir.0.join("r3v3rs3.db"), b"this file is no SQLite database")?;
+    let mut config = AppConfig::default();
+    config.platform.enabled = true;
+    let storage = TestStorage::builder().config(config).build();
+    with_admin(&dir.0, storage, |addr| async move {
+        assert_eq!(readiness(addr).await?, 503);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn app_resource_diagnostics_endpoint() -> anyhow::Result<()> {
     let dir = TempDir::new("platform-diagnostics")?;
