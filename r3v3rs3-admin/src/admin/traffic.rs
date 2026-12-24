@@ -275,7 +275,10 @@ pub async fn replay(
     let timeout =
         std::time::Duration::from_millis(request.timeout_ms.unwrap_or(10_000).clamp(500, 30_000));
     let start = std::time::Instant::now();
-    let mut client_builder = reqwest::Client::builder().timeout(timeout);
+    // The address that a redirect names did not pass `validate_replay_target`.
+    let mut client_builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
     if request.insecure_skip_verify {
         client_builder = client_builder.danger_accept_invalid_certs(true);
     }

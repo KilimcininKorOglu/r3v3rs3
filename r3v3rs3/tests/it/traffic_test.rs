@@ -269,6 +269,52 @@ async fn verify_get_entry_and_replay(
     Ok(())
 }
 
+/// A redirect names an address that the destination check never saw, so a replay that follows it
+/// lets any public server send r3v3rs3 to an internal address (OWASP SSRF Prevention: disable the
+/// support for redirects). The admin gets the answer of the target itself (RFC 9110, 15.4.3).
+#[tokio::test]
+async fn a_replay_does_not_follow_a_redirect() -> anyhow::Result<()> {
+    use reqwest::header::LOCATION;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new("traffic-redirect-test")?;
+    with_admin(&dir.0, |addr| async move {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let counter = reached.clone();
+        let internal = common::serve_http_upstream(axum::Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { "internal" }
+        }))
+        .await?;
+        let location = internal.to_string();
+        let answer = (StatusCode::FOUND, [(LOCATION, location.clone())]);
+        let target = common::serve_http_upstream(
+            axum::Router::new().fallback(move || std::future::ready(answer.clone())),
+        )
+        .await?;
+
+        let cookie = login_when_allowed(addr, "admin", "password").await?;
+        let replayed: r3v3rs3_api::traffic::RequestReplayResponse = Client::new()
+            .post(format!("http://{addr}/api/traffic/replay"))
+            .header(COOKIE, cookie)
+            .json(&serde_json::json!({
+                "method": "GET", "url": target.to_string(), "headers": [], "allow_internal": true,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "{replayed:?}");
+        assert_eq!(replayed.status, 302, "{replayed:?}");
+        let shown = replayed.headers.iter().find(|h| h.name == "location");
+        assert_eq!(shown.map(|h| h.value.as_str()), Some(location.as_str()));
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn traffic_api_lists_and_filters_logs() -> anyhow::Result<()> {
     let dir = TempDir::new("traffic-test")?;

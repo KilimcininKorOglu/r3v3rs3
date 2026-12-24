@@ -333,7 +333,7 @@ pub enum TrafficCommand {
     },
     /// Sends an HTTP request again: the captured access log entry `--entry <id>`, or a request
     /// from inline JSON/YAML, a file path, or stdin ('-'): `method`, `url`, `headers`, `body`,
-    /// `timeout_ms`, `allow_internal`.
+    /// `timeout_ms`, `allow_internal`. A redirect is not followed.
     ReplayRequest {
         #[arg(required_unless_present = "entry", conflicts_with = "entry")]
         payload: Option<String>,

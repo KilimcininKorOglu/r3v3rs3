@@ -5037,7 +5037,7 @@ impl McpServer {
 
     /// Send a captured request again.
     #[tool(
-        description = "Send an HTTP request and return the answer. `request` holds `method`, `url`, `headers` (a list of `name`/`value`), optional `body` and `timeout_ms`. To send an access log entry again, build `url` from its `host` and the path and query of its `uri`, with the scheme `http` when its `proto` is `http` and `https` otherwise. An HTTP/2 or HTTP/3 entry can have an empty `host`: its `uri` is then the full `url`. Private and loopback addresses are refused unless `allow_internal` is true. Needs a token with the edit scope and an admin account."
+        description = "Send an HTTP request and return the answer. `request` holds `method`, `url`, `headers` (a list of `name`/`value`), optional `body` and `timeout_ms`. To send an access log entry again, build `url` from its `host` and the path and query of its `uri`, with the scheme `http` when its `proto` is `http` and `https` otherwise. An HTTP/2 or HTTP/3 entry can have an empty `host`: its `uri` is then the full `url`. A redirect is not followed: the answer holds the `3xx` status and the `location` header. Private and loopback addresses are refused unless `allow_internal` is true. Needs a token with the edit scope and an admin account."
     )]
     async fn replay_traffic_request(
         &self,
