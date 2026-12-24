@@ -314,6 +314,38 @@ fn is_postgres_signature(text: &str) -> bool {
     text.contains("PostgreSQL database dump") || text.contains("pg_dump")
 }
 
+/// A file that one upload hands to its command. It can hold a private key, so it is deleted when
+/// it goes out of scope, also after a failed or cancelled upload.
+struct UploadFile(std::path::PathBuf);
+
+impl UploadFile {
+    async fn create(name: &str, content: &str) -> anyhow::Result<Self> {
+        let path = std::env::temp_dir().join(format!("{name}-{}", backup_id()));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options
+            .open(&path)
+            .await
+            .with_context(|| format!("failed to create temporary file {}", path.display()))?;
+        let upload_file = Self(path);
+        file.write_all(content.as_bytes()).await?;
+        file.flush().await?;
+        Ok(upload_file)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for UploadFile {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(&self.0) {
+            tracing::error!(path = %self.0.display(), %err, "failed to delete a temporary file");
+        }
+    }
+}
+
 fn validate_backup_targets(config: &BackupConfig) -> anyhow::Result<()> {
     if let Some(ref rsync) = config.rsync {
         validate_rsync_ssh_options(&rsync.ssh_options)?;
@@ -1369,21 +1401,13 @@ impl Platform {
         }
     }
 
-    async fn prepare_sftp_key(secret: &str) -> anyhow::Result<Option<std::path::PathBuf>> {
+    async fn prepare_sftp_key(secret: &str) -> anyhow::Result<Option<UploadFile>> {
         let is_key =
             !secret.is_empty() && (secret.contains("BEGIN ") || secret.contains("PRIVATE KEY"));
         if !is_key {
             return Ok(None);
         }
-        let key_path = std::env::temp_dir().join(format!("sftp-key-{}", backup_id()));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
-        let mut file = options.open(&key_path).await.with_context(|| {
-            format!("failed to create temporary key file {}", key_path.display())
-        })?;
-        file.write_all(secret.as_bytes()).await?;
-        file.flush().await?;
-        Ok(Some(key_path))
+        UploadFile::create("sftp-key", secret).await.map(Some)
     }
 
     fn build_sftp_cmd(
@@ -1426,9 +1450,9 @@ impl Platform {
     async fn execute_sftp_batch(
         mut cmd: tokio::process::Command,
         batch: &str,
-        temp_key: Option<std::path::PathBuf>,
     ) -> anyhow::Result<()> {
-        let mut child = cmd.spawn()?;
+        // A command that runs into the time limit must not go on without its key file.
+        let mut child = cmd.kill_on_drop(true).spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
             let _ = stdin.write_all(batch.as_bytes()).await;
@@ -1439,9 +1463,6 @@ impl Platform {
             child.wait_with_output(),
         )
         .await??;
-        if let Some(key_path) = temp_key {
-            let _ = tokio::fs::remove_file(key_path).await;
-        }
 
         if !output.status.success() {
             let msg = String::from_utf8_lossy(&output.stderr);
@@ -1464,8 +1485,8 @@ impl Platform {
         let secret = self.sftp_secret().await?.unwrap_or_default();
         let batch = Self::build_sftp_batch(&sftp.path, entry, dump_path, manifest_path)?;
         let temp_key = Self::prepare_sftp_key(&secret).await?;
-        let cmd = Self::build_sftp_cmd(&sftp, temp_key.as_deref());
-        Self::execute_sftp_batch(cmd, &batch, temp_key).await
+        let cmd = Self::build_sftp_cmd(&sftp, temp_key.as_ref().map(UploadFile::path));
+        Self::execute_sftp_batch(cmd, &batch).await
     }
 
     /// The rsync directory of the database of `entry`, named by the app id like the local one.
@@ -3702,6 +3723,25 @@ mod tests {
         Ok(())
     }
 
+    /// The requirement: the private key of an SFTP target lies in the temporary directory only
+    /// while its upload runs, also when the command does not start.
+    #[tokio::test]
+    async fn a_failed_sftp_upload_leaves_no_private_key_behind() -> anyhow::Result<()> {
+        let secret = "BEGIN a placeholder that is no key\nabc\n";
+        let key = Platform::prepare_sftp_key(secret).await?;
+        let key = key.context("no key file")?;
+        let path = key.path().to_path_buf();
+        assert_eq!(std::fs::read_to_string(&path)?, secret);
+        let upload = async move {
+            let mut cmd = tokio::process::Command::new("/nonexistent/sftp");
+            cmd.arg("-i").arg(key.path());
+            Platform::execute_sftp_batch(cmd, "quit\n").await
+        };
+        assert!(upload.await.is_err());
+        assert!(!path.exists(), "{} is left", path.display());
+        Ok(())
+    }
+
     /// The same rule as for an SFTP target.
     #[test]
     fn an_rsync_directory_is_named_by_the_id_of_the_database() -> anyhow::Result<()> {
@@ -4114,12 +4154,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         // `prepare_sftp_key` treats any text with a `BEGIN ` marker as a key file.
         let dummy_key = "-----BEGIN TEST KEY-----\ndummy\n-----END TEST KEY-----";
-        let key_path = Platform::prepare_sftp_key(dummy_key)
+        let key_file = Platform::prepare_sftp_key(dummy_key)
             .await
             .unwrap()
             .unwrap();
-        let meta = std::fs::metadata(&key_path).unwrap();
+        let meta = std::fs::metadata(key_file.path()).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let _ = tokio::fs::remove_file(key_path).await;
     }
 }
