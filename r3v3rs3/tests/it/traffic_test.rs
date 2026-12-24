@@ -315,6 +315,135 @@ async fn a_replay_does_not_follow_a_redirect() -> anyhow::Result<()> {
     .await
 }
 
+/// Sends a replay as the admin. `changes` replaces fields of a valid request to `target`.
+async fn send_replay(
+    addr: SocketAddr,
+    cookie: &str,
+    target: &str,
+    changes: serde_json::Value,
+) -> anyhow::Result<reqwest::Response> {
+    let mut request = serde_json::json!({
+        "method": "GET", "url": target, "headers": [], "allow_internal": true,
+    });
+    if let (Some(request), serde_json::Value::Object(changes)) = (request.as_object_mut(), changes)
+    {
+        request.extend(changes);
+    }
+    let sent = Client::new()
+        .post(format!("http://{addr}/api/traffic/replay"))
+        .header(COOKIE, cookie)
+        .json(&request)
+        .send();
+    Ok(sent.await?)
+}
+
+/// Source: RFC 9110 section 15.5.1 (400 for a request that the client must correct) and section
+/// 9.1 (the method is the semantics of the request, so another one must not take its place). The
+/// admin must learn what to correct, and nothing reaches the target.
+#[tokio::test]
+async fn a_replay_names_what_is_wrong_with_the_request() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new("traffic-invalid-replay-test")?;
+    with_admin(&dir.0, |addr| async move {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let counter = reached.clone();
+        let target = common::serve_http_upstream(axum::Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { "reached" }
+        }))
+        .await?;
+        let cookie = login_when_allowed(addr, "admin", "password").await?;
+        for (changes, reason) in [
+            (serde_json::json!({"method": ""}), "method"),
+            (serde_json::json!({"method": "G ET"}), "method"),
+            (serde_json::json!({"url": "no url"}), "URL"),
+            (serde_json::json!({"url": "ftp://example.com/"}), "scheme"),
+            (
+                serde_json::json!({"url": "http://169.254.169.254/"}),
+                "metadata",
+            ),
+            (serde_json::json!({"allow_internal": false}), "internal"),
+            (
+                serde_json::json!({"headers": [{"name": "bad name", "value": "x"}]}),
+                "header",
+            ),
+            (
+                serde_json::json!({"headers": [{"name": "x-a", "value": "a\r\nx-b: c"}]}),
+                "header",
+            ),
+        ] {
+            let answer = send_replay(addr, &cookie, target.as_str(), changes.clone()).await?;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{changes}");
+            let text = answer.text().await?;
+            assert!(text.contains(reason), "{changes}: {text}");
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+    .await
+}
+
+/// Source: OWASP API4 (unrestricted resource consumption). The target chooses the size of its
+/// response, so the server reads only a bounded part, and it says that the rest is missing.
+#[tokio::test]
+async fn a_replay_reads_a_bounded_part_of_the_response() -> anyhow::Result<()> {
+    const SENT: usize = 8 * 1024 * 1024;
+    const LIMIT: usize = 1024 * 1024;
+    let dir = TempDir::new("traffic-large-replay-test")?;
+    with_admin(&dir.0, |addr| async move {
+        let app = axum::Router::new().fallback(|| async { "a".repeat(SENT) });
+        let target = common::serve_http_upstream(app).await?;
+        let cookie = login_when_allowed(addr, "admin", "password").await?;
+        let answer = send_replay(addr, &cookie, target.as_str(), serde_json::json!({})).await?;
+        let replayed: r3v3rs3_api::traffic::RequestReplayResponse =
+            answer.error_for_status()?.json().await?;
+        assert_eq!((replayed.status, replayed.body.len()), (200, LIMIT));
+        assert!(replayed.error.is_some());
+        Ok(())
+    })
+    .await
+}
+
+/// Answers one request with the start of a body and closes the connection.
+async fn answer_cut_response(listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut stream, _) = listener.accept().await?;
+    let mut request = [0u8; 4096];
+    anyhow::ensure!(stream.read(&mut request).await? > 0, "no request");
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc")
+        .await?;
+    Ok(())
+}
+
+/// Source: RFC 9112 section 8. A body shorter than its `Content-Length` is an incomplete message,
+/// and the admin must not take the received part for the whole response.
+#[tokio::test]
+async fn a_replay_reports_a_response_that_ends_early() -> anyhow::Result<()> {
+    let dir = TempDir::new("traffic-cut-replay-test")?;
+    with_admin(&dir.0, |addr| async move {
+        let port = alloc_tcp_port().await?;
+        let listener = tokio::net::TcpListener::bind(port.socket_addr()).await?;
+        let server = tokio::spawn(answer_cut_response(listener));
+        let cookie = login_when_allowed(addr, "admin", "password").await?;
+        let target = port.http_url("/");
+        let answer = send_replay(addr, &cookie, target.as_str(), serde_json::json!({})).await?;
+        let replayed: r3v3rs3_api::traffic::RequestReplayResponse =
+            answer.error_for_status()?.json().await?;
+        server.await??;
+        assert_eq!(
+            (replayed.status, replayed.body.as_str()),
+            (200, "abc"),
+            "{replayed:?}"
+        );
+        assert!(replayed.error.is_some(), "{replayed:?}");
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn traffic_api_lists_and_filters_logs() -> anyhow::Result<()> {
     let dir = TempDir::new("traffic-test")?;

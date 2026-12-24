@@ -243,33 +243,37 @@ where
     Ok(CheckedAddrs(answer.map_err(|err| err.to_string())))
 }
 
+/// The error of a replay that is not sent. The caller can correct the request, so it is a 400.
+fn invalid_replay(reason: impl Into<String>) -> AppError {
+    let reason = reason.into();
+    AppError::R3v3rs3(r3v3rs3_api::error::Error::InvalidReplayRequest { reason })
+}
+
 fn validate_replay_target(parsed: &url::Url, allow_internal: bool) -> Result<(), AppError> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(AppError::Anyhow(anyhow::anyhow!(
-            "only http and https schemes are supported for replay"
-        )));
+        return Err(invalid_replay(
+            "only http and https schemes are supported for replay",
+        ));
     }
     match parsed.host() {
         Some(url::Host::Ipv4(ip)) => validate_ip_target(ip.into(), allow_internal),
         Some(url::Host::Ipv6(ip)) => validate_ip_target(ip.into(), allow_internal),
         Some(url::Host::Domain(domain)) => validate_domain_target(domain, allow_internal),
-        None => Err(AppError::Anyhow(anyhow::anyhow!(
-            "missing host in replay URL"
-        ))),
+        None => Err(invalid_replay("missing host in replay URL")),
     }
 }
 
 fn validate_domain_target(domain: &str, allow_internal: bool) -> Result<(), AppError> {
     if is_cloud_metadata_domain(domain) {
-        return Err(AppError::Anyhow(anyhow::anyhow!(
-            "access to cloud metadata services is forbidden"
-        )));
+        return Err(invalid_replay(
+            "access to cloud metadata services is forbidden",
+        ));
     }
 
     if is_blocked_domain(domain) && !allow_internal {
-        return Err(AppError::Anyhow(anyhow::anyhow!(
-            "replay destination targets an internal domain"
-        )));
+        return Err(invalid_replay(
+            "replay destination targets an internal domain",
+        ));
     }
     Ok(())
 }
@@ -278,14 +282,14 @@ fn validate_ip_target(ip: std::net::IpAddr, allow_internal: bool) -> Result<(), 
     // `::ffff:a.b.c.d` reaches the IPv4 address `a.b.c.d`.
     let ip = ip.to_canonical();
     if is_cloud_metadata(ip) {
-        return Err(AppError::Anyhow(anyhow::anyhow!(
-            "access to cloud metadata services is forbidden"
-        )));
+        return Err(invalid_replay(
+            "access to cloud metadata services is forbidden",
+        ));
     }
     if !allow_internal && is_restricted_ip(ip) {
-        return Err(AppError::Anyhow(anyhow::anyhow!(
-            "replay destination targets a private or loopback address"
-        )));
+        return Err(invalid_replay(
+            "replay destination targets a private or loopback address",
+        ));
     }
     Ok(())
 }
@@ -327,6 +331,24 @@ fn replay_client(
         .map_err(|e| AppError::Anyhow(e.into()))
 }
 
+/// Adds the headers and the body of the replay to the request.
+fn replay_message(
+    mut builder: reqwest::RequestBuilder,
+    request: RequestReplayRequest,
+) -> Result<reqwest::Request, AppError> {
+    for h in &request.headers {
+        if !is_hop_by_hop_header(&h.name) {
+            builder = builder.header(&h.name, &h.value);
+        }
+    }
+    if let Some(body) = request.body {
+        builder = builder.body(body);
+    }
+    builder
+        .build()
+        .map_err(|_| invalid_replay("a header name or value is not valid"))
+}
+
 async fn send_replay<F, Fut>(
     request: RequestReplayRequest,
     lookup: F,
@@ -336,41 +358,18 @@ where
     Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
 {
     let parsed_url = url::Url::parse(&request.url)
-        .map_err(|e| AppError::Anyhow(anyhow::anyhow!("invalid replay URL: {e}")))?;
+        .map_err(|err| invalid_replay(format!("the URL is not valid: {err}")))?;
+    let method = reqwest::Method::from_bytes(request.method.as_bytes())
+        .map_err(|_| invalid_replay(format!("the method is not valid: {:?}", request.method)))?;
     let addrs = check_replay_target(&parsed_url, request.allow_internal, lookup).await?;
     let client = replay_client(&request, addrs)?;
+    let outgoing = replay_message(client.request(method, parsed_url), request)?;
+
     let start = std::time::Instant::now();
-
-    let method =
-        reqwest::Method::from_bytes(request.method.as_bytes()).unwrap_or(reqwest::Method::GET);
-
-    let mut builder = client.request(method, parsed_url);
-    for h in &request.headers {
-        if !is_hop_by_hop_header(&h.name) {
-            builder = builder.header(&h.name, &h.value);
-        }
-    }
-    if let Some(body) = request.body {
-        builder = builder.body(body);
-    }
-
-    match builder.send().await {
+    match client.execute(outgoing).await {
         Ok(res) => {
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let status = res.status().as_u16();
-            let headers = res
-                .headers()
-                .iter()
-                .map(|(k, v)| HeaderEntry::new(k.as_str(), v.to_str().unwrap_or_default()))
-                .collect();
-            let body = res.text().await.unwrap_or_default();
-            Ok(RequestReplayResponse {
-                status,
-                latency_ms,
-                headers,
-                body,
-                error: None,
-            })
+            Ok(replay_answer(res, latency_ms).await)
         }
         Err(err) => {
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -383,6 +382,47 @@ where
             })
         }
     }
+}
+
+/// The longest part of a replay response body that the server reads. The target chooses the size of
+/// its response, so the server must not hold all of it in memory.
+const MAX_REPLAY_BODY: usize = 1024 * 1024;
+
+async fn replay_answer(mut res: reqwest::Response, latency_ms: f64) -> RequestReplayResponse {
+    let headers = res
+        .headers()
+        .iter()
+        .map(|(k, v)| HeaderEntry::new(k.as_str(), v.to_str().unwrap_or_default()))
+        .collect();
+    let (body, error) = read_replay_body(&mut res).await;
+    RequestReplayResponse {
+        status: res.status().as_u16(),
+        latency_ms,
+        headers,
+        body,
+        error,
+    }
+}
+
+/// Reads at most `MAX_REPLAY_BODY` bytes. The error tells why the returned body is not whole.
+async fn read_replay_body(res: &mut reqwest::Response) -> (String, Option<String>) {
+    let mut body = Vec::new();
+    let error = loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_REPLAY_BODY - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                if chunk.len() > room {
+                    break Some(format!(
+                        "the response body is longer than {MAX_REPLAY_BODY} bytes; only its start is shown"
+                    ));
+                }
+            }
+            Ok(None) => break None,
+            Err(err) => break Some(format!("the response body is not complete: {err}")),
+        }
+    };
+    (String::from_utf8_lossy(&body).into_owned(), error)
 }
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams)]

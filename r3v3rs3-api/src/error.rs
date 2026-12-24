@@ -578,6 +578,9 @@ pub enum Error {
     #[error("webhook delivery failed: {reason}")]
     WebhookDeliveryFailed { reason: String },
 
+    #[error("invalid replay request: {reason}")]
+    InvalidReplayRequest { reason: String },
+
     #[error("grpc operation failed: {reason}")]
     GrpcError { reason: String },
 
