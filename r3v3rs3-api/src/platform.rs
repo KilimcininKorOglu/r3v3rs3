@@ -383,6 +383,10 @@ pub struct KeyRotationReport {
     /// license key and the etcd password.
     #[serde(default)]
     pub resealed_config_secrets: u32,
+    /// The deployments whose copy of the environment was sealed again. A rollback, a redeploy
+    /// and an approval read this copy.
+    #[serde(default)]
+    pub resealed_deployment_env: u32,
 }
 
 /// A container registry credential entry for private image pulls.

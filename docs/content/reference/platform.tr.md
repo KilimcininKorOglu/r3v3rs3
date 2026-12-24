@@ -45,7 +45,7 @@ Platform ilk başlangıçta yapılandırma dizininde iki temel dosya oluşturur:
 
 #### Anahtar Rotasyonu (Key Rotation)
 
-Platform anahtarını yenilemek için **Ayarlar** sayfasındaki **Deployment Platform** kartında **Platform Şifreleme Anahtarını Döndür** butonuna tıklayın, CLI'da `r3 platform rotate-key` çalıştırın veya `POST /api/platform/key/rotate` isteği gönderin. Bu işlem yeni bir 256-bit AES anahtarı oluşturur ve `r3v3rs3.db` içindeki bütün secret'ları tek bir transaction'da bu anahtarla yeniden şifreler. Ardından yeni anahtar `r3v3rs3.key` dosyasında, önceki anahtar `r3v3rs3.key.old` dosyasında durur. İki dosyanın modu da `0600` olur.
+Platform anahtarını yenilemek için **Ayarlar** sayfasındaki **Deployment Platform** kartında **Platform Şifreleme Anahtarını Döndür** butonuna tıklayın, CLI'da `r3 platform rotate-key` çalıştırın veya `POST /api/platform/key/rotate` isteği gönderin. Bu işlem yeni bir 256-bit AES anahtarı oluşturur ve `r3v3rs3.db` içindeki bütün secret'ları tek bir transaction'da bu anahtarla yeniden şifreler. Her deployment'ın sakladığı ortam değişkeni kopyası da buna dahildir. Bu yüzden eski bir deployment'a rollback veya redeploy, kaç yenileme yapılırsa yapılsın değişkenlerini açar. Ardından yeni anahtar `r3v3rs3.key` dosyasında, önceki anahtar `r3v3rs3.key.old` dosyasında durur. İki dosyanın modu da `0600` olur.
 
 Yarıda kalan bir yenileme, örneğin sunucu çöktüğünde, hiçbir secret'ı kaybettirmez. Yeni anahtar `r3v3rs3.key.new` dosyasında bekler. Platformun bir sonraki açılışı veya bir sonraki yenileme işlemi bu anahtarla tamamlar. Bu dosyayı silmeyin.
 

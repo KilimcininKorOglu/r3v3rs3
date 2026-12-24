@@ -45,7 +45,7 @@ At its first start the platform creates two essential files in the config direct
 
 #### Key Rotation
 
-To rotate the encryption key, click **Rotate Platform Key** in the **Settings** page under **Deployment Platform**, run `r3 platform rotate-key` in the CLI, or send `POST /api/platform/key/rotate`. This generates a fresh 256-bit AES key and re-encrypts every stored secret in `r3v3rs3.db` with it in a single transaction. Then `r3v3rs3.key` holds the new key and `r3v3rs3.key.old` the previous one. Both files have the mode `0600`.
+To rotate the encryption key, click **Rotate Platform Key** in the **Settings** page under **Deployment Platform**, run `r3 platform rotate-key` in the CLI, or send `POST /api/platform/key/rotate`. This generates a fresh 256-bit AES key and re-encrypts every stored secret in `r3v3rs3.db` with it in a single transaction. This includes the copy of the environment that every deployment keeps, so a rollback or a redeploy of an old deployment opens its variables after any number of rotations. Then `r3v3rs3.key` holds the new key and `r3v3rs3.key.old` the previous one. Both files have the mode `0600`.
 
 A rotation that stops, for example because the server crashes, loses no secret. The new key waits in `r3v3rs3.key.new`, and the next start of the platform or the next rotation finishes the work with it. Do not delete this file.
 

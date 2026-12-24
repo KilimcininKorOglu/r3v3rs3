@@ -11,6 +11,7 @@ use super::backup::{
     RSYNC_SECRET, RSYNC_SECRET_AAD, S3_SECRET, S3_SECRET_AAD, SFTP_SECRET, SFTP_SECRET_AAD,
 };
 use super::connections::connection_aad;
+use super::store::StoredEnv;
 use super::{KEY_FILE, KEY_FILE_NEW, KEY_FILE_OLD, env_aad};
 use crate::config::file::{sync_dir, write_private};
 use crate::keys::crypto::{ClusterKeys, KeyId};
@@ -41,6 +42,7 @@ struct ResealedCounts {
     dns_credentials: u32,
     acme_configs: u32,
     config_secrets: u32,
+    deployment_env: u32,
 }
 
 struct AppAndGitCounts {
@@ -48,6 +50,7 @@ struct AppAndGitCounts {
     app_secrets: u32,
     git_connections: u32,
     github_apps: u32,
+    deployment_env: u32,
 }
 
 async fn reseal_app_and_git(
@@ -65,6 +68,9 @@ async fn reseal_app_and_git(
         github_apps: reseal_github_apps(conn, keys)
             .await
             .context("github_apps")?,
+        deployment_env: reseal_deployment_env(conn, keys)
+            .await
+            .context("deployments")?,
     })
 }
 
@@ -88,6 +94,7 @@ async fn reseal_all_tables(
         app_secrets: app_git.app_secrets,
         git_connections: app_git.git_connections,
         github_apps: app_git.github_apps,
+        deployment_env: app_git.deployment_env,
         settings: reseal_settings(conn, keys)
             .await
             .context("platform_settings")?,
@@ -235,6 +242,7 @@ fn rotation_report(new_key_id: String, counts: &ResealedCounts) -> KeyRotationRe
         resealed_dns_credentials: counts.dns_credentials,
         resealed_acme_configs: counts.acme_configs,
         resealed_config_secrets: counts.config_secrets,
+        resealed_deployment_env: counts.deployment_env,
     }
 }
 
@@ -258,6 +266,52 @@ async fn reseal_app_env(conn: &mut SqliteConnection, keys: &ClusterKeys) -> anyh
             .bind(resealed)
             .bind(app_id_str)
             .bind(key)
+            .execute(&mut *conn)
+            .await?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// The copy of the environment of one deployment, sealed again. `None` for an empty copy.
+fn reseal_env_copy(keys: &ClusterKeys, app: &str, env: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+    let app: ShortId = app.parse()?;
+    let mut vars: Vec<StoredEnv> = serde_json::from_slice(env)?;
+    if vars.is_empty() {
+        return Ok(None);
+    }
+    for var in &mut vars {
+        var.sealed = reseal_value(keys, &env_aad(app, &var.key), &var.sealed)?;
+    }
+    Ok(Some(serde_json::to_vec(&vars)?))
+}
+
+/// Seals the copy of the environment of every deployment again. A rollback, a redeploy and an
+/// approval read this copy, so a copy that a rotation leaves out is lost after the next one. A
+/// copy that no key opens keeps its value and stops neither the rotation nor the other copies.
+async fn reseal_deployment_env(
+    conn: &mut SqliteConnection,
+    keys: &ClusterKeys,
+) -> anyhow::Result<u32> {
+    let rows = sqlx::query("SELECT id, app_id, env FROM deployments")
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut count = 0;
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let app: String = row.try_get("app_id")?;
+        let env: Vec<u8> = row.try_get("env")?;
+        let resealed = match reseal_env_copy(keys, &app, &env) {
+            Ok(Some(resealed)) => resealed,
+            Ok(None) => continue,
+            Err(err) => {
+                error!(%id, "cannot seal the environment of the deployment with the new key: {err:#}");
+                continue;
+            }
+        };
+        sqlx::query("UPDATE deployments SET env = ? WHERE id = ?")
+            .bind(resealed)
+            .bind(id)
             .execute(&mut *conn)
             .await?;
         count += 1;
@@ -1162,6 +1216,76 @@ mod tests {
         assert_eq!(serde_json::to_value(loaded)?, serde_json::json!([entry]));
         assert_eq!(report.resealed_acme_configs, 1);
         assert_eq!(stored, unknown);
+        Ok(())
+    }
+
+    /// Stores a deployment of the app with `env` as its copy of the environment.
+    async fn deployment_with_env(
+        platform: &Platform,
+        app: ShortId,
+        env: &[StoredEnv],
+    ) -> anyhow::Result<ShortId> {
+        let app = platform.store.app(app).await?.context("missing app")?;
+        let trigger = r3v3rs3_api::platform::DeploymentTrigger::Manual;
+        let deployment =
+            crate::platform::store::NewDeployment::new(&app, trigger, "alice", &app.spec, env)?;
+        platform.store.insert_deployment(&deployment).await?;
+        Ok(deployment.id)
+    }
+
+    async fn env_copy(platform: &Platform, deployment: ShortId) -> anyhow::Result<Vec<StoredEnv>> {
+        let snapshot = platform.store.deployment_snapshot(deployment).await?;
+        Ok(snapshot.context("missing deployment")?.1)
+    }
+
+    /// A copy of the environment that a key outside the key directory sealed.
+    fn env_of_an_unknown_key(app: ShortId) -> anyhow::Result<Vec<StoredEnv>> {
+        let other_key = ClusterKeys::new(vec![parse_key_file(&new_key_file()?)?])?;
+        Ok(vec![StoredEnv {
+            key: "DB_PASSWORD".into(),
+            sealed: other_key.seal(&env_aad(app, "DB_PASSWORD"), b"other")?,
+            secret: true,
+        }])
+    }
+
+    /// The values of the copy of the environment of a deployment.
+    async fn opened_env_copy(
+        platform: &Platform,
+        app: ShortId,
+        deployment: ShortId,
+    ) -> anyhow::Result<Vec<String>> {
+        let copy = env_copy(platform, deployment).await?;
+        copy.iter()
+            .map(|var| platform.open_value(app, var))
+            .collect()
+    }
+
+    /// The report of the second of two rotations. After it no key file holds the first key.
+    async fn rotate_twice(platform: &Arc<Platform>) -> anyhow::Result<KeyRotationReport> {
+        platform.rotate_platform_key().await?;
+        platform.rotate_platform_key().await
+    }
+
+    /// Source: a rollback and a redeploy run the copy of the environment of an older deployment,
+    /// and the key directory keeps only the current key and the one before it. So a copy that a
+    /// rotation leaves out is lost after the second one. A copy that no key opens must stop
+    /// neither the rotation nor the other copies, and its value must stay for the key that opens
+    /// it.
+    #[tokio::test]
+    async fn the_environment_of_a_deployment_opens_after_two_key_rotations() -> anyhow::Result<()> {
+        let (platform, _dir) = platform().await?;
+        let (app, _) = populate_test_app_and_settings(&platform).await?;
+        let env = platform.store.env(app).await?;
+        let deployed = deployment_with_env(&platform, app, &env).await?;
+        let unknown = env_of_an_unknown_key(app)?;
+        let lost = deployment_with_env(&platform, app, &unknown).await?;
+
+        let report = rotate_twice(&platform).await?;
+
+        let values = opened_env_copy(&platform, app, deployed).await?;
+        assert_eq!(values, ["super_secret_123"]);
+        assert_eq!(report.resealed_deployment_env, 1);
+        assert_eq!(env_copy(&platform, lost).await?, unknown);
         Ok(())
     }
 
