@@ -18,6 +18,7 @@ use r3v3rs3_api::{
     fixed_response::FixedResponse,
     id::ShortId,
     policy::{ConcurrencyLimit, IpFilter, RateLimit},
+    priority::StreamPriorityConfig,
     proxy::{CustomErrorPage, HttpProxy, ProxyEntry, ProxyKind, Route, Server},
     upstream::{
         CircuitBreaker, HealthCheck, LoadBalancing, RetryPolicy, StickyCookie, UpstreamTimeouts,
@@ -26,6 +27,21 @@ use r3v3rs3_api::{
 use std::sync::Arc;
 use tracing::warn;
 use url::{Host, Url};
+
+/// The stream priority setting of a route: its own, else the one of its proxy when that is on,
+/// else the one of the port. A proxy cannot turn off the setting of the port, because a proxy
+/// that is off looks the same as a proxy that was never configured.
+fn effective_stream_priority(
+    route: Option<StreamPriorityConfig>,
+    proxy: &StreamPriorityConfig,
+    port: Option<&StreamPriorityConfig>,
+) -> StreamPriorityConfig {
+    match (route, port) {
+        (Some(route), _) => route,
+        (None, Some(port)) if !proxy.enabled => port.clone(),
+        _ => proxy.clone(),
+    }
+}
 
 #[derive(Default, Debug)]
 pub struct Router {
@@ -40,6 +56,7 @@ impl Router {
         upstream: &mut UpstreamClients<'_>,
         sessions: &Arc<SessionService>,
         registries: &ProxyRegistries,
+        port_priority: Option<&StreamPriorityConfig>,
     ) -> Self {
         let mut routes = vec![];
         for (id, http, entry_source) in
@@ -122,10 +139,11 @@ impl Router {
                     || proxy_header_rules.clone(),
                     |rules| Arc::new(CompiledHeaderRules::new(rules)),
                 );
-                let stream_priority = route
-                    .stream_priority
-                    .map(Arc::new)
-                    .unwrap_or_else(|| Arc::new(http.stream_priority.clone()));
+                let stream_priority = Arc::new(effective_stream_priority(
+                    route.stream_priority,
+                    &http.stream_priority,
+                    port_priority,
+                ));
                 let route_path = if route.path.is_empty() {
                     "/".to_string()
                 } else {

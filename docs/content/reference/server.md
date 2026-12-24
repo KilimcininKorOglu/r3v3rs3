@@ -96,7 +96,13 @@ RFC 9218 signals priority using the `Priority` HTTP header with urgency (`u=0..7
 
 ### Priority Configuration
 
-Stream prioritization can be toggled on each HTTP proxy and overridden per port:
+Turn on stream prioritization on a port, an HTTP proxy or a route. r3v3rs3 uses the first of these settings that applies:
+
+1. The setting of the route, when the route has one. It can also turn the feature off for that route.
+2. The setting of the proxy, when it is on.
+3. The setting of the port (`stream_priority` in the port options). It applies to every other HTTP proxy of the port. A proxy cannot turn it off for itself, because a proxy that is off looks the same as a proxy that was never configured.
+
+Each setting has these options:
 
 - **Inject Priority Header (`inject_header`)**: Forwards normalized `Priority: u=..., i` headers to upstream HTTP/2 & HTTP/3 servers so upstream schedulers can schedule multiplexed frames efficiently.
 - **Adaptive Concurrency (`adaptive_concurrency`)**: Limits each client to 32 concurrent background streams (`u >= 5`). A further background request of that client gets `429 Too Many Requests` with `Retry-After: 1`; other clients are not affected. Behind a trusted proxy the client is the address that the client IP settings resolve.
@@ -120,7 +126,7 @@ MCP tools: `get_proxy_stream_priority`, `update_proxy_stream_priority`, `get_tra
 
 Stream prioritization can be managed directly from the WebUI:
 - **Proxy Configuration**: Under proxy advanced settings, enable *Stream Priority (RFC 9218)* and configure the *Inject Priority Header* and *Adaptive Concurrency* options.
-- **Port Settings**: Enable *Stream Priority Optimization* on any HTTP/2 or HTTP/3 listening port.
+- **Port Settings**: Enable *Stream Priority Optimization* on an HTTP, HTTPS or HTTP/3 port. The form has only this switch; set the other options of a port with the API, MCP or `r3 port update`. The form keeps them.
 - **Live Traffic Telemetry**: The `/traffic` page includes a dedicated *Stream Priority* tab displaying active multiplexed streams, priority classification breakdown (Critical, Normal, Background), adaptive backpressure pacing counters, and visual percentage distribution bars.
 
 ## Metrics

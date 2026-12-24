@@ -15,6 +15,7 @@ use r3v3rs3_api::{
     id::ShortId,
     multiaddr::{Multiaddr, PortSpan},
     port::{NetworkInterface, Port, PortOptions},
+    priority::StreamPriorityConfig,
     proxy_protocol::{ProxyProtocolAccept, ProxyProtocolReceive},
     subject_name::SubjectName,
     tls::{ClientAuthMode, TlsTermination},
@@ -117,7 +118,24 @@ struct PortForm {
     http2_limits: Http2LimitsForm,
     http3_limits: Http3LimitsForm,
     stream_priority: bool,
+    /// The setting of the port before the edit.
+    saved_stream_priority: Option<StreamPriorityConfig>,
     transparent: bool,
+}
+
+/// The stream priority of an HTTP port. The form has only the switch, so the other settings, which
+/// the API, MCP or the CLI may have changed, stay as they are saved.
+fn stream_priority(form: &PortForm) -> Option<StreamPriorityConfig> {
+    if !supports_http2(&form.protocol) {
+        return None;
+    }
+    match (&form.saved_stream_priority, form.stream_priority) {
+        (None, false) => None,
+        (saved, enabled) => Some(StreamPriorityConfig {
+            enabled,
+            ..saved.clone().unwrap_or_default()
+        }),
+    }
 }
 
 /// Only a plain TCP, TLS-terminating TCP or UDP port can hand the client address to its
@@ -324,6 +342,7 @@ pub fn port_config(props: &Props) -> Html {
         http2_limits: (*limits.http2_limits).clone(),
         http3_limits: (*limits.http3_limits).clone(),
         stream_priority: *limits.stream_priority,
+        saved_stream_priority: props.port.opts.stream_priority.clone(),
         transparent: *limits.transparent,
     };
     let prev_entry =
@@ -599,18 +618,7 @@ fn get_port(
     let proxy_protocol = proxy_protocol(locale, form, &mut errors);
     let http2_limits = http2_limits(locale, form, &mut errors);
     let http3_limits = http3_limits(locale, form, &mut errors);
-    let stream_priority = if form.stream_priority
-        && (supports_http2(&form.protocol) || supports_http3(&form.protocol))
-    {
-        Some(r3v3rs3_api::priority::StreamPriorityConfig {
-            enabled: true,
-            inject_header: true,
-            adaptive_concurrency: true,
-            custom_rules: Vec::new(),
-        })
-    } else {
-        None
-    };
+    let stream_priority = stream_priority(form);
 
     match listen {
         Some(listen) if errors.is_empty() => Ok(Port {
@@ -1039,6 +1047,7 @@ mod tests {
             http2_limits: Http2LimitsForm::new(None),
             http3_limits: Http3LimitsForm::new(None),
             stream_priority: false,
+            saved_stream_priority: None,
             transparent: false,
         }
     }
@@ -1065,6 +1074,34 @@ mod tests {
             assert_eq!(port.opts.transparent, kept, "{protocol}");
             assert!(port.validate().is_ok(), "{protocol}");
         }
+    }
+
+    /// Requirement: the form shows only the switch, so saving it must not delete the rules that
+    /// the API, MCP or the CLI set. The rules go only with an HTTP port.
+    #[test]
+    fn the_switch_keeps_the_saved_priority_rules() {
+        let saved = StreamPriorityConfig {
+            enabled: true,
+            adaptive_concurrency: false,
+            custom_rules: vec![r3v3rs3_api::priority::MimePriorityRule {
+                pattern: "/api/critical/*".into(),
+                urgency: 0,
+                incremental: false,
+            }],
+            ..Default::default()
+        };
+        let mut f = form("http", "");
+        f.saved_stream_priority = Some(saved.clone());
+        for enabled in [true, false] {
+            f.stream_priority = enabled;
+            let expected = StreamPriorityConfig {
+                enabled,
+                ..saved.clone()
+            };
+            assert_eq!(build(&f).unwrap().opts.stream_priority, Some(expected));
+        }
+        f.protocol = "tcp".into();
+        assert_eq!(build(&f).unwrap().opts.stream_priority, None);
     }
 
     /// A plain TCP or UDP port takes a range; a TLS, HTTP or QUIC port and a malformed or

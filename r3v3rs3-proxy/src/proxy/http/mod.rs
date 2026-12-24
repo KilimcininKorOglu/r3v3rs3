@@ -49,6 +49,7 @@ use r3v3rs3_api::app::{Http2Limits, Http3Limits};
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::port::{PortStatus, SocketState};
+use r3v3rs3_api::priority::StreamPriorityConfig;
 use r3v3rs3_api::vhost::VirtualHost;
 use r3v3rs3_api::{port::PortEntry, proxy::ProxyEntry, proxy_protocol::ProxyProtocolReceive};
 use rewriter::{RequestRewriter, ResponseRewriter, ResponseRewriterBuilder};
@@ -162,6 +163,8 @@ pub struct HttpPortContext {
     http2_limits: Http2Limits,
     /// The effective HTTP/3 stream limits: the port override or the global config.
     http3_limits: Http3Limits,
+    /// The stream priority of the proxies and routes that did not turn on their own.
+    stream_priority: Option<StreamPriorityConfig>,
     h3_server_config: Option<Arc<quinn::ServerConfig>>,
     shared: Arc<ArcSwap<SharedContext>>,
     stop_notifier: Arc<Notify>,
@@ -204,6 +207,7 @@ impl HttpPortContext {
             proxy_protocol: entry.port.opts.proxy_protocol.clone().map(Arc::new),
             http2_limits: entry.port.opts.http2_limits.unwrap_or(*global_http2),
             http3_limits: entry.port.opts.http3_limits.unwrap_or(*global_http3),
+            stream_priority: entry.port.opts.stream_priority.clone(),
             h3_server_config: None,
             shared: Arc::new(ArcSwap::from_pointee(SharedContext {
                 router: Default::default(),
@@ -301,6 +305,7 @@ impl HttpPortContext {
                 &mut upstream,
                 sessions,
                 registries,
+                self.stream_priority.as_ref(),
             ),
             header_rewriter: RequestRewriter::builder()
                 .set_via(HeaderValue::from_static("r3v3rs3"))

@@ -1,6 +1,7 @@
 use r3v3rs3_api::client_ip::ClientIpConfig;
 use r3v3rs3_api::port::Port;
 use r3v3rs3_api::port::PortEntry;
+use r3v3rs3_api::port::PortOptions;
 use r3v3rs3_api::priority::DEFAULT_MAX_BACKGROUND_CONCURRENCY;
 use r3v3rs3_api::priority::{
     AdaptiveStreamController, MimePriorityRule, StreamPriority, StreamPriorityConfig,
@@ -174,7 +175,12 @@ async fn upstream_priority(
 async fn test_proxy_injects_priority_header() -> anyhow::Result<()> {
     let upstream = priority_echo_upstream().await?;
     let proxy_port = alloc_tcp_port().await?;
-    let config = priority_storage(&proxy_port, upstream.as_str())?;
+    let config = priority_storage(
+        &proxy_port,
+        upstream.as_str(),
+        None,
+        Some(header_only(None)),
+    )?;
 
     with_server(config, |_| async move {
         wait_for_listener(proxy_port.socket_addr()).await?;
@@ -203,8 +209,52 @@ async fn check_heuristic_headers(
     Ok(img)
 }
 
-/// Builds the storage with an HTTP proxy to the upstream that injects the `Priority` header.
-fn priority_storage(proxy_port: &common::TestPort, upstream: &str) -> anyhow::Result<TestStorage> {
+/// A setting that injects the `Priority` header, with `urgency` for every path when given. It has
+/// no background limit, so the limit test of this file, which also runs from 127.0.0.1, cannot
+/// refuse the requests.
+fn header_only(urgency: Option<u8>) -> StreamPriorityConfig {
+    let rule = |urgency| MimePriorityRule {
+        pattern: "/*".into(),
+        urgency,
+        incremental: false,
+    };
+    StreamPriorityConfig {
+        enabled: true,
+        inject_header: true,
+        adaptive_concurrency: false,
+        custom_rules: urgency.map(rule).into_iter().collect(),
+    }
+}
+
+/// The product decision: a port that is on turns the feature on for its proxies, and a proxy that
+/// turned on its own setting keeps its own.
+#[tokio::test]
+async fn the_port_setting_applies_to_a_proxy_without_its_own() -> anyhow::Result<()> {
+    let upstream = priority_echo_upstream().await?;
+    for (proxy, expected) in [(None, 6), (Some(header_only(Some(2))), 2)] {
+        let proxy_port = alloc_tcp_port().await?;
+        let port = Some(header_only(Some(6)));
+        let config = priority_storage(&proxy_port, upstream.as_str(), port, proxy)?;
+        with_server(config, |_| async move {
+            wait_for_listener(proxy_port.socket_addr()).await?;
+            let client = reqwest::Client::new();
+            let received = upstream_priority(&client, &proxy_port, "/page.html", None).await?;
+            assert_eq!(received, StreamPriority::new(expected, false));
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// Builds the storage with an HTTP proxy to the upstream and the settings of its port and of the
+/// proxy itself.
+fn priority_storage(
+    proxy_port: &common::TestPort,
+    upstream: &str,
+    port_priority: Option<StreamPriorityConfig>,
+    proxy_priority: Option<StreamPriorityConfig>,
+) -> anyhow::Result<TestStorage> {
     Ok(TestStorage::builder()
         .ports(vec![PortEntry {
             id: "port1".parse().unwrap(),
@@ -212,7 +262,10 @@ fn priority_storage(proxy_port: &common::TestPort, upstream: &str) -> anyhow::Re
                 active: true,
                 name: "http".into(),
                 listen: proxy_port.multiaddr_http(),
-                opts: Default::default(),
+                opts: PortOptions {
+                    stream_priority: port_priority,
+                    ..Default::default()
+                },
             },
             status: None,
         }])
@@ -230,14 +283,7 @@ fn priority_storage(proxy_port: &common::TestPort, upstream: &str) -> anyhow::Re
                         servers: vec![Server::new(upstream.parse()?)],
                         ..Default::default()
                     }],
-                    // Without the background limit, so the limit test of this file, which also
-                    // runs from 127.0.0.1, cannot refuse these requests.
-                    stream_priority: StreamPriorityConfig {
-                        enabled: true,
-                        inject_header: true,
-                        adaptive_concurrency: false,
-                        custom_rules: vec![],
-                    },
+                    stream_priority: proxy_priority.unwrap_or_default(),
                     ..Default::default()
                 })),
             },
@@ -427,7 +473,7 @@ async fn a_custom_rule_outside_the_urgency_range_is_refused() -> anyhow::Result<
     };
     use r3v3rs3_api::error::Error;
     let port = alloc_tcp_port().await?;
-    let config = priority_storage(&port, "http://127.0.0.1:9")?;
+    let config = priority_storage(&port, "http://127.0.0.1:9", None, None)?;
     with_server(config, |mut channels| async move {
         let id = "proxy1".parse()?;
         let update = StreamPriorityConfig {

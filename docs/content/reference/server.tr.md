@@ -96,7 +96,13 @@ RFC 9218, önceliği `Priority` HTTP header'ı ile aciliyet (`u=0..7`) ve artım
 
 ### Öncelik Yapılandırması
 
-Akış önceliklendirmesi her HTTP proxy'sinde etkinleştirilebilir ve port başına geçersiz kılınabilir:
+Akış önceliklendirmesini bir portta, bir HTTP proxy'sinde veya bir route'ta açabilirsiniz. r3v3rs3 aşağıdaki ayarlardan geçerli olan ilkini kullanır:
+
+1. Route'un ayarı, route'un kendi ayarı varsa. Bu ayar özelliği o route için kapatabilir de.
+2. Proxy'nin ayarı, açıksa.
+3. Portun ayarı (port seçeneklerinde `stream_priority`). Portun diğer bütün HTTP proxy'lerinde geçerlidir. Bir proxy bunu kendisi için kapatamaz, çünkü kapalı bir proxy ile hiç ayarlanmamış bir proxy aynı görünür.
+
+Her ayarın seçenekleri şunlardır:
 
 - **Priority Header Enjeksiyonu (`inject_header`)**: Upstream HTTP/2 ve HTTP/3 sunucularının multiplexed çerçeveleri verimli bir şekilde zamanlayabilmesi için normalize edilmiş `Priority: u=..., i` header'larını iletir.
 - **Uyarlamalı Eşzamanlılık (`adaptive_concurrency`)**: Her istemci aynı anda en fazla 32 arka plan akışı (`u >= 5`) açabilir. O istemcinin bundan sonraki arka plan isteği `Retry-After: 1` ile `429 Too Many Requests` yanıtı alır. Diğer istemciler bundan etkilenmez. Güvenilir bir proxy arkasında istemci, istemci IP ayarlarının çözdüğü adrestir.
@@ -120,7 +126,7 @@ MCP araçları: `get_proxy_stream_priority`, `update_proxy_stream_priority`, `ge
 
 Akış önceliklendirmesi doğrudan WebUI üzerinden yönetilebilir:
 - **Proxy Yapılandırması**: Proxy gelişmiş ayarları altında *Akış Önceliklendirme (RFC 9218)* seçeneğini etkinleştirin, *Priority Başlığı Ekle* ve *Uyarlamalı Eşzamanlılık* alt seçeneklerini yapılandırın.
-- **Port Ayarları**: HTTP/2 veya HTTP/3 dinleyen herhangi bir portta *Akış Önceliklendirme Optimizasyonu* ayarını etkinleştirin.
+- **Port Ayarları**: Bir HTTP, HTTPS veya HTTP/3 portunda *Akış Önceliklendirme Optimizasyonu* ayarını etkinleştirin. Formda yalnız bu anahtar vardır. Portun diğer seçeneklerini API, MCP veya `r3 port update` ile ayarlayın. Form bunları korur.
 - **Canlı Trafik Telemetrisi**: `/traffic` sayfası, aktif çoklu akışları, öncelik sınıflandırma dağılımını (Kritik, Normal, Arka Plan), geri basınç geciktirme sayaçlarını ve görsel dağılım çubuğunu gösteren özel bir *Akış Önceliklendirmesi* sekmesi içerir.
 
 ## Metrics

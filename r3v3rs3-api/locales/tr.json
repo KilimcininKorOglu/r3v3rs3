@@ -2548,7 +2548,7 @@
   "proxies.stream_priority_adaptive_concurrency": "Uyarlamalı Eşzamanlılık",
   "proxies.stream_priority_adaptive_concurrency_hint": "Yük altında arka plan akışlarını hız sınırlayarak tampon şişkinliğini önleyin.",
   "ports.stream_priority": "Akış Önceliklendirme Optimizasyonu",
-  "ports.stream_priority_hint": "Bu portta HTTP/2 ve HTTP/3 için RFC 9218 akış önceliklendirme optimizasyonunu etkinleştirin.",
+  "ports.stream_priority_hint": "Bu portun, kendi ayarını açmamış bütün HTTP proxy'lerinde RFC 9218 akış önceliklendirmesini açar. Upstream'e Priority header'ı gönderilir. Her istemci aynı anda en fazla 32 arka plan isteği açabilir, fazlası 429 yanıtı alır. Bir proxy bunu kendisi için kapatamaz.",
   "ports.transparent": "Şeffaf Mod",
   "ports.transparent_hint": "Upstream, r3v3rs3'ün adresi yerine istemcinin adresini görür. Upstream 127.0.0.1 dışında bir adreste dinlemeli ve yanıtlarını bu sunucu üzerinden göndermelidir.",
   "traffic.stream_priority": "Akış Önceliklendirmesi",

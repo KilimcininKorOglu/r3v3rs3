@@ -2548,7 +2548,7 @@
   "proxies.stream_priority_adaptive_concurrency": "Adaptive Concurrency",
   "proxies.stream_priority_adaptive_concurrency_hint": "Prevent bufferbloat by pacing background streams under load.",
   "ports.stream_priority": "Stream Priority Optimization",
-  "ports.stream_priority_hint": "Enable RFC 9218 stream priority optimization for HTTP/2 and HTTP/3 on this port.",
+  "ports.stream_priority_hint": "Turns on RFC 9218 stream priority for every HTTP proxy of this port that did not turn on its own. The upstream gets a Priority header, and each client can open at most 32 background requests at a time; a further one gets 429. A proxy cannot turn this off for itself.",
   "ports.transparent": "Transparent Mode",
   "ports.transparent_hint": "The upstream sees the address of the client instead of the address of r3v3rs3. The upstream must listen on an address other than 127.0.0.1 and send its replies through this server.",
   "traffic.stream_priority": "Stream Priority",

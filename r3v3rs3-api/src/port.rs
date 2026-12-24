@@ -201,7 +201,8 @@ pub struct PortOptions {
     /// Overrides the global HTTP/3 stream limits of the config for this port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http3_limits: Option<crate::app::Http3Limits>,
-    /// Enables adaptive stream priority optimization for HTTP/2 and HTTP/3 on this port.
+    /// The stream priority of the HTTP proxies on this port that did not turn on their own. A
+    /// proxy cannot turn it off; a route can, with its own setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_priority: Option<crate::priority::StreamPriorityConfig>,
     /// The upstream sees the address of the client instead of the address of r3v3rs3. Only a
@@ -212,15 +213,18 @@ pub struct PortOptions {
 }
 
 impl Port {
-    /// Checks the options that depend on the kind of the port: an HTTP or QUIC port serves
-    /// its own clients, so it cannot be transparent.
+    /// Checks the stream priority rules and the options that depend on the kind of the port: an
+    /// HTTP or QUIC port serves its own clients, so it cannot be transparent.
     pub fn validate(&self) -> Result<(), crate::error::Error> {
         if self.opts.transparent && (self.listen.is_http() || self.listen.is_quic()) {
             return Err(crate::error::Error::TransparentNotSupported {
                 addr: self.listen.to_string(),
             });
         }
-        Ok(())
+        match &self.opts.stream_priority {
+            Some(priority) => priority.validate(),
+            None => Ok(()),
+        }
     }
 }
 
@@ -283,6 +287,33 @@ mod tests {
                 Err(crate::error::Error::TransparentNotSupported { .. })
             ));
             assert!(port(bad, false).validate().is_ok(), "{bad}");
+        }
+    }
+
+    /// RFC 9218 section 4.1: an urgency lies from 0 to 7. The rules of a port apply to its
+    /// proxies, so a rule outside the range is refused as it is on a proxy.
+    #[test]
+    fn a_priority_rule_outside_the_urgency_range_is_refused() {
+        let with_urgency = |urgency| {
+            let mut port = port("/ip4/0.0.0.0/tcp/80/http", false);
+            port.opts.stream_priority = Some(crate::priority::StreamPriorityConfig {
+                enabled: true,
+                custom_rules: vec![crate::priority::MimePriorityRule {
+                    pattern: "*.webp".into(),
+                    urgency,
+                    incremental: false,
+                }],
+                ..Default::default()
+            });
+            port
+        };
+        assert!(with_urgency(7).validate().is_ok());
+        for urgency in [8, u8::MAX] {
+            assert!(matches!(
+                with_urgency(urgency).validate(),
+                Err(crate::error::Error::InvalidPriorityUrgency { urgency: refused })
+                    if refused == urgency
+            ));
         }
     }
 
