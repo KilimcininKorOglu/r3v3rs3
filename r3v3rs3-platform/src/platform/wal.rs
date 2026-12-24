@@ -1286,38 +1286,120 @@ pub fn spawn_puller(platform: &Arc<Platform>) {
     });
 }
 
+/// The wait before a failed first base backup is tried again. Each further failure doubles the
+/// wait, up to [`BASE_RETRY_MAX_MS`]: a base backup copies the whole database, so a failure
+/// that stays must not repeat that work every minute.
+const BASE_RETRY_FIRST_MS: i64 = 5 * 60 * 1000;
+const BASE_RETRY_MAX_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// The wait after the given number of failures in a row.
+fn base_retry_wait_ms(failures: u32) -> i64 {
+    let doublings = failures.saturating_sub(1).min(16);
+    (BASE_RETRY_FIRST_MS << doublings).min(BASE_RETRY_MAX_MS)
+}
+
 impl Platform {
+    /// Pulls the WAL of every database first, then takes the missing base backups, so a base
+    /// backup of one database does not hold up the WAL of the other ones in the same round.
     async fn pull_round(&self) -> anyhow::Result<()> {
+        let mut pulled = Vec::new();
         for app in self.apps().await? {
-            if !archives(app.spec.database.as_deref(), app.target)
-                || self.store.running_deployment(app.id).await?.is_none()
+            if archives(app.spec.database.as_deref(), app.target)
+                && self.database_runs(&app).await
+                && self.pull_one_database(&app).await
             {
-                continue;
+                pulled.push(app);
             }
-            self.pull_one_database(&app).await;
+        }
+        let now = unix_ms() as i64;
+        for app in &pulled {
+            self.ensure_base_backup(app, now).await;
         }
         Ok(())
     }
 
-    async fn pull_one_database(&self, app: &AppEntry) {
+    /// Whether the database has a running deployment. A failed read counts as not running and
+    /// is logged, so it does not end the round of the other databases.
+    async fn database_runs(&self, app: &AppEntry) -> bool {
+        match self.store.running_deployment(app.id).await {
+            Ok(deployment) => deployment.is_some(),
+            Err(err) => {
+                tracing::error!(database = %app.name, err = format!("{err:#}"), "the deployment of the database cannot be read");
+                false
+            }
+        }
+    }
+
+    /// Pulls the WAL of a database. `false` tells that nothing was pulled.
+    async fn pull_one_database(&self, app: &AppEntry) -> bool {
         match self.pull_wal(app.id).await {
-            Ok(_) => {}
+            Ok(_) => true,
             Err(err) if is_expected_pull_failure(&err) => {
                 tracing::debug!(database = %app.name, err = format!("{err:#}"), "no WAL pulled");
-                return;
+                false
             }
             Err(err) => {
                 tracing::error!(database = %app.name, err = format!("{err:#}"), "the WAL pull failed");
+                false
+            }
+        }
+    }
+
+    /// Takes the first base backup of a database whose archive has none. A failed one is tried
+    /// again only after its wait.
+    async fn ensure_base_backup(&self, app: &AppEntry, now: i64) {
+        match self.list_base_backups(app.id).await {
+            Ok(bases) if bases.is_empty() => {}
+            Ok(_) => return,
+            // An archive that cannot be read may hold a base backup: no new one is taken.
+            Err(err) => {
+                tracing::error!(database = %app.name, err = format!("{err:#}"), "the base backups cannot be listed");
                 return;
             }
         }
-        let has_base = self
-            .list_base_backups(app.id)
-            .await
-            .is_ok_and(|bases| !bases.is_empty());
-        if !has_base && let Err(err) = self.take_base_backup(app.id).await {
-            tracing::error!(database = %app.name, err = format!("{err:#}"), "the base backup failed");
+        if !self.base_backup_due(app.id, now) {
+            return;
         }
+        match self.take_base_backup(app.id).await {
+            Ok(_) => self.forget_base_failures(app.id),
+            // Another job holds the database for a short time: the next round tries again.
+            Err(err) if is_expected_pull_failure(&err) => {
+                tracing::debug!(database = %app.name, err = format!("{err:#}"), "no base backup taken");
+            }
+            Err(err) => {
+                let retry_in_s = self.record_base_failure(app.id, now) / 1000;
+                tracing::error!(database = %app.name, err = format!("{err:#}"), retry_in_s, "the base backup failed");
+            }
+        }
+    }
+
+    fn base_attempts(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<ShortId, (u32, i64)>> {
+        match self.base_backup_attempts.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Whether the wait after the last failed base backup of the database is over.
+    fn base_backup_due(&self, db_id: ShortId, now: i64) -> bool {
+        self.base_attempts()
+            .get(&db_id)
+            .is_none_or(|&(_, next_at)| now >= next_at)
+    }
+
+    /// Counts a failed base backup and returns the wait before the next try in milliseconds.
+    fn record_base_failure(&self, db_id: ShortId, now: i64) -> i64 {
+        let mut attempts = self.base_attempts();
+        let failures = attempts.get(&db_id).map_or(1, |&(count, _)| count + 1);
+        let wait = base_retry_wait_ms(failures);
+        attempts.insert(db_id, (failures, now + wait));
+        wait
+    }
+
+    fn forget_base_failures(&self, db_id: ShortId) {
+        self.base_attempts().remove(&db_id);
     }
 }
 
@@ -1482,6 +1564,69 @@ mod tests {
     }
 
     /// A file name from the container could name a path outside the archive.
+    /// A database that archives its log, without a running container: its base backup fails.
+    async fn database_without_container(platform: &Platform) -> anyhow::Result<AppEntry> {
+        let request = crate::platform::tests::request("shop-db");
+        let mut db = platform.add_app(request, 1).await?;
+        // The engine catalog is not installed in the test, so the spec goes in directly.
+        db.spec.database = Some("postgres".into());
+        platform.store.update_app(&db).await?;
+        Ok(db)
+    }
+
+    /// A base backup copies the whole database. The puller runs once a minute, so a base
+    /// backup that failed must wait before its next try and not run again in the next round.
+    #[tokio::test]
+    async fn a_failed_base_backup_waits_before_its_next_try() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let db = database_without_container(&platform).await?;
+        let start = 1_000_000_000i64;
+        let minute = 60_000i64;
+
+        platform.ensure_base_backup(&db, start).await;
+        assert!(!platform.base_backup_due(db.id, start + minute));
+        // The next round of the puller, a minute later, must not count as a second failure:
+        // the first wait still ends five minutes after the first try.
+        platform.ensure_base_backup(&db, start + minute).await;
+        assert!(platform.base_backup_due(db.id, start + BASE_RETRY_FIRST_MS));
+
+        platform
+            .ensure_base_backup(&db, start + BASE_RETRY_FIRST_MS)
+            .await;
+        let second_wait = 2 * BASE_RETRY_FIRST_MS;
+        let after_second = start + BASE_RETRY_FIRST_MS + second_wait;
+        assert!(!platform.base_backup_due(db.id, after_second - 1));
+        assert!(platform.base_backup_due(db.id, after_second));
+        Ok(())
+    }
+
+    /// A deployment or a backup holds the lock of a database for a short time. That is no
+    /// failure of the base backup, so the next round, a minute later, must try again.
+    #[tokio::test]
+    async fn a_busy_database_gets_its_base_backup_at_the_next_round() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let db = database_without_container(&platform).await?;
+        let start = 1_000_000_000i64;
+
+        let lock = platform.lock_app(&db)?;
+        platform.ensure_base_backup(&db, start).await;
+        drop(lock);
+        assert!(platform.base_backup_due(db.id, start + 60_000));
+        Ok(())
+    }
+
+    /// The waits double from five minutes, and a database is never given up: the longest wait
+    /// is six hours.
+    #[test]
+    fn the_wait_of_a_failed_base_backup_doubles_up_to_six_hours() {
+        let minute = 60_000i64;
+        assert_eq!(base_retry_wait_ms(1), 5 * minute);
+        assert_eq!(base_retry_wait_ms(2), 10 * minute);
+        assert_eq!(base_retry_wait_ms(3), 20 * minute);
+        assert_eq!(base_retry_wait_ms(8), 360 * minute);
+        assert_eq!(base_retry_wait_ms(u32::MAX), 360 * minute);
+    }
+
     #[test]
     fn only_plain_wal_names_leave_the_archive() {
         assert!(is_archive_name("000000010000000000000004"));

@@ -274,6 +274,8 @@ pub struct Platform {
     running_commands: std::sync::Mutex<HashSet<ShortId>>,
     /// Scheduled backup retry tracking per app: (slot, attempts, next_attempt_at).
     pub(super) backup_attempts: std::sync::Mutex<HashMap<ShortId, (i64, u32, i64)>>,
+    /// The failed first base backups per database: (failures in a row, next attempt at).
+    base_backup_attempts: std::sync::Mutex<HashMap<ShortId, (u32, i64)>>,
     /// The automatic jobs of stopped apps that were skipped and audited, keyed by the app and
     /// the job, so a schedule that stays due is audited once per stop.
     stopped_skips: std::sync::Mutex<HashSet<(ShortId, String)>>,
@@ -395,6 +397,7 @@ impl Platform {
             cancellations: std::sync::Mutex::new(HashMap::new()),
             running_commands: std::sync::Mutex::new(HashSet::new()),
             backup_attempts: std::sync::Mutex::new(HashMap::new()),
+            base_backup_attempts: std::sync::Mutex::new(HashMap::new()),
             stopped_skips: std::sync::Mutex::new(HashSet::new()),
             queued: std::sync::Mutex::new(HashMap::new()),
             webhook_deliveries: std::sync::Mutex::new(HashMap::new()),
