@@ -125,6 +125,8 @@ CLI üzerinden anlık felaket kurtarma yedeği alma:
 $ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "gizli-parolam"
 ```
 
+Sunucu bu sırada çalışmaya devam edebilir. Paketi yedek ayarlarındaki S3 bucket'ına, `{prefix}/disaster-recovery/` altına da kopyalamak için `--upload-s3` ekleyin. Bu seçenekle, bucket yapılandırılmamışsa veya yükleme başarısız olursa komut hata verir. Başarısız bir yüklemeden sonra yerel paket kalır.
+
 ### REST API
 
 - `GET /api/disaster-recovery/backups`: Boyutları, zaman damgaları ve S3 durumuyla felaket kurtarma yedeklerini listeler.

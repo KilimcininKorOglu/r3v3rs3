@@ -902,6 +902,45 @@ mod tests {
         assert!(joined == std::fs::read(dir.0.join(name)).unwrap());
     }
 
+    /// The requirement: `disaster-recovery backup --upload-s3` runs from cron beside the server and
+    /// leaves a copy in the bucket. Without a bucket, or when the bucket refuses the copy, the
+    /// command fails, because the operator asked for that copy.
+    #[tokio::test]
+    async fn the_backup_command_copies_its_bundle_to_the_bucket() {
+        use crate::platform::disaster_recovery::run_cli_backup;
+        use crate::platform::tests::{platform, set_s3};
+        let (platform, dir) = platform().await.unwrap();
+        let output = dir.0.join("copy.r3bundle");
+        let backup = async || run_cli_backup(&dir.0, Some(&output), "passphrase", true).await;
+
+        let err = backup().await.unwrap_err();
+        assert!(err.to_string().contains("S3"), "{err:#}");
+        assert!(!output.exists());
+
+        let (server, seen) = multipart_bucket(None).await;
+        set_s3(&platform, &server.url(), "db").await.unwrap();
+        let (entry, _) = backup().await.unwrap();
+        assert!(entry.s3_replicated);
+        let (method, path, body) = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(method, "PUT");
+        assert_eq!(
+            path,
+            format!("/bucket/db/disaster-recovery/{}.r3bundle", entry.id)
+        );
+        assert!(body == std::fs::read(&output).unwrap());
+
+        let mut refusing = mockito::Server::new_async().await;
+        let refused = refusing
+            .mock("PUT", mockito::Matcher::Any)
+            .with_status(403)
+            .create_async()
+            .await;
+        set_s3(&platform, &refusing.url(), "db").await.unwrap();
+        let err = backup().await.unwrap_err();
+        refused.assert_async().await;
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
     /// A part that the bucket refuses fails the upload, and the upload is aborted, so the parts
     /// sent before it do not stay in the bucket.
     #[tokio::test]

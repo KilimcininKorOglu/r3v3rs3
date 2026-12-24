@@ -125,6 +125,8 @@ To create a disaster recovery backup via CLI:
 $ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "my-secret-passphrase"
 ```
 
+The server can keep running. Add `--upload-s3` to also copy the bundle to `{prefix}/disaster-recovery/` in the S3 bucket of the backup settings. With this flag the command fails when no bucket is configured or the upload fails. After a failed upload the local bundle stays.
+
 ### REST API
 
 - `GET /api/disaster-recovery/backups`: Lists all disaster recovery snapshots with sizes, timestamps, and S3 status.

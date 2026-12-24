@@ -806,6 +806,10 @@ async fn cli_backup_action(
     println!("  Size:        {} bytes", entry.size);
     println!("  SHA-256:     {}", entry.sha256);
     println!("  Files Count: {}", entry.files_count);
+    println!(
+        "  S3 Copy:     {}",
+        if entry.s3_replicated { "yes" } else { "no" }
+    );
     Ok(())
 }
 

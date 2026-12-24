@@ -5,6 +5,7 @@
 //! platform secrets key, and cluster sealing keys into an AES-256-GCM encrypted `.r3bundle`.
 
 use super::dr_bundle::BundleWriter;
+use super::dr_replica::{read_s3_target, upload_bundle};
 use super::dr_restore::{
     PrivateDir, apply_pending_restore, ensure_database_closed, stage_restore, sync_path,
 };
@@ -84,17 +85,22 @@ enum Content {
     Snapshot(PathBuf),
 }
 
-/// Writes a consistent copy of a live SQLite database to `snapshot`. `VACUUM INTO` reads through
-/// SQLite, so rows that are still in the WAL are included even while the server holds connections
-/// open.
-async fn snapshot_db(db_path: &Path, snapshot: &Path) -> anyhow::Result<()> {
+/// Opens a database that a running server can use at the same time.
+pub(super) async fn open_read_only(db_path: &Path) -> anyhow::Result<SqlitePool> {
     let options = SqliteConnectOptions::new()
         .filename(db_path)
         .read_only(true)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = SqlitePool::connect_with(options)
+    SqlitePool::connect_with(options)
         .await
-        .with_context(|| format!("cannot open {}", db_path.display()))?;
+        .with_context(|| format!("cannot open {}", db_path.display()))
+}
+
+/// Writes a consistent copy of a live SQLite database to `snapshot`. `VACUUM INTO` reads through
+/// SQLite, so rows that are still in the WAL are included even while the server holds connections
+/// open.
+async fn snapshot_db(db_path: &Path, snapshot: &Path) -> anyhow::Result<()> {
+    let pool = open_read_only(db_path).await?;
     let result = sqlx::query("VACUUM INTO ?")
         .bind(snapshot.to_string_lossy().into_owned())
         .execute(&pool)
@@ -595,17 +601,22 @@ pub(super) fn required_passphrase(passphrase: Option<&str>) -> anyhow::Result<&s
         .ok_or_else(|| r3v3rs3_api::error::Error::DisasterRecoveryPassphraseRequired.into())
 }
 
-/// CLI entry point for creating a disaster recovery backup.
+/// CLI entry point for creating a disaster recovery backup. The server can run meanwhile.
 pub async fn run_cli_backup(
     config_dir: &Path,
     output: Option<&Path>,
     passphrase: &str,
-    _upload_s3: bool,
+    upload_s3: bool,
 ) -> anyhow::Result<(DisasterRecoveryBackupEntry, PathBuf)> {
     let pass = passphrase.trim();
     if pass.is_empty() {
         anyhow::bail!("passphrase must not be empty");
     }
+    // A missing target fails before the work, because the operator asked for the copy.
+    let s3 = match upload_s3 {
+        true => Some(read_s3_target(config_dir).await?),
+        false => None,
+    };
     let id = dr_backup_id();
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -617,6 +628,11 @@ pub async fn run_cli_backup(
         None => dr_dir(config_dir).join(format!("{id}.r3bundle")),
     };
     let bundle = write_bundle(config_dir, &dest_path, pass).await?;
+    if let Some(s3) = &s3 {
+        upload_bundle(s3, &id, &dest_path)
+            .await
+            .with_context(|| format!("{} has no S3 copy", dest_path.display()))?;
+    }
 
     let entry = DisasterRecoveryBackupEntry {
         id,
@@ -624,7 +640,7 @@ pub async fn run_cli_backup(
         size: bundle.size,
         sha256: bundle.sha256,
         encrypted: true,
-        s3_replicated: false,
+        s3_replicated: s3.is_some(),
         files_count: bundle.files_count,
     };
 
