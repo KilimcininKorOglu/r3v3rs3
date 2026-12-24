@@ -141,6 +141,22 @@ pub fn validate_ct_api_url(template: &str) -> Result<(), Error> {
     validate_public_https_target(&parsed)
 }
 
+/// The address of the CT log query for one domain. The domain is a value of the settings, so it
+/// is encoded as one value and cannot add a parameter or a path. The address that results is
+/// checked again, because a template such as `https://{domain}/` turns the domain into the host.
+pub fn ct_query_url(template: &str, domain: &str) -> Result<url::Url, Error> {
+    validate_ct_api_url(template)?;
+    let encoded: String = url::form_urlencoded::byte_serialize(domain.as_bytes()).collect();
+    let address = template.trim().replace("{domain}", &encoded);
+    let parsed = url::Url::parse(&address).map_err(|err| Error::InvalidCtConfig {
+        reason: format!("invalid CT API URL: {err}"),
+    })?;
+    if !is_local_ct_allowed() {
+        validate_public_https_target(&parsed)?;
+    }
+    Ok(parsed)
+}
+
 /// Set by the integration tests, which serve the CT API from a local mock server.
 #[cfg(feature = "test-util")]
 static ALLOW_LOCAL_CT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -463,6 +479,29 @@ mod tests {
         // Blocked internal suffixes
         assert!(validate_ct_api_url("https://internal.corp/?q={domain}").is_err());
         assert!(validate_ct_api_url("https://host.local/?q={domain}").is_err());
+    }
+
+    /// The attack: an account with Edit permission names a monitored domain that changes the
+    /// query, or a template that makes the domain the host of the request.
+    /// Source: OWASP Server-Side Request Forgery Prevention and RFC 3986 section 2.2.
+    #[test]
+    fn a_monitored_domain_cannot_change_the_address_of_the_query() {
+        let template = "https://crt.sh/?q={domain}&output=json";
+        let plain = ct_query_url(template, "example.com").unwrap();
+        assert_eq!(plain.as_str(), "https://crt.sh/?q=example.com&output=json");
+
+        let hostile = "example.com&output=html#x/../y";
+        let url = ct_query_url(template, hostile).unwrap();
+        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        let expected = [("q", hostile), ("output", "json")].map(|(k, v)| (k.into(), v.into()));
+        assert_eq!(pairs, expected);
+        assert_eq!(url.fragment(), None);
+        assert_eq!(url.path(), "/");
+
+        for internal in ["10.0.0.1", "127.0.0.1", "169.254.169.254", "localhost"] {
+            let refused = ct_query_url("https://{domain}/?output=json", internal);
+            assert!(refused.is_err(), "{internal}");
+        }
     }
 
     /// The process environment of a server is no switch for the SSRF check: an environment

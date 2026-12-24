@@ -10,9 +10,11 @@ use r3v3rs3_api::ct::{
     CtAlertStatus, CtEntriesQuery, CtLogEntry, CtMonitorConfig, CtMonitorStatus, parse_crt_sh_entry,
 };
 use r3v3rs3_api::error::Error;
-use r3v3rs3_api::webhook::WebhookEvent;
+use r3v3rs3_api::webhook::{WebhookEvent, is_restricted_ip};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_derive::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,6 +43,10 @@ const CT_LIMITS: CtHttpLimits = CtHttpLimits {
     total: Duration::from_secs(120),
     connect: Duration::from_secs(10),
 };
+
+/// The longest JSON body of a CT log answer in bytes. Four queries run at the same time and
+/// each body is parsed in memory, so a log server must not be able to send a body without an end.
+const MAX_CT_BODY: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CtPersistedData {
@@ -371,13 +377,53 @@ fn build_http_client() -> Result<reqwest::Client, String> {
     build_http_client_with(CT_LIMITS)
 }
 
+/// Builds the client of the CT log queries. A redirect or a proxy of the environment would
+/// connect to an address that the URL check did not see, so the client uses neither, and it
+/// connects only to public addresses of the host name.
 fn build_http_client_with(limits: CtHttpLimits) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(limits.total)
         .connect_timeout(limits.connect)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(PublicResolver)
         .user_agent("r3v3rs3-ct-monitor/1.0")
         .build()
         .map_err(|e| e.to_string())
+}
+
+/// Resolves the host name of the CT log with the resolver of the system.
+struct PublicResolver;
+
+impl Resolve for PublicResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            public_addrs(addrs.collect())
+        })
+    }
+}
+
+/// Refuses a DNS answer that leads into the network of the server, so a public host name
+/// cannot point a query at a loopback, private, link-local or cloud metadata address.
+fn public_addrs(addrs: Vec<SocketAddr>) -> Result<Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    if addrs.iter().any(|addr| is_restricted_ip(addr.ip())) {
+        return Err("the host name of the CT log leads into the network of the server".into());
+    }
+    Ok(Box::new(addrs.into_iter()))
+}
+
+/// Reads the body of an answer up to `limit` bytes. A longer body is an error, not a cut one,
+/// because half a JSON list would hide certificates.
+async fn read_ct_body(mut res: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| format!("read error: {e}"))? {
+        if body.len() + chunk.len() > limit {
+            return Err(format!("the answer is longer than {limit} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 async fn collect_target_domains(
@@ -472,11 +518,10 @@ async fn fetch_entries_for_domain(
         .ct_api_url
         .as_deref()
         .unwrap_or("https://crt.sh/?q={domain}&output=json");
-    r3v3rs3_api::ct::validate_ct_api_url(template).map_err(|e| e.to_string())?;
-    let url = template.replace("{domain}", domain);
+    let url = r3v3rs3_api::ct::ct_query_url(template, domain).map_err(|e| e.to_string())?;
 
     let res = client
-        .get(&url)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("request error: {e}"))?;
@@ -485,10 +530,9 @@ async fn fetch_entries_for_domain(
         return Err(format!("http status {}", res.status()));
     }
 
-    let json_val = res
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("json parse error: {e}"))?;
+    let body = read_ct_body(res, MAX_CT_BODY).await?;
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| format!("json parse error: {e}"))?;
 
     let arr = json_val
         .as_array()
@@ -624,6 +668,107 @@ mod tests {
         CtMonitorConfig {
             ct_api_url: Some(format!("http://127.0.0.1:{port}/?q={{domain}}")),
             ..Default::default()
+        }
+    }
+
+    /// A local server that sends `response` to every request and counts the requests.
+    async fn answering(response: String) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    fn json_answer(body: &str) -> String {
+        let length = body.len();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {length}\r\n\r\n{body}"
+        )
+    }
+
+    /// The attack: the CT log address passes the URL check and then redirects the query to an
+    /// address inside the network of the server.
+    /// Source: OWASP Server-Side Request Forgery Prevention, do not follow redirects.
+    #[tokio::test]
+    async fn a_ct_query_follows_no_redirect() {
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        r3v3rs3_api::ct::allow_local_ct_urls_for_tests();
+        let (internal, hits) = answering(json_answer("[]")).await;
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{internal}/\r\ncontent-length: 0\r\n\r\n"
+        );
+        let (port, _) = answering(redirect).await;
+        let config = CtMonitorConfig {
+            ct_api_url: Some(format!("http://127.0.0.1:{port}/?q={{domain}}")),
+            ..Default::default()
+        };
+        let client = build_http_client().unwrap();
+        let result = fetch_entries_for_domain(&client, "example.com", &config).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The attack: the host name of the CT log address resolves to an address of the server
+    /// itself. The query must not reach it, also when the URL check is off for the tests.
+    #[tokio::test]
+    async fn a_ct_query_connects_to_no_name_inside_the_network_of_the_server() {
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        r3v3rs3_api::ct::allow_local_ct_urls_for_tests();
+        let (port, hits) = answering(json_answer("[]")).await;
+        let config = CtMonitorConfig {
+            ct_api_url: Some(format!("http://localhost:{port}/?q={{domain}}")),
+            ..Default::default()
+        };
+        let client = build_http_client().unwrap();
+        let result = fetch_entries_for_domain(&client, "example.com", &config).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The attack: a CT log server sends a body without an end, and four queries hold four such
+    /// bodies in memory. A body within the limit is read whole.
+    #[tokio::test]
+    async fn a_ct_answer_longer_than_the_limit_is_refused() {
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let body = format!("[{}]", " ".repeat(4094));
+        let (port, _) = answering(json_answer(&body)).await;
+        let client = build_http_client().unwrap();
+        let get = || client.get(format!("http://127.0.0.1:{port}/")).send();
+        let whole = read_ct_body(get().await.unwrap(), 4096).await;
+        assert_eq!(whole.map(|read| read.len()), Ok(4096));
+        let refused = read_ct_body(get().await.unwrap(), 4095).await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    /// The attack: a public host name of the CT log whose DNS record holds an address inside
+    /// the network of the server (DNS rebinding).
+    #[test]
+    fn a_ct_log_name_that_leads_into_the_network_of_the_server_is_refused() {
+        let public: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let answer = public_addrs(vec![public]).map(|addrs| addrs.collect::<Vec<_>>());
+        assert_eq!(answer.map_err(|err| err.to_string()), Ok(vec![public]));
+        for internal in [
+            "127.0.0.1:443",
+            "10.0.0.7:443",
+            "169.254.169.254:443",
+            "[::1]:443",
+            "[::ffff:192.168.1.1]:443",
+        ] {
+            let answer = public_addrs(vec![public, internal.parse().unwrap()]);
+            assert!(answer.is_err(), "{internal}");
         }
     }
 
