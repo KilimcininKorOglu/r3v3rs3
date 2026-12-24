@@ -72,6 +72,17 @@ enum Verification {
     Success,
     TotpRequired,
     Failed,
+    /// The server could not check the credentials, so they are neither right nor wrong.
+    Unavailable,
+}
+
+impl From<Error> for Verification {
+    fn from(err: Error) -> Self {
+        match err {
+            Error::InvalidLoginCredentials => Self::Failed,
+            _ => Self::Unavailable,
+        }
+    }
 }
 
 impl fmt::Debug for SessionService {
@@ -289,10 +300,11 @@ impl SessionService {
                 };
                 match self.verify_account(&form.username, totp).await {
                     Ok(LoginResponse::Success) => Verification::Success,
-                    _ => Verification::Failed,
+                    Ok(LoginResponse::TotpRequired) => Verification::Failed,
+                    Err(err) => err.into(),
                 }
             }
-            Err(_) => Verification::Failed,
+            Err(err) => err.into(),
         }
     }
 
@@ -323,7 +335,7 @@ impl SessionService {
             .await
             .map_err(|err| {
                 error!(%err, "failed to verify the account");
-                Error::InvalidLoginCredentials
+                Error::FailedToLoadAccounts
             })?
     }
 }
@@ -464,6 +476,8 @@ impl SessionAuthenticator {
             &session_binding(self.proxy),
         );
         let verification = match self.service.verify(&form).await {
+            // The answer is the same for every username, so it does not tell which accounts exist.
+            Verification::Unavailable => Verification::Unavailable,
             Verification::Failed => Verification::Failed,
             // An account that does not see the proxy gets the answer of a wrong password.
             _ if !self.service.can_open(&record, self.proxy) => Verification::Failed,
@@ -477,6 +491,11 @@ impl SessionAuthenticator {
             Verification::TotpRequired => {
                 drop(attempt);
                 render_login_page(&form, ctx, TOTP_REQUIRED, true, StatusCode::UNAUTHORIZED)
+            }
+            // The drop of the attempt gives it back: nobody guessed a password.
+            Verification::Unavailable => {
+                error!(peer = %ctx.peer, "failed to check a sign-in");
+                text_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable")
             }
             Verification::Failed => {
                 warn!(peer = %ctx.peer, "sign-in failed");

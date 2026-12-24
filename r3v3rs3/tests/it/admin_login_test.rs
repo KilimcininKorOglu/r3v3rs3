@@ -2,6 +2,7 @@ use r3v3rs3::{admin::start_admin, config::new_appinfo, log::DatabaseLayer};
 use r3v3rs3_api::{
     app::AppConfig,
     auth::{LoginMethod, LoginRequest},
+    error::Error,
 };
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use tracing_subscriber::filter::LevelFilter;
@@ -163,6 +164,49 @@ async fn a_sign_in_that_hangs_up_does_not_lock_the_account() -> anyhow::Result<(
                 insecure: true,
             });
         accounts.hang_up_during_check(request).await?;
+        assert_eq!(login(addr, "admin", "secret").await?, 200);
+        Ok(())
+    })
+    .await?;
+
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// The requirement: only a wrong credential uses up an attempt. A server that cannot read its
+/// accounts must not lock their owners out.
+#[tokio::test]
+async fn a_failed_account_check_is_no_failed_sign_in() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-admin-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
+
+    let admin_port = alloc_tcp_port().await?;
+    let addr = admin_port.socket_addr();
+    let mut config = AppConfig::default();
+    config.admin.max_login_attempts = 1;
+    config.admin.login_attempts_reset = Duration::from_secs(60);
+    let storage = TestStorage::builder()
+        .config(config)
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .build();
+    let accounts = storage.clone();
+    let app_info = new_appinfo(&dir, &dir);
+    with_server(storage, |channels| async move {
+        tokio::spawn(start_admin(
+            app_info,
+            addr,
+            channels.command,
+            channels.callback,
+            channels.event.clone(),
+            channels.accounts.clone(),
+        ));
+        wait_for_listener(addr).await?;
+        accounts
+            .set_verify_error(Some(Error::FailedToLoadAccounts))
+            .await;
+        assert_eq!(login(addr, "admin", "secret").await?, 500);
+        accounts.set_verify_error(None).await;
         assert_eq!(login(addr, "admin", "secret").await?, 200);
         Ok(())
     })

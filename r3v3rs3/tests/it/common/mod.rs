@@ -238,6 +238,8 @@ struct Inner {
     pub write_error: Option<Error>,
     /// The error of every save and delete.
     pub save_error: Option<Error>,
+    /// The error of `verify_account`.
+    pub verify_error: Option<Error>,
 }
 
 fn fail_with(error: &Option<Error>) -> Result<(), Error> {
@@ -273,6 +275,10 @@ impl TestStorage {
 
     pub async fn set_save_error(&self, error: Option<Error>) {
         self.inner.lock().await.save_error = error;
+    }
+
+    pub async fn set_verify_error(&self, error: Option<Error>) {
+        self.inner.lock().await.verify_error = error;
     }
 
     pub async fn set_app_proxy_settings_error(&self, error: Option<Error>) {
@@ -477,6 +483,7 @@ impl Storage for TestStorage {
         public_url: Option<&PublicUrl>,
     ) -> Result<LoginResponse, Error> {
         let mut inner = self.inner.lock().await;
+        fail_with(&inner.verify_error)?;
         let LoginMethod::Password { password } = &request.method else {
             let (response, _) = verify_and_update(&mut inner.accounts, request, public_url)?;
             return Ok(response);

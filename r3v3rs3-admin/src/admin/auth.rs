@@ -263,7 +263,7 @@ pub async fn login(
     {
         Ok(rec) => rec,
         Err(err) => {
-            record_login_failure(&state, attempt_key, attempt).await;
+            record_refused_login(&state, attempt_key, attempt, None, &err).await;
             return Err(err.into());
         }
     };
@@ -273,10 +273,8 @@ pub async fn login(
     let result = match state.call_system(VerifyAccount { request }).await {
         Ok(result) => result,
         Err(err) => {
-            if is_totp && let Some(token) = &login_cookie_token {
-                record_totp_failure(&state, token, &username).await;
-            }
-            record_login_failure(&state, attempt_key, attempt).await;
+            let totp_session = login_cookie_token.as_deref().filter(|_| is_totp);
+            record_refused_login(&state, attempt_key, attempt, totp_session, &err).await;
             return Err(err.into());
         }
     };
@@ -342,6 +340,24 @@ pub(crate) fn sanitize_audit_username(state: &AppState, raw: &str) -> String {
     } else {
         "[unknown-account]".to_string()
     }
+}
+
+/// Counts a sign-in that the server refused because of wrong credentials. Any other error, for
+/// example a failed read of the accounts, is no guess, so the drop of the attempt gives it back.
+async fn record_refused_login(
+    state: &AppState,
+    key: LoginAttemptKey,
+    attempt: LoginReservation,
+    totp_session: Option<&str>,
+    err: &Error,
+) {
+    if !matches!(err, Error::InvalidLoginCredentials) {
+        return;
+    }
+    if let Some(token) = totp_session {
+        record_totp_failure(state, token, &key.1).await;
+    }
+    record_login_failure(state, key, attempt).await;
 }
 
 /// Counts a failed sign-in and records it in the audit log.

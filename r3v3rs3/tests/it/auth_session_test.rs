@@ -8,6 +8,7 @@ use r3v3rs3::{
 use r3v3rs3_api::{
     app::AppConfig,
     auth::{Account, AccountUpdate, Role},
+    error::Error,
     i18n::Locale,
     id::ShortId,
     policy::AuthPolicy,
@@ -121,6 +122,56 @@ async fn a_sign_in_that_hangs_up_does_not_lock_the_account() -> anyhow::Result<(
                 .form(&[("username", "admin"), ("password", "wrong")]);
             accounts.hang_up_during_check(request).await?;
         }
+        sign_in_with_redirect(&client, &login_url).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The requirement: only a wrong credential uses up an attempt. A server that cannot read its
+/// accounts answers with a server error (RFC 9110 15.6.4), the same for an account that exists and
+/// one that does not, and does not lock the owners out.
+#[tokio::test]
+async fn a_failed_account_check_is_no_failed_sign_in() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let upstream = mockito::Server::new_async().await;
+    let mut config = AppConfig::default();
+    config.admin.max_login_attempts = 1;
+    config.admin.login_attempts_reset = Duration::from_secs(60);
+    let storage = TestStorage::builder()
+        .config(config)
+        .accounts(HashMap::from([("admin".to_string(), "secret".to_string())]))
+        .ports(vec![http_port_entry("check", &port)])
+        .proxies(vec![http_proxy_entry(
+            "check",
+            "check",
+            HttpProxy {
+                routes: vec![http_route("/", &upstream.url(), None)],
+                upgrade_insecure: false,
+                auth: AuthPolicy::Session,
+                ..Default::default()
+            },
+        )])
+        .build();
+    let accounts = storage.clone();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let login_url = port.http_url("/.r3v3rs3/auth/login");
+        accounts
+            .set_verify_error(Some(Error::FailedToLoadAccounts))
+            .await;
+        for username in ["admin", "nobody"] {
+            let resp = client
+                .post(login_url.clone())
+                .form(&[("username", username), ("password", "secret")])
+                .send()
+                .await?;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{username}");
+            assert!(!resp.headers().contains_key(SET_COOKIE), "{username}");
+        }
+        accounts.set_verify_error(None).await;
         sign_in_with_redirect(&client, &login_url).await?;
         Ok(())
     })
