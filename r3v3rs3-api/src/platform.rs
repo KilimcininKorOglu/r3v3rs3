@@ -246,6 +246,10 @@ pub struct SftpConfig {
     pub user: String,
     /// Remote directory path where backups will be stored.
     pub path: String,
+    /// Required: the public SSH host key of the server, as `ssh-keyscan` prints it (for example
+    /// `ssh-ed25519 AAAA...`). No backup is sent to a server with another key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_key: String,
     /// Written only: password for authentication (stored sealed).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
@@ -268,6 +272,10 @@ pub struct RsyncConfig {
     /// Custom SSH or rsync options (e.g. `-e 'ssh -p 2222'`).
     #[serde(default)]
     pub ssh_options: String,
+    /// Required for a destination over SSH: the public host key of the server, as `ssh-keyscan`
+    /// prints it. No backup is sent to a server with another key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_key: String,
     /// Written only: password for authentication (stored sealed).
     #[serde(default)]
     pub password: String,
@@ -4012,6 +4020,7 @@ EMPTY_VAL=
             port: 22,
             user: "backupuser".to_string(),
             path: "/backups".to_string(),
+            host_key: String::new(),
             password: String::new(),
             key: String::new(),
         };

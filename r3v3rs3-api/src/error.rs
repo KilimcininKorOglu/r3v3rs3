@@ -584,6 +584,9 @@ pub enum Error {
     #[error("grpc operation failed: {reason}")]
     GrpcError { reason: String },
 
+    #[error("invalid backup settings: {reason}")]
+    InvalidBackupConfig { reason: String },
+
     #[error("invalid anomaly alert rules: {reason}")]
     InvalidAnomalyAlertRules { reason: String },
 

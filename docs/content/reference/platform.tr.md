@@ -428,8 +428,9 @@ Bir uygulama silindiğinde yedekleri korunur: iki klasörün adı da `<id>.delet
 Merkezi yedekleme ayarları (**Yedekler** konsolunda veya doğrudan depolama bağlantısıyla yönetilir), her veritabanının yedeklendiği UTC'deki günlük saati, veritabanı başına kalacak yedek sayısını (en eskiler önce gider), uzak depolama hedeflerini ve nabız (heartbeat) izleme kontrolünü yapılandırır:
 
 - **S3**: Bucket'ı yolunda taşıyan bir `http` veya `https` endpoint, bir region, bir key prefix, bir access key ve secret key.
-- **SFTP**: `host`, `port` (varsayılan 22), `user`, hedef `path` ve isteğe bağlı SSH private key (veya parola) ile aktarım.
-- **rsync**: SSH üzerinden uzak hedef dizine `rsync` ile yedek aktarımı.
+- **SFTP**: `host`, `port` (varsayılan 22), `user`, hedef `path`, sunucunun zorunlu `host_key` değeri ve isteğe bağlı SSH private key (veya parola) ile aktarım.
+- **rsync**: SSH üzerinden uzak hedef dizine `rsync` ile yedek aktarımı. SSH kullanan hedef için de sunucunun `host_key` değeri gerekir. `rsync://` hedefinin ve yerel dizinin host key'i yoktur. `rsync://` yedekleri şifrelemeden gönderir.
+- **SSH host key** (`host_key`): r3v3rs3 yedeği yalnız bu anahtara sahip sunucuya gönderir. Anahtarı `ssh-keyscan -t ed25519 backup.example.com` ile okuyun (başka bir port için `-p <port>` ekleyin). Yedek sunucusundaki `/etc/ssh/ssh_host_ed25519_key.pub` dosyasıyla karşılaştırın. Anahtar türünü ve anahtarı içeren satırı yapıştırın. Anahtar yoksa r3v3rs3 yedeği göndermez ve sebebini sunucu log'una yazar. Sunucunun anahtarı değişirse bu değeri güncelleyin. rsync hedefinin SSH seçenekleri `StrictHostKeyChecking`, `UserKnownHostsFile` ve `-F` içeremez.
 - **Dead Man's Snitch / Heartbeat İzleme**: İsteğe bağlı bir sinyal (ping) URL'si (örn. Healthchecks.io, Dead Man's Snitch veya Better Stack). Günlük planlı yedekler başarıyla tamamlandığında r3v3rs3 bu adrese `r3v3rs3-heartbeat` User-Agent başlığıyla bir HTTP GET çağrısı yapar. Herhangi bir planlı yedekleme başarısız olursa bu ping atlanarak yerine `backup.failure` giden webhook bildirimi gönderilir; böylece harici servisler sessiz yedekleme arızalarını anında fark eder.
 
 Uzak yedekler de uygulamanın id'sini taşır. Bu yüzden adı değişen bir veritabanının uzak yedekleri korunur ve eski adla oluşturulan yeni bir veritabanı bu yedekleri almaz:

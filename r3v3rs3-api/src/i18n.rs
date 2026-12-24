@@ -412,6 +412,7 @@ mod tests {
             Error::WebhookDeliveryFailed { reason: text() },
             Error::InvalidReplayRequest { reason: text() },
             Error::GrpcError { reason: text() },
+            Error::InvalidBackupConfig { reason: text() },
             Error::InvalidAnomalyAlertRules { reason: text() },
             Error::InvalidAutoQuarantineConfig { reason: text() },
             Error::QuarantineAllowedIp { ip: text() },

@@ -638,6 +638,7 @@
   "error.webhook_delivery_failed": "Webhook delivery failed: {reason}",
   "error.invalid_replay_request": "Invalid replay request: {reason}",
   "error.grpc_error":"gRPC operation failed: {reason}",
+  "error.invalid_backup_config": "Invalid backup settings: {reason}",
   "error.invalid_anomaly_alert_rules": "Invalid anomaly alert rules: {reason}",
   "error.invalid_auto_quarantine_config": "Invalid auto-quarantine configuration: {reason}",
   "error.quarantine_allowed_ip": "{ip} is on the allowed list of the quarantine and cannot be quarantined.",

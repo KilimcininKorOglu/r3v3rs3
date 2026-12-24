@@ -102,9 +102,8 @@ fn validate_ssh_o_option(opt: &str) -> anyhow::Result<()> {
         bail!("invalid -o option format: expected key=value");
     };
     match key.to_ascii_lowercase().as_str() {
-        "stricthostkeychecking"
-        | "userknownhostsfile"
-        | "connecttimeout"
+        // The host key check belongs to `host_key`, so no option may change it.
+        "connecttimeout"
         | "batchmode"
         | "compression"
         | "serveraliveinterval"
@@ -130,7 +129,7 @@ fn validate_ssh_token(arg: &str, next: Option<&str>) -> anyhow::Result<usize> {
             }
             Ok(2)
         }
-        "-i" | "-F" => {
+        "-i" => {
             let path = next.ok_or_else(|| anyhow::anyhow!("missing path for {arg}"))?;
             if !is_safe_ssh_token_str(path) {
                 bail!("unsafe path for {arg}");
@@ -169,14 +168,99 @@ pub(crate) fn validate_rsync_ssh_options(options: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn format_rsync_rsh(ssh_options: &str) -> anyhow::Result<String> {
+fn format_rsync_rsh(ssh_options: &str, known_hosts: &std::path::Path) -> anyhow::Result<String> {
     validate_rsync_ssh_options(ssh_options)?;
     let trimmed = ssh_options.trim();
-    if trimmed.starts_with("ssh") {
-        Ok(trimmed.to_string())
-    } else {
-        Ok(format!("ssh {trimmed}"))
+    let options = trimmed.strip_prefix("ssh").unwrap_or(trimmed).trim();
+    let checks = host_key_options(known_hosts).map(|option| format!("-o {option}"));
+    Ok(format!("ssh {} {options}", checks.join(" "))
+        .trim_end()
+        .to_string())
+}
+
+/// The types of the SSH host keys that a backup target may name.
+const HOST_KEY_TYPES: [&str; 5] = [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "ssh-rsa",
+];
+
+/// The name of the backup server in the known hosts file of one upload. With an alias, the entry
+/// does not depend on the host name and the port of the target.
+const HOST_KEY_ALIAS: &str = "r3v3rs3-backup-target";
+
+/// The type and the key of a `host_key` setting, without the host name that `ssh-keyscan` prints
+/// before them and the comment that a `.pub` file holds after them.
+fn parse_host_key(value: &str) -> anyhow::Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!(
+            "the target has no `host_key`; read the SSH host key of the backup server with \
+             ssh-keyscan and compare it with the key on that server"
+        );
     }
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    let start = tokens.iter().position(|t| HOST_KEY_TYPES.contains(t));
+    let pair = start.and_then(|at| Some((*tokens.get(at)?, *tokens.get(at + 1)?)));
+    match pair {
+        Some((kind, key)) if value.lines().count() == 1 && encodes_key_type(kind, key) => {
+            Ok(format!("{kind} {key}"))
+        }
+        _ => bail!("`host_key` must be one SSH host key, for example `ssh-ed25519 AAAA...`"),
+    }
+}
+
+/// Whether the base64 key starts with its own type, as RFC 4253 section 6.6 writes a key.
+fn encodes_key_type(kind: &str, key: &str) -> bool {
+    use base64::Engine as _;
+    let Ok(blob) = base64::engine::general_purpose::STANDARD.decode(key) else {
+        return false;
+    };
+    let mut prefix = (kind.len() as u32).to_be_bytes().to_vec();
+    prefix.extend_from_slice(kind.as_bytes());
+    blob.len() > prefix.len() && blob.starts_with(&prefix)
+}
+
+/// The known hosts file that holds only the host key of the target.
+async fn known_hosts_file(host_key: &str) -> anyhow::Result<UploadFile> {
+    let line = format!("{HOST_KEY_ALIAS} {}\n", parse_host_key(host_key)?);
+    UploadFile::create("backup-known-hosts", &line).await
+}
+
+/// The SSH options that accept only the host key in `known_hosts`. SSH keeps the first value of
+/// an option, so they go before the options of the target.
+fn host_key_options(known_hosts: &std::path::Path) -> [String; 4] {
+    [
+        "StrictHostKeyChecking=yes".to_string(),
+        format!("UserKnownHostsFile={}", known_hosts.display()),
+        "GlobalKnownHostsFile=/dev/null".to_string(),
+        format!("HostKeyAlias={HOST_KEY_ALIAS}"),
+    ]
+}
+
+/// Whether rsync reaches the destination over SSH. A `host::module` or `rsync://` destination is
+/// a daemon, which rsync asks over SSH only when the target has SSH options.
+fn rsync_uses_ssh(rsync: &r3v3rs3_api::platform::RsyncConfig) -> bool {
+    let destination = rsync.destination.trim();
+    let host = destination.split('/').next().unwrap_or_default();
+    // The colons of a bracketed IPv6 address separate nothing.
+    let after_address = host.rsplit(']').next().unwrap_or_default();
+    let is_daemon =
+        destination.to_ascii_lowercase().starts_with("rsync://") || after_address.contains("::");
+    if is_daemon {
+        return !rsync.ssh_options.trim().is_empty();
+    }
+    after_address.contains(':')
+}
+
+fn validate_rsync_config(rsync: &r3v3rs3_api::platform::RsyncConfig) -> anyhow::Result<()> {
+    validate_rsync_ssh_options(&rsync.ssh_options)?;
+    if rsync_uses_ssh(rsync) {
+        parse_host_key(&rsync.host_key).context("rsync")?;
+    }
+    Ok(())
 }
 
 pub(crate) fn sanitize_sftp_path_component(component: &str) -> anyhow::Result<&str> {
@@ -204,6 +288,7 @@ pub(crate) fn validate_sftp_config(sftp: &r3v3rs3_api::platform::SftpConfig) -> 
     if sftp.user.contains(FORBIDDEN_HOST_USER) || sftp.user.starts_with('-') {
         bail!("sftp user contains invalid characters");
     }
+    parse_host_key(&sftp.host_key).context("sftp")?;
     Ok(())
 }
 
@@ -346,11 +431,17 @@ impl Drop for UploadFile {
     }
 }
 
-fn validate_backup_targets(config: &BackupConfig) -> anyhow::Result<()> {
-    if let Some(ref rsync) = config.rsync {
-        validate_rsync_ssh_options(&rsync.ssh_options)?;
+/// Checks the SSH targets that the request changes. A stored target without a host key does not
+/// block another setting: its uploads fail with the reason until the key is set.
+fn validate_backup_targets(config: &BackupConfig, stored: &BackupConfig) -> anyhow::Result<()> {
+    if let Some(rsync) = &config.rsync
+        && config.rsync != stored.rsync
+    {
+        validate_rsync_config(rsync)?;
     }
-    if let Some(ref sftp) = config.sftp {
+    if let Some(sftp) = &config.sftp
+        && config.sftp != stored.sftp
+    {
         validate_sftp_config(sftp)?;
     }
     Ok(())
@@ -369,7 +460,10 @@ impl Platform {
     /// empty ones keep them, and removing a target clears its secret. The settings are stored
     /// without secrets; they live sealed in their own rows.
     pub async fn set_backup_config(&self, mut config: BackupConfig) -> anyhow::Result<()> {
-        validate_backup_targets(&config)?;
+        let stored = self.backup_config().await?;
+        validate_backup_targets(&config, &stored).map_err(|err| Error::InvalidBackupConfig {
+            reason: format!("{err:#}"),
+        })?;
         let mut tx = self.store.pool().begin().await?;
         self.save_s3_secret(&mut tx, &mut config.s3).await?;
         self.save_sftp_secret(&mut tx, &mut config.sftp).await?;
@@ -1413,11 +1507,13 @@ impl Platform {
     fn build_sftp_cmd(
         sftp: &r3v3rs3_api::platform::SftpConfig,
         key_path: Option<&std::path::Path>,
+        known_hosts: &std::path::Path,
     ) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new("sftp");
         cmd.arg("-P").arg(sftp.port.to_string());
-        cmd.arg("-o").arg("StrictHostKeyChecking=no");
-        cmd.arg("-o").arg("UserKnownHostsFile=/dev/null");
+        for option in host_key_options(known_hosts) {
+            cmd.arg("-o").arg(option);
+        }
         cmd.arg("-o").arg("BatchMode=yes");
         if let Some(key) = key_path {
             cmd.arg("-i").arg(key);
@@ -1482,16 +1578,33 @@ impl Platform {
         let Some(sftp) = config.sftp else {
             return Ok(());
         };
+        let known_hosts = known_hosts_file(&sftp.host_key).await?;
         let secret = self.sftp_secret().await?.unwrap_or_default();
         let batch = Self::build_sftp_batch(&sftp.path, entry, dump_path, manifest_path)?;
         let temp_key = Self::prepare_sftp_key(&secret).await?;
-        let cmd = Self::build_sftp_cmd(&sftp, temp_key.as_ref().map(UploadFile::path));
+        let key_path = temp_key.as_ref().map(UploadFile::path);
+        let cmd = Self::build_sftp_cmd(&sftp, key_path, known_hosts.path());
         Self::execute_sftp_batch(cmd, &batch).await
     }
 
     /// The rsync directory of the database of `entry`, named by the app id like the local one.
     fn rsync_dest(rsync: &r3v3rs3_api::platform::RsyncConfig, entry: &BackupEntry) -> String {
         format!("{}/{}", rsync.destination.trim_end_matches('/'), entry.app)
+    }
+
+    /// Adds the SSH command of a destination over SSH. The returned known hosts file must live as
+    /// long as the command runs.
+    async fn add_rsync_ssh(
+        cmd: &mut tokio::process::Command,
+        rsync: &r3v3rs3_api::platform::RsyncConfig,
+    ) -> anyhow::Result<Option<UploadFile>> {
+        if !rsync_uses_ssh(rsync) {
+            return Ok(None);
+        }
+        let known_hosts = known_hosts_file(&rsync.host_key).await?;
+        let rsh = format_rsync_rsh(&rsync.ssh_options, known_hosts.path())?;
+        cmd.arg("-e").arg(rsh);
+        Ok(Some(known_hosts))
     }
 
     /// Syncs one backup to the configured rsync destination. Does nothing without a target.
@@ -1509,13 +1622,13 @@ impl Platform {
         let dest = Self::rsync_dest(&rsync, entry);
 
         let mut cmd = tokio::process::Command::new("rsync");
-        cmd.arg("-avz");
-        if !rsync.ssh_options.is_empty() {
-            cmd.arg("-e").arg(format_rsync_rsh(&rsync.ssh_options)?);
-        }
+        cmd.arg("-avz").kill_on_drop(true);
+        let _known_hosts = Self::add_rsync_ssh(&mut cmd, &rsync).await?;
         if !secret.is_empty() {
             cmd.env("RSYNC_PASSWORD", &secret);
         }
+        // A destination that starts with `-` must not become an option, such as another `-e`.
+        cmd.arg("--");
         cmd.arg(dump_path);
         cmd.arg(manifest_path);
         cmd.arg(dest);
@@ -3748,6 +3861,7 @@ mod tests {
         let rsync = r3v3rs3_api::platform::RsyncConfig {
             destination: "backup@example.com:/backups/".into(),
             ssh_options: String::new(),
+            host_key: String::new(),
             password: String::new(),
         };
         assert_eq!(
@@ -4033,7 +4147,7 @@ mod tests {
             "ssh -p 2222",
             "-p 22",
             "ssh -p 2222 -i /root/.ssh/id_rsa",
-            "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10",
+            "ssh -o ConnectTimeout=10",
             "ssh -o BatchMode=yes",
             "-4 -p 2222 -q",
         ];
@@ -4043,8 +4157,137 @@ mod tests {
                 "should be valid: {opt}"
             );
         }
-        assert_eq!(format_rsync_rsh("-p 2222").unwrap(), "ssh -p 2222");
-        assert_eq!(format_rsync_rsh("ssh -p 2222").unwrap(), "ssh -p 2222");
+    }
+
+    /// An SSH public key as RFC 4253 section 6.6 writes it: the length of the type, the type and
+    /// the key data.
+    fn public_key(kind: &str) -> String {
+        use base64::Engine as _;
+        let mut blob = (kind.len() as u32).to_be_bytes().to_vec();
+        blob.extend_from_slice(kind.as_bytes());
+        blob.extend_from_slice(&[7; 36]);
+        let blob = base64::engine::general_purpose::STANDARD.encode(blob);
+        format!("{kind} {blob}")
+    }
+
+    /// The requirement: the setting takes the output of `ssh-keyscan` and the line of a `.pub`
+    /// file, and nothing that adds another host or another key to the known hosts file.
+    #[test]
+    fn a_host_key_is_one_key_of_a_known_type() -> anyhow::Result<()> {
+        let key = public_key("ssh-ed25519");
+        for value in [
+            key.clone(),
+            format!("  {key}\n"),
+            format!("[backup.example.com]:2222 {key}"),
+            format!("{key} root@backup"),
+        ] {
+            assert_eq!(parse_host_key(&value)?, key, "{value}");
+        }
+        let blob = key.split(' ').nth(1).unwrap_or_default();
+        for value in [
+            String::new(),
+            "ssh-ed25519".to_string(),
+            "ssh-ed25519 not-base64".to_string(),
+            "ssh-ed25519 AAAA".to_string(),
+            format!("ssh-rsa {blob}"),
+            format!("ssh-unknown {blob}"),
+            format!("{key}\n* {key}"),
+        ] {
+            assert!(parse_host_key(&value).is_err(), "{value}");
+        }
+        Ok(())
+    }
+
+    fn sftp_target(host_key: &str) -> r3v3rs3_api::platform::SftpConfig {
+        r3v3rs3_api::platform::SftpConfig {
+            host: "backup.example.com".into(),
+            port: 2222,
+            user: "backup".into(),
+            path: "/backups".into(),
+            host_key: host_key.into(),
+            ..Default::default()
+        }
+    }
+
+    fn rsync_target(destination: &str, ssh_options: &str) -> r3v3rs3_api::platform::RsyncConfig {
+        r3v3rs3_api::platform::RsyncConfig {
+            destination: destination.into(),
+            ssh_options: ssh_options.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The attack: a machine in the network answers as the backup server and gets the backups.
+    /// OpenSSH takes the first value of an option (ssh_config(5)), so the check comes first.
+    #[test]
+    fn every_ssh_upload_checks_the_host_key() -> anyhow::Result<()> {
+        let known_hosts = std::path::Path::new("/tmp/kh");
+        let checks = [
+            "StrictHostKeyChecking=yes",
+            "UserKnownHostsFile=/tmp/kh",
+            "GlobalKnownHostsFile=/dev/null",
+        ];
+        let cmd = Platform::build_sftp_cmd(&sftp_target(""), None, known_hosts);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy())
+            .collect();
+        let sftp = args.join(" ");
+        let rsync = format_rsync_rsh("ssh -p 2222", known_hosts)?;
+        for command in [&sftp, &rsync] {
+            for check in checks {
+                assert!(command.contains(&format!("-o {check}")), "{command}");
+            }
+            assert!(!command.contains("StrictHostKeyChecking=no"), "{command}");
+        }
+        assert!(rsync.ends_with(" -p 2222"), "{rsync}");
+        Ok(())
+    }
+
+    /// The forms of a destination, from the rsync(1) manual.
+    #[test]
+    fn an_rsync_destination_over_ssh_is_recognized() {
+        for destination in ["host:/b", "user@host:b", "[2001:db8::1]:/b", "u@[::1]:/b"] {
+            assert!(
+                rsync_uses_ssh(&rsync_target(destination, "")),
+                "{destination}"
+            );
+        }
+        for destination in ["/srv/b", "./a:b", "rsync://host/b", "host::b", "[::1]::b"] {
+            assert!(
+                !rsync_uses_ssh(&rsync_target(destination, "")),
+                "{destination}"
+            );
+        }
+        assert!(rsync_uses_ssh(&rsync_target("host::b", "ssh -p 22")));
+    }
+
+    /// The requirement: a new SSH target needs its host key, and a stored target of an older
+    /// release does not block a change of another setting.
+    #[test]
+    fn a_new_ssh_target_needs_a_host_key() {
+        let key = public_key("ssh-ed25519");
+        let none = BackupConfig::default();
+        let with_sftp = |host_key: &str| BackupConfig {
+            sftp: Some(sftp_target(host_key)),
+            ..Default::default()
+        };
+        let with_rsync = |destination: &str| BackupConfig {
+            rsync: Some(rsync_target(destination, "")),
+            ..Default::default()
+        };
+        assert!(validate_backup_targets(&with_sftp(""), &none).is_err());
+        assert!(validate_backup_targets(&with_rsync("host:/b"), &none).is_err());
+        assert!(validate_backup_targets(&with_sftp(&key), &none).is_ok());
+        assert!(validate_backup_targets(&with_rsync("/srv/b"), &none).is_ok());
+
+        let old = with_sftp("");
+        let changed = BackupConfig {
+            keep: 3,
+            ..old.clone()
+        };
+        assert!(validate_backup_targets(&changed, &old).is_ok());
     }
 
     #[test]
@@ -4061,6 +4304,10 @@ mod tests {
             "ssh -p 0",
             "ssh -i ../../../etc/shadow",
             "ssh -o DisallowedOption=123",
+            "ssh -o StrictHostKeyChecking=no",
+            "ssh -o UserKnownHostsFile=/dev/null",
+            "ssh -o HostKeyAlias=other",
+            "ssh -F /tmp/config",
             "ssh `whoami`",
             "ssh $(whoami)",
         ];

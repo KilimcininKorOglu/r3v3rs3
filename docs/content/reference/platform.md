@@ -428,8 +428,9 @@ Deleting an app keeps its backups: both folders are renamed to `<id>.deleted-<un
 Centralized backup settings (managed under the **Backups** console or via the direct storage settings link) configure the daily time in UTC that every database is backed up at, the number of backups per database that survive (the oldest go first), remote upload destinations, and heartbeat health checks:
 
 - **S3**: An S3-compatible bucket endpoint with region, path prefix, access key, and secret key.
-- **SFTP**: Uploads dumps via SSH/SFTP specifying `host`, `port` (default 22), `user`, target `path`, and an optional private key or password.
-- **rsync**: Transfers dumps using `rsync` over SSH to a remote target directory.
+- **SFTP**: Uploads dumps via SSH/SFTP specifying `host`, `port` (default 22), `user`, target `path`, the required `host_key` of the server, and an optional private key or password.
+- **rsync**: Transfers dumps using `rsync` over SSH to a remote target directory. A target over SSH needs the `host_key` of the server too. An `rsync://` target and a local directory have no host key, and `rsync://` does not encrypt the backups.
+- **SSH host key** (`host_key`): r3v3rs3 sends a backup only to a server that has this key. Read the key with `ssh-keyscan -t ed25519 backup.example.com` (add `-p <port>` for another port), compare it with `/etc/ssh/ssh_host_ed25519_key.pub` on the backup server, and paste the line that holds the key type and the key. Without a key, r3v3rs3 does not send the backup, and the server log names the reason. When the key of the server changes, update this value. The SSH options of an rsync target cannot set `StrictHostKeyChecking`, `UserKnownHostsFile` or `-F`.
 - **Dead Man's Snitch / Heartbeat Monitoring**: An optional heartbeat ping URL (e.g., Healthchecks.io, Dead Man's Snitch, or Better Stack). Upon successful execution of daily scheduled backups, r3v3rs3 sends an HTTP GET ping with the `r3v3rs3-heartbeat` User-Agent to this endpoint. If any scheduled backup fails, the ping is skipped and a `backup.failure` outbound webhook is dispatched instead, alerting external monitoring services to silent backup failures.
 
 A remote backup carries the id of the app too, so a renamed database keeps its remote backups and a new database with the old name does not get them:
