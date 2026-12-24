@@ -44,10 +44,11 @@ pub type Published = (Vec<DiscoveredProxy>, Vec<DiscoveryIssue>);
 /// The host ports that the running apps of each target need open.
 pub type TargetPorts = BTreeMap<ShortId, BTreeSet<HostPort>>;
 
-/// Groups the host ports of the running deployments by the targets that run them.
+/// Groups the host ports of the running deployments by the targets that run them. A stopped
+/// app runs no container, so its ports stay closed until it starts.
 pub fn host_ports_by_target(deployments: &[RunningDeployment]) -> TargetPorts {
     let mut ports = TargetPorts::new();
-    for deployment in deployments {
+    for deployment in deployments.iter().filter(|d| !d.stopped) {
         for target in deployment.spec.targets_or_default(deployment.target) {
             ports
                 .entry(target)
@@ -712,6 +713,34 @@ mod tests {
         let mut plain = running(agent);
         plain.spec.host_ports.clear();
         assert!(host_ports_by_target(&[plain]).is_empty());
+        Ok(())
+    }
+
+    /// Source: a firewall opens only what is in use (least privilege). A stopped app runs no
+    /// container, so another process that takes its port must not be reachable through it.
+    #[test]
+    fn a_stopped_app_keeps_no_host_port_open() -> anyhow::Result<()> {
+        let local: ShortId = r3v3rs3_api::platform::LOCAL_TARGET.parse()?;
+        let agent: ShortId = "abc-def".parse()?;
+        let deployment = |name: &str, port: &str, target, stopped| -> anyhow::Result<_> {
+            let mut spec = request(name).spec;
+            spec.host_ports = vec![port.parse()?];
+            Ok(RunningDeployment {
+                id: ShortId::default(),
+                app: ShortId::default(),
+                target,
+                app_name: name.parse()?,
+                spec,
+                stopped,
+            })
+        };
+        let ports = host_ports_by_target(&[
+            deployment("turn", "udp/3478", local, true)?,
+            deployment("relay", "udp/3479", agent, true)?,
+            deployment("game", "udp/3480", local, false)?,
+        ]);
+        assert_eq!(local_ports(&ports), ["udp/3480".parse()?]);
+        assert!(!ports.contains_key(&agent), "{ports:?}");
         Ok(())
     }
 
