@@ -430,6 +430,39 @@ pub struct OidcAuth {
     pub allowed_emails: Vec<String>,
 }
 
+impl OidcAuth {
+    /// The addresses of the provider that are set.
+    pub fn endpoint_urls(&self) -> impl Iterator<Item = &str> {
+        let urls = [
+            &self.issuer_url,
+            &self.authorization_url,
+            &self.token_url,
+            &self.userinfo_url,
+        ];
+        urls.into_iter()
+            .map(|url| url.trim())
+            .filter(|url| !url.is_empty())
+    }
+}
+
+/// Whether the proxy may use an address of an OIDC provider: HTTPS, or HTTP on the loopback
+/// interface, where no other host reads the client secret. The metadata service of a cloud server
+/// is never one.
+pub fn is_safe_oidc_endpoint(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host() else {
+        return false;
+    };
+    let allowed = match url.scheme() {
+        "https" => true,
+        "http" => url.host_str().is_some_and(crate::app::is_loopback_host),
+        _ => false,
+    };
+    allowed && !crate::webhook::is_cloud_metadata_host(&host)
+}
+
 pub fn default_oidc_scopes() -> Vec<String> {
     vec!["openid".into(), "email".into(), "profile".into()]
 }
@@ -465,6 +498,34 @@ pub fn is_header_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The requirement: the client secret and the tokens of an OIDC provider never travel in plain
+    /// text over a network, and no account points the proxy at a cloud metadata service.
+    /// Source: RFC 6749 section 3.2 (the token endpoint requires TLS) and OWASP SSRF Prevention.
+    #[test]
+    fn an_oidc_endpoint_is_https_or_http_on_the_loopback_interface() {
+        for url in [
+            "https://auth.example.com/realms/main",
+            "http://127.0.0.1:8080/token",
+            "http://localhost:8080/token",
+            "http://[::1]:8080/token",
+        ] {
+            assert!(is_safe_oidc_endpoint(url), "{url}");
+        }
+        for url in [
+            "http://auth.example.com/token",
+            "http://10.0.0.5/token",
+            "http://127.0.0.1.example.com/token",
+            "https://169.254.169.254/latest/meta-data",
+            "http://169.254.169.254/latest/meta-data",
+            "https://metadata.google.internal/token",
+            "https://[fd00:ec2::254]/token",
+            "ftp://auth.example.com/token",
+            "auth.example.com/token",
+        ] {
+            assert!(!is_safe_oidc_endpoint(url), "{url}");
+        }
+    }
 
     fn filter(allow: &[&str], deny: &[&str]) -> IpFilter {
         IpFilter {

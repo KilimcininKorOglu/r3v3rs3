@@ -4,7 +4,7 @@ use r3v3rs3_api::{
     header_rules::HeaderRules,
     policy::{
         AuthPolicy, BasicAuth, BasicAuthUser, BearerAuth, BearerToken, ForwardAuth, OidcAuth,
-        is_header_name,
+        is_header_name, is_safe_oidc_endpoint,
     },
     proxy::{Proxy, ProxyKind, ServerUrl},
     url_secrets::restore_urls,
@@ -332,6 +332,11 @@ fn validate_oidc_auth(oidc: &OidcAuth) -> Result<(), Error> {
             reason: "Either Issuer URL or both Authorization URL and Token URL are required".into(),
         });
     }
+    if !oidc.endpoint_urls().all(is_safe_oidc_endpoint) {
+        return Err(Error::InvalidOidcConfig {
+            reason: "Every provider URL must be an HTTPS URL; HTTP is allowed only on the loopback interface".into(),
+        });
+    }
     Ok(())
 }
 
@@ -446,6 +451,40 @@ mod tests {
         let mut renamed = proxy(vec![user("bob", "", "")]);
         restore_secrets(&mut renamed, &current);
         assert!(users(&renamed)[0].password_hash.is_empty());
+    }
+
+    /// The attack: an account sets a provider address that sends the client secret in plain text
+    /// or that leads to the metadata service of the cloud server.
+    /// Source: RFC 6749 section 3.2 and OWASP Server-Side Request Forgery Prevention.
+    #[test]
+    fn an_oidc_policy_with_an_unsafe_provider_address_is_refused() {
+        let oidc = |issuer: &str, token: &str| {
+            http_proxy(HttpProxy {
+                auth: AuthPolicy::Oidc(Box::new(OidcAuth {
+                    issuer_url: issuer.into(),
+                    token_url: token.into(),
+                    client_id: "panel".into(),
+                    client_secret: "secret".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        };
+        let safe = "https://login.example.com";
+        assert!(seal_proxy(&mut oidc(safe, "")).is_ok());
+        assert!(seal_proxy(&mut oidc(safe, "http://127.0.0.1:9000/token")).is_ok());
+        for (issuer, token) in [
+            ("http://login.example.com", ""),
+            (safe, "http://login.example.com/token"),
+            (safe, "http://10.0.0.5/token"),
+            ("https://169.254.169.254", ""),
+            (safe, "https://metadata.google.internal/token"),
+            (safe, "no url"),
+        ] {
+            let refused = seal_proxy(&mut oidc(issuer, token));
+            let is_refused = matches!(refused, Err(Error::InvalidOidcConfig { .. }));
+            assert!(is_refused, "{issuer} {token}");
+        }
     }
 
     #[test]

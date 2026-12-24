@@ -22,7 +22,7 @@ use hyper_util::{
 };
 use r3v3rs3_api::app::is_loopback_host;
 use r3v3rs3_api::id::ShortId;
-use r3v3rs3_api::policy::{OidcAuth, default_oidc_scopes, is_email_allowed};
+use r3v3rs3_api::policy::{OidcAuth, default_oidc_scopes, is_email_allowed, is_safe_oidc_endpoint};
 use r3v3rs3_api::subject_name::SubjectName;
 use r3v3rs3_api::vhost::VirtualHost;
 use rand::distr::{Alphanumeric, SampleString};
@@ -298,23 +298,7 @@ impl OidcAuthenticator {
         &self,
         req: Request<Full<Bytes>>,
     ) -> Result<serde_json::Value, String> {
-        let uri = req.uri().clone();
-        let resp = tokio::time::timeout(TOKEN_REQUEST_TIMEOUT, self.client.request(req))
-            .await
-            .map_err(|_| format!("Request to {uri} timed out"))?
-            .map_err(|e| format!("Request to {uri} failed: {e}"))?;
-
-        let status = resp.status();
-        let body = Limited::new(resp.into_body(), MAX_BODY_SIZE)
-            .collect()
-            .await
-            .map_err(|e| format!("Failed to read response body: {e}"))?
-            .to_bytes();
-
-        if !status.is_success() {
-            return Err(format!("Server returned error status {status}"));
-        }
-        serde_json::from_slice(&body).map_err(|e| format!("Invalid JSON response: {e}"))
+        request_json(&self.client, req).await
     }
 
     async fn create_session_and_redirect(
@@ -439,6 +423,38 @@ impl OidcAuthenticator {
         let payload = parse_jwt_payload(payload_b64)?;
         validate_jwt_claims(&payload, &self.config)
     }
+}
+
+/// Sends a request to the provider and returns its JSON answer. A request carries the client
+/// secret, a token or the trust in the signing keys, so it leaves only for an address that
+/// `is_safe_oidc_endpoint` allows; a proxy of an older release can still hold another one.
+async fn request_json(
+    client: &Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    req: Request<Full<Bytes>>,
+) -> Result<serde_json::Value, String> {
+    let uri = req.uri().clone();
+    if !is_safe_oidc_endpoint(&uri.to_string()) {
+        let host = uri.host().unwrap_or_default();
+        return Err(format!(
+            "Request to {host} refused: the provider address is not HTTPS"
+        ));
+    }
+    let resp = tokio::time::timeout(TOKEN_REQUEST_TIMEOUT, client.request(req))
+        .await
+        .map_err(|_| format!("Request to {uri} timed out"))?
+        .map_err(|e| format!("Request to {uri} failed: {e}"))?;
+
+    let status = resp.status();
+    let body = Limited::new(resp.into_body(), MAX_BODY_SIZE)
+        .collect()
+        .await
+        .map_err(|e| format!("Failed to read response body: {e}"))?
+        .to_bytes();
+
+    if !status.is_success() {
+        return Err(format!("Server returned error status {status}"));
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("Invalid JSON response: {e}"))
 }
 
 fn oidc_action(segments: &[String], method: &Method) -> Option<OidcAction> {
@@ -908,6 +924,28 @@ mod tests {
         mac.update(message.as_bytes());
         let sig = b64.encode(mac.finalize().into_bytes());
         format!("{message}.{sig}")
+    }
+
+    /// The attack: a proxy that an older release stored names a token endpoint over plain HTTP,
+    /// so the client secret would cross the network in plain text.
+    /// Source: RFC 6749 section 3.2, the token endpoint requires TLS.
+    #[tokio::test]
+    async fn no_request_leaves_for_a_provider_over_plain_http() {
+        use tokio_rustls::rustls::RootCertStore;
+        let tls = ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let client =
+            Client::builder(TokioExecutor::new()).build(HttpsConnector::new(Arc::new(tls)));
+        // RFC 5737 reserves the address, so a request that is sent gets no answer.
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("http://192.0.2.1/token")
+            .body(Full::new(Bytes::from("client_secret=secret")))
+            .unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(2), request_json(&client, request));
+        let error = answer.await.expect("the request was sent").unwrap_err();
+        assert!(error.contains("not HTTPS"), "{error}");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::discovery::DiscoverySource;
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::id::ShortId;
-use r3v3rs3_api::policy::AuthPolicy;
+use r3v3rs3_api::policy::{AuthPolicy, ForwardAuth, OidcAuth};
 use r3v3rs3_api::priority::StreamPriorityConfig;
 use r3v3rs3_api::proxy::{HttpProxy, Proxy, ProxyEntry, ProxyKind, ProxyStatus};
 use r3v3rs3_api::security_headers::{
@@ -560,8 +560,8 @@ fn ensure_transparent_reachable(proxy: &Proxy, state: &ServerState) -> Result<()
     }
 }
 
-/// Checks the forward auth URL of the proxy and of each route, because the authentication of a
-/// route replaces that of the proxy.
+/// Checks the forward auth URL and the OIDC provider addresses of the proxy and of each route,
+/// because the authentication of a route replaces that of the proxy.
 fn ensure_forward_auth_allowed(proxy: &Proxy, caller: &Caller) -> Result<(), Error> {
     let ProxyKind::Http(http) = &proxy.kind else {
         return Ok(());
@@ -573,9 +573,32 @@ fn ensure_forward_auth_allowed(proxy: &Proxy, caller: &Caller) -> Result<(), Err
 }
 
 fn ensure_auth_url_allowed(policy: &AuthPolicy, caller: &Caller) -> Result<(), Error> {
-    let AuthPolicy::Forward(forward) = policy else {
-        return Ok(());
+    match policy {
+        AuthPolicy::Forward(forward) => ensure_forward_url_allowed(forward, caller),
+        AuthPolicy::Oidc(oidc) => ensure_oidc_urls_allowed(oidc, caller),
+        _ => Ok(()),
+    }
+}
+
+/// An account with a proxy list must not make the proxy send requests into the network of the
+/// server. Every account may name a public provider.
+fn ensure_oidc_urls_allowed(oidc: &OidcAuth, caller: &Caller) -> Result<(), Error> {
+    if caller.proxies.is_some() && oidc.endpoint_urls().any(is_internal_url) {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
+/// Whether a URL names a host inside the network of the server. A URL without a host counts too.
+fn is_internal_url(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return true;
     };
+    url.host()
+        .is_none_or(|host| r3v3rs3_api::webhook::is_restricted_host(&host))
+}
+
+fn ensure_forward_url_allowed(forward: &ForwardAuth, caller: &Caller) -> Result<(), Error> {
     let host = forward.url.0.host_str().unwrap_or_default();
     if crate::proxy::http::auth::forward::is_cloud_metadata_host(host) {
         return Err(Error::Forbidden);

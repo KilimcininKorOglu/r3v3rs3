@@ -15,7 +15,7 @@ use r3v3rs3_api::{
     auth::Role,
     error::Error,
     id::ShortId,
-    policy::{AuthPolicy, ForwardAuth},
+    policy::{AuthPolicy, ForwardAuth, OidcAuth},
     proxy::{HttpProxy, Proxy, ProxyEntry, ProxyKind},
 };
 use reqwest::{Client, Method, Response, StatusCode, header::COOKIE};
@@ -571,6 +571,69 @@ async fn the_forward_auth_url_of_a_route_is_restricted() -> anyhow::Result<()> {
         call_as(&mut channels, editor, public).await??;
         let local = AddProxy {
             entry: route_forward_proxy("http://127.0.0.1:4180/"),
+            owner: None,
+        };
+        call_as(&mut channels, admin, local).await??;
+        Ok(())
+    })
+    .await
+}
+
+/// A proxy whose route `/admin` signs visitors in at the provider `issuer`.
+fn route_oidc_proxy(issuer: &str) -> Proxy {
+    let mut proxy = http_proxy("http://127.0.0.1:2/");
+    if let ProxyKind::Http(http) = &mut proxy.kind {
+        let mut route = http_route("/admin", "http://127.0.0.1:2/", None);
+        route.auth = Some(AuthPolicy::Oidc(Box::new(OidcAuth {
+            issuer_url: "https://login.example.com".into(),
+            token_url: format!("{issuer}/token"),
+            client_id: "site".into(),
+            client_secret: "secret".into(),
+            ..Default::default()
+        })));
+        http.routes.push(route);
+    }
+    proxy
+}
+
+/// Source: OWASP Server-Side Request Forgery Prevention. The proxy sends the client secret to the
+/// token endpoint, so an account with a proxy list must not point it into the network of the
+/// server, and no account may point it at the metadata service or send the secret in plain text.
+#[tokio::test]
+async fn the_oidc_provider_addresses_of_a_proxy_are_restricted() -> anyhow::Result<()> {
+    let web_id: ShortId = "web".parse().unwrap();
+    with_server(restricted_storage(), |mut channels| async move {
+        let editor = caller(Role::Editor, web_only());
+        let admin = caller(Role::Admin, None);
+        let before = stored_proxies(&mut channels).await?;
+
+        for issuer in [
+            "http://127.0.0.1:9000",
+            "https://localhost",
+            "https://10.0.0.5",
+            "https://[::ffff:192.168.1.5]",
+        ] {
+            let local = route_oidc_proxy(issuer);
+            assert_add_rejected(&mut channels, editor.clone(), local.clone()).await;
+            assert_update_rejected(&mut channels, editor.clone(), web_id, local).await;
+        }
+        for issuer in ["https://169.254.169.254", "http://login.example.com"] {
+            let add = AddProxy {
+                entry: route_oidc_proxy(issuer),
+                owner: None,
+            };
+            let refused = call_as(&mut channels, admin.clone(), add).await?;
+            let is_refused = matches!(refused, Err(Error::InvalidOidcConfig { .. }));
+            assert!(is_refused, "{issuer}: {refused:?}");
+        }
+        assert_eq!(stored_proxies(&mut channels).await?, before);
+
+        let public = UpdateProxy {
+            entry: (web_id, route_oidc_proxy("https://login.example.com")).into(),
+        };
+        call_as(&mut channels, editor, public).await??;
+        let local = AddProxy {
+            entry: route_oidc_proxy("http://127.0.0.1:9000"),
             owner: None,
         };
         call_as(&mut channels, admin, local).await??;
