@@ -1122,3 +1122,64 @@ async fn a_second_oidc_cookie_does_not_cause_a_login_loop() -> anyhow::Result<()
     up.assert_async().await;
     Ok(())
 }
+
+/// The attack: a link to the sign-in endpoint with `redirect=/a;Domain=example.com` adds a
+/// `Domain` attribute to the state cookie, so the browser sends it to the parent domain.
+/// Source: RFC 6265 section 4.1.1, a cookie value holds no `;`. The target itself is a valid
+/// path of the same host, so the sign-in still ends there.
+#[tokio::test]
+async fn the_redirect_target_adds_no_attribute_to_the_state_cookie() -> anyhow::Result<()> {
+    let port = alloc_tcp_port().await?;
+    let mut oidc_server = mockito::Server::new_async().await;
+    let id_token = make_test_jwt(
+        r#"{"email":"alice@example.com","sub":"s1","aud":"test-client-id","exp":9999999999}"#,
+        "test-client-secret",
+    );
+    let token_body = serde_json::json!({ "access_token": "t", "id_token": id_token }).to_string();
+    let _token = oidc_server
+        .mock("POST", "/oauth/token")
+        .with_header("content-type", "application/json")
+        .with_body(token_body)
+        .create_async()
+        .await;
+    let proxy = oidc_proxy(
+        "http://127.0.0.1:9/",
+        format!("{}/oauth/authorize", oidc_server.url()),
+        format!("{}/oauth/token", oidc_server.url()),
+        Vec::new(),
+    );
+    let storage = TestStorage::builder()
+        .ports(vec![http_port_entry("oidcinj", &port)])
+        .proxies(vec![http_proxy_entry("oidcinj", "oidcinj", proxy)])
+        .build();
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let login = "/.r3v3rs3/auth/oidc/login?redirect=%2Fa%3BDomain%3Dexample.com%3Fx%3D1";
+        let resp = client.get(port.http_url(login)).send().await?;
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let cookie = extract_set_cookie(&resp, "r3v3rs3_oidc_state=");
+        let mut parts = cookie.split("; ");
+        let state_val = parts
+            .next()
+            .unwrap()
+            .trim_start_matches("r3v3rs3_oidc_state=");
+        let attributes: Vec<&str> = parts.collect();
+        assert_eq!(
+            attributes,
+            ["Path=/", "Max-Age=300", "HttpOnly", "SameSite=Lax"]
+        );
+        let (state_token, _) = state_val.split_once(':').unwrap();
+        let callback = format!("/.r3v3rs3/auth/oidc/callback?code=c&state={state_token}");
+        let resp = client
+            .get(port.http_url(&callback))
+            .header(COOKIE, format!("r3v3rs3_oidc_state={state_val}"))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[LOCATION], "/a;Domain=example.com?x=1");
+        Ok(())
+    })
+    .await
+}

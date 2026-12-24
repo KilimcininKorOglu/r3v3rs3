@@ -135,6 +135,8 @@ impl OidcAuthenticator {
         let target = query_redirect(req);
         let state = new_random_string(16);
         let auth_url = self.build_authorization_url(ctx, &state);
+        // The target is client input: encoded, it cannot end the cookie value or add an attribute.
+        let target: String = form_urlencoded::byte_serialize(target.as_bytes()).collect();
         let state_val = format!("{state}:{target}");
         let secure = secure_attr(ctx);
         let path = cookie_path(ctx);
@@ -622,7 +624,10 @@ fn parse_callback_params(query: &str) -> Option<(String, String)> {
 fn read_state_cookie(headers: &HeaderMap) -> Option<(String, String)> {
     let val = cookie_values(headers, STATE_COOKIE_NAME).next()?;
     let (state, target) = val.split_once(':')?;
-    Some((state.to_string(), target.to_string()))
+    // The encoded target holds no `=` and no `&`, so it parses as one name. The cookie is client
+    // input, so the decoded target passes the redirect check again.
+    let (target, _) = form_urlencoded::parse(target.as_bytes()).next()?;
+    Some((state.to_string(), safe_redirect(&target).to_string()))
 }
 
 fn resolve_jwks_endpoint(config: &OidcAuth) -> String {
@@ -1018,6 +1023,23 @@ mod tests {
 
     /// OIDC Core 3.1.2.1 compares `redirect_uri` as a string, so the default port of the scheme
     /// stays out (RFC 3986 6.2.3). A forged `Host` must not send the code to another site or port.
+    /// The attack: the client writes the state cookie itself, with a target on another site.
+    /// Source: OWASP unvalidated redirects, the target of a sign-in is a path of the same host.
+    #[test]
+    fn a_forged_state_cookie_cannot_redirect_to_another_site() {
+        let target_of = |cookie: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(hyper::header::COOKIE, HeaderValue::from_static(cookie));
+            read_state_cookie(&headers).map(|(_, target)| target)
+        };
+        let forged = target_of("r3v3rs3_oidc_state=s:%2F%2Fevil.example%2F");
+        assert_eq!(forged.as_deref(), Some("/"));
+        let absolute = target_of("r3v3rs3_oidc_state=s:https%3A%2F%2Fevil.example");
+        assert_eq!(absolute.as_deref(), Some("/"));
+        let own = target_of("r3v3rs3_oidc_state=s:%2Fa%3Bb%3Fx%3D1");
+        assert_eq!(own.as_deref(), Some("/a;b?x=1"));
+    }
+
     #[test]
     fn callback_uri_rejects_untrusted_host_header() {
         use std::str::FromStr;
