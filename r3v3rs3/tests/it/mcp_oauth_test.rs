@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
@@ -3193,6 +3195,79 @@ async fn the_grpc_operations_are_reachable_from_mcp_and_the_cli() -> anyhow::Res
         assert_cli_grpc(&client_binary()?, &addr, &token).await
     })
     .await
+}
+
+/// Serves a gRPC server whose health check answers SERVING, and counts its requests.
+async fn counted_grpc_upstream() -> anyhow::Result<(url::Url, Arc<AtomicUsize>)> {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let headers = [("content-type", "application/grpc"), ("grpc-status", "0")];
+        // One uncompressed message of two bytes: field 1 (status) is 1 (SERVING).
+        async move { (headers, vec![0u8, 0, 0, 0, 2, 0x08, 0x01]) }
+    });
+    Ok((common::serve_http_upstream(app).await?, hits))
+}
+
+/// Creates an HTTP proxy with one upstream server as the admin and returns its id.
+async fn create_grpc_proxy(
+    admin: &rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>,
+    upstream: &url::Url,
+) -> anyhow::Result<String> {
+    let proxy = json!({ "name": "px-grpc", "protocol": "http", "ports": [],
+        "routes": [{ "path": "/", "servers": [{ "url": upstream }] }] });
+    mcp_call(admin, "create_proxy", json!({ "proxy": proxy })).await?;
+    let list: Value = serde_json::from_str(&mcp_call(admin, "list_proxies", json!({})).await?)?;
+    let id = list[0]["id"].as_str().context("no proxy id")?;
+    Ok(id.to_string())
+}
+
+/// Source: OWASP A10:2021 (server-side request forgery). An account that may only read must not
+/// make the server send a request to an address of its choice. It can check the upstream servers
+/// of a proxy. Only an admin names a free address, as in POST /api/grpc/health.
+#[tokio::test]
+async fn a_viewer_checks_grpc_health_only_on_the_servers_of_a_proxy() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-grpc-ssrf")?;
+    let (upstream, upstream_hits) = counted_grpc_upstream().await?;
+    let (internal, internal_hits) = counted_grpc_upstream().await?;
+    with_admin(&dir.0, |addr| async move {
+        let admin = mcp_client(addr, &access_token(&addr).await?).await?;
+        let id = create_grpc_proxy(&admin, &upstream).await?;
+        let viewer = viewer_client(addr).await?;
+        for args in [
+            json!({ "target_url": internal }),
+            json!({ "proxy_id": id, "target_url": internal }),
+        ] {
+            let refused = mcp_call(&viewer, "check_proxy_grpc_health", args.clone()).await;
+            assert!(refused.is_err(), "{args}: {refused:?}");
+        }
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
+
+        assert_grpc_serves(&viewer, json!({ "proxy_id": id })).await?;
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+        assert_grpc_serves(&admin, json!({ "target_url": internal })).await
+    })
+    .await
+}
+
+/// Creates an account that may only read, and connects to MCP with its token.
+async fn viewer_client(
+    addr: SocketAddr,
+) -> anyhow::Result<rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>> {
+    create_account_as_admin(addr, "viewer", "viewer").await?;
+    let token = access_token_for(&addr, "viewer", "password").await?;
+    mcp_client(addr, &token).await
+}
+
+/// `check_proxy_grpc_health` reaches the server and reports that it serves.
+async fn assert_grpc_serves(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>,
+    args: Value,
+) -> anyhow::Result<()> {
+    let answer = mcp_call(client, "check_proxy_grpc_health", args).await?;
+    assert!(answer.contains("\"healthy\": true"), "{answer}");
+    Ok(())
 }
 
 /// The platform tools rotate the master key, list the MCP sessions (the caller's own session

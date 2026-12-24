@@ -358,7 +358,7 @@ Aktif sağlık kontrolü, `health_check.interval` değeri `0s`'den büyükse ça
 
 Anlık gRPC sağlık kontrolü komutları:
 - **CLI**: `r3 proxy check-grpc-health <PROXY_ID> [--service <SERVICE>]`
-- **MCP Aracı**: `check_proxy_grpc_health` (parametreler: `proxy_id` veya `target_url`, `service`)
+- **MCP Aracı**: `check_proxy_grpc_health` (parametreler: `proxy_id`, `target_url`, `service`). `proxy_id` verilirse hedef, proxy'nin upstream sunucularından biri olmalıdır. Verilmezse `target_url` her adresi gösterebilir. Bu yüzden araç o durumda admin hesabı ve edit yetkili bir token ister
 - **REST API**: `POST /api/proxies/{id}/grpc/health` veya `POST /api/grpc/health`
 
 `health_check.timeout` (varsayılan `5s`) her kontrolü sınırlar. Kontrolü geçemeyen sunucu, bir kontrol başarılı olana kadar sağlıksız kalır. Bu kural `max_fails = 0` olduğunda da geçerlidir. Başarılı bir istek bu durumu bitirmez.

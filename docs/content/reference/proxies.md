@@ -358,7 +358,7 @@ The active health check runs when `health_check.interval` is above `0s` (default
 
 You can also run ad-hoc gRPC health checks directly:
 - **CLI**: `r3 proxy check-grpc-health <PROXY_ID> [--service <SERVICE>]`
-- **MCP Tool**: `check_proxy_grpc_health` (parameters: `proxy_id` or `target_url`, `service`)
+- **MCP Tool**: `check_proxy_grpc_health` (parameters: `proxy_id`, `target_url`, `service`). With `proxy_id`, the target must be an upstream server of the proxy. Without it, `target_url` can name any address, so the tool needs an admin account and a token with the edit scope
 - **REST API**: `POST /api/proxies/{id}/grpc/health` or `POST /api/grpc/health`
 
 `health_check.timeout` (default `5s`) limits each check. A server that fails the check is unhealthy until a check passes, also when `max_fails = 0`. A successful request does not end this state.

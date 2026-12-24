@@ -35,7 +35,7 @@ use http::request::Parts;
 use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::id::ShortId;
-use r3v3rs3_api::proxy::{Proxy, ProxyEntry, ProxyKind};
+use r3v3rs3_api::proxy::{Proxy, ProxyEntry};
 use rmcp::ErrorData;
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
@@ -1027,24 +1027,13 @@ pub struct AddCompressionDictionaryParams {
     pub raw_data: String,
 }
 
-fn resolve_mcp_grpc_target(params_target: Option<String>, proxy: &Proxy) -> Option<String> {
-    params_target.or_else(|| match &proxy.kind {
-        ProxyKind::Http(http) => http
-            .routes
-            .iter()
-            .flat_map(|r| &r.servers)
-            .map(|s| s.url.to_string())
-            .next(),
-        _ => None,
-    })
-}
-
 /// The arguments of `check_proxy_grpc_health`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct CheckGrpcHealthParams {
-    /// The id of the proxy (optional if target_url is provided).
+    /// The id of the proxy. Without it, target_url is required and the account must be an admin.
     pub proxy_id: Option<String>,
-    /// Direct upstream target URL (e.g. `http://127.0.0.1:50051`, optional if proxy_id is provided).
+    /// Target URL (e.g. `http://127.0.0.1:50051`). With proxy_id it must be an upstream server of
+    /// the proxy.
     pub target_url: Option<String>,
     /// Optional gRPC service name to check. Empty string checks overall server health.
     pub service: Option<String>,
@@ -2207,7 +2196,7 @@ impl McpServer {
 
     /// Check upstream gRPC health using grpc.health.v1.Health/Check protocol.
     #[tool(
-        description = "Call `grpc.health.v1.Health/Check` on a gRPC server now and report whether it serves, the gRPC status and the latency. Give `target_url` (for example `http://127.0.0.1:50051`; `https://` uses TLS, anything else plaintext HTTP/2) or `proxy_id` (the first upstream server of its routes is checked; `target_url` wins when both are given). `service` checks one service; empty checks the whole server. The timeout is 5 seconds. Read-only; any account can call it."
+        description = "Call `grpc.health.v1.Health/Check` on a gRPC server now and report whether it serves, the gRPC status and the latency. With `proxy_id` it checks the first upstream server of the proxy, or the upstream server that `target_url` names; any other address is refused. Without `proxy_id`, `target_url` can name any address (for example `http://127.0.0.1:50051`; `https://` uses TLS, anything else plaintext HTTP/2), so the call needs a token with the edit scope and an admin account. `service` checks one service; without it the health check service of the proxy is used, else the whole server. The timeout is 5 seconds. Read-only."
     )]
     async fn check_proxy_grpc_health(
         &self,
@@ -2215,38 +2204,27 @@ impl McpServer {
         Parameters(params): Parameters<CheckGrpcHealthParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let caller = caller_of(&parts)?;
-        let target = if let Some(ref proxy_id) = params.proxy_id {
-            let id: ShortId = parse_id(proxy_id)?;
-            let entry: ProxyEntry = *self
-                .state
-                .call(&caller, GetProxy { id })
-                .await
-                .map_err(tool_error)?;
-            resolve_mcp_grpc_target(params.target_url, &entry.proxy)
-        } else {
-            params.target_url
+        let state = axum::extract::State(self.state.clone());
+        let request = r3v3rs3_api::grpc::GrpcHealthCheckRequest {
+            target_url: params.target_url,
+            service: params.service,
         };
-
-        let target_url = target.ok_or_else(|| {
-            ErrorData::invalid_params(
-                "either proxy_id with configured upstream servers or target_url is required",
-                None,
+        let answer = if let Some(proxy_id) = &params.proxy_id {
+            let id: ShortId = parse_id(proxy_id)?;
+            super::grpc::health_proxy(
+                state,
+                axum::Extension(caller),
+                axum::extract::Path(id),
+                axum::Json(Some(request)),
             )
-        })?;
-
-        let service = params.service.unwrap_or_default();
-        let is_plaintext = !target_url.starts_with("https://");
-        let client = crate::grpc::health::build_grpc_health_client(
-            is_plaintext,
-            std::time::Duration::from_secs(5),
-        )
-        .map_err(|err| ErrorData::internal_error(err, None))?;
-
-        let res = crate::grpc::health::check_grpc_health(&client, &target_url, &service)
             .await
-            .map_err(|err| ErrorData::internal_error(err, None))?;
-
-        json_result(res)
+        } else {
+            require_edit(&parts)?;
+            super::grpc::health_standalone(state, axum::Extension(caller), axum::Json(request))
+                .await
+        }
+        .map_err(any_error)?;
+        json_result(answer.0)
     }
 
     /// List all predefined OWASP security hardening profiles.
