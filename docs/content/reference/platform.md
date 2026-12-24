@@ -1033,6 +1033,8 @@ The Files page provides complete volume backup and snapshot management for persi
 - **Export Volume (.tar.gz)**: Streams and downloads the live contents of the volume directly as a `.tar.gz` archive without requiring an explicit saved snapshot.
 - **Import Volume (.tar.gz)**: Unpacks and extracts an uploaded `.tar.gz` or `.tar` archive directly into the active volume. An archive of any size imports. An archive whose content would leave the disk less than 1 GiB free is refused before it reaches the volume.
 
+A snapshot, a restore, the deletion of a snapshot, an export and an import take the app like a deployment does. While another job of the app runs (a deployment, a stop, a deletion or a scheduled command), they answer `409 app_busy`, and a deployment that starts during one of them gets the same answer. An import takes the app only after the whole archive is uploaded, and a snapshot frees it before the S3 upload. A job that started runs to its end when the request that started it goes away.
+
 ### Scheduled Commands
 
 Each application console provides a dedicated **Commands** (`/apps/{id}/commands`) tab in the navigation bar to configure and run scheduled or periodic background tasks inside the container of the running deployment (e.g. database maintenance, cache clear, warmup tasks).

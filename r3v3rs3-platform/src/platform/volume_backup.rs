@@ -7,6 +7,7 @@
 //! held in memory.
 
 use super::Platform;
+use super::deploy::AppLock;
 use super::transfer::{DiskRoom, Scratch, fetch_to_file, push_file};
 use crate::clock::unix_ms;
 use crate::config::file::sync_file;
@@ -130,14 +131,36 @@ impl Platform {
         Ok(entries)
     }
 
+    /// Takes the app for a job on one of its volumes, then reads its running container. The
+    /// app stays taken while the helper container reads or writes the volume, so no deployment,
+    /// stop or deletion replaces the container and its volumes under the job.
+    async fn lock_volume_app(
+        &self,
+        id: ShortId,
+    ) -> anyhow::Result<(AppLock, AppEntry, Arc<dyn ContainerRuntime>)> {
+        let app = self.app(id).await?;
+        let lock = self.lock_app(&app)?;
+        let (app, _, runtime) = self.file_runtime(id).await?;
+        Ok((lock, app, runtime))
+    }
+
     /// Creates a compressed snapshot of the volume and saves it locally and to S3 when configured.
     pub async fn create_volume_backup(
+        self: &Arc<Self>,
+        id: ShortId,
+        volume: &str,
+    ) -> anyhow::Result<VolumeBackupEntry> {
+        let (platform, volume) = (self.clone(), volume.to_string());
+        to_the_end(async move { platform.snapshot_volume(id, &volume).await }).await
+    }
+
+    async fn snapshot_volume(
         &self,
         id: ShortId,
         volume: &str,
     ) -> anyhow::Result<VolumeBackupEntry> {
         let _guard = self.track_job();
-        let (app, _, runtime) = self.file_runtime(id).await?;
+        let (lock, app, runtime) = self.lock_volume_app(id).await?;
         let mount = Self::find_volume_mount(&app, volume)?;
         let dir = self.volume_backup_dir(&app.id.to_string(), volume);
         tokio::fs::create_dir_all(&dir).await?;
@@ -160,6 +183,8 @@ impl Platform {
         };
         let manifest = serde_json::to_vec(&entry)?;
         tokio::fs::write(dir.join(format!("{backup_id}.json")), manifest).await?;
+        // The upload reads only the finished archive, so the app is free during it.
+        drop(lock);
         self.report_volume_upload(&app, volume, &entry, &archive)
             .await;
         Ok(entry)
@@ -236,16 +261,23 @@ impl Platform {
 
     /// Restores a volume snapshot into the volume.
     pub async fn restore_volume_backup(
-        &self,
+        self: &Arc<Self>,
         id: ShortId,
         volume: &str,
         backup_id: &str,
     ) -> anyhow::Result<()> {
-        let path = self.volume_backup_path(id, volume, backup_id).await?;
-        let (app, _, runtime) = self.file_runtime(id).await?;
-        let mount = writable_mount(&app, volume)?;
-        self.unpack_volume(&runtime, &app, &mount, (&path, UNPACK_BACKUP))
-            .await
+        let platform = self.clone();
+        let (volume, backup_id) = (volume.to_string(), backup_id.to_string());
+        to_the_end(async move {
+            let _guard = platform.track_job();
+            let (_lock, app, runtime) = platform.lock_volume_app(id).await?;
+            let path = platform.volume_backup_path(id, &volume, &backup_id).await?;
+            let mount = writable_mount(&app, &volume)?;
+            platform
+                .unpack_volume(&runtime, &app, &mount, (&path, UNPACK_BACKUP))
+                .await
+        })
+        .await
     }
 
     /// Deletes a stored volume snapshot.
@@ -258,6 +290,8 @@ impl Platform {
         validate_backup_id(backup_id)?;
         let app = self.app(id).await?;
         Self::find_volume_mount(&app, volume)?;
+        // A restore that holds the app can read this snapshot.
+        let _lock = self.lock_app(&app)?;
         let dir = self.volume_backup_dir(&app.id.to_string(), volume);
         let archive = dir.join(format!("{backup_id}.tar.gz"));
         let manifest = dir.join(format!("{backup_id}.json"));
@@ -269,22 +303,31 @@ impl Platform {
     /// Exports a volume as a `.tar.gz` archive, opened for reading, and its size. The file is
     /// removed at once; the open handle keeps its content until the download ends.
     pub async fn export_volume_archive(
-        &self,
+        self: &Arc<Self>,
         id: ShortId,
         volume: &str,
     ) -> anyhow::Result<(tokio::fs::File, u64)> {
-        let (app, _, runtime) = self.file_runtime(id).await?;
-        let mount = Self::find_volume_mount(&app, volume)?;
-        let scratch = self.volume_scratch(&app, volume).await?;
-        let packed = scratch.path("volume.tar.gz");
-        self.pack_volume(&runtime, &app, &mount, &packed).await?;
-        open_sized(&packed).await
+        let (platform, volume) = (self.clone(), volume.to_string());
+        to_the_end(async move {
+            let _guard = platform.track_job();
+            let (_lock, app, runtime) = platform.lock_volume_app(id).await?;
+            let mount = Self::find_volume_mount(&app, &volume)?;
+            let scratch = platform.volume_scratch(&app, &volume).await?;
+            let packed = scratch.path("volume.tar.gz");
+            platform
+                .pack_volume(&runtime, &app, &mount, &packed)
+                .await?;
+            open_sized(&packed).await
+        })
+        .await
     }
 
     /// Imports a `.tar.gz` or `.tar` archive into the volume. The archive is outside input:
-    /// the body and its decompressed content are both bounded while they stream to disk.
+    /// the body and its decompressed content are both bounded while they stream to disk. The
+    /// app is taken only after the whole archive is here, so a slow upload holds up no
+    /// deployment.
     pub async fn import_volume_archive<S, E>(
-        &self,
+        self: &Arc<Self>,
         id: ShortId,
         volume: &str,
         body: S,
@@ -293,17 +336,43 @@ impl Platform {
         S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
         E: std::fmt::Display,
     {
-        let (app, _, runtime) = self.file_runtime(id).await?;
-        let mount = writable_mount(&app, volume)?;
+        let (scratch, packed, size) = self.receive_import(id, volume, body).await?;
+        let (platform, volume) = (self.clone(), volume.to_string());
+        to_the_end(async move {
+            // The files of the archive stay until the helper container read them.
+            let _scratch = scratch;
+            let _guard = platform.track_job();
+            let (_lock, app, runtime) = platform.lock_volume_app(id).await?;
+            let mount = writable_mount(&app, &volume)?;
+            platform
+                .unpack_volume(&runtime, &app, &mount, (&packed, UNPACK_IMPORT))
+                .await
+        })
+        .await?;
+        Ok(size)
+    }
+
+    /// Stores the uploaded archive of an import as a `.tar.gz` file. Returns the directory that
+    /// holds it, its path and the size of the upload.
+    async fn receive_import<S, E>(
+        &self,
+        id: ShortId,
+        volume: &str,
+        body: S,
+    ) -> anyhow::Result<(Scratch, PathBuf, u64)>
+    where
+        S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+        E: std::fmt::Display,
+    {
+        let (app, _, _) = self.file_runtime(id).await?;
+        writable_mount(&app, volume)?;
         let scratch = self.volume_scratch(&app, volume).await?;
         let received = scratch.path("import");
         let mut room = DiskRoom::new(&self.volume_backup_dir(&app.id.to_string(), volume))?;
         let size = receive(body, &received, &mut room).await?;
         let packed = scratch.path("volume.tar.gz");
         gzip_within(&received, &packed, &mut room).await?;
-        self.unpack_volume(&runtime, &app, &mount, (&packed, UNPACK_IMPORT))
-            .await?;
-        Ok(size)
+        Ok((scratch, packed, size))
     }
 
     /// Opens the file at `path` inside the volume of the running container for a download.
@@ -434,6 +503,16 @@ impl Platform {
         );
         super::s3::upload_file(http_client, &s3, &key, archive).await
     }
+}
+
+/// Runs a job on a volume to its end, also when its caller goes away. A request that ends
+/// early must not free the app while the helper container still reads or writes the volume.
+async fn to_the_end<T: Send + 'static>(
+    job: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::spawn(job)
+        .await
+        .context("the job on the volume stopped")?
 }
 
 /// The mount of `volume` for a restore, which writes into it.
@@ -630,7 +709,143 @@ fn generate_backup_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fake::FakeRuntime;
+    use super::super::store::NewDeployment;
+    use super::super::tests::{TempDir, platform_with, request};
     use super::*;
+    use r3v3rs3_api::platform::DeploymentTrigger;
+
+    const VOLUME: &str = "shop-data";
+    const SNAPSHOT: &str = "snapshot-1";
+
+    /// A platform with the running app `shop`, which mounts the volume `VOLUME`.
+    async fn app_with_volume()
+    -> anyhow::Result<(Arc<Platform>, Arc<FakeRuntime>, TempDir, AppEntry)> {
+        let (command, _) = tokio::sync::mpsc::channel(1);
+        let (platform, runtime, dir) = platform_with(&Default::default(), command).await?;
+        let mut request = request("shop");
+        request.spec.volumes = vec![VolumeMount {
+            volume: VOLUME.parse()?,
+            target: "/data".parse()?,
+            read_only: false,
+        }];
+        let app = platform.add_app(request, 1).await?;
+        let deployment =
+            NewDeployment::new(&app, DeploymentTrigger::Manual, "alice", &app.spec, &[])?;
+        platform.store.insert_deployment(&deployment).await?;
+        let finished = platform.store.finish_deployment(app.id, deployment.id, 3);
+        finished.await?;
+        Ok((Arc::new(platform), runtime, dir, app))
+    }
+
+    /// Stores a snapshot named `SNAPSHOT` for the volume, and returns the path of its archive.
+    async fn stored_snapshot(platform: &Platform, id: ShortId) -> anyhow::Result<PathBuf> {
+        let dir = platform.volume_backup_dir(&id.to_string(), VOLUME);
+        tokio::fs::create_dir_all(&dir).await?;
+        let archive = dir.join(format!("{SNAPSHOT}.tar.gz"));
+        tokio::fs::write(&archive, b"snapshot").await?;
+        Ok(archive)
+    }
+
+    fn refused<T>(result: anyhow::Result<T>) -> bool {
+        let busy = |err: anyhow::Error| matches!(err.downcast_ref(), Some(Error::AppBusy { .. }));
+        result.err().is_some_and(busy)
+    }
+
+    fn one_chunk() -> impl futures::Stream<Item = std::io::Result<bytes::Bytes>> + Unpin {
+        futures::stream::iter([Ok(bytes::Bytes::from_static(b"not an archive"))])
+    }
+
+    /// Starts every job on the volume, and names the ones that `app_busy` did not refuse.
+    async fn jobs_not_refused(platform: &Arc<Platform>, id: ShortId) -> Vec<&'static str> {
+        let snapshot = platform.create_volume_backup(id, VOLUME).await;
+        let restore = platform.restore_volume_backup(id, VOLUME, SNAPSHOT).await;
+        let deletion = platform.delete_volume_backup(id, VOLUME, SNAPSHOT).await;
+        let export = platform.export_volume_archive(id, VOLUME).await;
+        let import = platform.import_volume_archive(id, VOLUME, one_chunk());
+        let jobs = [
+            ("snapshot", refused(snapshot)),
+            ("restore", refused(restore)),
+            ("deletion", refused(deletion)),
+            ("export", refused(export)),
+            ("import", refused(import.await)),
+        ];
+        let ran = jobs.into_iter().filter(|(_, refused)| !refused);
+        ran.map(|(job, _)| job).collect()
+    }
+
+    /// A deployment, a stop or a deletion holds the app while it replaces or removes the
+    /// container and its volumes. A job on a volume that runs beside it reads or writes a
+    /// volume in a half state, so each of them is refused with `app_busy`, starts no helper
+    /// container and leaves the stored snapshot alone. The same calls run once the app is free.
+    #[tokio::test]
+    async fn a_busy_app_refuses_every_job_on_its_volumes() -> anyhow::Result<()> {
+        let (platform, runtime, _dir, app) = app_with_volume().await?;
+        let id = app.id;
+        let archive = stored_snapshot(&platform, id).await?;
+
+        let held = platform.lock_app(&app)?;
+        let ran = jobs_not_refused(&platform, id).await;
+        assert_eq!(
+            ran,
+            Vec::<&str>::new(),
+            "ran beside the job that holds the app"
+        );
+        let started = runtime.state().specs.len();
+        assert_eq!(started, 0, "a helper container started");
+        assert!(tokio::fs::try_exists(&archive).await?);
+
+        drop(held);
+        platform.delete_volume_backup(id, VOLUME, SNAPSHOT).await?;
+        assert!(!tokio::fs::try_exists(&archive).await?);
+        Ok(())
+    }
+
+    /// Whether another job can take the app now.
+    fn app_is_free(platform: &Platform, app: &AppEntry) -> bool {
+        platform.lock_app(app).is_ok()
+    }
+
+    /// Waits up to 5 seconds until `check` holds.
+    async fn eventually(check: impl Fn() -> bool) -> bool {
+        for _ in 0..500 {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// The helper container reads the volume for as long as its `tar` runs. The app must stay
+    /// taken for that whole time, so no deployment replaces the container under it, also when
+    /// the request that started the snapshot goes away: the helper keeps running then.
+    #[tokio::test]
+    async fn a_running_snapshot_holds_the_app_also_without_its_caller() -> anyhow::Result<()> {
+        let (platform, runtime, _dir, app) = app_with_volume().await?;
+        runtime.state().exec_hang = Some("tar".to_string());
+        let (caller, id) = (platform.clone(), app.id);
+        let request = tokio::spawn(async move { caller.create_volume_backup(id, VOLUME).await });
+        let packing = eventually(|| !runtime.state().execs.is_empty()).await;
+        assert!(packing, "the helper container never packed the volume");
+        assert!(
+            !app_is_free(&platform, &app),
+            "the app is free during the snapshot"
+        );
+
+        request.abort();
+        assert!(request.await.is_err(), "the request ended by itself");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !app_is_free(&platform, &app),
+            "the lost request freed the app"
+        );
+
+        runtime.state().exec_hang = None;
+        let freed = eventually(|| app_is_free(&platform, &app)).await;
+        assert!(freed, "the finished snapshot kept the app");
+        Ok(())
+    }
 
     /// An import is outside input: a gzip whose decompressed content does not fit the room of
     /// the disk must be refused before it reaches the volume. The reserve here leaves room for

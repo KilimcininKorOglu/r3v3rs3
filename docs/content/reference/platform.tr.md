@@ -1033,6 +1033,8 @@ Dosyalar sayfası kalıcı volume'ler için kapsamlı yedekleme ve snapshot yön
 - **Arşivi Dışa Aktar (.tar.gz)**: Volume'ün canlı içeriğini ayrı bir snapshot dosyası oluşturmadan doğrudan `.tar.gz` akışı olarak indirir.
 - **Arşiv İçe Aktar**: Yüklenen bir `.tar.gz` veya `.tar` arşivini doğrudan aktif volume içine çıkarır (extract eder). Her boyuttaki arşiv içe aktarılabilir. İçeriği açıldığında diskte 1 GiB'tan az boş alan bırakacak bir arşiv, volume'e ulaşmadan reddedilir.
 
+Snapshot alma, geri yükleme, snapshot silme, dışa aktarma ve içe aktarma, uygulamayı bir deployment gibi kilitler. Uygulamanın başka bir işi (deployment, durdurma, silme veya zamanlanmış komut) çalışırken bu işlemler `409 app_busy` yanıtını alır. Bu işlemlerden biri sürerken başlayan bir deployment da aynı yanıtı alır. İçe aktarma uygulamayı yalnız arşivin tamamı yüklendikten sonra kilitler, snapshot alma ise S3'e yüklemeden önce kilidi bırakır. Başlayan bir işlem, onu başlatan istek kesilse de sonuna kadar çalışır.
+
 ### Zamanlanmış Komutlar
 
 Her uygulama konsolunun üst gezinme çubuğunda, çalışan deployment container'ı içinde düzenli aralıklarla tek seferlik veya periyodik arka plan komutları çalıştırmak için özel bir **Komutlar** (`/apps/{id}/commands`) sekmesi yer alır (veritabanı bakımı, cache temizleme, ısınma görevleri vb.).
