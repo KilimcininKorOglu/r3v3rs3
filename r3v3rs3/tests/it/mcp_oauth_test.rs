@@ -3963,6 +3963,35 @@ async fn change_admin_password(addr: SocketAddr, cookie: &str) -> anyhow::Result
     Ok(())
 }
 
+/// JSON-RPC 2.0 section 5.1: -32602 names invalid parameters and -32603 an internal error of the
+/// server. A client that asks for a missing proxy must learn that its argument is wrong, with the
+/// error of the REST API.
+#[tokio::test]
+async fn a_tool_names_a_missing_resource_as_a_wrong_argument() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-tool-error")?;
+    with_admin(&dir.0, |addr| async move {
+        let token = access_token(&addr).await?;
+        let client = mcp_client(addr, &token).await?;
+        let err = mcp_call(&client, "get_proxy", json!({ "id": "zzz-zzz" }))
+            .await
+            .err()
+            .context("a missing proxy was found")?;
+        let Some(rmcp::ServiceError::McpError(err)) = err.downcast_ref() else {
+            anyhow::bail!("no JSON-RPC error: {err:#}");
+        };
+        let answer = serde_json::to_value(err)?;
+        assert_eq!(answer["code"], -32602, "{answer}");
+        assert_eq!(answer["data"]["status"], 404, "{answer}");
+        assert_eq!(
+            answer["data"]["error"]["message"], "id_not_found",
+            "{answer}"
+        );
+        client.cancel().await?;
+        Ok(())
+    })
+    .await
+}
+
 /// The JSON-RPC messages of one stateless `tools/call` (MCP `2026-07-28`), in the order of the
 /// SSE events of the answer. `meta` adds keys to the `_meta` of the request.
 async fn stateless_call_events(

@@ -5,7 +5,7 @@
 //! tools answer with pretty-printed JSON, because the schemas of the API types are larger than
 //! a tool argument needs to be.
 
-use super::{AppState, McpScope};
+use super::{AppError, AppState, McpScope};
 use crate::accounts::{Caller, Permission};
 use crate::audit::AuditRecord;
 use crate::server::rpc::access_lists::{
@@ -37,10 +37,11 @@ use r3v3rs3_api::proxy::{Proxy, ProxyEntry};
 use rmcp::ErrorData;
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::{CallToolResult, ContentBlock, ErrorCode};
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_handler, tool_router};
 use serde_json::json;
+use tracing::error;
 
 pub use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 pub use rmcp::transport::streamable_http_server::tower::{
@@ -1184,9 +1185,58 @@ fn require_edit(parts: &Parts) -> Result<(), ErrorData> {
     }
 }
 
-/// The error of an RPC method as a tool error. The text of the API errors is public.
+/// A failure of an operation as the answer of its tool.
+trait ToolFailure {
+    fn into_tool_error(self) -> ErrorData;
+}
+
+/// The text of the API errors is public. `data` carries the status and the error of the REST
+/// API, so a client can tell the failures apart.
+impl ToolFailure for Error {
+    fn into_tool_error(self) -> ErrorData {
+        let status = self.status_code();
+        let code = match status {
+            400 | 404 | 413 => ErrorCode::INVALID_PARAMS,
+            401..=499 => ErrorCode::INVALID_REQUEST,
+            _ => ErrorCode::INTERNAL_ERROR,
+        };
+        let data = json!({ "status": status, "error": self });
+        ErrorData::new(code, self.to_string(), Some(data))
+    }
+}
+
+/// An error without an API type goes to the log only, because its text can hold file paths,
+/// database errors or the output of a program.
+impl ToolFailure for anyhow::Error {
+    fn into_tool_error(self) -> ErrorData {
+        match self.downcast::<Error>() {
+            Ok(err) => err.into_tool_error(),
+            Err(err) => {
+                error!("an MCP tool failed: {err:#}");
+                ErrorData::internal_error("Internal server error", Some(json!({ "status": 500 })))
+            }
+        }
+    }
+}
+
+impl ToolFailure for AppError {
+    fn into_tool_error(self) -> ErrorData {
+        match self {
+            AppError::NotFound => {
+                ErrorData::invalid_params("not found", Some(json!({ "status": 404 })))
+            }
+            AppError::BadRequest(reason) => {
+                ErrorData::invalid_params(reason, Some(json!({ "status": 400 })))
+            }
+            AppError::Anyhow(err) => err.into_tool_error(),
+            AppError::R3v3rs3(err) => err.into_tool_error(),
+        }
+    }
+}
+
+/// The error of an RPC method as a tool error.
 fn tool_error(err: Error) -> ErrorData {
-    ErrorData::internal_error(err.to_string(), None)
+    err.into_tool_error()
 }
 
 /// The largest response body a tool reads from a handler that answers with raw bytes.
@@ -1337,9 +1387,9 @@ fn parse_optional_value<T: std::str::FromStr<Err = Error>>(
         .transpose()
 }
 
-/// Formats any displayable error into an ErrorData.
-fn any_error(err: impl std::fmt::Display) -> ErrorData {
-    ErrorData::internal_error(err.to_string(), None)
+/// The error of a platform call or of an API handler as a tool error.
+fn any_error(err: impl ToolFailure) -> ErrorData {
+    err.into_tool_error()
 }
 
 /// The text result of a tool, as pretty JSON.
@@ -1568,9 +1618,7 @@ impl McpServer {
             ..Default::default()
         };
         let filter = crate::audit::AuditFilter::new(&query, crate::clock::unix_ms());
-        let entries = audit.query(&filter).await.map_err(|err| {
-            ErrorData::internal_error(format!("failed to read audit log: {err}"), None)
-        })?;
+        let entries = audit.query(&filter).await.map_err(any_error)?;
         json_result(entries)
     }
 
@@ -6726,9 +6774,7 @@ impl McpServer {
             .id
             .parse::<ShortId>()
             .map_err(|e| ErrorData::invalid_params(format!("invalid connection id: {e}"), None))?;
-        crate::proxy::connection_tracker::terminate(conn_id).map_err(|e| {
-            ErrorData::internal_error(format!("failed to terminate connection: {e}"), None)
-        })?;
+        crate::proxy::connection_tracker::terminate(conn_id).map_err(tool_error)?;
         let record = AuditRecord::new(AuditAction::TerminateTrafficConnection)
             .summary(format!("Terminated active connection {} via MCP", conn_id));
         self.state
@@ -6772,9 +6818,7 @@ impl McpServer {
         let mut config = monitor.get_config();
         apply_ct_config_overrides(&mut config, params);
 
-        monitor
-            .save_config(config.clone())
-            .map_err(|e| ErrorData::internal_error(format!("failed to save config: {e}"), None))?;
+        monitor.save_config(config.clone()).map_err(tool_error)?;
 
         let record = AuditRecord::new(AuditAction::UpdateCtConfig)
             .summary("Updated Certificate Transparency monitor configuration via MCP");
@@ -7758,6 +7802,56 @@ mod tests {
             request.version,
             info.versions
         );
+        Ok(())
+    }
+
+    /// The requirement: the client of a tool learns as little about an internal failure as a REST
+    /// client does. The text can name files, tables or the output of a program.
+    #[test]
+    fn a_tool_hides_the_text_of_an_internal_failure() -> anyhow::Result<()> {
+        let internal = || anyhow::anyhow!("no such table: apps").context("/etc/r3v3rs3/r3v3rs3.db");
+        for err in [any_error(internal()), any_error(AppError::from(internal()))] {
+            let answer = serde_json::to_value(err)?;
+            assert_eq!(answer["code"], -32603, "{answer}");
+            let text = answer.to_string();
+            assert!(!text.contains("apps") && !text.contains("/etc"), "{text}");
+        }
+        Ok(())
+    }
+
+    /// JSON-RPC 2.0 section 5.1: -32603 is an internal error of the server, -32602 names invalid
+    /// parameters and -32600 an invalid request. The caller of a tool can correct the last two.
+    #[test]
+    fn a_tool_error_tells_whose_fault_it_is_and_keeps_its_name() -> anyhow::Result<()> {
+        let missing = || Error::IdNotFound { id: "abc".into() };
+        let cases = [
+            (any_error(missing()), -32602, "id_not_found", 404),
+            (
+                any_error(AppError::from(missing())),
+                -32602,
+                "id_not_found",
+                404,
+            ),
+            (
+                any_error(anyhow::Error::from(missing())),
+                -32602,
+                "id_not_found",
+                404,
+            ),
+            (tool_error(Error::Forbidden), -32600, "forbidden", 403),
+            (
+                tool_error(Error::FailedToSaveConfig),
+                -32603,
+                "failed_to_save_config",
+                500,
+            ),
+        ];
+        for (err, code, name, status) in cases {
+            let answer = serde_json::to_value(err)?;
+            assert_eq!(answer["code"], code, "{answer}");
+            assert_eq!(answer["data"]["error"]["message"], name, "{answer}");
+            assert_eq!(answer["data"]["status"], status, "{answer}");
+        }
         Ok(())
     }
 
