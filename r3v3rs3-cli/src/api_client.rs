@@ -3519,7 +3519,7 @@ impl ApiClient {
     pub async fn traffic_replay(&self, id: u64) -> anyhow::Result<()> {
         let entry: r3v3rs3_api::traffic::AccessLogEntry =
             self.get_json(&format!("/api/traffic/{id}")).await?;
-        let request = replay_request(entry);
+        let request = replay_request(entry)?;
         let res: r3v3rs3_api::traffic::RequestReplayResponse =
             self.post_json("/api/traffic/replay", &request).await?;
         println!(
@@ -3793,16 +3793,15 @@ pub fn build_pitr_restore_payload(
     })
 }
 
-/// The request that sends an access log entry again, with the body that the entry stored.
+/// The request that sends an access log entry again to the address that the client requested, with
+/// the body that the entry stored.
 fn replay_request(
     entry: r3v3rs3_api::traffic::AccessLogEntry,
-) -> r3v3rs3_api::traffic::RequestReplayRequest {
-    let url = if entry.uri.starts_with("http://") || entry.uri.starts_with("https://") {
-        entry.uri
-    } else {
-        format!("http://{}{}", entry.host, entry.uri)
-    };
-    r3v3rs3_api::traffic::RequestReplayRequest {
+) -> anyhow::Result<r3v3rs3_api::traffic::RequestReplayRequest> {
+    let url = entry
+        .request_url()
+        .context("the entry names no valid host, so its address is unknown")?;
+    Ok(r3v3rs3_api::traffic::RequestReplayRequest {
         method: entry.method,
         url,
         headers: entry.request_headers,
@@ -3810,39 +3809,50 @@ fn replay_request(
         timeout_ms: Some(10000),
         allow_internal: false,
         insecure_skip_verify: false,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn log_entry(host: &str) -> r3v3rs3_api::traffic::AccessLogEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "timestamp": 0,
+            "client_ip": "192.0.2.10",
+            "method": "POST",
+            "host": host,
+            "uri": "/orders?page=2",
+            "status": 502,
+            "latency_ms": 1.5,
+            "proto": "https",
+            "request_headers": [{ "name": "content-type", "value": "application/json" }],
+            "request_body": "{\"item\":3}"
+        }))
+        .unwrap()
+    }
+
     /// Source: the purpose of `r3 traffic replay-request --entry`, which sends the captured request
-    /// again. A POST without its body is another request (RFC 9110 section 6.4).
+    /// again. A POST without its body is another request (RFC 9110 section 6.4), and so is one to
+    /// another scheme (section 4.2.2).
     #[test]
-    fn a_replayed_entry_sends_its_stored_body() {
-        let entry: r3v3rs3_api::traffic::AccessLogEntry =
-            serde_json::from_value(serde_json::json!({
-                "id": 7,
-                "timestamp": 0,
-                "client_ip": "192.0.2.10",
-                "method": "POST",
-                "host": "app.example.com",
-                "uri": "/orders?page=2",
-                "status": 502,
-                "latency_ms": 1.5,
-                "proto": "http",
-                "request_headers": [{ "name": "content-type", "value": "application/json" }],
-                "request_body": "{\"item\":3}"
-            }))
-            .unwrap();
+    fn a_replayed_entry_sends_the_captured_request() {
+        let entry = log_entry("app.example.com");
         let headers = entry.request_headers.clone();
 
-        let request = replay_request(entry);
+        let request = replay_request(entry).unwrap();
         assert_eq!(request.method, "POST");
-        assert_eq!(request.url, "http://app.example.com/orders?page=2");
+        assert_eq!(request.url, "https://app.example.com/orders?page=2");
         assert_eq!(request.headers, headers);
         assert_eq!(request.body.as_deref(), Some("{\"item\":3}"));
+    }
+
+    /// Source: the attack that `AccessLogEntry::request_url` stops. A client without a host must not
+    /// choose where the replay goes.
+    #[test]
+    fn an_entry_without_a_host_is_not_replayed() {
+        assert!(replay_request(log_entry("")).is_err());
     }
 
     #[test]

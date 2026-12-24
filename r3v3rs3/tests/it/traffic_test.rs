@@ -559,6 +559,64 @@ async fn the_live_stream_keeps_the_scope_of_the_account() -> anyhow::Result<()> 
     .await
 }
 
+/// A client for HTTP/1.1, which sends the host in `Host`, and one for HTTP/2, which sends it in
+/// `:authority` (RFC 9113 section 8.3.1).
+fn https_clients(root: &r3v3rs3::certs::Cert) -> anyhow::Result<[(Client, reqwest::Version); 2]> {
+    let ca = reqwest::Certificate::from_pem(&root.pem_chain)?;
+    let builder = || Client::builder().add_root_certificate(ca.clone());
+    Ok([
+        (builder().http1_only().build()?, reqwest::Version::HTTP_11),
+        (
+            builder().http2_prior_knowledge().build()?,
+            reqwest::Version::HTTP_2,
+        ),
+    ])
+}
+
+/// The request URL of the newest access log entry of the proxy.
+fn newest_request_url(proxy: &str) -> anyhow::Result<Option<url::Url>> {
+    let query = r3v3rs3_api::traffic::AccessLogQuery {
+        resource_id: Some(proxy.parse()?),
+        ..Default::default()
+    };
+    let entries = r3v3rs3::proxy::access_log::recent(&query);
+    let url = entries.first().and_then(AccessLogEntry::request_url);
+    Ok(url.map(|url| url.parse()).transpose()?)
+}
+
+/// A replay sends the request to the address that the client requested, so the entry of a request to
+/// a TLS port names `https` and the port (RFC 9110 sections 4.2.2 and 7.1), for every HTTP version.
+#[tokio::test]
+async fn an_access_log_entry_names_the_url_that_the_client_requested() -> anyhow::Result<()> {
+    let pki = common::pki::Pki::new();
+    let port = alloc_tcp_port().await?;
+    let upstream = axum::Router::new().fallback(|| async { "ok" });
+    let upstream = common::serve_http_upstream(upstream).await?;
+    let proxy = r3v3rs3_api::proxy::HttpProxy {
+        routes: vec![common::http_route("/", upstream.as_str(), None)],
+        ..Default::default()
+    };
+    let off = r3v3rs3_api::tls::ClientAuthMode::Off;
+    let entry = common::pki::tls_port("p", port.multiaddr_https(), off, vec![]);
+    let storage = TestStorage::builder()
+        .ports(vec![entry])
+        .proxies(vec![common::http_proxy_entry("replays", "p", proxy)])
+        .certs(pki.certs())
+        .build();
+
+    common::with_server(storage, |_| async move {
+        wait_for_listener(port.socket_addr()).await?;
+        for (client, version) in https_clients(&pki.root)? {
+            let requested = port.https_url(&format!("/orders?version={version:?}"));
+            let response = client.get(requested.clone()).send().await?;
+            assert_eq!(response.version(), version);
+            assert_eq!(newest_request_url("replays")?, Some(requested));
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Every value below is a secret of a client; each carries `s3cr3t`, so one search finds a leak.
 const SECRET_QUERY: &str = "/search?q=public&token=s3cr3t-query&pass%77ord=s3cr3t-encoded&session=s3cr3t-session&page=2;passwd=s3cr3t-semicolon";
 const SECRET_REFERER: &str = "https://app.example.com/cb?state=referer-kept&code=s3cr3t-referer";

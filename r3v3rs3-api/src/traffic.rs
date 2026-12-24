@@ -190,6 +190,45 @@ impl AccessLogEntry {
             || self.method.to_lowercase().contains(&needle)
             || self.status.to_string().contains(&needle)
     }
+
+    /// The URL that the client requested. The host comes from `Host` like the route of the request,
+    /// and from the URI only without `Host` (HTTP/2 and HTTP/3). Gives nothing when the entry names
+    /// no valid host, because the client could then choose the host of the URL with the path.
+    pub fn request_url(&self) -> Option<String> {
+        let scheme = if self.proto == "http" {
+            "http"
+        } else {
+            "https"
+        };
+        let (authority, path) = split_request_target(&self.uri)?;
+        let host = if self.host.is_empty() {
+            authority
+        } else {
+            &self.host
+        };
+        is_host_and_port(host).then(|| format!("{scheme}://{host}{path}"))
+    }
+}
+
+/// The authority and the path with the query string of a request target. The authority of a target
+/// that holds only a path is empty (RFC 9112 section 3.2).
+fn split_request_target(target: &str) -> Option<(&str, &str)> {
+    if target.starts_with('/') {
+        return Some(("", target));
+    }
+    let rest = target
+        .strip_prefix("https://")
+        .or_else(|| target.strip_prefix("http://"))?;
+    Some(rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len())))
+}
+
+/// Whether the text holds only the characters of a host name or an IP address with a port, so it
+/// cannot end the authority of a URL or add a user name to it.
+fn is_host_and_port(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c))
 }
 
 /// The protocol of an active long-lived connection or stream.
@@ -281,6 +320,75 @@ mod tests {
             response_body: None,
             content_type: Some("application/json".to_string()),
             is_websocket: Some(false),
+        }
+    }
+
+    fn request_url(proto: &str, host: &str, uri: &str) -> Option<String> {
+        let entry = AccessLogEntry {
+            proto: proto.to_string(),
+            host: host.to_string(),
+            ..sample_entry(1, 200, uri)
+        };
+        entry.request_url()
+    }
+
+    /// Source: RFC 9110 section 7.1 (the target URI takes its scheme from the connection and its
+    /// authority from the request), RFC 9113 section 8.3.1 and RFC 9114 section 3.1 (HTTP/3 is
+    /// always `https`). `Host` picks the route, so a client that names another host in the URI must
+    /// not send the replay there.
+    #[test]
+    fn the_request_url_is_the_address_that_the_client_used() {
+        for (proto, host, uri, expected) in [
+            ("http", "a.test:8080", "/x?q=1", "http://a.test:8080/x?q=1"),
+            ("https", "a.test:8443", "/x", "https://a.test:8443/x"),
+            (
+                "https",
+                "[2001:db8::1]:8443",
+                "/",
+                "https://[2001:db8::1]:8443/",
+            ),
+            (
+                "https",
+                "",
+                "https://a.test:8443/x",
+                "https://a.test:8443/x",
+            ),
+            ("h3", "", "https://a.test/x?q=1", "https://a.test/x?q=1"),
+            ("http", "", "http://a.test?q=1", "http://a.test/?q=1"),
+            (
+                "https",
+                "a.test",
+                "//evil.test/x",
+                "https://a.test//evil.test/x",
+            ),
+            ("http", "a.test", "http://evil.test/x", "http://a.test/x"),
+        ] {
+            let url = request_url(proto, host, uri).and_then(|url| url::Url::parse(&url).ok());
+            let expected = url::Url::parse(expected).ok();
+            assert_eq!(url, expected, "{proto} {host} {uri}");
+        }
+    }
+
+    /// Source: RFC 3986 section 3.2 and the URL parser of WHATWG. `https:///evil.test` and
+    /// `https://\evil.test` name the host `evil.test`, so a client without a valid `Host` could
+    /// choose where a replay goes.
+    #[test]
+    fn an_entry_without_a_valid_host_has_no_request_url() {
+        for host in [
+            "",
+            "/evil.test",
+            "\\evil.test",
+            "a.test/x",
+            "user:pass@evil.test",
+            "a.test#",
+            "a.test?",
+            "a.test x",
+        ] {
+            assert_eq!(request_url("https", host, "/evil.test/x"), None, "{host}");
+        }
+        let hidden = "https://[REDACTED]@a.test/x";
+        for uri in ["*", "a.test:443", "https:///x", hidden] {
+            assert_eq!(request_url("https", "", uri), None, "{uri}");
         }
     }
 

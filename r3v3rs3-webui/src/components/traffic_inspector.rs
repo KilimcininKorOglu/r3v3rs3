@@ -38,8 +38,7 @@ pub fn traffic_inspector(props: &Props) -> Html {
     let tab = use_state(|| InspectorTab::Overview);
     let raw_mode = use_state(|| false);
     let copied = use_state(|| false);
-    let default_url = format!("http://{}{}", props.entry.host, props.entry.uri);
-    let target_url = use_state(|| default_url);
+    let target_url = use_state(|| props.entry.request_url().unwrap_or_default());
     let replay_loading = use_state(|| false);
     let replay_result = use_state(|| Option::<RequestReplayResponse>::None);
 
