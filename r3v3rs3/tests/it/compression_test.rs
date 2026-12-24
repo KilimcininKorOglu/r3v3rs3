@@ -295,6 +295,57 @@ async fn shared_compression_dictionary_serving_and_dcz_encoding() -> anyhow::Res
     .await
 }
 
+/// Source: access control comes before content (OWASP A01, broken access control). A dictionary
+/// holds content of the site, so a client that the IP filter or the authentication of the route
+/// refuses must get that refusal and not the dictionary.
+#[tokio::test]
+async fn a_refused_client_gets_no_dictionary() -> anyhow::Result<()> {
+    use r3v3rs3_api::policy::{AuthPolicy, BasicAuth, IpFilter};
+    let filtered = HttpProxy {
+        ip_filter: IpFilter {
+            deny: vec!["127.0.0.0/8".parse()?],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let protected = HttpProxy {
+        auth: AuthPolicy::Basic(BasicAuth {
+            realm: "Protected".into(),
+            users: vec![],
+            user_file: None,
+        }),
+        ..Default::default()
+    };
+    for (proxy, refusal) in [(filtered, 403), (protected, 401)] {
+        let port = alloc_tcp_port().await?;
+        let proxy = HttpProxy {
+            routes: vec![http_route("/", "http://127.0.0.1:9", None)],
+            upgrade_insecure: false,
+            // Without an algorithm the compression is off and no dictionary is served at all.
+            compression: Compression {
+                algorithms: vec![CompressionAlgorithm::Zstd],
+                dictionaries: vec![users_dictionary()],
+                ..Default::default()
+            },
+            ..proxy
+        };
+        let config = TestStorage::builder()
+            .ports(vec![http_port_entry("plain", &port)])
+            .proxies(vec![http_proxy_entry("proxy1", "plain", proxy)])
+            .build();
+        with_server(config, |_| async move {
+            let url = port.http_url("/.well-known/dict/users.dict");
+            let resp = reqwest::Client::new().get(url).send().await?;
+            assert_eq!(resp.status(), refusal);
+            assert!(resp.headers().get("use-as-dictionary").is_none());
+            assert!(!resp.text().await?.contains(DICT_RAW));
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 /// RFC 9842 section 5: the body starts with the 8 fixed bytes and the SHA-256 digest of the
 /// dictionary, and a Zstandard frame with the raw dictionary follows.
 fn check_dcz_body(body: &[u8]) -> anyhow::Result<()> {

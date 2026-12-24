@@ -1624,9 +1624,6 @@ fn check_route_access<B>(
     if route.maintenance.enabled {
         return Err(maintenance_exit(&route.maintenance));
     }
-    if let Some(response) = check_dictionary_request(route, req) {
-        return Err(EarlyExit::Respond(Box::new(response)));
-    }
     if route.bot_blocker && is_bot_request(req.headers()) {
         return Err(EarlyExit::Err(ProxyError::BotBlocked));
     }
@@ -2515,6 +2512,11 @@ fn check_post_auth_early_response<B>(
     client: &client_ip::ClientAddr,
     action: &str,
 ) -> Option<Response<Full<Bytes>>> {
+    // A dictionary holds content of the site, so it is served only to a client that passed the
+    // access policies and the authentication of the route.
+    if let Some(response) = check_dictionary_request(route, req) {
+        return Some(response);
+    }
     if route.grpc_web && grpc_web::is_grpc_web_preflight(req) {
         return Some(grpc_web::cors_preflight_response(
             req.headers(),
