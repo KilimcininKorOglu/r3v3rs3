@@ -359,6 +359,28 @@ async fn a_ct_check_whose_caller_left_does_not_block_the_next_one() -> anyhow::R
     .await
 }
 
+/// Source: a check of one domain says nothing about the other monitored domains, so it must not
+/// take them off the status or move their next scheduled check.
+#[tokio::test]
+async fn a_ct_check_of_one_domain_keeps_the_schedule_of_all() -> anyhow::Result<()> {
+    let dir = TempDir::new("ct-one")?;
+    let log = HeldLog::start().await?;
+    log.release();
+    with_admin(&dir.0, |addr| async move {
+        let api = CtApi::start(addr, &log, &["example.com", "example.org"]).await?;
+        let before = api.status().await?;
+
+        assert_eq!(api.check().await?, StatusCode::OK);
+
+        let after = api.status().await?;
+        assert_eq!(log.queries(), 1);
+        assert_eq!(after.monitored_domains, ["example.com", "example.org"]);
+        assert_eq!(after.next_check_at, before.next_check_at);
+        Ok(())
+    })
+    .await
+}
+
 async fn configure_and_trigger(
     client: &Client,
     addr: &str,

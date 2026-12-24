@@ -157,7 +157,6 @@ impl CtMonitorState {
             return Ok(0);
         }
 
-        self.status.lock().unwrap().monitored_domains = domains.clone();
         let client = build_http_client().map_err(|reason| Error::CtCheckFailed { reason })?;
 
         let mut newly_discovered_rogues = Vec::new();
@@ -177,7 +176,10 @@ impl CtMonitorState {
         }
 
         let now_unix = current_unix_timestamp();
-        self.finalize_status(now_unix, &fetch_errors, &config);
+        self.finalize_status(now_unix, &fetch_errors);
+        if specific_domain.is_none() {
+            self.finish_full_check(now_unix, &config, domains);
+        }
         self.persist_to_disk();
 
         let new_rogues = newly_discovered_rogues.len();
@@ -217,11 +219,18 @@ impl CtMonitorState {
         new_rogues
     }
 
-    fn finalize_status(&self, now: i64, errors: &[String], config: &CtMonitorConfig) {
+    /// Records the checked domains and the time of the next scheduled check. A check of one domain
+    /// does not get here, because it leaves the other domains unchecked.
+    fn finish_full_check(&self, now: i64, config: &CtMonitorConfig, domains: Vec<String>) {
         let mut st = self.status.lock().unwrap();
-        st.last_check_at = Some(now);
         let interval = config.check_interval_secs.max(MIN_CHECK_INTERVAL_SECS);
         st.next_check_at = Some(now.saturating_add_unsigned(interval));
+        st.monitored_domains = domains;
+    }
+
+    fn finalize_status(&self, now: i64, errors: &[String]) {
+        let mut st = self.status.lock().unwrap();
+        st.last_check_at = Some(now);
         if errors.is_empty() {
             st.last_check_status = "ok".to_string();
             st.last_error = None;
@@ -633,7 +642,7 @@ mod tests {
                 check_interval_secs: interval,
                 ..Default::default()
             };
-            monitor.finalize_status(now, &[], &config);
+            monitor.finish_full_check(now, &config, Vec::new());
             let next = monitor.get_status().next_check_at.unwrap();
             assert!(next >= now + earliest, "{interval}: {next}");
         }
