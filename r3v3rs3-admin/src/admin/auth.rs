@@ -141,7 +141,7 @@ async fn record_successful_login(
 ) {
     attempt.succeed(Instant::now());
     let mut data = state.data.lock().await;
-    data.ban_tracker.clear(peer_ip);
+    data.ban_tracker.clear(&canonical_client_ip(*peer_ip));
     drop(data);
     let record = AuditRecord::new(AuditAction::Login);
     state.record_audit(username, Some(*peer_ip), record).await;

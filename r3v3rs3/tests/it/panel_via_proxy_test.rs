@@ -794,6 +794,41 @@ async fn the_panel_and_the_sign_in_page_count_together() -> anyhow::Result<()> {
     .await
 }
 
+/// Sends unknown refresh tokens, which count for the ban of the client address like a failed
+/// sign-in.
+async fn send_unknown_tokens(panel: &Panel, client: &str, count: u32) -> anyhow::Result<()> {
+    for n in 1..=count {
+        let response = panel
+            .browser(client)?
+            .post(panel.url("/oauth/token"))
+            .form(&[("grant_type", "refresh_token"), ("refresh_token", "x")])
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "token {n}");
+    }
+    Ok(())
+}
+
+/// A complete sign-in ends the count of the failures of its address, so an owner with a few
+/// failures before and after it is not banned. The ban starts at 5 failures here, and counts an
+/// IPv6 client by its /64 network.
+#[tokio::test]
+async fn a_sign_in_clears_the_failures_of_its_address() -> anyhow::Result<()> {
+    let user = "cleared";
+    with_panel_listening(true, one_attempt(), user, |panel| async move {
+        for client in ["203.0.113.70", "2001:db8:70::5"] {
+            send_unknown_tokens(&panel, client, 4).await?;
+            let first = panel_login(&panel, client, user, PASSWORD).await?;
+            assert_eq!(first, StatusCode::OK, "{client}");
+            send_unknown_tokens(&panel, client, 1).await?;
+            let second = panel_login(&panel, client, user, PASSWORD).await?;
+            assert_eq!(second, StatusCode::OK, "{client}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// An administrator lets one address in while the attack runs. The account stays closed for the
 /// other addresses.
 #[tokio::test]
