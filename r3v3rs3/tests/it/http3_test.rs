@@ -28,7 +28,8 @@ use common::{
     TestPort, TestStorage, alloc_tcp_port, alloc_udp_port, http_proxy_entry, http_route,
     pki::{Pki, foreign_client_cert, start_echo_upstream, tls_port},
     quic::{
-        H3Client, H3Stream, client_tls, h3_get, quic_endpoint, quic_endpoint_with, wait_for_quic,
+        H3Client, H3Stream, client_tls, h3_get, quic_endpoint, quic_endpoint_with, read_answer,
+        wait_for_quic,
     },
     serve_http_upstream, with_server,
 };
@@ -141,6 +142,68 @@ async fn http3_serves_a_request() -> anyhow::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// An HTTP/3 port with a cache in front of an upstream server that answers with the number of its
+/// requests.
+async fn cached_h3_storage(pki: &Pki, port: &TestPort) -> anyhow::Result<TestStorage> {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = Router::new().fallback(move || {
+        let number = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        async move { ([("cache-control", "max-age=60")], number.to_string()) }
+    });
+    let upstream = serve_http_upstream(app).await?;
+    let proxy = HttpProxy {
+        vhosts: vec!["localhost".parse()?],
+        routes: vec![http_route("/", upstream.as_str(), None)],
+        cache: r3v3rs3_api::cache::CacheConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let listen = port.multiaddr_quic_https();
+    Ok(TestStorage::builder()
+        .ports(vec![tls_port("h3", listen, ClientAuthMode::Off, vec![])])
+        .proxies(vec![http_proxy_entry("proxy", "h3", proxy)])
+        .certs(pki.certs())
+        .build())
+}
+
+/// Source: RFC 9114 section 4.1. An HTTP/3 request can carry content that no header announces, so
+/// only the stream tells whether a GET has a body. A plain GET uses the cache, and a GET with a
+/// body does not, because the cache key does not hold the body.
+#[tokio::test]
+async fn an_http3_get_uses_the_cache_only_without_a_body() -> anyhow::Result<()> {
+    let pki = Pki::new();
+    let port = alloc_udp_port().await?;
+    let storage = cached_h3_storage(&pki, &port).await?;
+    with_server(storage, |_| async move {
+        let endpoint = quic_endpoint(&pki.root, None)?;
+        let addr = port.socket_addr();
+        wait_for_quic(&endpoint, addr, "localhost").await?;
+        let mut client = H3Client::connect(&endpoint, addr, "localhost").await?;
+        let url = port.https_url("/").to_string();
+        for (with_body, expected) in [(false, "1"), (false, "1"), (true, "2"), (false, "1")] {
+            let answer = get_maybe_with_body(&mut client, &url, with_body).await?;
+            assert_eq!(answer, (StatusCode::OK, expected.to_string()));
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn get_maybe_with_body(
+    client: &mut H3Client,
+    url: &str,
+    with_body: bool,
+) -> anyhow::Result<(StatusCode, String)> {
+    let mut stream = if with_body {
+        client.get_with_body(url, b"evil").await?
+    } else {
+        client.get(url, &[]).await?
+    };
+    read_answer(&mut stream).await
 }
 
 /// Waits until the client holds a session ticket of the server, which 0-RTT needs. The ticket

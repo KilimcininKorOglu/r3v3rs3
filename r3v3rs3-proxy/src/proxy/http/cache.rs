@@ -1,3 +1,4 @@
+use super::body_progress::peek_body;
 use super::compression::{header_items, header_number};
 use super::pool::Upstream;
 use crate::clock::unix_ms;
@@ -904,6 +905,21 @@ pub async fn fetch(
     if cache.is_unsafe() {
         return fetch_unsafe(upstream, req, &cache).await;
     }
+    let (req, has_body) = peek_body(req, upstream.request_timeout).await?;
+    if has_body {
+        // The cache key does not hold the body, so a response that depends on it must not be
+        // stored for the requests without one.
+        crate::stats::count_cache_bypass();
+        return upstream.request(req).await;
+    }
+    fetch_cached(upstream, req, cache).await
+}
+
+async fn fetch_cached(
+    upstream: &Upstream,
+    req: Request<ProxyBody>,
+    cache: CacheRequest,
+) -> Result<Response<ProxyBody>, anyhow::Error> {
     let stored = find_stored(&cache).await;
     if let Some(res) = cached_response(&cache, stored.as_ref()) {
         return Ok(res);

@@ -95,6 +95,15 @@ impl H3Client {
         Ok(stream)
     }
 
+    /// Sends a GET request with a body. No header announces the body.
+    pub async fn get_with_body(&mut self, url: &str, body: &[u8]) -> anyhow::Result<H3Stream> {
+        let request = Request::get(url).body(())?;
+        let mut stream = self.requests.send_request(request).await?;
+        stream.send_data(Bytes::copy_from_slice(body)).await?;
+        stream.finish().await?;
+        Ok(stream)
+    }
+
     /// Stops reading the control stream, so the client does not learn that the server stops.
     pub fn ignore_goaway(&self) {
         self.pause.notify_one();

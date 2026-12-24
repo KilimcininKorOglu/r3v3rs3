@@ -800,6 +800,44 @@ async fn a_purge_also_covers_the_requests_that_still_run() -> anyhow::Result<()>
     .await
 }
 
+/// A GET request with a chunked body.
+fn chunked_get(client: &reqwest::Client, port: &TestPort, path: &str) -> reqwest::RequestBuilder {
+    let chunks = futures::stream::iter([Ok::<_, std::io::Error>("evil")]);
+    get_path(client, port, path)
+        .header("transfer-encoding", "chunked")
+        .body(reqwest::Body::wrap_stream(chunks))
+}
+
+/// Source: the "fat GET" cache poisoning attack. RFC 9110 section 9.3.1 gives the content of a GET
+/// request no meaning, but some upstream servers read it. The cache key does not hold the content,
+/// so a response to such a request must not reach the clients that send a plain GET, and the
+/// request itself must go to the upstream server. The upstream server answers with the content.
+#[tokio::test]
+async fn a_get_request_with_a_body_does_not_use_the_cache() -> anyhow::Result<()> {
+    let app = Router::new().fallback(|body: String| async move {
+        ([("cache-control", "max-age=60")], format!("got [{body}]"))
+    });
+    let upstream = serve_http_upstream(app).await?;
+    let port = alloc_tcp_port().await?;
+    let storage = cached_storage(&port, &upstream, CacheConfig::default())?;
+    with_server(storage, |_| async move {
+        let client = reqwest::Client::new();
+        for expected in ["MISS", "HIT"] {
+            let with_length = get_path(&client, &port, "/length").body("evil");
+            for request in [with_length, chunked_get(&client, &port, "/chunked")] {
+                let answer = answer_of(request).await?;
+                assert_eq!(answer, (None, "got [evil]".to_string()));
+            }
+            for path in ["/length", "/chunked"] {
+                let plain = answer_of(get_path(&client, &port, path)).await?;
+                assert_eq!(plain, (Some(expected.to_string()), "got []".to_string()));
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// An upstream server that sends one chunk of a chunked body and closes the connection sends
 /// an incomplete message (RFC 9112 section 8). A cache must not store the part it received, so
 /// the next request goes to the upstream server again.

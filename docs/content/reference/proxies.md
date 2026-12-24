@@ -1025,7 +1025,7 @@ You can store proxied responses in memory in the "Cache" section. A stored respo
 | `default_ttl`            | `0s`                | The lifetime of a response without `Cache-Control: max-age`, `s-maxage` or `Expires`. With `0s`, r3v3rs3 stores such a response only when it has an `ETag` or `Last-Modified` header, and revalidates it on every request. |
 | `stale_while_revalidate` | `0s`                | Window during which a stale response is served immediately (`X-Cache: STALE`) while r3v3rs3 revalidates it asynchronously in the background. Upstream `stale-while-revalidate` in `Cache-Control` takes precedence.        |
 
-r3v3rs3 uses the cache only for `GET` and `HEAD` requests without `Range`, `Upgrade` and `Cache-Control: no-store`. A `HEAD` request uses the stored `GET` response. When the client sends `Cache-Control: no-cache` or `Pragma: no-cache`, r3v3rs3 sends the request to the upstream server and stores the new response. The cache key is the requested host with the path and the query of the request, so the upstream server that load balancing selects does not change the key.
+r3v3rs3 uses the cache only for `GET` and `HEAD` requests without `Range`, `Upgrade` and `Cache-Control: no-store`. A request with a body does not use the cache either, because the cache key does not hold the body. A `HEAD` request uses the stored `GET` response. When the client sends `Cache-Control: no-cache` or `Pragma: no-cache`, r3v3rs3 sends the request to the upstream server and stores the new response. The cache key is the requested host with the path and the query of the request, so the upstream server that load balancing selects does not change the key.
 
 r3v3rs3 stores a response only when all of these conditions are true:
 
