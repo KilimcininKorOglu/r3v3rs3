@@ -36,6 +36,12 @@ vhosts = ["app.example.com"]
 routes = [{ path = "/", servers = [{ url = "http://app:9000/" }] }]
 ```
 
+### Sunucu URL'lerindeki secret'lar
+
+API, panel, MCP, CLI ve yapılandırma yedeği, upstream sunucusunun ve yansıtma sunucusunun URL'indeki secret'ları gizler. Kullanıcı adı ile parolanın ve sorgudaki her değerin yerinde `[REDACTED]` görünür, örneğin `http://[REDACTED]@api:8080/v1?key=[REDACTED]`. Yol görünür kalır, bu yüzden yola secret yazmayın.
+
+URL'i gizli değerlerle kaydederseniz r3v3rs3 kayıtlı secret'ları korur. Protokolü, host'u, portu veya yolu değiştirirseniz secret'ları yeniden yazın. r3v3rs3, içinde hâlâ `[REDACTED]` bulunan yeni bir adresi reddeder. Bir proxy'nin iki sunucu URL'i yalnızca secret'larıyla ayrılıyorsa, birini eklerken veya silerken ikisinin de secret'larını yeniden yazın.
+
 ### DNS SRV sunucuları
 
 `http+srv` veya `https+srv` şemalı bir sunucu URL'i, sunucularını host adının DNS SRV kayıtlarından alır. r3v3rs3 adı çözer ve route, her SRV hedefi için bir sunucu alır: `+srv` önündeki şema, hedefin `host:port` değeri ve URL'in yolu ile sorgusu. Consul, Kubernetes headless service'leri ve diğer service registry'ler bu kayıtları yayınlar. URL'de port yazılmaz, portları SRV kayıtları verir.

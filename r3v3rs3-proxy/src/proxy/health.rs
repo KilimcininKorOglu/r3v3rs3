@@ -1,6 +1,5 @@
 use crate::clock::MAX_DURATION;
 use crate::proxy::http::pool::ConnectionPool;
-use crate::proxy::http::redact::redact_uri;
 use crate::proxy::proxy_protocol;
 use crate::proxy::registry::WeakRegistry;
 use fnv::FnvHasher;
@@ -9,6 +8,7 @@ use r3v3rs3_api::{
     id::ShortId,
     port::UpstreamServer,
     upstream::{CircuitBreaker, CircuitState, HealthCheck, LoadBalancing, UpstreamHealth},
+    url_secrets::masked_address,
 };
 use rand::RngExt;
 use std::{
@@ -1079,7 +1079,7 @@ impl UpstreamGroup {
                     })
                     .unwrap_or((0, 0, None, 0));
                 Some(UpstreamHealth {
-                    addr: redact_uri(&member.addr),
+                    addr: masked_address(&member.addr),
                     weight: member.weight,
                     circuit,
                     healthy: health.is_healthy(now),
@@ -1103,7 +1103,7 @@ impl UpstreamGroup {
 
     /// The address for the log, without the credentials of the server URL.
     fn shown_addr(&self, index: usize) -> String {
-        redact_uri(self.addr(index))
+        masked_address(self.addr(index))
     }
 
     fn weight(&self, index: usize) -> u16 {

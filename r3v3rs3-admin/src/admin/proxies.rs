@@ -24,6 +24,7 @@ use r3v3rs3_api::{
     id::ShortId,
     proxy::{
         HttpProxy, Proxy, ProxyDryRunRequest, ProxyDryRunResult, ProxyEntry, ProxyStatus, Route,
+        ServerUrl,
     },
 };
 
@@ -580,8 +581,9 @@ fn resolve_upstream_targets(
     let segments = rewrite.apply(filter_result.path_segments.clone());
     let mut servers = Vec::new();
     for server in &route.servers {
-        let u = crate::proxy::http::pool::upstream_url(&server.url.0, &segments, query);
-        servers.push(u.to_string());
+        let server = server.url.masked();
+        let url = crate::proxy::http::pool::upstream_url(&server.0, &segments, query);
+        servers.push(ServerUrl(url).to_string());
     }
     let first = servers.first().cloned();
     (first, servers)
@@ -783,6 +785,43 @@ mod tests {
         assert!(text.contains("auth.example.com/verify"), "{text}");
         assert!(!text.contains("url-password"), "{text}");
         assert!(!text.contains("url-token"), "{text}");
+    }
+
+    /// The same rule for the server URL. The query of the request replaces the query of the server
+    /// URL, and the path of the target stays readable, because the dry run is there to show it.
+    #[test]
+    fn dry_run_hides_the_secrets_of_the_server_url() {
+        let server = "http://svc:server-password@backend:8080/v1?key=server-key";
+        let proxy = HttpProxy {
+            routes: vec![Route {
+                path: "/api".to_string(),
+                servers: vec![Server::new(server.parse().unwrap())],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (url, target) in [
+            (
+                "http://localhost/api/users?page=2",
+                "http://[REDACTED]@backend:8080/v1/users?page=2",
+            ),
+            (
+                "http://localhost/api/users",
+                "http://[REDACTED]@backend:8080/v1/users",
+            ),
+        ] {
+            let res = simulate_dry_run(ProxyDryRunRequest {
+                proxy: proxy.clone(),
+                url: url.to_string(),
+                method: None,
+                client_ip: None,
+            });
+            assert_eq!(res.upstream_url.as_deref(), Some(target));
+            assert_eq!(res.upstream_servers, [target]);
+            let text = serde_json::to_string(&res).unwrap();
+            assert!(!text.contains("server-password"), "{text}");
+            assert!(!text.contains("server-key"), "{text}");
+        }
     }
 
     #[test]

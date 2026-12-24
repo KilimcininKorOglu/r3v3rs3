@@ -2,6 +2,7 @@
 //! client saves the URL that it got.
 
 use crate::proxy::ServerUrl;
+use url::Url;
 
 /// Stands in the place of a hidden value.
 pub const REDACTED: &str = "[REDACTED]";
@@ -62,6 +63,15 @@ pub(crate) fn shown(url: &str) -> String {
         &format!("://{REDACTED}@"),
         1,
     )
+}
+
+/// The text of a server address for a log line, an error or a status: a URL as
+/// [`ServerUrl::masked`] shows it, any other address unchanged.
+pub fn masked_address(address: &str) -> String {
+    match Url::parse(address) {
+        Ok(url) => ServerUrl(url).masked().to_string(),
+        Err(_) => refused(address),
+    }
 }
 
 /// The text of a refused URL without its userinfo and its query, because other accounts can read

@@ -5,7 +5,7 @@ use r3v3rs3::{
         ServerChannels,
         rpc::{
             access_lists::{GetAccessLists, UpdateAccessList},
-            proxies::{AddProxy, GetProxy, GetProxyList, UpdateProxy},
+            proxies::{AddProxy, GetProxy, GetProxyList, GetProxyStatus, UpdateProxy},
         },
     },
 };
@@ -14,14 +14,18 @@ use r3v3rs3_api::{
     error::Error,
     event::ServerEvent,
     id::ShortId,
+    mirror::Mirror,
     policy::{AuthPolicy, BasicAuth, BasicAuthUser, BearerAuth, BearerToken, ForwardAuth},
-    proxy::{HttpProxy, Proxy, ProxyEntry, ProxyKind},
+    proxy::{HttpProxy, Proxy, ProxyEntry, ProxyKind, Server},
+    upstream::HealthCheck,
 };
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 use crate::common;
-use common::{TestStorage, call, http_proxy_entry, http_route, with_server};
+use common::{
+    TestStorage, alloc_tcp_port, call, http_port_entry, http_proxy_entry, http_route, with_server,
+};
 
 fn http(proxy: &mut Proxy) -> &mut HttpProxy {
     match &mut proxy.kind {
@@ -150,6 +154,135 @@ async fn the_admin_api_hides_the_secrets_of_a_forward_auth_url() -> anyhow::Resu
         check_access_list_url(&mut channels, &storage, list).await
     })
     .await
+}
+
+const SERVER_URL: &str = "http://svc:server-password@127.0.0.1:1/api?key=server-key";
+const MIRROR_URL: &str = "http://svc:mirror-password@127.0.0.1:1/copy?key=mirror-key";
+
+/// Fails when an answer of the API holds a secret of [`SERVER_URL`] or [`MIRROR_URL`].
+fn assert_no_server_secret(answer: &impl serde::Serialize) -> anyhow::Result<()> {
+    let text = serde_json::to_string(answer)?;
+    assert!(text.contains("127.0.0.1:1/api"), "{text}");
+    for secret in [
+        "server-password",
+        "server-key",
+        "mirror-password",
+        "mirror-key",
+    ] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    Ok(())
+}
+
+/// Source: OWASP API3:2023, as for the forward auth URL. The URL of an upstream server and of a
+/// mirror server can hold a user name, a password and a key in its query. The error of a failed
+/// health check names the server too.
+#[tokio::test]
+async fn the_admin_api_hides_the_secrets_of_a_server_url() -> anyhow::Result<()> {
+    let mut route = http_route("/", SERVER_URL, None);
+    route.mirror = Some(Mirror {
+        servers: vec![Server::new(MIRROR_URL.parse()?)],
+        ..Default::default()
+    });
+    let http_proxy = HttpProxy {
+        routes: vec![route],
+        health_check: HealthCheck {
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+            grpc_service: Some(String::new()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let port = alloc_tcp_port().await?;
+    let stored = http_proxy_entry("proxy1", "port", http_proxy);
+    let storage = TestStorage::builder()
+        .ports(vec![http_port_entry("port", &port)])
+        .proxies(vec![stored.clone()])
+        .build();
+
+    with_server(storage.clone(), |mut channels| async move {
+        check_failed_health_check(&mut channels, stored.id).await?;
+        let entry = check_update_keeps_the_server_urls(&mut channels, &storage, stored).await?;
+        check_server_secrets_stay_at_their_address(&mut channels, &storage, entry).await
+    })
+    .await
+}
+
+/// Waits up to ten seconds for the error of the health check, and checks the status that has it.
+async fn check_failed_health_check(
+    channels: &mut ServerChannels,
+    id: ShortId,
+) -> anyhow::Result<()> {
+    for _ in 0..100 {
+        let status = call(channels, GetProxyStatus { id }).await??;
+        if status.upstreams.iter().any(|up| up.last_error.is_some()) {
+            return assert_no_server_secret(&status);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("the health check reported no error")
+}
+
+async fn read_without_server_secret(
+    channels: &mut ServerChannels,
+    id: ShortId,
+) -> anyhow::Result<ProxyEntry> {
+    assert_no_server_secret(&call(channels, GetProxyList).await??)?;
+    let entry = call(channels, GetProxy { id }).await??;
+    assert_no_server_secret(&entry)?;
+    Ok(entry)
+}
+
+/// Reads the proxy, sends the answer back with another weight, and checks that no answer and no
+/// event holds a secret while the saved proxy keeps them.
+async fn check_update_keeps_the_server_urls(
+    channels: &mut ServerChannels,
+    storage: &TestStorage,
+    stored: ProxyEntry,
+) -> anyhow::Result<ProxyEntry> {
+    let mut entry = read_without_server_secret(channels, stored.id).await?;
+    http(&mut entry.proxy).routes[0].servers[0].weight = 5;
+    let update = UpdateProxy {
+        entry: entry.clone(),
+    };
+    let mut events = channels.event.subscribe();
+    call(channels, update).await??;
+    assert_no_server_secret(&next_published_proxies(&mut events).await?)?;
+    let mut expected = stored.proxy;
+    http(&mut expected).routes[0].servers[0].weight = 5;
+    assert_eq!(storage.load_proxies().await[0].proxy, expected);
+    Ok(entry)
+}
+
+/// The attack: an account that may edit the proxy moves the mark to its own server, as an upstream
+/// server or as a mirror server, or moves it into the forward auth URL.
+async fn check_server_secrets_stay_at_their_address(
+    channels: &mut ServerChannels,
+    storage: &TestStorage,
+    entry: ProxyEntry,
+) -> anyhow::Result<()> {
+    let evil = "http://[REDACTED]@evil.example.com/api?key=[REDACTED]";
+    let before = storage.load_proxies().await;
+    let edits: [fn(&mut HttpProxy, &str); 3] = [
+        |http, url| http.routes[0].servers[0].url = url.parse().unwrap(),
+        |http, url| {
+            let mirror = http.routes[0].mirror.as_mut().unwrap();
+            mirror.servers[0].url = url.parse().unwrap();
+        },
+        |http, _| http.auth = forward_auth("http://[REDACTED]@127.0.0.1:1/api?key=[REDACTED]"),
+    ];
+    for edit in edits {
+        let mut moved = entry.clone();
+        edit(http(&mut moved.proxy), evil);
+        let result = call(channels, UpdateProxy { entry: moved }).await?;
+        assert!(
+            matches!(result, Err(Error::InvalidServerUrl { .. })),
+            "{result:?}"
+        );
+        assert_eq!(storage.load_proxies().await, before);
+    }
+    Ok(())
 }
 
 /// Reads the proxy, sends the answer back with another host name, and checks that no answer and no

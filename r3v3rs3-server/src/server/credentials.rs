@@ -100,26 +100,49 @@ fn forward_urls(proxy: &mut Proxy) -> Vec<&mut ServerUrl> {
         .collect()
 }
 
+/// The URLs of the upstream servers and of the mirror servers of the routes, in their order.
+fn server_urls(proxy: &mut Proxy) -> Vec<&mut ServerUrl> {
+    let ProxyKind::Http(http) = &mut proxy.kind else {
+        return Vec::new();
+    };
+    http.routes
+        .iter_mut()
+        .flat_map(|route| {
+            let mirrors = route
+                .mirror
+                .iter_mut()
+                .flat_map(|mirror| &mut mirror.servers);
+            route.servers.iter_mut().chain(mirrors)
+        })
+        .map(|server| &mut server.url)
+        .collect()
+}
+
 /// Refuses a proxy with a URL whose secrets are still masked. [`restore_secrets`] leaves the mark
 /// when no stored URL fits, and the mark must never be saved as a secret.
 pub fn ensure_proxy_restored(proxy: &Proxy) -> Result<(), Error> {
-    let ProxyKind::Http(http) = &proxy.kind else {
-        return Ok(());
-    };
-    let route_policies = http.routes.iter().filter_map(|route| route.auth.as_ref());
-    std::iter::once(&http.auth)
-        .chain(route_policies)
-        .try_for_each(ensure_policy_restored)
+    let mut proxy = proxy.clone();
+    let mut urls = server_urls(&mut proxy);
+    urls.iter_mut().try_for_each(|url| ensure_restored(url))?;
+    let mut urls = forward_urls(&mut proxy);
+    urls.iter_mut().try_for_each(|url| ensure_restored(url))
 }
 
 /// Refuses a policy with a URL whose secrets are still masked.
 pub fn ensure_policy_restored(policy: &AuthPolicy) -> Result<(), Error> {
     match policy {
-        AuthPolicy::Forward(forward) if forward.url.is_masked() => Err(Error::InvalidServerUrl {
-            url: forward.url.to_string(),
-        }),
+        AuthPolicy::Forward(forward) => ensure_restored(&forward.url),
         _ => Ok(()),
     }
+}
+
+fn ensure_restored(url: &ServerUrl) -> Result<(), Error> {
+    if url.is_masked() {
+        return Err(Error::InvalidServerUrl {
+            url: url.masked().to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Removes the password hashes, the token digests and the secrets of the URLs that the admin API
@@ -127,6 +150,9 @@ pub fn ensure_policy_restored(policy: &AuthPolicy) -> Result<(), Error> {
 pub fn mask_proxy(proxy: &mut Proxy) {
     for (_, policy) in policies_mut(proxy) {
         mask_policy(policy);
+    }
+    for url in server_urls(proxy) {
+        *url = url.masked();
     }
 }
 
@@ -156,11 +182,13 @@ pub fn mask_policy(policy: &mut AuthPolicy) {
 /// route.
 pub fn restore_secrets(proxy: &mut Proxy, current: &Proxy) {
     let mut current = current.clone();
-    let stored: Vec<ServerUrl> = forward_urls(&mut current)
-        .into_iter()
-        .map(|url| url.clone())
-        .collect();
-    restore_urls(forward_urls(proxy), &stored);
+    for urls in [forward_urls, server_urls] {
+        let stored: Vec<ServerUrl> = urls(&mut current)
+            .into_iter()
+            .map(|url| url.clone())
+            .collect();
+        restore_urls(urls(proxy), &stored);
+    }
     let mut previous = policies_mut(&mut current);
     for (path, policy) in policies_mut(proxy) {
         let old = previous.iter_mut().find(|(other, _)| *other == path);

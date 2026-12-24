@@ -36,6 +36,12 @@ vhosts = ["app.example.com"]
 routes = [{ path = "/", servers = [{ url = "http://app:9000/" }] }]
 ```
 
+### Secrets in Server URLs
+
+The API, the panel, MCP, the CLI and the configuration backup hide the secrets in the URL of an upstream server or of a mirror server. They show `[REDACTED]` in the place of the user name and the password, and of each value of the query, for example `http://[REDACTED]@api:8080/v1?key=[REDACTED]`. The path stays readable, so do not write a secret into the path.
+
+When you save the URL with the hidden values, r3v3rs3 keeps the saved secrets. When you change the scheme, the host, the port or the path, write the secrets again: r3v3rs3 refuses a new address that still holds `[REDACTED]`. If two server URLs of a proxy differ only in their secrets, write the secrets of both again when you add or remove one of them.
+
 ### DNS SRV Servers
 
 A server URL with the `http+srv` or `https+srv` scheme takes its servers from the DNS SRV records of its host name. r3v3rs3 resolves the name, and the route gets one server per SRV target with the scheme before `+srv`, the target `host:port` and the path and query of the URL. Consul, Kubernetes headless services and other service registries publish such records. The URL has no port, because the SRV records give the ports.

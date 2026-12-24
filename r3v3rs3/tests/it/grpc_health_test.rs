@@ -9,9 +9,10 @@ use r3v3rs3::grpc::health::check_grpc_health;
 use r3v3rs3::log::DatabaseLayer;
 use r3v3rs3_api::auth::Role;
 use r3v3rs3_api::grpc::{GrpcHealthCheckRequest, GrpcHealthCheckResponse, GrpcServingStatus};
-use r3v3rs3_api::proxy::{HttpProxy, Server};
+use r3v3rs3_api::proxy::{HttpProxy, ProxyEntry, ProxyKind, Server};
 use r3v3rs3_api::upstream::HealthCheck;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tracing_subscriber::filter::LevelFilter;
 
@@ -268,6 +269,157 @@ async fn check_proxy_grpc_health(
     let proxy_check_res: GrpcHealthCheckResponse = res_proxy.json().await?;
     assert!(proxy_check_res.healthy);
     assert_eq!(proxy_check_res.status, GrpcServingStatus::Serving);
+    Ok(())
+}
+
+const SERVER_PASSWORD: &str = "server-password";
+
+fn with_credentials(mut url: url::Url) -> anyhow::Result<url::Url> {
+    url.set_username("svc")
+        .and_then(|()| url.set_password(Some(SERVER_PASSWORD)))
+        .map_err(|()| anyhow::anyhow!("the URL cannot hold credentials"))?;
+    Ok(url)
+}
+
+/// An upstream server that answers SERVING only to the credentials of its URL (RFC 7617).
+fn grpc_health_with_basic_auth() -> MethodRouter {
+    use base64::Engine as _;
+    let credentials =
+        base64::engine::general_purpose::STANDARD.encode(format!("svc:{SERVER_PASSWORD}"));
+    let expected = format!("Basic {credentials}");
+    post(move |headers: HeaderMap, _body: Bytes| async move {
+        let sent = headers.get("authorization").and_then(|v| v.to_str().ok());
+        if sent != Some(expected.as_str()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let body = make_grpc_frame(&[0x08, 0x01]);
+        ([("content-type", "application/grpc")], body).into_response()
+    })
+}
+
+/// Source: OWASP API3:2023. An account with Read permission may check the health of a server of a
+/// proxy, but must not learn the password of its URL: not from the proxy, not from an error, and
+/// not by a guess that the server confirms.
+#[tokio::test]
+async fn a_viewer_checks_a_server_with_credentials_and_never_sees_them() -> anyhow::Result<()> {
+    init_crypto_provider();
+    let dir = std::env::temp_dir().join(format!("r3v3rs3-grpc-secret-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
+
+    let (storage, live) = storage_with_server_credentials().await?;
+    let admin_addr = alloc_tcp_port().await?.socket_addr();
+    let app_info = new_appinfo(&dir, &dir);
+    with_server(storage, |channels| async move {
+        tokio::spawn(start_admin(
+            app_info,
+            admin_addr,
+            channels.command,
+            channels.callback,
+            channels.event.clone(),
+            channels.accounts.clone(),
+        ));
+        check_viewer(admin_addr, &live).await
+    })
+    .await?;
+
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+async fn check_viewer(admin_addr: SocketAddr, live: &url::Url) -> anyhow::Result<()> {
+    wait_for_listener(admin_addr).await?;
+    let viewer = ViewerApi {
+        cookie: session_cookie(admin_addr, "viewer", "viewer-secret").await?,
+        base: format!("http://{admin_addr}/api/proxies"),
+    };
+    check_shown_server_url(&viewer, live).await?;
+    check_grpc_errors(&viewer).await
+}
+
+/// A proxy with a server that answers, a proxy with a closed port, and the URL of the first server.
+async fn storage_with_server_credentials() -> anyhow::Result<(TestStorage, url::Url)> {
+    let app = Router::new().route(
+        "/grpc.health.v1.Health/Check",
+        grpc_health_with_basic_auth(),
+    );
+    let live = with_credentials(serve_http_upstream(app).await?)?;
+    let closed = with_credentials(alloc_tcp_port().await?.http_url("/"))?;
+    let port = alloc_tcp_port().await?;
+    let proxy = |vhost: &str, url: &url::Url| HttpProxy {
+        vhosts: vec![vhost.parse().unwrap()],
+        routes: vec![http_route("/", url.as_str(), None)],
+        ..Default::default()
+    };
+    let storage = TestStorage::builder()
+        .account("viewer", "viewer-secret", Role::Viewer, None)
+        .ports(vec![http_port_entry("http", &port)])
+        .proxies(vec![
+            http_proxy_entry("live", "http", proxy("live.example.com", &live)),
+            http_proxy_entry("closed", "http", proxy("closed.example.com", &closed)),
+        ])
+        .build();
+    Ok((storage, live))
+}
+
+struct ViewerApi {
+    cookie: String,
+    base: String,
+}
+
+impl ViewerApi {
+    /// Sends the gRPC request and returns the status and the text of the answer.
+    async fn grpc(&self, path: &str, target: Option<&str>) -> anyhow::Result<(StatusCode, String)> {
+        let res = reqwest::Client::new()
+            .post(format!("{}/{path}", self.base))
+            .header("Cookie", &self.cookie)
+            .json(&serde_json::json!({ "target_url": target }))
+            .send()
+            .await?;
+        Ok((res.status(), res.text().await?))
+    }
+
+    /// The URL of the first server of the proxy, as the API shows it.
+    async fn shown_server(&self, id: &str) -> anyhow::Result<String> {
+        let entry: ProxyEntry = reqwest::Client::new()
+            .get(format!("{}/{id}", self.base))
+            .header("Cookie", &self.cookie)
+            .send()
+            .await?
+            .json()
+            .await?;
+        match entry.proxy.kind {
+            ProxyKind::Http(http) => Ok(http.routes[0].servers[0].url.to_string()),
+            _ => anyhow::bail!("expected an HTTP proxy"),
+        }
+    }
+}
+
+/// The shown URL reaches the server with its stored credentials. A wrong password gets the same
+/// answer as the shown URL, so it tells nothing.
+async fn check_shown_server_url(viewer: &ViewerApi, live: &url::Url) -> anyhow::Result<()> {
+    let shown = viewer.shown_server("live").await?;
+    assert!(!shown.contains(SERVER_PASSWORD), "{shown}");
+    let guess = live.as_str().replace(SERVER_PASSWORD, "wrong-guess");
+    for target in [None, Some(shown.as_str()), Some(guess.as_str())] {
+        let (status, text) = viewer.grpc("live/grpc/health", target).await?;
+        assert_eq!(status, StatusCode::OK, "{target:?}: {text}");
+        let health: GrpcHealthCheckResponse = serde_json::from_str(&text)?;
+        assert!(health.healthy, "{target:?}: {text}");
+    }
+    let other = "http://[REDACTED]@evil.example.com/";
+    let (status, _) = viewer.grpc("live/grpc/health", Some(other)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+async fn check_grpc_errors(viewer: &ViewerApi) -> anyhow::Result<()> {
+    for path in ["closed/grpc/health", "closed/grpc/reflect"] {
+        let (status, text) = viewer.grpc(path, None).await?;
+        assert!(!status.is_success(), "{path}: {text}");
+        assert!(text.contains("localhost"), "{path}: {text}");
+        assert!(!text.contains(SERVER_PASSWORD), "{path}: {text}");
+    }
     Ok(())
 }
 

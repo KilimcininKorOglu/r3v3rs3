@@ -25,7 +25,7 @@ use r3v3rs3_api::{
     error_page_theme::default_builtin_themes,
     header_rules::{HeaderRule, HeaderRules},
     id::ShortId,
-    policy::{AuthPolicy, BasicAuth, BasicAuthUser, IpFilter},
+    policy::{AuthPolicy, BasicAuth, BasicAuthUser, ForwardAuth, IpFilter},
     proxy::{HttpProxy, MaintenanceConfig, Proxy, ProxyEntry, ProxyKind},
     security_headers::SecurityProfile,
 };
@@ -239,6 +239,46 @@ fn ask_for_password(http: &mut HttpProxy) {
 fn use_access_list(http: &mut HttpProxy) {
     http.auth = AuthPolicy::None;
     http.access_list = Some(ACCESS_LIST.parse().unwrap());
+}
+
+fn ask_an_auth_server(http: &mut HttpProxy) {
+    http.auth = AuthPolicy::Forward(Box::new(ForwardAuth {
+        url: "https://gate:url-password@auth.example.com/verify?token=url-token"
+            .parse()
+            .unwrap(),
+        response_headers: Vec::new(),
+        timeout: Duration::from_secs(5),
+    }));
+}
+
+/// The API hides the user name, the password and the token of the auth URL, and a client that
+/// sends the proxy back unchanged must not lose them.
+#[tokio::test]
+async fn an_app_proxy_hides_the_secrets_of_its_auth_url_and_keeps_them() -> anyhow::Result<()> {
+    let site = site().await?;
+    let storage = site.storage.clone();
+    with_server(site.storage, |mut channels| async move {
+        publish_shop(&mut channels, &site.upstream).await?;
+        let mut expected = HttpProxy::default();
+        ask_an_auth_server(&mut expected);
+        let edits: [fn(&mut HttpProxy); 2] = [ask_an_auth_server, |_| {}];
+        for edit in edits {
+            change(&mut channels, edit).await??;
+            let saved = stored(&storage).await?.auth;
+            assert_eq!(saved.as_ref(), Some(&expected.auth));
+            let shown = serde_json::to_string(&entry_of(&mut channels, "shop").await?)?;
+            assert_no_auth_url_secret(&shown);
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn assert_no_auth_url_secret(shown: &str) {
+    assert!(shown.contains("auth.example.com/verify"), "{shown}");
+    for secret in ["url-password", "url-token"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
 }
 
 /// A client that reads a proxy and sends it back unchanged must not lose a protection, although

@@ -17,6 +17,7 @@ use r3v3rs3_api::security_headers::{
     SecurityHeadersAudit, SecurityProfile, analyze_response_rules, apply_profile_to_rules,
 };
 use r3v3rs3_api::vhost::VirtualHost;
+use url::Url;
 
 pub struct GetProxyList;
 
@@ -88,6 +89,68 @@ impl RpcMethod for GetProxyStatus {
     fn proxy_scope(&self) -> Option<ShortId> {
         Some(self.id)
     }
+}
+
+/// Finds the upstream server of a proxy that a gRPC call goes to. The answer holds the secrets of
+/// the server URL, so it is only for the call and never for an API answer.
+pub struct GetGrpcTarget {
+    pub id: ShortId,
+    /// The server that the caller names, or the first server without it.
+    pub requested: Option<String>,
+}
+
+pub struct GrpcTarget {
+    pub url: String,
+    /// The service of the health check settings of the proxy.
+    pub service: Option<String>,
+}
+
+impl RpcMethod for GetGrpcTarget {
+    type Output = GrpcTarget;
+
+    async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
+        let ctx = state.proxies.get(self.id).ok_or(Error::IdNotFound {
+            id: self.id.to_string(),
+        })?;
+        let no_server = || Error::GrpcError {
+            reason: "no upstream servers configured for gRPC".to_string(),
+        };
+        let ProxyKind::Http(http) = &ctx.entry.proxy.kind else {
+            return Err(no_server());
+        };
+        let mut servers = http.routes.iter().flat_map(|route| &route.servers);
+        let first = servers.clone().next().ok_or_else(no_server)?;
+        // A target outside the upstream servers of the proxy is refused as a request the account
+        // may not make, so the admin API cannot be used to reach any other address.
+        let server = match &self.requested {
+            Some(requested) => servers
+                .find(|server| is_same_address(&server.url.0, requested))
+                .ok_or(Error::Forbidden)?,
+            None => first,
+        };
+        Ok(GrpcTarget {
+            url: server.url.0.to_string(),
+            service: http.health_check.grpc_service.clone(),
+        })
+    }
+
+    fn proxy_scope(&self) -> Option<ShortId> {
+        Some(self.id)
+    }
+}
+
+/// Whether the text names the scheme, the host, the port and the path of the server. The secrets
+/// of the URL do not count, because the answer would tell the caller whether a guess is right.
+fn is_same_address(server: &Url, requested: &str) -> bool {
+    let address = |url: &Url| {
+        (
+            url.scheme().to_string(),
+            url.host_str().map(str::to_string),
+            url.port_or_known_default(),
+            url.path().trim_end_matches('/').to_string(),
+        )
+    };
+    Url::parse(requested).is_ok_and(|requested| address(&requested) == address(server))
 }
 
 pub(crate) fn proxy_status(

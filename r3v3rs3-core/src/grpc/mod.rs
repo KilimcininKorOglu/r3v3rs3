@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use r3v3rs3_api::grpc::{
     GrpcInvokeRequest, GrpcInvokeResponse, GrpcMethodInfo, GrpcReflectResponse, GrpcServiceInfo,
 };
+use r3v3rs3_api::url_secrets::masked_address;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -42,7 +43,9 @@ async fn query_reflection_service(
         .body(request_bytes.to_vec())
         .send()
         .await
-        .with_context(|| format!("cannot reach {url}"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("cannot reach {}", masked_address(&url)))?;
+    let url = masked_address(&url);
     let status = response.status();
     if !status.is_success() {
         anyhow::bail!("{url} answered HTTP {status}");
@@ -53,7 +56,10 @@ async fn query_reflection_service(
         Some(code) if code != "0" => anyhow::bail!("{url} answered gRPC status {code}"),
         _ => {}
     }
-    let bytes = response.bytes().await?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     Ok(Some(bytes.to_vec()))
 }
 

@@ -3,7 +3,7 @@
 use super::openapi::{ErrorResponses, NotFoundResponse};
 use super::{AppError, AppState};
 use crate::accounts::{Caller, Permission};
-use crate::server::rpc::proxies::GetProxy;
+use crate::server::rpc::proxies::GetGrpcTarget;
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -15,47 +15,7 @@ use r3v3rs3_api::{
         GrpcReflectRequest, GrpcReflectResponse,
     },
     id::ShortId,
-    proxy::{Proxy, ProxyKind},
 };
-
-fn proxy_upstream_servers(proxy: &Proxy) -> Vec<String> {
-    match &proxy.kind {
-        ProxyKind::Http(http) => http
-            .routes
-            .iter()
-            .flat_map(|r| &r.servers)
-            .map(|s| s.url.to_string())
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn resolve_proxy_grpc_target(
-    proxy: &Proxy,
-    requested: Option<String>,
-    empty_reason: &str,
-) -> Result<String, Error> {
-    let servers = proxy_upstream_servers(proxy);
-    if servers.is_empty() {
-        return Err(Error::GrpcError {
-            reason: empty_reason.to_string(),
-        });
-    }
-    if let Some(target) = requested {
-        let matches = servers
-            .iter()
-            .any(|s| s == &target || s.trim_end_matches('/') == target.trim_end_matches('/'));
-        // A target outside the upstream servers of the proxy is refused as a request the account
-        // may not make, so the admin API cannot be used to reach any other address.
-        if matches {
-            Ok(target)
-        } else {
-            Err(Error::Forbidden)
-        }
-    } else {
-        Ok(servers.into_iter().next().unwrap())
-    }
-}
 
 /// Discovers gRPC services and methods using Server Reflection on a proxy's upstream.
 #[utoipa::path(
@@ -77,14 +37,10 @@ pub async fn reflect_proxy(
     Path(id): Path<ShortId>,
     Json(body): Json<Option<GrpcReflectRequest>>,
 ) -> Result<Json<GrpcReflectResponse>, AppError> {
-    let entry = state.call(&caller, GetProxy { id }).await?;
-    let target = resolve_proxy_grpc_target(
-        &entry.proxy,
-        body.and_then(|b| b.target_url),
-        "no upstream servers configured for gRPC reflection",
-    )?;
+    let requested = body.and_then(|b| b.target_url);
+    let target = state.call(&caller, GetGrpcTarget { id, requested }).await?;
 
-    let res = crate::grpc::discover_grpc_services(&target)
+    let res = crate::grpc::discover_grpc_services(&target.url)
         .await
         .map_err(|err| Error::GrpcError {
             reason: err.to_string(),
@@ -113,28 +69,15 @@ pub async fn invoke_proxy(
     Json(mut req): Json<GrpcInvokeRequest>,
 ) -> Result<Json<GrpcInvokeResponse>, AppError> {
     caller.authorize(Permission::EditProxies)?;
-    let entry = state.call(&caller, GetProxy { id }).await?;
-    let target = resolve_proxy_grpc_target(
-        &entry.proxy,
-        req.target_url.take(),
-        "no upstream servers configured for gRPC invoke",
-    )?;
+    let requested = req.target_url.take();
+    let target = state.call(&caller, GetGrpcTarget { id, requested }).await?;
 
-    req.target_url = Some(target.clone());
-    let res = crate::grpc::execute_grpc_call(&target, &req)
+    let res = crate::grpc::execute_grpc_call(&target.url, &req)
         .await
         .map_err(|err| Error::GrpcError {
             reason: err.to_string(),
         })?;
     Ok(Json(res))
-}
-
-fn get_proxy_grpc_service(proxy: &Proxy, body_service: Option<String>) -> String {
-    let configured = match &proxy.kind {
-        ProxyKind::Http(http) => http.health_check.grpc_service.clone(),
-        _ => None,
-    };
-    body_service.or(configured).unwrap_or_default()
 }
 
 /// Checks gRPC upstream health status using grpc.health.v1.Health/Check protocol.
@@ -157,23 +100,18 @@ pub async fn health_proxy(
     Path(id): Path<ShortId>,
     Json(body): Json<Option<GrpcHealthCheckRequest>>,
 ) -> Result<Json<GrpcHealthCheckResponse>, AppError> {
-    let entry = state.call(&caller, GetProxy { id }).await?;
-    let target = resolve_proxy_grpc_target(
-        &entry.proxy,
-        body.as_ref().and_then(|b| b.target_url.clone()),
-        "no upstream servers configured for gRPC health check",
-    )?;
-    let service =
-        get_proxy_grpc_service(&entry.proxy, body.as_ref().and_then(|b| b.service.clone()));
+    let (requested, service) = body.map_or((None, None), |b| (b.target_url, b.service));
+    let target = state.call(&caller, GetGrpcTarget { id, requested }).await?;
+    let service = service.or(target.service).unwrap_or_default();
 
-    let is_plaintext = !target.starts_with("https://");
+    let is_plaintext = !target.url.starts_with("https://");
     let client = crate::grpc::health::build_grpc_health_client(
         is_plaintext,
         std::time::Duration::from_secs(5),
     )
     .map_err(|err| Error::GrpcError { reason: err })?;
 
-    let res = crate::grpc::health::check_grpc_health(&client, &target, &service)
+    let res = crate::grpc::health::check_grpc_health(&client, &target.url, &service)
         .await
         .map_err(|err| Error::GrpcError { reason: err })?;
 

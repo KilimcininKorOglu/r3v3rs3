@@ -3,6 +3,7 @@
 use super::proto;
 use bytes::Bytes;
 use r3v3rs3_api::grpc::{GrpcHealthCheckResponse, GrpcServingStatus, grpc_status_name};
+use r3v3rs3_api::url_secrets::masked_address;
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -148,7 +149,10 @@ pub async fn check_grpc_health(
         .body(framed_request.to_vec())
         .send()
         .await
-        .map_err(|e| format!("connection to {url} failed: {e}"))?;
+        .map_err(|e| {
+            let shown = masked_address(&url);
+            format!("connection to {shown} failed: {}", e.without_url())
+        })?;
 
     let latency_ms = start.elapsed().as_millis() as u64;
 
@@ -163,7 +167,7 @@ pub async fn check_grpc_health(
     let body_bytes = response
         .bytes()
         .await
-        .map_err(|e| format!("failed reading response: {e}"))?;
+        .map_err(|e| format!("failed reading response: {}", e.without_url()))?;
 
     let (payload, body_trailers) = parse_grpc_body_frames(&body_bytes);
     let (code, name, msg) = parse_response_trailers(&headers_raw, &body_trailers);

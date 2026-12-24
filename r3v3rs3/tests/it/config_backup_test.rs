@@ -25,7 +25,7 @@ use r3v3rs3_api::{
 use std::sync::{Arc, Mutex};
 
 use crate::common;
-use common::{TestStorage, http_proxy_entry, port_entry, with_server};
+use common::{TestStorage, http_proxy_entry, http_route, port_entry, with_server};
 
 #[tokio::test]
 async fn export_and_import_config_backup_round_trip() -> anyhow::Result<()> {
@@ -95,10 +95,10 @@ async fn a_backup_with_a_zero_duration_changes_nothing() -> anyhow::Result<()> {
 }
 
 /// The required behavior: a backup file holds no secret, so it can be stored and sent. A server that
-/// has the proxy keeps the secrets of its forward auth URL. A server without it must refuse the
-/// backup before the first change, because it cannot know the secrets.
+/// has the proxy keeps the secrets of its forward auth URL and of its server URLs. A server without
+/// it must refuse the backup before the first change, because it cannot know the secrets.
 #[tokio::test]
-async fn a_backup_hides_the_secrets_of_a_forward_auth_url() -> anyhow::Result<()> {
+async fn a_backup_hides_the_secrets_of_the_urls_of_a_proxy() -> anyhow::Result<()> {
     let storage = TestStorage::builder().build();
     seed_source_storage(&storage).await?;
     let http = HttpProxy {
@@ -107,6 +107,11 @@ async fn a_backup_hides_the_secrets_of_a_forward_auth_url() -> anyhow::Result<()
             response_headers: Vec::new(),
             timeout: std::time::Duration::from_secs(5),
         })),
+        routes: vec![http_route(
+            "/",
+            "http://svc:server-password@127.0.0.1:1/api?key=server-key",
+            None,
+        )],
         ..Default::default()
     };
     let proxies = vec![http_proxy_entry("proxy-1", "port-1", http)];
@@ -118,7 +123,8 @@ async fn a_backup_hides_the_secrets_of_a_forward_auth_url() -> anyhow::Result<()
         let backup = export_backup(&mut channels).await?;
         let text = serde_json::to_string(&backup)?;
         assert!(text.contains("auth.example.com/verify"));
-        for secret in ["url-password", "url-token"] {
+        assert!(text.contains("127.0.0.1:1/api"));
+        for secret in ["url-password", "url-token", "server-password", "server-key"] {
             assert!(!text.contains(secret), "{text}");
         }
         *slot.lock().unwrap() = Some(backup.clone());
