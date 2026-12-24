@@ -874,6 +874,10 @@ fn preview_app_spec(parent: &AppEntry, pr: &PrPayload, domain: SubjectName) -> A
     spec.preview = None;
     spec.environment_id = None;
     spec.env_groups = Vec::new();
+    // The env file of `git_config` can come from the production branch, and the database of the
+    // parent would give the pull request code the tenant or the root password of production.
+    spec.git_config = None;
+    spec.uses_database = None;
     // Isolate the preview from the production app's data and side effects: it inherits no named
     // volumes (so a PR container cannot read or corrupt production volumes), no host firewall
     // ports, and no lifecycle hooks (so production migrations never run in the untrusted container).
@@ -1928,6 +1932,49 @@ mod tests {
         assert!(spec.volumes.is_empty());
         assert!(spec.host_ports.is_empty());
         assert_eq!(spec.lifecycle_hooks, None);
+        spec.validate()?;
+        Ok(())
+    }
+
+    /// The requirement: a preview runs untrusted pull request code, so it gets no production
+    /// secret. The env file of `git_config` can come from the production branch, and the
+    /// database of the parent would hand out its tenant or its root password.
+    #[test]
+    fn a_preview_does_not_inherit_the_env_file_or_the_database_of_the_parent() -> anyhow::Result<()>
+    {
+        let mut request = git_request("parent-app");
+        request.spec.domains = vec!["app.example.com".parse()?];
+        request.spec.uses_database = Some("db1".parse()?);
+        request.spec.git_config = Some(r3v3rs3_api::platform::GitConfigFile {
+            repository: None,
+            branch: Some("main".parse()?),
+            path: ".env".parse()?,
+        });
+        let parent = AppEntry {
+            id: "p1".parse()?,
+            name: request.name,
+            target: request.target,
+            spec: request.spec,
+            git_token_set: false,
+            webhook_secret_set: false,
+            hook: None,
+            update: None,
+            catalog_update: None,
+            stopped: false,
+            deploy_needed: false,
+            running_rollback: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let pr = PrPayload {
+            action: PrAction::Opened,
+            number: 7,
+            branch: "feature".into(),
+            commit: None,
+        };
+        let spec = preview_app_spec(&parent, &pr, "pr-7.app.example.com".parse()?);
+        assert_eq!(spec.git_config, None);
+        assert_eq!(spec.uses_database, None);
         spec.validate()?;
         Ok(())
     }
