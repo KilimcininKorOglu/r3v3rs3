@@ -665,6 +665,66 @@ async fn a_chunked_response_is_stored_and_served_from_the_cache() -> anyhow::Res
     .await
 }
 
+/// The storage of a proxy with a cache in front of `upstream`.
+fn cached_storage(
+    port: &TestPort,
+    upstream: &url::Url,
+    cache: CacheConfig,
+) -> anyhow::Result<TestStorage> {
+    let proxy = HttpProxy {
+        vhosts: vec!["localhost".parse()?],
+        routes: vec![http_route("/", upstream.as_str(), None)],
+        cache: CacheConfig {
+            enabled: true,
+            ..cache
+        },
+        ..Default::default()
+    };
+    Ok(TestStorage::builder()
+        .ports(vec![http_port_entry("cached", port)])
+        .proxies(vec![http_proxy_entry("pxcache", "cached", proxy)])
+        .build())
+}
+
+/// Source: RFC 9111 section 4.2.4 and sections 5.2.2.2, 5.2.2.4, 5.2.2.8 and 5.2.2.10. A cache must
+/// not send a stale response when the response forbids it, whatever the proxy configures. RFC 5861
+/// section 3 lets the response itself allow it.
+#[tokio::test]
+async fn a_response_that_forbids_stale_use_is_revalidated_first() -> anyhow::Result<()> {
+    const CASES: [(&str, &str); 7] = [
+        ("no-cache", "MISS"),
+        ("no-cache, stale-while-revalidate=60", "MISS"),
+        ("max-age=0, must-revalidate", "MISS"),
+        ("max-age=0, proxy-revalidate", "MISS"),
+        ("s-maxage=0", "MISS"),
+        ("s-maxage=0, stale-while-revalidate=60", "STALE"),
+        ("max-age=0", "STALE"),
+    ];
+    let app = Router::new().fallback(|uri: axum::http::Uri| async move {
+        let case: usize = uri.path().trim_start_matches('/').parse().unwrap();
+        ([("cache-control", CASES[case].0), ("etag", "\"v1\"")], "ok")
+    });
+    let upstream = serve_http_upstream(app).await?;
+    let port = alloc_tcp_port().await?;
+    let cache = CacheConfig {
+        stale_while_revalidate: std::time::Duration::from_secs(60),
+        ..Default::default()
+    };
+    with_server(cached_storage(&port, &upstream, cache)?, |_| async move {
+        let client = reqwest::Client::new();
+        for (case, (control, expected)) in CASES.into_iter().enumerate() {
+            let path = format!("/{case}");
+            let first = get_path(&client, &port, &path).send().await?;
+            assert_eq!(x_cache(&first), Some("MISS"), "{control}");
+            first.bytes().await?;
+            let second = get_path(&client, &port, &path).send().await?;
+            assert_eq!(x_cache(&second), Some(expected), "{control}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// An upstream server that sends one chunk of a chunked body and closes the connection sends
 /// an incomplete message (RFC 9112 section 8). A cache must not store the part it received, so
 /// the next request goes to the upstream server again.

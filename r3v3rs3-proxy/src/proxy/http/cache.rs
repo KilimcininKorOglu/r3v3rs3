@@ -312,8 +312,7 @@ impl CachedResponse {
     }
 
     fn is_stale_revalidatable(&self, config_swr: Duration) -> bool {
-        let swr =
-            directive_seconds(&self.head.headers, "stale-while-revalidate").unwrap_or(config_swr);
+        let swr = stale_window(&self.head.headers, config_swr);
         if swr.is_zero() {
             return false;
         }
@@ -394,8 +393,7 @@ struct EntryExpiry {
 
 impl EntryExpiry {
     fn lifetime(&self, entry: &CachedResponse) -> Duration {
-        let swr = directive_seconds(&entry.head.headers, "stale-while-revalidate")
-            .unwrap_or(self.default_swr);
+        let swr = stale_window(&entry.head.headers, self.default_swr);
         let window = if has_validator(&entry.head.headers) {
             REVALIDATION_WINDOW
         } else {
@@ -981,6 +979,25 @@ fn freshness(headers: &HeaderMap, default_ttl: Duration) -> Duration {
         .or_else(|| directive_seconds(headers, "max-age"))
         .or_else(|| expires_lifetime(headers))
         .unwrap_or(default_ttl)
+}
+
+/// Returns how long after its lifetime the response may be sent without a revalidation. A response
+/// that forbids stale use has no such time (RFC 9111 4.2.4). `s-maxage` carries the meaning of
+/// `proxy-revalidate` (RFC 9111 5.2.2.10), so only the response itself can add a window to it
+/// (RFC 5861 3), not the configuration.
+fn stale_window(headers: &HeaderMap, configured: Duration) -> Duration {
+    let forbidden = ["no-cache", "must-revalidate", "proxy-revalidate"]
+        .into_iter()
+        .any(|directive| has_directive(headers, CACHE_CONTROL, directive));
+    if forbidden {
+        return Duration::ZERO;
+    }
+    let default = if has_directive(headers, CACHE_CONTROL, "s-maxage") {
+        Duration::ZERO
+    } else {
+        configured
+    };
+    directive_seconds(headers, "stale-while-revalidate").unwrap_or(default)
 }
 
 fn directive_seconds(headers: &HeaderMap, directive: &str) -> Option<Duration> {
