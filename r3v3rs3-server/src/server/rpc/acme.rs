@@ -1,11 +1,14 @@
 use super::RpcMethod;
 use crate::{
     audit::AuditRecord,
-    certs::{acme::AcmeEntry, dns},
+    certs::{
+        acme::{AcmeAccount, AcmeEntry},
+        dns,
+    },
     server::state::ServerState,
 };
 use r3v3rs3_api::{
-    acme::{AcmeConfig, AcmeInfo, AcmeRequest},
+    acme::{Acme, AcmeConfig, AcmeInfo},
     audit::AuditAction,
     error::Error,
     id::ShortId,
@@ -37,6 +40,8 @@ impl RpcMethod for GetAcme {
     }
 }
 
+/// The CNAME records of an ACME entry. The caller checks them outside the server loop, because the
+/// DNS server can take seconds for each name.
 pub struct GetAcmeCnameInstructions {
     pub id: ShortId,
 }
@@ -45,8 +50,7 @@ impl RpcMethod for GetAcmeCnameInstructions {
     type Output = Vec<r3v3rs3_api::acme::AcmeCnameInstruction>;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
-        let entry = get_entry(state, self.id)?.clone();
-        Ok(crate::certs::cname::verify_acme_cname_instructions(&entry).await)
+        get_entry(state, self.id).map(|entry| entry.acme.cname_instructions())
     }
 }
 
@@ -57,8 +61,39 @@ fn get_entry(state: &ServerState, id: ShortId) -> Result<&AcmeEntry, Error> {
         .ok_or_else(|| Error::IdNotFound { id: id.to_string() })
 }
 
+async fn check_acme(state: &ServerState, acme: &Acme) -> Result<(), Error> {
+    acme.validate()?;
+    if let Some(id) = acme.dns_credential {
+        // The reference has to name a credential, so a typo fails at once.
+        let credentials = state.storage.load_dns_credentials().await?;
+        if !credentials.iter().any(|known| known.id == id) {
+            return Err(Error::DnsCredentialNotFound {
+                name: id.to_string(),
+            });
+        }
+    }
+    dns::check_exec_provider(acme.dns_provider.as_ref(), &state.config().acme_exec)
+}
+
+/// Checks a new ACME entry and the permission of the caller before the caller creates the account
+/// at the ACME server.
+pub struct CheckAcme {
+    pub acme: Acme,
+}
+
+impl RpcMethod for CheckAcme {
+    type Output = ();
+    const MUTATES: bool = true;
+
+    async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
+        check_acme(state, &self.acme).await
+    }
+}
+
+/// Adds an ACME entry. The caller creates the account outside the server loop, because the ACME
+/// server can take minutes to answer.
 pub struct AddAcme {
-    pub request: AcmeRequest,
+    pub account: AcmeAccount,
 }
 
 impl RpcMethod for AddAcme {
@@ -66,21 +101,9 @@ impl RpcMethod for AddAcme {
     const MUTATES: bool = true;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
-        self.request.acme.validate()?;
-        if let Some(id) = self.request.acme.dns_credential {
-            // The reference has to name a credential, so a typo fails at once.
-            let credentials = state.storage.load_dns_credentials().await?;
-            if !credentials.iter().any(|known| known.id == id) {
-                return Err(Error::DnsCredentialNotFound {
-                    name: id.to_string(),
-                });
-            }
-        }
-        dns::check_exec_provider(
-            self.request.acme.dns_provider.as_ref(),
-            &state.config().acme_exec,
-        )?;
-        let entry = AcmeEntry::new(state.generate_id(), self.request).await?;
+        // The settings can change while the ACME server creates the account.
+        check_acme(state, &self.account.acme).await?;
+        let entry = AcmeEntry::from((state.generate_id(), self.account));
         state.storage.save_acme(&entry).await?;
         state.acmes.add(entry)?;
         state.update_acmes().await;
@@ -90,7 +113,7 @@ impl RpcMethod for AddAcme {
     /// The server adds the generated id to the entry.
     fn audit(&self) -> Option<AuditRecord> {
         let names = self
-            .request
+            .account
             .acme
             .identifiers
             .iter()

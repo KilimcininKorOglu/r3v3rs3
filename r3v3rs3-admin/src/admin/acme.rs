@@ -1,8 +1,10 @@
 use super::openapi::{ErrorResponses, NotFoundResponse};
 use super::{AppError, AppState};
 use crate::accounts::Caller;
+use crate::certs::{acme::AcmeAccount, cname::verify_acme_cname_instruction};
 use crate::server::rpc::acme::{
-    AddAcme, DeleteAcme, GetAcme, GetAcmeCnameInstructions, GetAcmeList, RequestAcme, UpdateAcme,
+    AddAcme, CheckAcme, DeleteAcme, GetAcme, GetAcmeCnameInstructions, GetAcmeList, RequestAcme,
+    UpdateAcme,
 };
 use axum::{
     Extension, Json,
@@ -10,6 +12,7 @@ use axum::{
 };
 use r3v3rs3_api::{
     acme::{AcmeCnameInstruction, AcmeConfig, AcmeInfo, AcmeRequest},
+    error::Error,
     id::ShortId,
 };
 
@@ -59,7 +62,32 @@ pub async fn add(
     Extension(caller): Extension<Caller>,
     Json(request): Json<AcmeRequest>,
 ) -> Result<Json<Box<()>>, AppError> {
-    Ok(Json(state.call(&caller, AddAcme { request }).await?))
+    Ok(Json(create_entry(&state, &caller, request).await?))
+}
+
+/// Creates the ACME account and adds the entry. Only this request waits for the ACME server, not
+/// the server loop.
+pub(super) async fn create_entry(
+    state: &AppState,
+    caller: &Caller,
+    request: AcmeRequest,
+) -> Result<Box<()>, Error> {
+    let acme = request.acme.clone();
+    state.call(caller, CheckAcme { acme }).await?;
+    let account = AcmeAccount::create(request).await?;
+    state.call(caller, AddAcme { account }).await
+}
+
+/// The CNAME records of an ACME entry with the result of their DNS check. Only this request waits
+/// for the DNS server, not the server loop.
+pub(super) async fn checked_cname_instructions(
+    state: &AppState,
+    caller: &Caller,
+    id: ShortId,
+) -> Result<Vec<AcmeCnameInstruction>, Error> {
+    let instructions = state.call(caller, GetAcmeCnameInstructions { id }).await?;
+    let checks = instructions.into_iter().map(verify_acme_cname_instruction);
+    Ok(futures::future::join_all(checks).await)
 }
 
 /// Replaces the config of an ACME request.
@@ -128,8 +156,6 @@ pub async fn cname_instructions(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Path(id): Path<ShortId>,
-) -> Result<Json<Box<Vec<AcmeCnameInstruction>>>, AppError> {
-    Ok(Json(
-        state.call(&caller, GetAcmeCnameInstructions { id }).await?,
-    ))
+) -> Result<Json<Vec<AcmeCnameInstruction>>, AppError> {
+    Ok(Json(checked_cname_instructions(&state, &caller, id).await?))
 }

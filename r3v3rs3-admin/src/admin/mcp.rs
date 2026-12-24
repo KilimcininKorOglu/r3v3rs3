@@ -14,9 +14,7 @@ use crate::server::rpc::access_lists::{
 use crate::server::rpc::accounts::{
     AddAccount, CreateApiToken, DeleteAccount, DeleteApiToken, GetAccountList, UpdateAccount,
 };
-use crate::server::rpc::acme::{
-    AddAcme, DeleteAcme, GetAcme, GetAcmeCnameInstructions, GetAcmeList, RequestAcme,
-};
+use crate::server::rpc::acme::{DeleteAcme, GetAcme, GetAcmeList, RequestAcme};
 use crate::server::rpc::auth::GetAuditLog;
 use crate::server::rpc::certs::{DeleteCert, GetCert, GetCertCoverage, GetCertList};
 use crate::server::rpc::config::GetConfig;
@@ -2677,9 +2675,7 @@ impl McpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let caller = caller_of(&parts)?;
         require_edit(&parts)?;
-        let request: r3v3rs3_api::acme::AcmeRequest = params.request;
-        self.state
-            .call(&caller, AddAcme { request })
+        super::acme::create_entry(&self.state, &caller, params.request)
             .await
             .map_err(tool_error)?;
         json_result(json!({ "created": true }))
@@ -2734,9 +2730,7 @@ impl McpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let caller = caller_of(&parts)?;
         let id: ShortId = parse_id(&params.id)?;
-        let instructions: Vec<r3v3rs3_api::acme::AcmeCnameInstruction> = *self
-            .state
-            .call(&caller, GetAcmeCnameInstructions { id })
+        let instructions = super::acme::checked_cname_instructions(&self.state, &caller, id)
             .await
             .map_err(tool_error)?;
         json_result(instructions)

@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{
-    Request,
+    Request, Response,
     header::{HeaderValue, USER_AGENT},
 };
 use instant_acme::{
@@ -81,16 +81,16 @@ impl HttpClient for HyperAcmeClient {
             let (parts, body) = req.into_parts();
             let Ok(body) = body.collect().await;
             let req = Request::from_parts(parts, Full::new(body.to_bytes()));
-            let rsp = tokio::time::timeout(REQUEST_TIMEOUT, client.request(req))
+            // The limit covers the response body too, because a server can stall after the headers.
+            let answer = async {
+                let (parts, body) = client.request(req).await?.into_parts();
+                let body = Full::new(body.collect().await?.to_bytes());
+                anyhow::Ok(BytesResponse::from(Response::from_parts(parts, body)))
+            };
+            tokio::time::timeout(REQUEST_TIMEOUT, answer)
                 .await
-                .map_err(|_| {
-                    instant_acme::Error::Other(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "ACME request timed out",
-                    )))
-                })?
-                .map_err(|err| instant_acme::Error::Other(Box::new(err)))?;
-            Ok(BytesResponse::from(rsp))
+                .unwrap_or_else(|_| Err(anyhow!("ACME request timed out")))
+                .map_err(|err| instant_acme::Error::Other(err.into()))
         })
     }
 }
@@ -119,8 +119,10 @@ impl fmt::Debug for AcmeEntry {
     }
 }
 
-impl AcmeEntry {
-    pub async fn new(id: ShortId, req: AcmeRequest) -> Result<Self, Error> {
+impl AcmeAccount {
+    /// Creates an account at the ACME server of the request. The server can take minutes to answer,
+    /// so never await this inside the server loop.
+    pub async fn create(req: AcmeRequest) -> Result<Self, Error> {
         let contact = req.contacts.iter().map(|c| c.as_str()).collect::<Vec<_>>();
         let external_account = req
             .eab
@@ -150,12 +152,13 @@ impl AcmeEntry {
         };
 
         Ok(Self {
-            id,
             acme: req.acme,
             account: Arc::new(account),
         })
     }
+}
 
+impl AcmeEntry {
     /// Starts an order for the domain names of the target. `dns_resolver` is the DNS server that
     /// the DNS-01 challenge asks, and `acme_exec` holds the programs of the exec DNS provider.
     pub async fn request(

@@ -138,17 +138,15 @@ pub async fn verify_domain_cname(
     }
 }
 
-/// Verifies the CNAME delegation instructions for an ACME entry.
-pub async fn verify_acme_cname_instructions(
-    entry: &crate::certs::acme::AcmeEntry,
-) -> Vec<r3v3rs3_api::acme::AcmeCnameInstruction> {
-    let mut instructions = entry.acme.cname_instructions();
-    for item in &mut instructions {
-        let res = verify_domain_cname(&item.source_fqdn, Some(&item.target_fqdn), "").await;
-        item.cname_verified = res.is_valid;
-        item.message = res.message;
-    }
-    instructions
+/// Verifies a CNAME delegation instruction of an ACME entry. It waits for the DNS server, so never
+/// await this inside the server loop.
+pub async fn verify_acme_cname_instruction(
+    mut item: r3v3rs3_api::acme::AcmeCnameInstruction,
+) -> r3v3rs3_api::acme::AcmeCnameInstruction {
+    let res = verify_domain_cname(&item.source_fqdn, Some(&item.target_fqdn), "").await;
+    item.cname_verified = res.is_valid;
+    item.message = res.message;
+    item
 }
 
 #[cfg(test)]

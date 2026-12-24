@@ -11,7 +11,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use r3v3rs3::{
-    certs::Cert,
+    certs::{Cert, acme::AcmeAccount},
     command::ServerCommand,
     config::storage::Storage,
     discovery::{DiscoveredProxy, DiscoverySnapshot, ProxyDefinition},
@@ -231,9 +231,7 @@ async fn dns_01_issues_a_wildcard_certificate() -> anyhow::Result<()> {
         pebble_setup(&["example.test", "*.example.test"], vec![]).await?;
     let cert_storage = storage.clone();
     with_server(storage, move |mut channels| async move {
-        if let Err(err) = call(&mut channels, AddAcme { request }).await? {
-            anyhow::bail!("AddAcme failed: {err}");
-        }
+        add_acme_entry(&mut channels, request).await?;
         wait_for_cert(&cert_storage, &["*.example.test", "example.test"]).await?;
         Ok(())
     })
@@ -321,9 +319,7 @@ async fn tls_alpn_01_issues_a_certificate_without_a_port() -> anyhow::Result<()>
     let storage = TestStorage::builder().config(config).build();
     let cert_storage = storage.clone();
     with_server(storage, move |mut channels| async move {
-        if let Err(err) = call(&mut channels, AddAcme { request }).await? {
-            anyhow::bail!("AddAcme failed: {err}");
-        }
+        add_acme_entry(&mut channels, request).await?;
         wait_for_cert(&cert_storage, &["alpn.test"]).await?;
         Ok(())
     })
@@ -390,9 +386,8 @@ async fn add_acme_entry(
     channels: &mut ServerChannels,
     request: AcmeRequest,
 ) -> anyhow::Result<ShortId> {
-    if let Err(err) = call(channels, AddAcme { request }).await? {
-        anyhow::bail!("AddAcme failed: {err}");
-    }
+    let account = AcmeAccount::create(request).await?;
+    call(channels, AddAcme { account }).await??;
     let entries = call(channels, GetAcmeList).await??;
     let acme_id = entries
         .first()
