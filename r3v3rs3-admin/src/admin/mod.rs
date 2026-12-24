@@ -409,7 +409,10 @@ fn admin_router(app_state: AppState) -> anyhow::Result<Router> {
         .routes(routes!(oauth2::authorize))
         .routes(routes!(oauth2::consent).layer(verify.clone()))
         .routes(routes!(oauth2::token).layer(token_limit))
-        .routes(routes!(oauth2::register).layer(register_limit));
+        .routes(routes!(oauth2::register).layer((
+            register_limit,
+            DefaultBodyLimit::max(oauth2::MAX_REGISTRATION_BODY),
+        )));
     let (api, mut openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .nest("/api", auth_routes(client_key, &mut pruners)?)
         .nest(

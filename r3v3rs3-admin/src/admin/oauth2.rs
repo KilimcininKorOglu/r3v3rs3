@@ -175,7 +175,24 @@ async fn db_purge_expired(pool: &SqlitePool, now: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The longest stored form of the redirect URIs of a client within the limits: a JSON string
+/// writes a byte as at most six characters.
+const MAX_STORED_REDIRECT_URIS: i64 =
+    (MAX_REDIRECT_URIS * (6 * MAX_REDIRECT_URI_LENGTH + 3)) as i64;
+
+/// Deletes the clients that an older release stored far above the limits, so a start does not
+/// read them into memory.
+async fn db_delete_oversized_clients(pool: &SqlitePool) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM mcp_clients WHERE length(name) > ? OR length(redirect_uris) > ?")
+        .bind(MAX_CLIENT_NAME_LENGTH as i64)
+        .bind(MAX_STORED_REDIRECT_URIS)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 async fn db_load_clients(pool: &SqlitePool) -> anyhow::Result<HashMap<String, DynamicClientEntry>> {
+    db_delete_oversized_clients(pool).await?;
     let rows = sqlx::query("SELECT id, name, redirect_uris, created_at FROM mcp_clients")
         .fetch_all(pool)
         .await?;
@@ -185,7 +202,13 @@ async fn db_load_clients(pool: &SqlitePool) -> anyhow::Result<HashMap<String, Dy
         let name: String = row.try_get("name")?;
         let uris_raw: String = row.try_get("redirect_uris")?;
         let created_at: i64 = row.try_get("created_at")?;
-        let redirect_uris = serde_json::from_str(&uris_raw).unwrap_or_default();
+        let redirect_uris: Vec<String> = serde_json::from_str(&uris_raw).unwrap_or_default();
+        // A client that an older release stored without the limits is deleted.
+        if !within_registration_limits(&name, &redirect_uris) {
+            tracing::warn!(client = %id, "a registered MCP client exceeds the limits and is deleted");
+            db_delete_client(pool, &id).await?;
+            continue;
+        }
         let created = created_at as u64;
         clients.insert(
             id.clone(),
@@ -1341,12 +1364,35 @@ fn validate_registration(
     })
 }
 
+/// The limits of a registration. Nobody signs in to register, and the server keeps every client
+/// in memory and in the database, so a client must stay small.
+const MAX_REDIRECT_URIS: usize = 10;
+const MAX_REDIRECT_URI_LENGTH: usize = 2048;
+const MAX_CLIENT_NAME_LENGTH: usize = 256;
+/// The largest body of a registration request.
+pub const MAX_REGISTRATION_BODY: usize = 32 * 1024;
+
+/// Whether the name and the redirect URIs of a client are within the limits of a registration.
+fn within_registration_limits(name: &str, uris: &[String]) -> bool {
+    name.len() <= MAX_CLIENT_NAME_LENGTH
+        && uris.len() <= MAX_REDIRECT_URIS
+        && uris.iter().all(|uri| uri.len() <= MAX_REDIRECT_URI_LENGTH)
+}
+
 /// Every redirect URI of a registration must be https or loopback http without fragment.
 fn validate_redirect_uris(uris: &[String]) -> Result<Vec<String>, (&'static str, String)> {
     if uris.is_empty() {
         return Err((
             "invalid_redirect_uri",
             "the request lists no redirect URI".into(),
+        ));
+    }
+    if !within_registration_limits("", uris) {
+        return Err((
+            "invalid_redirect_uri",
+            format!(
+                "at most {MAX_REDIRECT_URIS} redirect URIs of at most {MAX_REDIRECT_URI_LENGTH} bytes each are accepted"
+            ),
         ));
     }
     for uri in uris {
@@ -1385,6 +1431,13 @@ fn validate_one_redirect_uri(uri: &str) -> Result<(), (&'static str, String)> {
 /// The grant types, the response types and the auth method of a registration stay inside
 /// what the server supports.
 fn validate_client_metadata(body: &RegistrationBody) -> Result<(), (&'static str, String)> {
+    let name = body.client_name.as_deref().unwrap_or_default();
+    if !within_registration_limits(name, &[]) {
+        return Err((
+            "invalid_client_metadata",
+            format!("the client name holds more than {MAX_CLIENT_NAME_LENGTH} bytes"),
+        ));
+    }
     let grants = body.grant_types.clone().unwrap_or_else(|| {
         vec![
             "authorization_code".to_string(),
@@ -1923,6 +1976,46 @@ mod tests {
         assert!(auth.dynamic_client(&extra_id).is_some());
         assert!(auth.dynamic_client(&c0_id).is_some());
         assert!(auth.dynamic_client(&c1_id).is_none());
+    }
+
+    /// The attack: before the limits, anyone could store a client with thousands of redirect
+    /// URIs, and every start loaded it into memory again. Such a row stays in the database only.
+    #[tokio::test]
+    async fn a_stored_client_above_the_limits_is_not_loaded() -> anyhow::Result<()> {
+        let dir = TempDir(std::env::temp_dir().join(format!("mcp-big-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir.0)?;
+        let db_path = dir.0.join("clients.db");
+        let auth = McpAuthorizations::open(&db_path).await?;
+        let pool = auth.pool.clone().expect("a database");
+        let uri = "https://client.example.com/callback".to_string();
+        let huge = vec![format!("{uri}?{}", "a".repeat(200_000))];
+        let stored = [
+            ("mcp-small", vec![uri.clone(); MAX_REDIRECT_URIS]),
+            ("mcp-big", vec![uri.clone(); 11]),
+            ("mcp-huge", huge),
+        ];
+        for (id, redirect_uris) in stored {
+            let client = McpClientConfig {
+                id: id.to_string(),
+                name: "client".to_string(),
+                redirect_uris,
+            };
+            db_save_client(&pool, &client).await?;
+        }
+        drop(auth);
+
+        let reopened = McpAuthorizations::open(&db_path).await?;
+        assert!(reopened.dynamic_client("mcp-small").is_some());
+        assert!(reopened.dynamic_client("mcp-big").is_none());
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM mcp_clients ORDER BY id")
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(
+            ids,
+            ["mcp-small"],
+            "the oversized rows stay in the database"
+        );
+        Ok(())
     }
 
     #[tokio::test]

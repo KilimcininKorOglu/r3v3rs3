@@ -832,6 +832,62 @@ async fn a_registration_without_a_redirect_uri_is_refused() -> anyhow::Result<()
     .await
 }
 
+/// The attack: anyone on the network registers clients with thousands of long redirect URIs or
+/// a huge name, and the server keeps all of them in memory and in the database. Source: RFC 7591
+/// section 5, the server protects the registration endpoint against oversized client metadata.
+#[tokio::test]
+async fn an_oversized_registration_is_refused() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-dcr-oversized")?;
+    with_admin(&dir.0, |addr| async move {
+        let uri = "https://client.example.com/callback";
+        let cases = [
+            (
+                json!({ "redirect_uris": vec![uri; 11] }),
+                400,
+                "invalid_redirect_uri",
+            ),
+            (
+                json!({ "redirect_uris": [format!("{uri}?{}", "a".repeat(2048))] }),
+                400,
+                "invalid_redirect_uri",
+            ),
+            (
+                json!({ "client_name": "n".repeat(257), "redirect_uris": [uri] }),
+                400,
+                "invalid_client_metadata",
+            ),
+            (
+                json!({ "client_name": "n".repeat(64 * 1024), "redirect_uris": [uri] }),
+                413,
+                "",
+            ),
+        ];
+        let client = Client::new();
+        for (body, status, error) in cases {
+            let response = client
+                .post(format!("http://{addr}/oauth/register"))
+                .json(&body)
+                .send()
+                .await?;
+            assert_eq!(response.status().as_u16(), status);
+            // RFC 7591 section 3.2.2 names the error codes of a refused registration.
+            let text = response.text().await?;
+            assert!(text.contains(error), "{status}: {text}");
+        }
+
+        // A registration at the limits is accepted, so the limits refuse no real client.
+        let body = json!({ "client_name": "n".repeat(256), "redirect_uris": vec![uri; 10] });
+        let response = client
+            .post(format!("http://{addr}/oauth/register"))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        Ok(())
+    })
+    .await
+}
+
 /// Completes the authorization flow and returns an access token with the edit scope.
 async fn access_token(addr: &SocketAddr) -> anyhow::Result<String> {
     access_token_for(addr, "admin", "password").await
