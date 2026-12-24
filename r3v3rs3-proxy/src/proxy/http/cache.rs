@@ -26,7 +26,7 @@ use std::{
     task::{Context, Poll, ready},
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, futures::OwnedNotified};
 use tracing::{debug, warn};
 
 type ProxyBody = BoxBody<Bytes, anyhow::Error>;
@@ -123,7 +123,7 @@ impl HttpCache {
     fn start_flight(self: &Arc<Self>, key: &str) -> Flight {
         let mut flights = lock(&self.in_flight);
         if let Some(notify) = flights.get(key) {
-            Flight::Follower(notify.clone())
+            Flight::Follower(notify.clone().notified_owned())
         } else {
             let notify = Arc::new(Notify::new());
             flights.insert(key.to_string(), notify.clone());
@@ -685,7 +685,9 @@ impl CacheRequest {
 
 enum Flight {
     Leader(FlightGuard),
-    Follower(Arc<Notify>),
+    /// Resolves when the leader ends. It is created under the lock of `in_flight`, and the leader
+    /// notifies under the same lock, so a leader that ends before the first poll still counts.
+    Follower(OwnedNotified),
 }
 
 struct FlightGuard {
@@ -852,11 +854,14 @@ async fn find_stored(cache: &CacheRequest) -> Option<Arc<CachedResponse>> {
     }
 }
 
-async fn wait_for_flight(cache: &CacheRequest, notify: Arc<Notify>) -> Option<Response<ProxyBody>> {
+async fn wait_for_flight(
+    cache: &CacheRequest,
+    leader_end: OwnedNotified,
+) -> Option<Response<ProxyBody>> {
     if let Some(stored) = cache.stored().filter(|entry| entry.is_fresh()) {
         return Some(cache.respond(&stored));
     }
-    let _ = tokio::time::timeout(Duration::from_secs(10), notify.notified()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), leader_end).await;
     let stored = cache.stored()?;
     if stored.is_fresh() {
         Some(cache.respond(&stored))
@@ -911,8 +916,8 @@ pub async fn fetch(
         return Ok(cache.respond_stale(entry));
     }
     match cache.cache.start_flight(&cache.key) {
-        Flight::Follower(notify) => {
-            if let Some(res) = wait_for_flight(&cache, notify).await {
+        Flight::Follower(leader_end) => {
+            if let Some(res) = wait_for_flight(&cache, leader_end).await {
                 return Ok(res);
             }
             fetch_upstream(upstream, req, &cache, stored, None).await
@@ -1526,6 +1531,24 @@ mod tests {
 
         let flight3 = cache.start_flight("stampede-key");
         assert!(matches!(flight3, Flight::Leader(_)));
+    }
+
+    /// The requirement: a request waits for another one only while that one runs. The leader ends
+    /// after the follower joined and before it waits, and its response was not stored, so only the
+    /// signal itself can end the wait.
+    #[tokio::test]
+    async fn a_follower_does_not_wait_for_a_leader_that_already_ended() {
+        let cache = Arc::new(HttpCache::new(CacheConfig::default(), None));
+        let leader = cache.start_flight("ended-key");
+        let Flight::Follower(leader_end) = cache.start_flight("ended-key") else {
+            panic!("the first request did not become the leader");
+        };
+        drop(leader);
+        let mut get = Request::get("/").body(()).unwrap();
+        let req = CacheRequest::new(&cache, &mut get, "ended-key".into(), false).unwrap();
+        let limit = Duration::from_secs(1);
+        let waited = tokio::time::timeout(limit, wait_for_flight(&req, leader_end)).await;
+        assert!(matches!(waited, Ok(None)), "the follower still waits");
     }
 
     #[test]
