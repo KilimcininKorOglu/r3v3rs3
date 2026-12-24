@@ -84,7 +84,7 @@ mod mirror;
 pub mod page;
 pub mod pool;
 pub(crate) mod rate_limit;
-mod redact;
+pub(crate) mod redact;
 pub mod redirect;
 pub mod rewrite;
 mod rewriter;
@@ -1456,7 +1456,11 @@ where
     let client = route
         .client_ip
         .resolve(info.remote.ip(), req.headers(), &crate::cdn::table());
-    let action = format!("{} {}", req.method().as_str(), req.uri());
+    let action = format!(
+        "{} {}",
+        req.method().as_str(),
+        redact::redact_uri(&req.uri().to_string())
+    );
 
     let upstream = match check_route_access(
         route,
@@ -1852,8 +1856,9 @@ where
         response_rewriter
     };
 
-    info!(target: "r3v3rs3::access_log", remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, target = %req.uri());
-    let span: Span = span!(Level::INFO, "http", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, target = %req.uri());
+    let target = redact::redact_uri(&req.uri().to_string());
+    info!(target: "r3v3rs3::access_log", remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, target = %target);
+    let span: Span = span!(Level::INFO, "http", %resource_id, remote = %info.remote, peer = %info.peer, client = %client.ip, local = %info.local, action, target = %target);
 
     let stream_permit = match apply_stream_priority(route, &mut req, client.ip) {
         Ok(permit) => permit,

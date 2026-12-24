@@ -562,7 +562,7 @@ async fn the_live_stream_keeps_the_scope_of_the_account() -> anyhow::Result<()> 
 /// Every value below is a secret of a client; each carries `s3cr3t`, so one search finds a leak.
 const SECRET_QUERY: &str = "/search?q=public&token=s3cr3t-query&pass%77ord=s3cr3t-encoded&session=s3cr3t-session&page=2;passwd=s3cr3t-semicolon";
 const SECRET_REFERER: &str = "https://app.example.com/cb?state=referer-kept&code=s3cr3t-referer";
-const SECRET_LOCATION: &str = "/home?code=s3cr3t-location#access_token=s3cr3t-fragment";
+const SECRET_LOCATION: &str = "https://user:s3cr3t-userinfo@app.example.com/home?code=s3cr3t-location#access_token=s3cr3t-fragment";
 
 /// Bodies with their content type. The secrets of the first two can be found by name. The others
 /// have another format, are broken or do not match their content type.
@@ -688,4 +688,191 @@ async fn the_access_log_hides_the_secrets_of_a_request() -> anyhow::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// Checks that `shown` holds none of the test secrets and still holds every text of `kept`.
+fn assert_hides_secrets(shown: &str, kept: &[&str]) {
+    for text in kept {
+        assert!(shown.contains(text), "{text} is missing: {shown}");
+    }
+    assert!(!shown.contains("s3cr3t"), "{shown}");
+}
+
+/// The URL of an upstream server with a user name and a secret password.
+fn with_password(mut url: url::Url) -> anyhow::Result<String> {
+    url.set_username("user")
+        .map_err(|()| anyhow::anyhow!("no user name fits into {url}"))?;
+    url.set_password(Some("s3cr3t-userinfo"))
+        .map_err(|()| anyhow::anyhow!("no password fits into {url}"))?;
+    Ok(url.into())
+}
+
+/// The first open connection of the proxy, read by an account with only Read permission.
+async fn viewer_connection(
+    client: &Client,
+    addr: SocketAddr,
+    proxy_id: ShortId,
+) -> anyhow::Result<r3v3rs3_api::traffic::ActiveConnectionInfo> {
+    let viewer = login_when_allowed(addr, "viewer", "password").await?;
+    for _ in 0..50 {
+        let open = connections(client, addr, &viewer, Some(proxy_id)).await?;
+        if let Some(connection) = open.into_iter().next() {
+            return Ok(connection);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("the open connection is not listed")
+}
+
+/// Every account with Read permission lists the open connections. A browser cannot set a header on
+/// a WebSocket, so clients send the token in the URL, and the list must not show it. The password
+/// of the upstream server must not reach the list either.
+#[tokio::test]
+async fn the_connection_list_hides_the_secrets_of_a_url() -> anyhow::Result<()> {
+    use axum::extract::ws::{WebSocket, WebSocketUpgrade};
+
+    let dir = TempDir::new("connection-secrets")?;
+    let keep_open =
+        |mut socket: WebSocket| async move { while let Some(Ok(_)) = socket.recv().await {} };
+    let upstream = common::serve_http_upstream(axum::Router::new().route(
+        "/ws",
+        axum::routing::any(move |ws: WebSocketUpgrade| async move { ws.on_upgrade(keep_open) }),
+    ))
+    .await?;
+    let upstream_port = upstream.port_or_known_default().unwrap_or_default();
+    let port = alloc_tcp_port().await?;
+    let proxy = r3v3rs3_api::proxy::HttpProxy {
+        routes: vec![common::http_route("/", &with_password(upstream)?, None)],
+        upgrade_insecure: false,
+        ..Default::default()
+    };
+    let storage = accounts()
+        .ports(vec![common::http_port_entry("p", &port)])
+        .proxies(vec![common::http_proxy_entry("wsleak", "p", proxy)])
+        .build();
+
+    with_admin_storage(&dir.0, storage, |addr| async move {
+        let url = format!(
+            "ws://{}/ws?room=kept&access_token=s3cr3t-query",
+            port.socket_addr()
+        );
+        let (socket, _) = tokio_tungstenite::connect_async(url).await?;
+        let listed = viewer_connection(&Client::new(), addr, "wsleak".parse()?).await?;
+        drop(socket);
+        let shown = serde_json::to_string(&listed)?;
+        assert_hides_secrets(&shown, &["/ws?room=kept", &format!(":{upstream_port}/")]);
+        Ok(())
+    })
+    .await
+}
+
+/// Collects the log lines of a test.
+#[derive(Clone, Default)]
+struct LogLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogLines {
+    fn text(&self) -> anyhow::Result<String> {
+        let bytes = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("a writer of the log failed"))?;
+        Ok(String::from_utf8(bytes.clone())?)
+    }
+}
+
+impl std::io::Write for LogLines {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("a writer of the log failed"))?
+            .extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Sends the log lines of the current thread to `lines` until the guards are dropped. While
+/// `tracing` knows only one subscriber, another test thread without one turns a log line off for
+/// all threads when it reaches the line first, so a second subscriber lives next to it.
+fn capture_log(lines: &LogLines) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(LevelFilter::INFO)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (second, tracing::subscriber::set_default(subscriber))
+}
+
+/// A proxy that tries a server that refuses the connection first, and then the live one. Both
+/// server URLs hold a password.
+async fn retrying_proxy() -> anyhow::Result<r3v3rs3_api::proxy::HttpProxy> {
+    use r3v3rs3_api::upstream::{LoadBalancing, RetryOn, RetryPolicy};
+
+    let closed = with_password(common::closed_tcp_port().http_url("/"))?;
+    let mut route = common::http_route("/", &closed, None);
+    let live = axum::Router::new().fallback(|| async { "live" });
+    let live = with_password(common::serve_http_upstream(live).await?)?.parse()?;
+    route.servers.push(r3v3rs3_api::proxy::Server::new(live));
+    Ok(r3v3rs3_api::proxy::HttpProxy {
+        routes: vec![route],
+        upgrade_insecure: false,
+        load_balancing: LoadBalancing::First,
+        retry: RetryPolicy {
+            attempts: 2,
+            retry_on: vec![RetryOn::Connect],
+            replay_body_limit: 0,
+        },
+        ..Default::default()
+    })
+}
+
+/// The status of a proxy with the state of its upstream servers, read by an account with only Read
+/// permission.
+async fn viewer_status(client: &Client, addr: SocketAddr, id: &str) -> anyhow::Result<String> {
+    let viewer = login_when_allowed(addr, "viewer", "password").await?;
+    let url = format!("http://{addr}/api/proxies/{id}/status");
+    let res = client.get(url).header(COOKIE, viewer).send().await?;
+    Ok(res.error_for_status()?.text().await?)
+}
+
+/// The log goes into files and into the database that every account with Read permission reads, so
+/// the secrets of a request URL and the password of an upstream server must not reach it. The
+/// status of the proxy names the same upstream servers to the same accounts.
+#[tokio::test]
+async fn the_proxy_log_hides_the_secrets_of_a_url() -> anyhow::Result<()> {
+    let dir = TempDir::new("log-secrets")?;
+    let proxy = retrying_proxy().await?;
+    let port = alloc_tcp_port().await?;
+    let storage = accounts()
+        .ports(vec![common::http_port_entry("p", &port)])
+        .proxies(vec![common::http_proxy_entry("logleak", "p", proxy)])
+        .build();
+
+    // The server runs on the thread of the test, so the subscriber of the thread gets its lines.
+    let lines = LogLines::default();
+    let _capture = capture_log(&lines);
+    with_admin_storage(&dir.0, storage, |addr| async move {
+        let client = Client::new();
+        let url = port.http_url("/search?q=kept&access_token=s3cr3t-query");
+        assert_eq!(client.get(url).send().await?.text().await?, "live");
+        let status = viewer_status(&client, addr, "logleak").await?;
+        assert_hides_secrets(&status, &["localhost:1/"]);
+        Ok(())
+    })
+    .await?;
+
+    let kept = [
+        "upstream server is unhealthy",
+        "retrying the request",
+        "action=",
+        "target=",
+        "q=kept",
+    ];
+    assert_hides_secrets(&lines.text()?, &kept);
+    Ok(())
 }

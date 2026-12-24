@@ -1,6 +1,7 @@
 use super::{AuthContext, AuthRejection};
 use crate::hyper_tls::client::HttpsConnector;
 use crate::proxy::http::error::ProxyError;
+use crate::proxy::http::redact::redact_uri;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::{
@@ -106,18 +107,19 @@ pub fn is_loopback_host(host: &str) -> bool {
 
 impl ForwardAuthenticator {
     pub fn new(config: ForwardAuth, tls_client_config: Arc<ClientConfig>) -> Self {
+        let shown = redact_uri(config.url.0.as_str());
         let url = match Uri::from_str(config.url.0.as_str()) {
             Ok(uri) => {
                 let prohibited = uri.host().map(is_cloud_metadata_host).unwrap_or(true);
                 if prohibited {
-                    error!(url = %config.url, "forbidden forward auth url (cloud metadata)");
+                    error!(url = %shown, "forbidden forward auth url (cloud metadata)");
                     None
                 } else {
                     Some(uri)
                 }
             }
             Err(err) => {
-                error!(url = %config.url, %err, "invalid forward auth url, every request is rejected");
+                error!(url = %shown, %err, "invalid forward auth url, every request is rejected");
                 None
             }
         };

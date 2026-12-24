@@ -139,6 +139,8 @@ The log directory holds these files and `log.db`, the database of the log page a
 
 Set the log level with the `R3V3RS3_LOG_LEVEL`, `R3V3RS3_ACCESS_LOG_LEVEL` environment variable or the `--log-level`, `--access-log-level` command-line option. The default level is `info`, and `off` turns a log off. `R3V3RS3_LOG_FORMAT` or `--log-format` selects `text` (the default) or `json` for both logs.
 
+Both logs show the URL of a proxied request or of an upstream server with `[REDACTED]` in the place of its secrets, and so does the state of the upstream servers in the proxy status: the user name and the password before the host, and every field with a [secret name](#webui-traffic-view) in the query string.
+
 ## Live Access Log Streaming & Traffic Inspection
 
 In addition to writing file logs, r3v3rs3 includes an in-memory real-time access log ring buffer and streaming engine. HTTP and WebSocket requests flowing through reverse proxies are captured with status codes, latencies, client IPs, hosts, paths, and methods.
@@ -157,7 +159,7 @@ The panel provides an interactive live traffic dashboard accessible at `/traffic
   - **Overview**: Core request metadata including client IP, GeoIP country, HTTP protocol, latency, timestamp, status, and matched proxy route.
   - **Headers**: Structured key-value table of both incoming client request headers and outgoing upstream response headers.
   - **Payload**: Inspect buffered request bodies (up to 16 KB) with a one-click toggle between syntax-formatted JSON and raw text view. Only a valid body with the content type `application/json`, `*+json` or `application/x-www-form-urlencoded` is stored. For any other body, such as XML, a file upload or plain text, the tab stays empty, and a replay or a copied cURL command sends the request without its body.
-  - **Hidden secrets**: Every account with Read permission sees the access log, so r3v3rs3 stores `[REDACTED]` instead of a secret. This covers the headers `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`, every header with a secret name, and every field with a secret name in a JSON body, in a form body, and in the query string or the fragment of a URL (the request URL and the URLs in headers such as `Referer` and `Location`). A field name is percent-decoded before the check. A name is secret in these cases:
+  - **Hidden secrets**: Every account with Read permission sees the access log, so r3v3rs3 stores `[REDACTED]` instead of a secret. This covers the headers `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`, every header with a secret name, and every field with a secret name in a JSON body, in a form body, and in the query string or the fragment of a URL (the request URL and the URLs in headers such as `Referer` and `Location`). The user name and the password before the host of a URL are hidden too. A field name is percent-decoded before the check. A name is secret in these cases:
     - It contains `password`, `secret`, `token`, `apikey`, `api_key` or `credential` anywhere.
     - One of its words is `session`, `auth`, `otp`, `code`, `passwd`, `pwd` or `jwt`, or it contains the words `access key`, `private key` or `api key`. A change of case and every character that is not a letter separate two words. So `auth_code`, `sessionId` and `postal_code` are hidden, and `author` stays visible. A name without a separator, such as `sessionid`, stays visible too.
   - **Replay & cURL Console**: One-click **Copy as cURL** button generating fully escaped, production-accurate CLI commands, and a live **Replay Request** trigger to re-dispatch captured requests directly to upstream endpoints or custom URLs with live status and round-trip latency measurements.
@@ -176,7 +178,7 @@ The traffic endpoints are protected by session authentication and respect multi-
 
 In addition to short-lived request logs, r3v3rs3 tracks active long-lived connections and streams in real time across reverse proxies:
 - **Protocols Tracked**: WebSocket connections, HTTP Upgrades, Server-Sent Events (SSE), and raw TCP proxy sessions.
-- **Real-Time Telemetry**: Tracks client address, target upstream, active uptime, bytes sent, bytes received, and instantaneous transfer rate (bytes per second).
+- **Real-Time Telemetry**: Tracks client address, target upstream, active uptime, bytes sent, bytes received, and instantaneous transfer rate (bytes per second). The secrets in the URL of the target upstream are hidden, as in the logs.
 - **Graceful Termination**: Terminate runaway or rogue connections immediately via WebUI, CLI, or MCP. WebSocket streams receive clean closure frames and TCP sockets are closed gracefully.
 
 #### WebUI

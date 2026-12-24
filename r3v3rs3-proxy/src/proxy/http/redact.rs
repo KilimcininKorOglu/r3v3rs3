@@ -1,5 +1,6 @@
 //! Hides the secrets of a request before it is recorded. Every account with Read permission reads
-//! the traffic log, so a credential of a client must not reach it.
+//! the traffic log, the proxy log, the connection list and the proxy status, so a credential must
+//! not reach them.
 
 use serde_json::Value;
 
@@ -73,16 +74,37 @@ fn words(name: &str) -> Vec<&str> {
     words
 }
 
-/// The URI, or a text that holds one, with the value of each secret field of its query string and
-/// its fragment replaced. An OAuth redirect carries its tokens in either of them.
-pub(super) fn redact_uri(uri: &str) -> String {
+/// The URI, or a text that holds one, with its userinfo and the value of each secret field of its
+/// query string and its fragment replaced. An OAuth redirect carries its tokens in either of them.
+pub(crate) fn redact_uri(uri: &str) -> String {
+    let uri = redact_userinfo(uri);
     match uri.find(['?', '#']) {
         Some(at) => {
             let (path, fields) = uri.split_at(at + 1);
             format!("{path}{}", redact_fields(fields))
         }
-        None => uri.to_string(),
+        None => uri,
     }
+}
+
+/// Hides the `user:password` that stands before the last `@` of an authority. An authority starts
+/// after `://` and ends before the path, the query string or the fragment (RFC 3986 section 3.2),
+/// and in a text also before a space.
+fn redact_userinfo(text: &str) -> String {
+    let mut parts = text.split("://");
+    let mut shown = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let end = part.find(['/', '?', '#', ' ']).unwrap_or(part.len());
+        shown.push_str("://");
+        match part[..end].rfind('@') {
+            Some(at) => {
+                shown.push_str(REDACTED);
+                shown.push_str(&part[at..]);
+            }
+            None => shown.push_str(part),
+        }
+    }
+    shown
 }
 
 fn redact_fields(fields: &str) -> String {
@@ -247,6 +269,43 @@ mod tests {
             ("/a?author=x", "/a?author=x"),
         ] {
             assert_eq!(redact_uri(uri), shown);
+        }
+    }
+
+    /// RFC 3986 section 3.2.1: the userinfo stands before the `@` of the authority. An `@` anywhere
+    /// else is no credential.
+    #[test]
+    fn a_uri_shows_no_userinfo() {
+        for (uri, shown) in [
+            (
+                "http://u:p@127.0.0.1:80/x?token=t&q=1",
+                "http://[REDACTED]@127.0.0.1:80/x?token=[REDACTED]&q=1",
+            ),
+            (
+                "https://u:p@w@example.com",
+                "https://[REDACTED]@example.com",
+            ),
+            (
+                "https://token@example.com/",
+                "https://[REDACTED]@example.com/",
+            ),
+            (
+                "/go?next=https://u:p@example.com/",
+                "/go?next=https://[REDACTED]@example.com/",
+            ),
+        ] {
+            assert_eq!(redact_uri(uri), shown);
+        }
+        for uri in [
+            "user@example.com",
+            "/users/@me",
+            "/a?to=a@example.com",
+            "/a//b@c/d",
+            "https://example.com/@u?x=1",
+            "https://example.com?to=a@example.com",
+            "bot (+https://example.com a@example.com)",
+        ] {
+            assert_eq!(redact_uri(uri), uri);
         }
     }
 

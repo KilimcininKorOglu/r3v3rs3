@@ -37,6 +37,7 @@ use super::body_limit::BodyLimit;
 use super::body_progress::{BodyProgress, read_whole};
 use super::client_ip::ProxiedClient;
 use super::mirror::Mirror;
+use super::redact::redact_uri;
 use super::rewrite::Rewrite;
 
 type ProxyBody = BoxBody<Bytes, anyhow::Error>;
@@ -739,7 +740,8 @@ impl Upstream {
                 break;
             };
             if attempt > 1 {
-                warn!(uri = %req.uri(), attempt, "retrying the request on the next upstream server");
+                let uri = redact_uri(&req.uri().to_string());
+                warn!(%uri, attempt, "retrying the request on the next upstream server");
             }
             let index = permit.index();
             result = self.attempt(req, permit).await;
@@ -1189,7 +1191,7 @@ async fn upgrade_connection(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown")
         .to_string();
-    let upstream_addr = req.uri().to_string();
+    let upstream_addr = redact_uri(&req.uri().to_string());
     let proxy_id = req
         .extensions()
         .get::<crate::proxy::connection_tracker::TrackedProxy>()

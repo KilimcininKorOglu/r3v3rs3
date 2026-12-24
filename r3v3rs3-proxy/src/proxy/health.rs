@@ -1,5 +1,6 @@
 use crate::clock::MAX_DURATION;
 use crate::proxy::http::pool::ConnectionPool;
+use crate::proxy::http::redact::redact_uri;
 use crate::proxy::proxy_protocol;
 use crate::proxy::registry::WeakRegistry;
 use fnv::FnvHasher;
@@ -932,12 +933,12 @@ impl UpstreamGroup {
         let now = Instant::now();
         match breaker.record(&self.circuit_breaker, trial, failure.is_some(), now) {
             Some(CircuitState::Open) => warn!(
-                server = self.addr(index),
+                server = self.shown_addr(index),
                 error = failure,
                 "the circuit of the upstream server is open"
             ),
             Some(CircuitState::Closed) => info!(
-                server = self.addr(index),
+                server = self.shown_addr(index),
                 "the circuit of the upstream server is closed"
             ),
             _ => {}
@@ -995,7 +996,7 @@ impl UpstreamGroup {
         }
         if health.is_healthy(now) {
             warn!(
-                server = self.addr(index),
+                server = self.shown_addr(index),
                 failures = health.failures,
                 error,
                 "upstream server is unhealthy"
@@ -1014,7 +1015,7 @@ impl UpstreamGroup {
             Ok(()) => {
                 if health.check_failed {
                     info!(
-                        server = self.addr(index),
+                        server = self.shown_addr(index),
                         "upstream server passed the active health check"
                     );
                 }
@@ -1023,7 +1024,7 @@ impl UpstreamGroup {
             Err(error) => {
                 if !health.check_failed {
                     warn!(
-                        server = self.addr(index),
+                        server = self.shown_addr(index),
                         error, "upstream server failed the active health check"
                     );
                 }
@@ -1078,7 +1079,7 @@ impl UpstreamGroup {
                     })
                     .unwrap_or((0, 0, None, 0));
                 Some(UpstreamHealth {
-                    addr: member.addr.clone(),
+                    addr: redact_uri(&member.addr),
                     weight: member.weight,
                     circuit,
                     healthy: health.is_healthy(now),
@@ -1098,6 +1099,11 @@ impl UpstreamGroup {
         self.members
             .get(index)
             .map_or("", |member| member.addr.as_str())
+    }
+
+    /// The address for the log, without the credentials of the server URL.
+    fn shown_addr(&self, index: usize) -> String {
+        redact_uri(self.addr(index))
     }
 
     fn weight(&self, index: usize) -> u16 {

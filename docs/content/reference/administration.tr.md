@@ -139,6 +139,8 @@ Log dizini bu dosyaları ve log sayfasıyla denetim kaydının veritabanı olan 
 
 Log seviyesini değiştirmek için `R3V3RS3_LOG_LEVEL`, `R3V3RS3_ACCESS_LOG_LEVEL` ortam değişkenlerini veya `--log-level`, `--access-log-level` komut satırı seçeneklerini kullanın. Varsayılan seviye `info` olur. `off` log'u kapatır. `R3V3RS3_LOG_FORMAT` veya `--log-format` iki log için `text` (varsayılan) veya `json` biçimini seçer.
 
+İki log da proxy'den geçen isteğin veya upstream sunucunun URL'sini gösterirken secret'ların yerine `[REDACTED]` yazar. Proxy durumundaki upstream sunucu adresleri de aynı şekilde gösterilir. Host'tan önceki kullanıcı adı ve parola ile sorgu dizgisinde [adı secret sayılan](#webui-trafik-akisi-paneli) her alanın değeri gizlenir.
+
 ## Gerçek Zamanlı Trafik Akışı ve Canlı Erişim Logu
 
 r3v3rs3, dosya loglarının yanı sıra bellek içi (in-memory) gerçek zamanlı bir erişim logu halka arabelleği (ring buffer) ve canlı akış motoru barındırır. Ters proxy üzerinden geçen HTTP ve WebSocket istekleri; durum kodları, gecikme süreleri, istemci IP'leri, host, yol ve HTTP metotlarıyla anlık olarak yakalanır.
@@ -157,7 +159,7 @@ Yönetim paneli üzerinde `/traffic` adresinden ve proxy detay sayfalarından er
   - **Genel Bakış (Overview)**: İstemci IP adresi, GeoIP ülkesi, HTTP protokolü, yanıt gecikmesi, zaman damgası, durum kodu ve eşleşen proxy rotası gibi temel istek meta verileri.
   - **Başlıklar (Headers)**: Gelen istemci istek başlıklarının ve giden sunucu yanıt başlıklarının yapılandırılmış anahtar-değer tablosu.
   - **Yük/Gövde (Payload)**: Arabelleğe alınan istek gövdelerini (16 KB'a kadar) biçimlendirilmiş JSON ve ham metin görünümleri arasında tek tıkla geçiş yaparak inceleme. Yalnızca içerik türü `application/json`, `*+json` veya `application/x-www-form-urlencoded` olan geçerli gövdeler saklanır. XML, dosya yükleme veya düz metin gibi diğer gövdelerde bu sekme boş kalır. Bu istekler tekrarlandığında veya cURL olarak kopyalandığında gövdesiz gönderilir.
-  - **Gizlenen secret değerleri**: Access log'u Read yetkisi olan her hesap görür. Bu yüzden r3v3rs3 bir secret yerine `[REDACTED]` saklar. Bu kural `Authorization`, `Proxy-Authorization`, `Cookie` ve `Set-Cookie` header'larına ve adı secret sayılan her header'a uygulanır. JSON gövdesinde, form gövdesinde ve bir URL'nin sorgu dizgisinde veya fragment'ında adı secret sayılan her alanın değeri de gizlenir. İsteğin URL'si ile `Referer` ve `Location` gibi header'lardaki URL'ler buna dahildir. Alan adı denetlenmeden önce percent-decode edilir. Bir ad şu durumlarda secret sayılır:
+  - **Gizlenen secret değerleri**: Access log'u Read yetkisi olan her hesap görür. Bu yüzden r3v3rs3 bir secret yerine `[REDACTED]` saklar. Bu kural `Authorization`, `Proxy-Authorization`, `Cookie` ve `Set-Cookie` header'larına ve adı secret sayılan her header'a uygulanır. JSON gövdesinde, form gövdesinde ve bir URL'nin sorgu dizgisinde veya fragment'ında adı secret sayılan her alanın değeri de gizlenir. İsteğin URL'si ile `Referer` ve `Location` gibi header'lardaki URL'ler buna dahildir. URL'de host'tan önce yazılan kullanıcı adı ve parola da gizlenir. Alan adı denetlenmeden önce percent-decode edilir. Bir ad şu durumlarda secret sayılır:
     - Adın herhangi bir yerinde `password`, `secret`, `token`, `apikey`, `api_key` veya `credential` geçer.
     - Adın kelimelerinden biri `session`, `auth`, `otp`, `code`, `passwd`, `pwd` veya `jwt` olur ya da adda `access key`, `private key` veya `api key` kelimeleri yan yana geçer. Büyük-küçük harf değişimi ve harf olmayan her karakter iki kelimeyi ayırır. Bu yüzden `auth_code`, `sessionId` ve `postal_code` gizlenir, `author` görünür kalır. `sessionid` gibi ayırıcısı olmayan bir ad da görünür kalır.
   - **Tekrarlama & cURL Konsolu (Replay)**: Uç birim için güvenli kaçış karakterleriyle oluşturulmuş **cURL Olarak Kopyala** butonu ve yakalanan istekleri doğrudan kaynak sunuculara veya özel bir URL'ye yeniden gönderen, yanıt durumunu ve gidiş-dönüş gecikme süresini anında ölçen **İsteği Tekrarla** konsolu.
@@ -176,7 +178,7 @@ Trafik uç noktaları oturum doğrulaması ile korunur ve çok kiracılı proxy 
 
 Kısa ömürlü istek loglarına ek olarak r3v3rs3, reverse proxy'ler üzerindeki aktif uzun ömürlü bağlantıları ve akışları gerçek zamanlı olarak takip eder:
 - **İzlenen Protokoller**: WebSocket bağlantıları, HTTP Upgrades, Server-Sent Events (SSE) ve ham TCP proxy oturumları.
-- **Gerçek Zamanlı Telemetri**: İstemci adresi, hedef upstream, aktif süre, gönderilen bayt, alınan bayt ve anlık aktarım hızı (saniye başına bayt).
+- **Gerçek Zamanlı Telemetri**: İstemci adresi, hedef upstream, aktif süre, gönderilen bayt, alınan bayt ve anlık aktarım hızı (saniye başına bayt). Hedef upstream'in URL'sindeki secret'lar log'lardaki gibi gizlenir.
 - **Zarif Kapatma**: Güvenliği tehdit eden veya kaynak tüketen bağlantıları WebUI, CLI veya MCP üzerinden derhal sonlandırın. WebSocket akışlarına temiz kapatma frame'leri gönderilir, TCP soketleri iki yönlü kapatılır.
 
 #### WebUI

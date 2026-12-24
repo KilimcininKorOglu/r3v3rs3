@@ -1,5 +1,6 @@
 //! Answers a route with its fixed redirect or status instead of an upstream server.
 
+use super::redact::redact_uri;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::header::{CONTENT_TYPE, HeaderValue, LOCATION};
@@ -26,7 +27,7 @@ fn redirect_response<B>(redirect: &FixedRedirect, req: &Request<B>) -> Response<
     };
     let Ok(value) = HeaderValue::from_str(&location) else {
         warn!(
-            location,
+            location = redact_uri(&location),
             "the fixed redirect target is not a valid header value"
         );
         return response(StatusCode::INTERNAL_SERVER_ERROR, Bytes::new());
