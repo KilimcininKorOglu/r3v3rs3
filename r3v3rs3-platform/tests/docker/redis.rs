@@ -381,13 +381,61 @@ ln \"$d/$(awk '$6 == \"i\" {print $2}' $d/appendonly.aof.manifest)\" $k && touch
     Ok(())
 }
 
+/// Cancels the shutdown token of a base backup while Redis rewrites the AOF. Redis waits after
+/// each key that it writes (`rdb-key-save-delay`, in microseconds), so the rewrite lasts five
+/// seconds. The user's decision: a shutdown stops a running backup, so the base backup must not
+/// wait for the end of the rewrite.
+async fn shut_down_during_a_base_backup(
+    platform: &Arc<Platform>,
+    id: ShortId,
+) -> anyhow::Result<()> {
+    let set = cli(platform, id, "CONFIG SET rdb-key-save-delay 5000000").await?;
+    ensure!(set == "OK", "CONFIG SET answered {set}");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let (worker, token) = (platform.clone(), stop.clone());
+    let base = tokio::spawn(async move { worker.take_base_backup(id, &token).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = cli(platform, id, "INFO persistence").await?;
+        if state.contains("aof_rewrite_in_progress:1") {
+            break;
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "no rewrite: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(3), base).await;
+    let err = stopped
+        .context("the base backup waits for the rewrite")??
+        .err()
+        .context("the base backup succeeded")?;
+    let cause = err.downcast_ref::<r3v3rs3_api::error::Error>();
+    ensure!(
+        matches!(cause, Some(r3v3rs3_api::error::Error::PlatformDisabled)),
+        "{err:#}"
+    );
+    cli(platform, id, "CONFIG SET rdb-key-save-delay 0").await?;
+    Ok(())
+}
+
 /// A base backup that a stop of the server cut after its rewrite of the AOF loses nothing: the
 /// link holds every byte of the old incr file, and the new incr file every write since the
 /// rewrite. So a target before the cut and a target between the cut and the next pull are both
 /// recovered, as in an archive without the cut (the promise of a point-in-time recovery).
-async fn finish_an_interrupted_base(platform: &Arc<Platform>, name: &str) -> anyhow::Result<()> {
+async fn finish_an_interrupted_base(
+    platform: &Arc<Platform>,
+    name: &str,
+    by_shutdown: bool,
+) -> anyhow::Result<()> {
     let (db, target_time) = six_items(platform, name).await?;
-    interrupt_a_base_backup(platform, db.id).await?;
+    if by_shutdown {
+        shut_down_during_a_base_backup(platform, db.id).await?;
+    } else {
+        interrupt_a_base_backup(platform, db.id).await?;
+    }
     let seventh = push(platform, db.id, 7).await?;
     // The pull runs later than the target below, so a base backup that carries the time of its
     // completion would lie after that target.
@@ -403,8 +451,13 @@ async fn finish_an_interrupted_base(platform: &Arc<Platform>, name: &str) -> any
         after == "1,2,3,4,5,6,7",
         "the branch after the cut holds {after}"
     );
+    kept_link_is_gone(platform, db.id).await
+}
+
+/// A finished base backup leaves no link to the old incr file in the data directory.
+async fn kept_link_is_gone(platform: &Arc<Platform>, id: ShortId) -> anyhow::Result<()> {
     let left = "ls -A /data";
-    let (_, container, runtime) = platform.database_container(db.id).await?;
+    let (_, container, runtime) = platform.database_container(id).await?;
     let command = vec!["sh".into(), "-c".into(), left.into()];
     let files = runtime.exec_capture(&container, command, vec![]).await?;
     let files = String::from_utf8_lossy(&files);
@@ -856,6 +909,16 @@ async fn redis_refuses_a_target_in_an_aof_gap_on_the_docker_engine() -> anyhow::
 async fn redis_finishes_an_interrupted_base_backup_on_the_docker_engine() -> anyhow::Result<()> {
     catalog();
     let (platform, _dir) = docker_platform().await?;
-    let run = finish_an_interrupted_base(&platform, &name()).await;
+    let run = finish_an_interrupted_base(&platform, &name(), false).await;
+    run.and(remove_apps(&platform).await)
+}
+
+#[tokio::test]
+#[ignore = "needs a Docker Engine; run with make test-runtime-docker"]
+async fn redis_finishes_a_base_backup_that_a_shutdown_stopped_on_the_docker_engine()
+-> anyhow::Result<()> {
+    catalog();
+    let (platform, _dir) = docker_platform().await?;
+    let run = finish_an_interrupted_base(&platform, &name(), true).await;
     run.and(remove_apps(&platform).await)
 }

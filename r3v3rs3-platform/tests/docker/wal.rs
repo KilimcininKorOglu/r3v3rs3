@@ -611,6 +611,139 @@ async fn postgres_puts_its_data_back_when_the_replay_fails_on_the_docker_engine(
     run.and(cleanup)
 }
 
+/// The output of a shell script in the container of the database.
+async fn shell(
+    runtime: &Arc<dyn super::runtime::ContainerRuntime>,
+    container: &r3v3rs3_api::container::ContainerName,
+    script: &str,
+) -> anyhow::Result<String> {
+    let command = ["sh", "-c", script].map(str::to_string).to_vec();
+    let out = runtime.exec_capture(container, command, vec![]).await?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// The processes of a dump in the container. The search itself names `awk`.
+const DUMP_PROCESSES: &str = "ps -o args | awk '/pg_dump/ && !/awk/'";
+
+/// The files of a dump in the container.
+const DUMP_FILES: &str = "ls /tmp | awk '/r3v3rs3-dump-/'";
+
+/// Runs `script` until its output passes `accept`, for at most 30 seconds.
+async fn wait_for_output(
+    runtime: &Arc<dyn super::runtime::ContainerRuntime>,
+    container: &r3v3rs3_api::container::ContainerName,
+    script: &str,
+    accept: impl Fn(&str) -> bool,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let out = shell(runtime, container, script).await?;
+        if accept(&out) {
+            return Ok(());
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "`{script}` still answers: {out}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Starts a backup that cannot end: a session that holds an exclusive lock on a table keeps
+/// `pg_dumpall` waiting (PostgreSQL manual, "Explicit Locking"). Returns once the dump runs.
+async fn start_an_endless_dump(
+    platform: &Arc<Platform>,
+    runtime: &Arc<dyn super::runtime::ContainerRuntime>,
+    container: &r3v3rs3_api::container::ContainerName,
+    id: ShortId,
+) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
+    sql(platform, id, "CREATE TABLE t (i int)").await?;
+    let holder = platform.clone();
+    // The session ends with the container.
+    tokio::spawn(async move {
+        let hold = "BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(120)";
+        sql(&holder, id, hold).await
+    });
+    let held = "psql -U postgres -tAc \"SELECT count(*) FROM pg_locks \
+WHERE relation = 't'::regclass AND mode = 'AccessExclusiveLock' AND granted\"";
+    wait_for_output(runtime, container, held, |out| out == "1").await?;
+    let worker = platform.clone();
+    let backup = tokio::spawn(async move { worker.run_backup(id).await.map(|_| ()) });
+    wait_for_output(runtime, container, DUMP_PROCESSES, |out| !out.is_empty()).await?;
+    wait_for_output(runtime, container, DUMP_FILES, |out| !out.is_empty()).await?;
+    Ok(backup)
+}
+
+/// The user's decision: a shutdown stops a running backup. No process and no file of the dump
+/// may stay in the container.
+async fn stop_a_running_dump(
+    platform: &Arc<Platform>,
+    runtime: &Arc<dyn super::runtime::ContainerRuntime>,
+    container: &r3v3rs3_api::container::ContainerName,
+    id: ShortId,
+) -> anyhow::Result<()> {
+    let backup = start_an_endless_dump(platform, runtime, container, id).await?;
+    let start = tokio::time::Instant::now();
+    platform.shutdown(Duration::from_secs(30)).await;
+    let elapsed = start.elapsed();
+    ensure!(elapsed < Duration::from_secs(20), "it took {elapsed:?}");
+    let err = backup.await?.err().context("the backup succeeded")?;
+    let disabled = err.downcast_ref::<r3v3rs3_api::error::Error>();
+    ensure!(
+        matches!(disabled, Some(r3v3rs3_api::error::Error::PlatformDisabled)),
+        "{err:#}"
+    );
+    let processes = shell(runtime, container, DUMP_PROCESSES).await?;
+    ensure!(processes.is_empty(), "the dump still runs: {processes}");
+    let left = shell(runtime, container, DUMP_FILES).await?;
+    ensure!(left.is_empty(), "the dump file stays: {left}");
+    Ok(())
+}
+
+/// Removes the container and the volumes of a database whose platform is closed.
+async fn remove_database(
+    container: &r3v3rs3_api::container::ContainerName,
+    db: &AppEntry,
+) -> anyhow::Result<()> {
+    let host = std::env::var("DOCKER_HOST").unwrap_or("unix:///var/run/docker.sock".into());
+    let docker = super::docker_runtime(&host)?;
+    super::runtime::ContainerRuntime::remove_container(&docker, container).await?;
+    for volume in [
+        format!("{}-data", db.name),
+        format!("r3v3rs3-wal-{}", db.id),
+    ] {
+        docker.remove_volume(&volume.parse()?).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a Docker Engine; run with make test-runtime-docker"]
+async fn a_shutdown_leaves_no_dump_in_the_container_on_the_docker_engine() -> anyhow::Result<()> {
+    catalog();
+    let (platform, _dir) = docker_platform().await?;
+    let name = format!("stop{}", hex::encode(rand::random::<[u8; 3]>()));
+    let db = match running_postgres(&platform, &name, PG17).await {
+        Ok(db) => db,
+        Err(err) => {
+            remove_apps(&platform).await?;
+            return Err(err);
+        }
+    };
+    let (_, container, runtime) = match platform.database_container(db.id).await {
+        Ok(found) => found,
+        Err(err) => {
+            remove_apps(&platform).await?;
+            return Err(err);
+        }
+    };
+    let run = stop_a_running_dump(&platform, &runtime, &container, db.id)
+        .await
+        .context("the shutdown during a dump");
+    let cleanup = remove_database(&container, &db).await;
+    run.and(cleanup)
+}
+
 #[tokio::test]
 #[ignore = "needs a Docker Engine; run with make test-runtime-docker"]
 async fn postgres_recovers_into_an_idle_period_on_the_docker_engine() -> anyhow::Result<()> {

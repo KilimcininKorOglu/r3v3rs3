@@ -7,7 +7,10 @@
 
 use super::Platform;
 use super::backup::{backup_id, gzip};
-use super::transfer::{Scratch, fetch_to_file, gunzip_file, gzip_file, push_file};
+use super::stop::{is_stopped, never};
+use super::transfer::{
+    Scratch, fetch_to_file, fetch_to_file_until, gunzip_file, gzip_file, gzip_file_until, push_file,
+};
 use crate::clock::unix_ms;
 use crate::config::file::write_atomic;
 use crate::runtime::ContainerRuntime;
@@ -27,6 +30,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The path of the archive volume inside a PostgreSQL container.
 pub(super) const WAL_ARCHIVE_PATH: &str = "/wal-archive";
@@ -327,10 +331,11 @@ impl std::fmt::Display for NotArchiving {
 }
 
 /// Whether a failed pull of the loop is an expected state rather than a fault: another job
-/// holds the database, or the database runs without the archive volume. Every other failure
-/// stops the archive and must reach the log.
+/// holds the database, the database runs without the archive volume, or the platform shuts
+/// down. Every other failure stops the archive and must reach the log.
 fn is_expected_pull_failure(err: &anyhow::Error) -> bool {
     err.downcast_ref::<NotArchiving>().is_some()
+        || is_stopped(err)
         || matches!(err.downcast_ref::<Error>(), Some(Error::AppBusy { .. }))
 }
 
@@ -480,19 +485,23 @@ impl Platform {
 
     /// Takes a physical base backup of the running server with `pg_basebackup`. The archive
     /// holds the WAL that the backup needs, so the backup carries none (`-X none`).
-    async fn take_base_backup_locked(&self, db_id: ShortId) -> anyhow::Result<BaseBackup> {
+    async fn take_base_backup_locked(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<BaseBackup> {
         let pg = self.pg_session(db_id).await?;
         let (start_wal, data_directory) = pg.base_start().await?;
         let scratch = Scratch::new(&self.base_dir(db_id).await?).await?;
         let archive = scratch.path("base.tar");
-        pg.basebackup_to(&archive).await?;
+        pg.basebackup_to(&archive, stop).await?;
         let start = BaseStart {
             log: start_wal,
             position: None,
             data_directory,
             taken_at: None,
         };
-        let base = self.store_base_file(db_id, start, &archive).await?;
+        let base = self.store_base_file(db_id, start, &archive, stop).await?;
         self.prune_base_backups(db_id).await?;
         Ok(base)
     }
@@ -504,11 +513,13 @@ impl Platform {
         db_id: ShortId,
         start: BaseStart,
         src: &Path,
+        stop: &CancellationToken,
     ) -> anyhow::Result<BaseBackup> {
         let dir = self.base_dir(db_id).await?;
         tokio::fs::create_dir_all(&dir).await?;
         let id = backup_id();
-        let (size, sha256) = gzip_file(src, &dir.join(format!("{id}.tar.gz"))).await?;
+        let stored = dir.join(format!("{id}.tar.gz"));
+        let (size, sha256) = gzip_file_until(src, &stored, stop).await?;
         let base = BaseBackup {
             id,
             created_at: start.taken_at.unwrap_or_else(unix_ms),
@@ -523,15 +534,20 @@ impl Platform {
         Ok(base)
     }
 
-    /// Takes a base backup of a database that archives its log.
-    pub(super) async fn take_base_backup(&self, db_id: ShortId) -> anyhow::Result<BaseBackup> {
+    /// Takes a base backup of a database that archives its log. It ends once `stop` is
+    /// cancelled; the caller then holds a job guard, so the shutdown waits for the cleanup.
+    pub(super) async fn take_base_backup(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<BaseBackup> {
         let app = self.app(db_id).await?;
         let _lock = self.lock_app(&app)?;
         match app.spec.database.as_deref() {
-            Some("mysql" | "mariadb") => self.take_binlog_base_locked(db_id).await,
-            Some("mongodb") => self.take_oplog_base_locked(db_id).await,
-            Some("redis") => self.take_aof_base_locked(db_id).await,
-            _ => self.take_base_backup_locked(db_id).await,
+            Some("mysql" | "mariadb") => self.take_binlog_base_locked(db_id, stop).await,
+            Some("mongodb") => self.take_oplog_base_locked(db_id, stop).await,
+            Some("redis") => self.take_aof_base_locked(db_id, stop).await,
+            _ => self.take_base_backup_locked(db_id, stop).await,
         }
     }
 
@@ -604,21 +620,28 @@ impl Platform {
         Ok(segments.iter().map(|s| s.end_time).max().unwrap_or(0))
     }
 
-    /// Pulls the closed WAL files of one database, unless another job holds it.
+    /// Pulls the closed WAL files of one database, unless another job holds it. A shutdown stops
+    /// the base backup that a pull can take.
     pub(super) async fn pull_wal(&self, db_id: ShortId) -> anyhow::Result<Vec<WalSegment>> {
+        let _guard = self.begin_job()?;
+        let stop = self.shutdown_token();
         let app = self.app(db_id).await?;
         let _lock = self.lock_app(&app)?;
         match app.spec.database.as_deref() {
-            Some("mysql" | "mariadb") => self.pull_binlog_locked(db_id, false).await,
-            Some("mongodb") => self.pull_oplog_locked(db_id).await,
-            Some("redis") => self.pull_aof_locked(db_id).await,
+            Some("mysql" | "mariadb") => self.pull_binlog_locked(db_id, false, stop).await,
+            Some("mongodb") => self.pull_oplog_locked(db_id, stop).await,
+            Some("redis") => self.pull_aof_locked(db_id, stop).await,
             _ => self.pull_wal_locked(db_id).await,
         }
     }
 
     /// Closes the current WAL file of the server, pulls the archive and returns the closed
     /// file. A database without a base backup gets one, so the archive can be replayed.
-    pub(super) async fn archive_postgres_wal(&self, db_id: ShortId) -> anyhow::Result<WalSegment> {
+    pub(super) async fn archive_postgres_wal(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<WalSegment> {
         let app = self.app(db_id).await?;
         let _lock = self.lock_app(&app)?;
         let pg = self.pg_session(db_id).await?;
@@ -629,7 +652,7 @@ impl Platform {
         // The first base backup starts after the closed file, so its retention removes that
         // file; the segment is read before the backup.
         let segment = self.closed_segment(db_id, closed.as_deref(), mark).await?;
-        self.ensure_base_locked(db_id).await?;
+        self.ensure_base_locked(db_id, stop).await?;
         Ok(segment)
     }
 
@@ -680,18 +703,23 @@ impl Platform {
         found.with_context(|| format!("the WAL file {name:?} is not in the archive"))
     }
 
-    /// Closes and pulls the current WAL file of a running server, so the archive reaches now.
+    /// Closes and pulls the current WAL file of a running server, so the archive reaches now. It
+    /// is a step of a recovery, so a shutdown does not cut it.
     async fn close_current_wal(&self, db_id: ShortId) -> anyhow::Result<()> {
         if self.store.running_deployment(db_id).await?.is_some() {
-            self.archive_postgres_wal(db_id).await?;
+            self.archive_postgres_wal(db_id, &never()).await?;
         }
         Ok(())
     }
 
     /// Takes the first base backup of a database whose archive has none.
-    async fn ensure_base_locked(&self, db_id: ShortId) -> anyhow::Result<()> {
+    async fn ensure_base_locked(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<()> {
         if self.list_base_backups(db_id).await?.is_empty() {
-            self.take_base_backup_locked(db_id).await?;
+            self.take_base_backup_locked(db_id, stop).await?;
         }
         Ok(())
     }
@@ -769,7 +797,7 @@ impl Platform {
         // The promoted server writes a new timeline, and a replay from an older base backup
         // cannot follow it without the history file of the timeline. A base backup of the new
         // timeline makes the writes after the recovery recoverable.
-        self.take_base_backup(target.id)
+        self.take_base_backup(target.id, &never())
             .await
             .context("the recovered database took no new base backup")?;
         Ok(PitrRestoreResponse {
@@ -1112,24 +1140,25 @@ impl PgSession {
 
     /// Writes the tar archive of the data directory that `pg_basebackup` produces into the local
     /// file `dest`. The archive goes into a file in the container first and leaves it in
-    /// bounded pieces, so a base of any size passes.
-    async fn basebackup_to(&self, dest: &Path) -> anyhow::Result<()> {
+    /// bounded pieces, so a base of any size passes. The file in the container is removed also
+    /// after a failure and after `stop` is cancelled.
+    async fn basebackup_to(&self, dest: &Path, stop: &CancellationToken) -> anyhow::Result<()> {
         let script = basebackup_script(&self.info.user, self.fast_checkpoint);
         let command = vec!["sh".to_string(), "-c".to_string(), script];
         let env = vec![format!("PGPASSWORD={}", self.password)];
         let written = self
             .runtime
-            .exec_capture(&self.container, command, env)
+            .exec_capture_until(&self.container, command, env, stop)
             .await;
+        let remote = (BASE_REMOTE, 0);
         let fetched = match written {
-            Ok(_) => fetch_to_file(&self.runtime, &self.container, (BASE_REMOTE, 0), dest).await,
+            Ok(_) => fetch_to_file_until(&self.runtime, &self.container, remote, dest, stop).await,
             Err(err) => Err(err),
         };
-        self.runtime
-            .remove_path(&self.container, BASE_REMOTE)
-            .await?;
+        let removed = self.runtime.remove_path(&self.container, BASE_REMOTE).await;
+        // The error of the dump tells more than the error of the cleanup after it.
         ensure!(fetched? > 0, "pg_basebackup wrote no archive");
-        Ok(())
+        removed
     }
 }
 
@@ -1354,7 +1383,8 @@ impl Platform {
         if !self.base_backup_due(app.id, now) {
             return;
         }
-        match self.take_base_backup(app.id).await {
+        let _guard = self.track_job();
+        match self.take_base_backup(app.id, self.shutdown_token()).await {
             Ok(_) => self.forget_base_failures(app.id),
             // Another job holds the database for a short time: the next round tries again.
             Err(err) if is_expected_pull_failure(&err) => {

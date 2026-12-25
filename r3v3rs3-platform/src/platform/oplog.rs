@@ -11,7 +11,8 @@ use super::Platform;
 use super::backup::mongodb_uri;
 use super::binlog::{WORK_DIR, aside_script};
 use super::history::{Archive, timeline_for};
-use super::transfer::{Scratch, fetch_to_file, gunzip_file, push_file};
+use super::stop::never;
+use super::transfer::{Scratch, fetch_to_file_until, gunzip_file, push_file};
 use super::wal::{
     BaseBackup, BaseStart, PREVIOUS_DIR, data_mount, pick_base, replay_files, rollback_script,
     store_native_segment,
@@ -27,6 +28,7 @@ use r3v3rs3_api::platform::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The file in the container that `mongodump` writes a base archive into.
 const BASE_REMOTE: &str = "/tmp/r3v3rs3-mongo-base.archive";
@@ -95,19 +97,25 @@ impl MongoSession {
 
     /// Writes a `mongodump --oplog` archive into the local file `dest`. The archive goes into a
     /// file in the container first and leaves it in bounded pieces, so a base of any size passes.
-    async fn dump_to(&self, dest: &Path) -> anyhow::Result<()> {
+    /// The file in the container is removed also after `stop` is cancelled.
+    async fn dump_to(&self, dest: &Path, stop: &CancellationToken) -> anyhow::Result<()> {
         let script =
             format!("mongodump --uri=\"$MONGO_URI\" --archive --oplog 2>/dev/null > {BASE_REMOTE}");
-        let written = self.shell(&script, &[]).await;
+        let command = vec!["sh".to_string(), "-c".to_string(), script];
+        let env = vec![format!("MONGO_URI={}", self.uri)];
+        let written = self
+            .runtime
+            .exec_capture_until(&self.container, command, env, stop)
+            .await;
+        let remote = (BASE_REMOTE, 0);
         let fetched = match written {
-            Ok(_) => fetch_to_file(&self.runtime, &self.container, (BASE_REMOTE, 0), dest).await,
+            Ok(_) => fetch_to_file_until(&self.runtime, &self.container, remote, dest, stop).await,
             Err(err) => Err(err),
         };
-        self.runtime
-            .remove_path(&self.container, BASE_REMOTE)
-            .await?;
+        let removed = self.runtime.remove_path(&self.container, BASE_REMOTE).await;
+        // The error of the dump tells more than the error of the cleanup after it.
         ensure!(fetched? > 0, "mongodump wrote no archive");
-        Ok(())
+        removed
     }
 
     /// The printed answer of a mongosh script.
@@ -185,12 +193,16 @@ impl Platform {
     pub(super) async fn pull_oplog_locked(
         &self,
         db_id: ShortId,
+        stop: &CancellationToken,
     ) -> anyhow::Result<Vec<WalSegment>> {
         let session = self.mongo_session(db_id).await?;
         self.finish_history_moves(db_id).await?;
         self.drop_legacy_segments(db_id).await?;
-        let since = self.archived_until(db_id).await?;
-        if self.restarted_after_gap(&session, db_id, since).await? {
+        let since = self.archived_until(db_id, stop).await?;
+        if self
+            .restarted_after_gap(&session, db_id, since, stop)
+            .await?
+        {
             return Ok(Vec::new());
         }
         let Some(until) = session.newest_after(since).await? else {
@@ -209,13 +221,14 @@ impl Platform {
         session: &MongoSession,
         db_id: ShortId,
         since: u64,
+        stop: &CancellationToken,
     ) -> anyhow::Result<bool> {
         if session.oldest().await? <= since {
             return Ok(false);
         }
         tracing::error!(database = %db_id, "the oplog no longer holds the entries after the archive; a new timeline starts");
         self.start_history(db_id).await?;
-        self.take_oplog_base_locked(db_id).await?;
+        self.take_oplog_base_locked(db_id, stop).await?;
         Ok(true)
     }
 
@@ -234,10 +247,14 @@ impl Platform {
     /// The packed timestamp up to which the archive holds the oplog: the newest archived file
     /// or the start of the newest base backup, whichever is later. A database without a base
     /// backup takes one now.
-    async fn archived_until(&self, db_id: ShortId) -> anyhow::Result<u64> {
+    async fn archived_until(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<u64> {
         let base = match self.list_base_backups(db_id).await?.pop() {
             Some(base) => base,
-            None => self.take_oplog_base_locked(db_id).await?,
+            None => self.take_oplog_base_locked(db_id, stop).await?,
         };
         let start =
             packed_of(&base.start_wal).context("the base backup names no oplog timestamp")?;
@@ -250,34 +267,39 @@ impl Platform {
     pub(super) async fn take_oplog_base_locked(
         &self,
         db_id: ShortId,
+        stop: &CancellationToken,
     ) -> anyhow::Result<BaseBackup> {
         let session = self.mongo_session(db_id).await?;
         let start = session.newest().await?;
         let scratch = Scratch::new(&self.base_dir(db_id).await?).await?;
         let archive = scratch.path("base.archive");
-        session.dump_to(&archive).await?;
+        session.dump_to(&archive, stop).await?;
         let start = BaseStart {
             log: oplog_name(start),
             position: None,
             data_directory: "/data/db".to_string(),
             taken_at: None,
         };
-        let base = self.store_base_file(db_id, start, &archive).await?;
+        let base = self.store_base_file(db_id, start, &archive, stop).await?;
         self.prune_base_backups(db_id).await?;
         Ok(base)
     }
 
     /// Writes a note into the oplog and pulls the archive, so it reaches now, and returns the
     /// newest stored file.
-    pub(super) async fn archive_oplog(&self, db_id: ShortId) -> anyhow::Result<WalSegment> {
+    pub(super) async fn archive_oplog(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<WalSegment> {
         let app = self.app(db_id).await?;
         let _lock = self.lock_app(&app)?;
         let session = self.mongo_session(db_id).await?;
-        self.archived_until(db_id).await?;
+        self.archived_until(db_id, stop).await?;
         session
             .eval("print(db.adminCommand({appendOplogNote: 1, data: {r3v3rs3: 'archive'}}).ok)")
             .await?;
-        self.pull_oplog_locked(db_id).await?;
+        self.pull_oplog_locked(db_id, stop).await?;
         self.archived_file(db_id, None).await
     }
 
@@ -320,7 +342,7 @@ impl Platform {
         self.recover_oplog_into(target.id, upload, request.target_time / 1000)
             .await?;
         self.reapply_tenants(target.id).await?;
-        self.archive_oplog(target.id)
+        self.archive_oplog(target.id, &never())
             .await
             .context("the recovered database took no new base backup")?;
         Ok(PitrRestoreResponse {
@@ -340,7 +362,7 @@ impl Platform {
     ) -> anyhow::Result<(BaseBackup, Vec<WalSegment>, OplogUpload)> {
         self.finish_history_moves(db_id).await?;
         if self.store.running_deployment(db_id).await?.is_some() {
-            self.archive_oplog(db_id).await?;
+            self.archive_oplog(db_id, &never()).await?;
         }
         let mut archives = self.archives(db_id).await?;
         let ends: Vec<u64> = archives.iter().filter_map(|a| a.end).collect();

@@ -32,6 +32,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio_util::io::ReaderStream;
+use tokio_util::sync::CancellationToken;
 
 /// The time a pull may go without a progress line.
 const PULL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -607,8 +608,33 @@ impl DockerRuntime {
         env: Vec<String>,
         limit: Duration,
     ) -> anyhow::Result<Vec<u8>> {
+        let never = CancellationToken::new();
+        self.capture(name, command, env, (limit, &never)).await
+    }
+
+    /// [`Self::exec_capture`] that kills the command once `stop` is cancelled.
+    pub async fn exec_capture_until(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<Vec<u8>> {
+        if stop.is_cancelled() {
+            return Err(Error::PlatformDisabled.into());
+        }
+        self.capture(name, command, env, (EXEC_LIMIT, stop)).await
+    }
+
+    async fn capture(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        end: (Duration, &CancellationToken),
+    ) -> anyhow::Result<Vec<u8>> {
         let container = self.container_id(name).await?;
-        let (frames, exit_code) = self.run_exec(&container.id, &command, env, limit).await?;
+        let (frames, exit_code) = self.run_exec(&container.id, &command, env, end).await?;
         let (stdout, stderr) = split_exec_stream(&frames)?;
         if exit_code != 0 {
             bail!(
@@ -830,21 +856,24 @@ impl DockerRuntime {
     async fn exec_run(&self, id: &str, command: &[&str]) -> anyhow::Result<i64> {
         let command: Vec<String> = command.iter().map(|word| word.to_string()).collect();
         // The output is not shown, but the session has to run to its end.
-        let (_, code) = self.run_exec(id, &command, Vec::new(), EXEC_LIMIT).await?;
+        let never = CancellationToken::new();
+        let end = (EXEC_LIMIT, &never);
+        let (_, code) = self.run_exec(id, &command, Vec::new(), end).await?;
         Ok(code)
     }
 
     /// Runs a command in the container with the ID `id` and returns its raw output frames and
-    /// its exit code. A command that still runs after `limit` is killed and is an error: the
-    /// callers hold the lock of a database while it runs, and a command left running would
-    /// write on under the next job. The engine has no call that ends an exec, so every process
-    /// of the command carries a marker in its environment, and the kill finds them by it.
+    /// its exit code. A command that still runs after `limit`, or when `stop` is cancelled, is
+    /// killed and is an error: the callers hold the lock of a database while it runs, and a
+    /// command left running would write on under the next job. The engine has no call that ends
+    /// an exec, so every process of the command carries a marker in its environment, and the
+    /// kill finds them by it.
     async fn run_exec(
         &self,
         id: &str,
         command: &[String],
         mut env: Vec<String>,
-        limit: Duration,
+        (limit, stop): (Duration, &CancellationToken),
     ) -> anyhow::Result<(Vec<u8>, i64)> {
         let marker = format!("R3V3RS3_EXEC={}", hex::encode(rand::random::<[u8; 16]>()));
         env.push(marker.clone());
@@ -863,11 +892,19 @@ impl DockerRuntime {
             )
             .await?;
         let exec: ExecCreateResponse = read_json(response).await?;
-        let Some(frames) = self.read_exec(&exec.id, limit).await? else {
-            self.kill_marked(id, &marker).await?;
-            bail!("the command {command:?} still ran after {limit:?} and was killed");
-        };
-        Ok((frames, self.exec_exit_code(&exec.id).await?))
+        match self.read_exec(&exec.id, limit, stop).await? {
+            ExecEnd::Output(frames) => Ok((frames, self.exec_exit_code(&exec.id).await?)),
+            ExecEnd::TimedOut => {
+                self.kill_marked(id, &marker).await?;
+                bail!("the command {command:?} still ran after {limit:?} and was killed")
+            }
+            ExecEnd::Stopped => {
+                self.kill_marked(id, &marker).await?;
+                // The caller removes the output file next, so no process may write to it then.
+                self.exec_exit_code(&exec.id).await?;
+                Err(Error::PlatformDisabled.into())
+            }
+        }
     }
 
     /// Kills every process in the container whose environment holds `marker`.
@@ -891,35 +928,61 @@ impl DockerRuntime {
             )
             .await?;
         let exec: ExecCreateResponse = read_json(response).await?;
-        if self.read_exec(&exec.id, RESPONSE_TIMEOUT).await?.is_none() {
+        // A shutdown does not stop the kill itself.
+        let never = CancellationToken::new();
+        let end = self.read_exec(&exec.id, RESPONSE_TIMEOUT, &never).await?;
+        if !matches!(end, ExecEnd::Output(_)) {
             bail!("the kill of the processes with {marker} did not finish");
         }
         Ok(())
     }
 
-    /// Reads the output stream of an exec to its end. A command may stay silent for longer than
-    /// the response timeout, as a dump written to a file does, so a read that times out ends
-    /// the stream only when the exec no longer runs. `None` means the command still runs after
-    /// `limit`.
-    async fn read_exec(&self, id: &str, limit: Duration) -> anyhow::Result<Option<Vec<u8>>> {
+    /// Reads the output stream of an exec to its end, or until the command ran for `limit` or
+    /// `stop` is cancelled.
+    async fn read_exec(
+        &self,
+        id: &str,
+        limit: Duration,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<ExecEnd> {
         let deadline = tokio::time::Instant::now() + limit;
         let mut stream = self.start_exec(id).await?;
         let mut frames = Vec::new();
-        let mut chunk = [0u8; 16 * 1024];
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                return Ok(None);
+                return Ok(ExecEnd::TimedOut);
             }
-            match tokio::time::timeout(left.min(RESPONSE_TIMEOUT), stream.read(&mut chunk)).await {
-                Ok(read) => match read? {
-                    0 => return Ok(Some(frames)),
-                    read => frames.extend_from_slice(&chunk[..read]),
-                },
-                Err(_) if self.exec_state(id).await?.running => {}
-                Err(_) => return Ok(Some(frames)),
+            let wait = left.min(RESPONSE_TIMEOUT);
+            let read = self.read_exec_chunk(id, &mut stream, &mut frames, wait);
+            match stop.run_until_cancelled(read).await {
+                None => return Ok(ExecEnd::Stopped),
+                Some(more) => {
+                    if !more? {
+                        return Ok(ExecEnd::Output(frames));
+                    }
+                }
             }
         }
+    }
+
+    /// Appends the next bytes of an exec to `frames`; `false` tells that the output ended. A
+    /// command may stay silent for longer than the response timeout, as a dump written to a
+    /// file does, so a read that times out ends the output only when the exec no longer runs.
+    async fn read_exec_chunk(
+        &self,
+        id: &str,
+        stream: &mut crate::kv::http::UpgradedStream,
+        frames: &mut Vec<u8>,
+        wait: Duration,
+    ) -> anyhow::Result<bool> {
+        let mut chunk = [0u8; 16 * 1024];
+        let Ok(read) = tokio::time::timeout(wait, stream.read(&mut chunk)).await else {
+            return Ok(self.exec_state(id).await?.running);
+        };
+        let read = read?;
+        frames.extend_from_slice(&chunk[..read]);
+        Ok(read > 0)
     }
 
     /// The exit code of an exec whose output ended. The engine may report it as running for a
@@ -948,6 +1011,16 @@ impl DockerRuntime {
             .body(Full::new(Bytes::from_static(b"{\"Detach\":false}")))?;
         self.client.send_upgrade(request).await
     }
+}
+
+/// How the read of an exec ended.
+enum ExecEnd {
+    /// The command ended; its raw output frames.
+    Output(Vec<u8>),
+    /// The command still runs after its limit.
+    TimedOut,
+    /// The command still runs, and the platform shuts down.
+    Stopped,
 }
 
 /// The entries of the top level of a directory archive.
@@ -1400,6 +1473,16 @@ impl ContainerRuntime for DockerRuntime {
         limit: Duration,
     ) -> anyhow::Result<Vec<u8>> {
         DockerRuntime::exec_capture_within(self, name, command, env, limit).await
+    }
+
+    async fn exec_capture_until(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<Vec<u8>> {
+        DockerRuntime::exec_capture_until(self, name, command, env, stop).await
     }
 
     async fn list_dir(

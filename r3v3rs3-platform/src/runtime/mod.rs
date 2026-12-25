@@ -14,6 +14,7 @@ use r3v3rs3_api::platform::BuildKitConfig;
 use serde_derive::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The pieces of an archive as they arrive.
 pub type ArchiveStream = futures::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>;
@@ -239,6 +240,20 @@ pub trait ContainerRuntime: Send + Sync {
         limit: Duration,
     ) -> anyhow::Result<Vec<u8>> {
         let _ = (name, command, env, limit);
+        anyhow::bail!("the runtime does not support a captured command");
+    }
+
+    /// [`Self::exec_capture`] for a command that ends when `stop` is cancelled. The runtime
+    /// kills every process of the command first and then fails with `Error::PlatformDisabled`.
+    /// A command whose token is cancelled already does not start.
+    async fn exec_capture_until(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<Vec<u8>> {
+        let _ = (name, command, env, stop);
         anyhow::bail!("the runtime does not support a captured command");
     }
 

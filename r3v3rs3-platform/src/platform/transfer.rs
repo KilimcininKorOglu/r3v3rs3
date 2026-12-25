@@ -4,6 +4,7 @@
 //! keeps at most one piece in memory and works on every runtime that runs a command and writes
 //! a file, the local Docker Engine and an agent alike.
 
+use super::stop::{ensure_running, never};
 use crate::config::file::sync_file;
 use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, ensure};
@@ -13,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 /// The two calls a transfer makes into a container: run a shell script and write one file.
 #[async_trait::async_trait]
@@ -64,9 +66,20 @@ pub(super) async fn fetch_to_file(
     (path, offset): (&str, u64),
     dest: &Path,
 ) -> anyhow::Result<u64> {
+    fetch_to_file_until(runtime, container, (path, offset), dest, &never()).await
+}
+
+/// [`fetch_to_file`] that ends before the next piece once `stop` is cancelled.
+pub(super) async fn fetch_to_file_until(
+    runtime: &Arc<dyn ContainerRuntime>,
+    container: &ContainerName,
+    (path, offset): (&str, u64),
+    dest: &Path,
+    stop: &CancellationToken,
+) -> anyhow::Result<u64> {
     let shell = InContainer { runtime, container };
     let piece = runtime.transfer_pieces().read;
-    fetch_in_pieces(&shell, (path, offset), dest, piece).await
+    fetch_in_pieces(&shell, (path, offset), dest, piece, stop).await
 }
 
 async fn fetch_in_pieces(
@@ -74,6 +87,7 @@ async fn fetch_in_pieces(
     (path, offset): (&str, u64),
     dest: &Path,
     piece: u64,
+    stop: &CancellationToken,
 ) -> anyhow::Result<u64> {
     let size = size_of(shell, path).await?;
     ensure!(
@@ -83,6 +97,7 @@ async fn fetch_in_pieces(
     let mut out = tokio::fs::File::create(dest).await?;
     let mut at = offset;
     while at < size {
+        ensure_running(stop)?;
         let count = piece.min(size - at);
         let script = format!("tail -c +{} {} | head -c {count}", at + 1, quoted(path)?);
         let bytes = shell.run(script).await?;
@@ -169,17 +184,47 @@ async fn read_full(input: &mut tokio::fs::File, buffer: &mut [u8]) -> anyhow::Re
 /// compressed file. `dest` appears only complete: the data goes to a temporary file in the same
 /// directory, which is synced and renamed over it.
 pub(super) async fn gzip_file(src: &Path, dest: &Path) -> anyhow::Result<(u64, String)> {
-    let (src, dest) = (src.to_path_buf(), dest.to_path_buf());
-    tokio::task::spawn_blocking(move || gzip_file_blocking(&src, &dest)).await?
+    gzip_file_until(src, dest, &never()).await
 }
 
-fn gzip_file_blocking(src: &Path, dest: &Path) -> anyhow::Result<(u64, String)> {
+/// [`gzip_file`] that ends and removes its temporary file once `stop` is cancelled.
+pub(super) async fn gzip_file_until(
+    src: &Path,
+    dest: &Path,
+    stop: &CancellationToken,
+) -> anyhow::Result<(u64, String)> {
+    let (src, dest, stop) = (src.to_path_buf(), dest.to_path_buf(), stop.clone());
+    tokio::task::spawn_blocking(move || gzip_file_blocking(&src, &dest, &stop)).await?
+}
+
+/// Copies `input` to `out` piece by piece until its end or until `stop` is cancelled.
+fn copy_until(
+    input: &mut impl std::io::Read,
+    out: &mut impl std::io::Write,
+    stop: &CancellationToken,
+) -> anyhow::Result<()> {
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        ensure_running(stop)?;
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        out.write_all(&buffer[..read])?;
+    }
+}
+
+fn gzip_file_blocking(
+    src: &Path,
+    dest: &Path,
+    stop: &CancellationToken,
+) -> anyhow::Result<(u64, String)> {
     let temp = temp_beside(dest)?;
     let written = (|| -> anyhow::Result<()> {
-        let mut input = std::io::BufReader::new(std::fs::File::open(src)?);
+        let mut input = std::fs::File::open(src)?;
         let file = std::fs::File::create(&temp)?;
         let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-        std::io::copy(&mut input, &mut encoder)?;
+        copy_until(&mut input, &mut encoder, stop)?;
         encoder.finish()?.sync_all()?;
         Ok(())
     })();
@@ -499,7 +544,8 @@ mod tests {
         for (len, offset) in [(0, 0), (5, 0), (64, 0), (65, 0), (200, 0), (200, 130)] {
             let files = Files::with("/f", content(len));
             let dest = dir.path(&format!("out-{len}-{offset}"));
-            let copied = fetch_in_pieces(&files, ("/f", offset as u64), &dest, 64).await?;
+            let from = ("/f", offset as u64);
+            let copied = fetch_in_pieces(&files, from, &dest, 64, &never()).await?;
             assert_eq!(copied, (len - offset) as u64);
             assert_eq!(tokio::fs::read(&dest).await?, content(len)[offset..]);
             assert!(*files.largest_read.lock().unwrap() <= 64, "len {len}");
@@ -512,7 +558,7 @@ mod tests {
     async fn a_fetch_past_the_end_fails() -> anyhow::Result<()> {
         let dir = scratch().await?;
         let files = Files::with("/f", content(10));
-        let result = fetch_in_pieces(&files, ("/f", 11), &dir.path("out"), 64).await;
+        let result = fetch_in_pieces(&files, ("/f", 11), &dir.path("out"), 64, &never()).await;
         assert!(result.is_err());
         Ok(())
     }

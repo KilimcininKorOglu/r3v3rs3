@@ -4248,6 +4248,136 @@ mod tests {
         Ok(())
     }
 
+    /// A running database whose container command with the text `hang` never ends by itself.
+    async fn hanging_database(
+        hang: &str,
+    ) -> anyhow::Result<(Arc<Platform>, Arc<FakeRuntime>, AppEntry, TempDir)> {
+        catalog();
+        let (platform, runtime, dir) = setup_platform().await?;
+        let (db, _) = running_database(&platform, (None, None)).await?;
+        runtime.state().exec_hang = Some(hang.into());
+        Ok((platform, runtime, db, dir))
+    }
+
+    /// Shuts the platform down while the hanging command runs. The limit of the shutdown is
+    /// ten seconds, so a shutdown that only waited for its limit takes longer than five.
+    async fn shut_down_during(
+        platform: &Arc<Platform>,
+        runtime: &Arc<FakeRuntime>,
+        hang: &str,
+    ) -> anyhow::Result<()> {
+        wait_until("the command does not run", || {
+            let state = runtime.state();
+            state
+                .execs
+                .iter()
+                .any(|(_, c, _)| c.join(" ").contains(hang))
+        })
+        .await?;
+        let start = tokio::time::Instant::now();
+        platform.shutdown(Duration::from_secs(10)).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the shutdown waited for the backup"
+        );
+        assert_eq!(platform.active_job_count(), 0);
+        let kills = runtime.state().exec_kills.clone();
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert!(kills[0].contains(hang), "{kills:?}");
+        Ok(())
+    }
+
+    /// Every file below `dir`.
+    fn files_below(dir: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        let mut files = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// The user's decision: a shutdown stops a running backup. The command in the container
+    /// ends, no part of the dump stays in the container or on the server, and the manual backup
+    /// answers an error.
+    #[tokio::test]
+    async fn a_shutdown_stops_a_running_backup() -> anyhow::Result<()> {
+        let (platform, runtime, db, _dir) = hanging_database("pg_dumpall").await?;
+        let (worker, id) = (platform.clone(), db.id);
+        let backup = tokio::spawn(async move { worker.run_backup(id).await });
+        shut_down_during(&platform, &runtime, "pg_dumpall").await?;
+        let err = backup.await?.err().context("the backup succeeded")?;
+        assert!(super::super::stop::is_stopped(&err), "{err:#}");
+        let removed = runtime.state().removed_paths.clone();
+        assert!(
+            removed.iter().any(|p| p.starts_with("/tmp/r3v3rs3-dump-")),
+            "{removed:?}"
+        );
+        let left = files_below(&platform.backup_dir.join(id.to_string()))?;
+        assert!(left.is_empty(), "{left:?}");
+        Ok(())
+    }
+
+    /// A shutdown is no failure of the backup: the failure would send a notification and make
+    /// the next platform wait before it tries again. The scheduled backup stays due, and the next
+    /// platform, which reads the backups from the disk, finds none.
+    #[tokio::test]
+    async fn a_scheduled_backup_that_a_shutdown_stops_stays_due() -> anyhow::Result<()> {
+        let (platform, runtime, db, _dir) = hanging_database("pg_dumpall").await?;
+        let slot = 1_000_000_000i64;
+        let config = platform.backup_config().await?;
+        let worker = platform.clone();
+        let round =
+            tokio::spawn(async move { worker.check_database_backups(slot, slot, &config).await });
+        shut_down_during(&platform, &runtime, "pg_dumpall").await?;
+        round.await??;
+        assert!(
+            platform.is_backup_due(db.id, slot, slot),
+            "the shutdown counts as a failed backup"
+        );
+        let left = files_below(&platform.backup_dir.join(db.id.to_string()))?;
+        assert!(left.is_empty(), "{left:?}");
+        Ok(())
+    }
+
+    /// The base backup of an engine is a backup too: the same decision holds for it.
+    #[tokio::test]
+    async fn a_shutdown_stops_a_running_base_backup() -> anyhow::Result<()> {
+        for (engine, command, remote) in [
+            ("postgres", "pg_basebackup", "/tmp/r3v3rs3-pg-base.tar"),
+            ("mysql", "-base.sql", "/tmp/r3v3rs3-pitr-base.sql"),
+            ("mongodb", "mongodump", "/tmp/r3v3rs3-mongo-base.archive"),
+        ] {
+            let (platform, runtime, mut db, _dir) = hanging_database(command).await?;
+            db.spec.database = Some(engine.into());
+            platform.store.update_app(&db).await?;
+            // MongoDB is asked for its newest oplog timestamp before the dump.
+            runtime.state().exec_answer = Some(("mongosh".into(), "42".into()));
+            let (worker, id) = (platform.clone(), db.id);
+            let base = tokio::spawn(async move {
+                let _guard = worker.track_job();
+                worker.take_base_backup(id, worker.shutdown_token()).await
+            });
+            shut_down_during(&platform, &runtime, command)
+                .await
+                .context(engine)?;
+            let err = base.await?.err().context("the base backup succeeded")?;
+            assert!(super::super::stop::is_stopped(&err), "{engine}: {err:#}");
+            let removed = runtime.state().removed_paths.clone();
+            assert!(removed.iter().any(|p| p == remote), "{engine}: {removed:?}");
+            let left = files_below(&platform.backup_dir.join(id.to_string()))?;
+            assert!(left.is_empty(), "{engine}: {left:?}");
+        }
+        Ok(())
+    }
+
     /// A failed deployment changes nothing: when one target cannot start the app, the new
     /// containers of the other targets go away too, because no request reaches them and with a
     /// host port they would keep the port of the old container.

@@ -282,6 +282,24 @@ impl ContainerRuntime for BoundedRuntime {
             .await
     }
 
+    async fn exec_capture_until(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<Vec<u8>> {
+        let first = command.first().cloned().unwrap_or_default();
+        let out = self
+            .inner
+            .exec_capture_until(name, command, env, stop)
+            .await?;
+        if out.len() > self.read_limit() {
+            self.record(format!("{first} returned {} bytes", out.len()));
+        }
+        Ok(out)
+    }
+
     async fn stats(&self, name: &ContainerName) -> anyhow::Result<ContainerStats> {
         self.inner.stats(name).await
     }

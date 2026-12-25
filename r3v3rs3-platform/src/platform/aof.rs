@@ -11,7 +11,8 @@
 use super::Platform;
 use super::backup::redis_auth;
 use super::history::{Archive, timeline_for};
-use super::transfer::{Scratch, fetch_to_file, gunzip_file, push_file};
+use super::stop::{ensure_running, never};
+use super::transfer::{Scratch, fetch_to_file_until, gunzip_file, push_file};
 use super::wal::{
     BaseBackup, BaseStart, PREVIOUS_DIR, data_mount, pick_base, rollback_script,
     store_marker_segment, store_native_segment,
@@ -27,6 +28,7 @@ use r3v3rs3_api::platform::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The start command of a Redis that archives its AOF. The ACL file part is the one of
 /// `REDIS_START`. The server loads its AOF only when the manifest exists: with `appendonly yes`
@@ -175,12 +177,24 @@ impl RedisSession {
 
     /// Packs the AOF base file `base_file` with the manifest into the local tar file `dest`.
     /// The tar goes into a file in the container first and leaves it in bounded pieces, so a
-    /// base of any size passes.
-    async fn pack_base(&self, base_file: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+    /// base of any size passes. The tar in the container is removed also after `stop` is
+    /// cancelled.
+    async fn pack_base(
+        &self,
+        base_file: &str,
+        dest: &std::path::Path,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<()> {
         let script =
             format!("tar -C {AOF_DIR} -cf {BASE_REMOTE} '{base_file}' appendonly.aof.manifest");
-        let fetched = match self.shell(&script).await {
-            Ok(_) => fetch_to_file(&self.runtime, &self.container, (BASE_REMOTE, 0), dest).await,
+        let command = vec!["sh".to_string(), "-c".to_string(), script];
+        let written = self
+            .runtime
+            .exec_capture_until(&self.container, command, self.auth.clone(), stop)
+            .await;
+        let remote = (BASE_REMOTE, 0);
+        let fetched = match written {
+            Ok(_) => fetch_to_file_until(&self.runtime, &self.container, remote, dest, stop).await,
             Err(err) => Err(err),
         };
         self.runtime
@@ -214,10 +228,12 @@ impl RedisSession {
             .with_context(|| format!("INFO persistence has no {field}"))
     }
 
-    /// Waits until no rewrite runs or waits, and fails on a failed rewrite.
-    async fn wait_rewrite(&self) -> anyhow::Result<()> {
+    /// Waits until no rewrite runs or waits, and fails on a failed rewrite. The server ends a
+    /// rewrite by itself, so a cancelled `stop` ends only the wait.
+    async fn wait_rewrite(&self, stop: &CancellationToken) -> anyhow::Result<()> {
         let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
         loop {
+            ensure_running(stop)?;
             let running = self.persistence("aof_rewrite_in_progress").await? != "0"
                 || self.persistence("aof_rewrite_scheduled").await? != "0";
             if !running {
@@ -234,16 +250,23 @@ impl RedisSession {
         }
     }
 
+    /// The current incr file and its sequence, after a running rewrite ended: the manifest names
+    /// two incr files until then. A shutdown that cut a base backup leaves its rewrite running.
+    async fn settled_incr(&self, stop: &CancellationToken) -> anyhow::Result<(String, u64)> {
+        self.wait_rewrite(stop).await?;
+        incr_of(&self.manifest().await?)
+    }
+
     /// Links the incr file and rewrites the AOF, which starts a new one. Returns the sequence
     /// of the linked file.
-    async fn rewrite(&self) -> anyhow::Result<u64> {
+    async fn rewrite(&self, stop: &CancellationToken) -> anyhow::Result<u64> {
         let (incr, seq) = incr_of(&self.manifest().await?)?;
         self.text(&format!(
             "rm -f {KEPT_INCR} && ln '{AOF_DIR}/{incr}' {KEPT_INCR} && touch {KEPT_INCR}"
         ))
         .await?;
         self.cli("BGREWRITEAOF").await?;
-        self.wait_rewrite().await?;
+        self.wait_rewrite(stop).await?;
         Ok(seq)
     }
 
@@ -343,7 +366,7 @@ impl Platform {
             return Ok(());
         }
         session.cli("CONFIG SET appendonly yes").await?;
-        session.wait_rewrite().await?;
+        session.wait_rewrite(&never()).await?;
         let manifest = session.manifest().await?;
         incr_of(&manifest)?;
         Ok(())
@@ -354,11 +377,15 @@ impl Platform {
     /// a base backup of the platform was cut after its rewrite and is finished now, or a rewrite
     /// that the platform did not make replaced the file. The archive then has a gap, so its
     /// files move into a history that ends now, and a target inside the gap is refused.
-    pub(super) async fn pull_aof_locked(&self, db_id: ShortId) -> anyhow::Result<Vec<WalSegment>> {
-        let (session, (seq, offset)) = self.aof_position(db_id).await?;
-        let (incr, current) = incr_of(&session.manifest().await?)?;
+    pub(super) async fn pull_aof_locked(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<Vec<WalSegment>> {
+        let (session, (seq, offset)) = self.aof_position(db_id, stop).await?;
+        let (incr, current) = session.settled_incr(stop).await?;
         if current != seq {
-            self.follow_rewrite(&session, db_id).await?;
+            self.follow_rewrite(&session, db_id, stop).await?;
             return Ok(Vec::new());
         }
         let path = format!("{AOF_DIR}/{incr}");
@@ -367,29 +394,38 @@ impl Platform {
             .store_tail(&session, db_id, &path, (seq, offset), size)
             .await?;
         if size > INCR_LIMIT {
-            self.take_aof_base_locked(db_id).await?;
+            self.take_aof_base_locked(db_id, stop).await?;
         }
         Ok(pulled)
     }
 
     /// The session of the database and the incr file sequence and offset that the archive holds
     /// up to, after an interrupted history move and the old dump segments are dealt with.
-    async fn aof_position(&self, db_id: ShortId) -> anyhow::Result<(RedisSession, (u64, u64))> {
+    async fn aof_position(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<(RedisSession, (u64, u64))> {
         let session = self.redis_session(db_id).await?;
         self.finish_history_moves(db_id).await?;
         self.drop_legacy_segments(db_id).await?;
-        let position = unpack(self.aof_archived_until(db_id).await?);
+        let position = unpack(self.aof_archived_until(db_id, stop).await?);
         Ok((session, position))
     }
 
     /// Takes the base backup of a rewrite that the archive does not follow yet. A rewrite that
     /// the platform did not make starts a new timeline first.
-    async fn follow_rewrite(&self, session: &RedisSession, db_id: ShortId) -> anyhow::Result<()> {
+    async fn follow_rewrite(
+        &self,
+        session: &RedisSession,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<()> {
         if self.cut_base(session, db_id).await?.is_none() {
             tracing::error!(database = %db_id, "the AOF was rewritten outside the archive; a new timeline starts");
             self.start_history(db_id).await?;
         }
-        self.take_aof_base_locked(db_id).await?;
+        self.take_aof_base_locked(db_id, stop).await?;
         Ok(())
     }
 
@@ -435,10 +471,14 @@ impl Platform {
 
     /// Where the archive holds the AOF up to: the newest piece or the start of the newest base
     /// backup, whichever is later. A database without a base backup takes one now.
-    async fn aof_archived_until(&self, db_id: ShortId) -> anyhow::Result<u64> {
+    async fn aof_archived_until(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<u64> {
         let base = match self.list_base_backups(db_id).await?.pop() {
             Some(base) => base,
-            None => self.take_aof_base_locked(db_id).await?,
+            None => self.take_aof_base_locked(db_id, stop).await?,
         };
         self.archived_after(db_id, &base).await
     }
@@ -454,16 +494,20 @@ impl Platform {
     /// Rewrites the AOF and stores the new base file with the manifest. The old incr file stays
     /// linked until the base backup is stored, so its last bytes reach the archive before it
     /// goes, and a base backup that was cut after its rewrite is finished without another one.
-    pub(super) async fn take_aof_base_locked(&self, db_id: ShortId) -> anyhow::Result<BaseBackup> {
+    pub(super) async fn take_aof_base_locked(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<BaseBackup> {
         let session = self.redis_session(db_id).await?;
-        session.wait_rewrite().await?;
+        session.wait_rewrite(stop).await?;
         let old_seq = match self.cut_base(&session, db_id).await? {
             Some(seq) => seq,
-            None => session.rewrite().await?,
+            None => session.rewrite(stop).await?,
         };
         self.archive_incr_file(&session, db_id, KEPT_INCR, old_seq)
             .await?;
-        let base = self.store_aof_base(&session, db_id).await?;
+        let base = self.store_aof_base(&session, db_id, stop).await?;
         session.text(&format!("rm -f {KEPT_INCR}")).await?;
         Ok(base)
     }
@@ -475,19 +519,20 @@ impl Platform {
         &self,
         session: &RedisSession,
         db_id: ShortId,
+        stop: &CancellationToken,
     ) -> anyhow::Result<BaseBackup> {
         let (seq, taken_at) = session.rewritten().await?;
         let base_file = session.base_file().await?;
         let scratch = Scratch::new(&self.base_dir(db_id).await?).await?;
         let archive = scratch.path("base.tar");
-        session.pack_base(&base_file, &archive).await?;
+        session.pack_base(&base_file, &archive, stop).await?;
         let start = BaseStart {
             log: piece_name(seq, 0),
             position: None,
             data_directory: "/data".to_string(),
             taken_at: Some(taken_at),
         };
-        let base = self.store_base_file(db_id, start, &archive).await?;
+        let base = self.store_base_file(db_id, start, &archive, stop).await?;
         self.prune_base_backups(db_id).await?;
         Ok(base)
     }
@@ -531,16 +576,20 @@ impl Platform {
     }
 
     /// Pulls the AOF so the archive reaches now, and returns the newest stored piece.
-    pub(super) async fn archive_aof(&self, db_id: ShortId) -> anyhow::Result<WalSegment> {
+    pub(super) async fn archive_aof(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<WalSegment> {
         let app = self.app(db_id).await?;
         let _lock = self.lock_app(&app)?;
-        self.pull_aof_locked(db_id).await?;
+        self.pull_aof_locked(db_id, stop).await?;
         if let Ok(piece) = self.archived_file(db_id, None).await {
             return Ok(piece);
         }
         // No write followed the base backup: an empty piece at the start of the incr file marks
         // that the archive reaches now, and it adds nothing to the replayed file.
-        let (seq, offset) = unpack(self.aof_archived_until(db_id).await?);
+        let (seq, offset) = unpack(self.aof_archived_until(db_id, stop).await?);
         let dir = self.wal_dir(db_id).await?;
         tokio::fs::create_dir_all(&dir).await?;
         let start = self.archive_end(db_id).await?;
@@ -586,7 +635,7 @@ impl Platform {
         self.recover_aof_into(target.id, upload, keep_until(request.target_time))
             .await?;
         self.reapply_tenants(target.id).await?;
-        self.archive_aof(target.id)
+        self.archive_aof(target.id, &never())
             .await
             .context("the recovered database took no new base backup")?;
         Ok(PitrRestoreResponse {
@@ -617,7 +666,7 @@ impl Platform {
     async fn timeline_archive(&self, db_id: ShortId, target: u64) -> anyhow::Result<Archive> {
         self.finish_history_moves(db_id).await?;
         if self.store.running_deployment(db_id).await?.is_some() {
-            self.archive_aof(db_id).await?;
+            self.archive_aof(db_id, &never()).await?;
         }
         let mut archives = self.archives(db_id).await?;
         let ends: Vec<u64> = archives.iter().filter_map(|a| a.end).collect();

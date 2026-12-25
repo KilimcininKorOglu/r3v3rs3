@@ -1,6 +1,7 @@
 //! The S3 compatible target of the backups: signed PUT/GET/List requests over
 //! the same HTTPS client that the Git provider APIs use.
 
+use super::stop::{ensure_running, never, unless_stopped};
 use crate::cdn::fetch::HttpClient;
 use crate::certs::dns::sigv4::{self, SigningInput};
 use crate::config::file::sync_file;
@@ -15,6 +16,7 @@ use r3v3rs3_api::platform::{BackupEntry, S3Config};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 
 /// The time a signed request may take.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -46,9 +48,10 @@ pub(crate) async fn upload(
     config: &S3Config,
     entry: &BackupEntry,
     src: &std::path::Path,
+    stop: &CancellationToken,
 ) -> anyhow::Result<()> {
     let key = format!("{}/{}/{}.dump.gz", entry.app, entry.name, entry.id);
-    upload_file(client, config, &key, src).await
+    upload_file_until(client, config, &key, src, stop).await
 }
 
 /// Uploads content under `{prefix}/{key}` to the configured S3 endpoint.
@@ -168,13 +171,27 @@ pub(crate) async fn upload_file(
     key: &str,
     src: &std::path::Path,
 ) -> anyhow::Result<()> {
+    upload_file_until(client, config, key, src, &never()).await
+}
+
+/// [`upload_file`] that ends once `stop` is cancelled. A multipart upload is aborted then, like
+/// one that failed.
+async fn upload_file_until(
+    client: &HttpClient,
+    config: &S3Config,
+    key: &str,
+    src: &std::path::Path,
+    stop: &CancellationToken,
+) -> anyhow::Result<()> {
     let size = tokio::fs::metadata(src).await?.len();
     if size <= PART_SIZE {
-        return upload_key(client, config, key, tokio::fs::read(src).await?).await;
+        let content = tokio::fs::read(src).await?;
+        return unless_stopped(stop, upload_key(client, config, key, content)).await;
     }
+    ensure_running(stop)?;
     let object = ObjectUrl::new(config, &object_key(config, key))?;
     let upload_id = create_multipart(client, config, &object).await?;
-    let sent = upload_parts(client, config, (&object, &upload_id), src).await;
+    let sent = upload_parts(client, config, (&object, &upload_id), src, stop).await;
     let done = match sent {
         Ok(etags) => complete_multipart(client, config, (&object, &upload_id), &etags).await,
         Err(err) => Err(err),
@@ -216,6 +233,7 @@ async fn upload_parts(
     config: &S3Config,
     (object, upload_id): (&ObjectUrl, &str),
     src: &std::path::Path,
+    stop: &CancellationToken,
 ) -> anyhow::Result<Vec<String>> {
     use tokio::io::AsyncReadExt as _;
     let mut file = tokio::fs::File::open(src).await?;
@@ -229,7 +247,7 @@ async fn upload_parts(
         let number = etags.len() + 1;
         let query = format!("partNumber={number}&{}", upload_query(upload_id));
         let request = object.signed(config, (Method::PUT, &query), Bytes::from(part))?;
-        let response = send(client, request).await?;
+        let response = unless_stopped(stop, send(client, request)).await?;
         let etag = response
             .headers()
             .get(http::header::ETAG)
@@ -595,7 +613,9 @@ mod tests {
         let (_dir, file, _) = random_file(4).await;
         let client = crate::cdn::fetch::build_client().await.unwrap();
         let config = config(&format!("{}/bucket", server.url()), "databases");
-        upload(&client, &config, &entry(), &file).await.unwrap();
+        upload(&client, &config, &entry(), &file, &never())
+            .await
+            .unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].1, "/bucket/databases/abc/shop/1a2b.dump.gz");
     }
@@ -750,14 +770,26 @@ mod tests {
     /// A bucket that answers the steps of a multipart upload, records the method, the path
     /// with the query and the body of every request, and fails the part `failing`.
     async fn multipart_bucket(failing: Option<usize>) -> (mockito::ServerGuard, Seen) {
+        stopping_bucket(failing, never()).await
+    }
+
+    /// The bucket of `multipart_bucket`, which cancels `stop` when the first part arrives.
+    async fn stopping_bucket(
+        failing: Option<usize>,
+        stop: CancellationToken,
+    ) -> (mockito::ServerGuard, Seen) {
         let mut server = mockito::Server::new_async().await;
         let seen: Seen = Default::default();
         for method in ["POST", "PUT", "DELETE"] {
             let record = seen.clone();
+            let stop = stop.clone();
             server
                 .mock(method, mockito::Matcher::Any)
                 .with_header("etag", "\"part\"")
                 .with_body_from_request(move |req| {
+                    if method == "PUT" {
+                        stop.cancel();
+                    }
                     let body = req.body().cloned().unwrap_or_default();
                     let path = req.path_and_query().to_string();
                     record.lock().unwrap().push((method.into(), path, body));
@@ -960,6 +992,39 @@ mod tests {
             !seen
                 .iter()
                 .any(|(m, p, _)| m == "POST" && p.contains("uploadId="))
+        );
+    }
+
+    /// The user's decision: a shutdown stops a running backup. The bucket bills the parts of an
+    /// upload that was neither completed nor aborted (S3 API, AbortMultipartUpload), so the
+    /// upload is aborted, and it is never completed with the parts that arrived.
+    #[tokio::test]
+    async fn a_shutdown_aborts_the_upload() {
+        let stop = CancellationToken::new();
+        let (server, seen) = stopping_bucket(None, stop.clone()).await;
+        let (_dir, path, _) = random_file(2 * PART_SIZE as usize + 5).await;
+        let client = crate::cdn::fetch::build_client().await.unwrap();
+        let config = config(&format!("{}/bucket", server.url()), "");
+        let result = upload(&client, &config, &entry(), &path, &stop).await;
+        let requests: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, path, _)| format!("{method} {path}"))
+            .collect();
+        let err = result.expect_err("the upload went on after the shutdown");
+        assert!(super::super::stop::is_stopped(&err), "{err:#}");
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.starts_with("DELETE") && r.ends_with("uploadId=id%2B1")),
+            "no abort in {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.starts_with("POST") && r.contains("uploadId=")),
+            "{requests:?}"
         );
     }
 

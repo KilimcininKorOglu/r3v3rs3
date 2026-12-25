@@ -2,6 +2,7 @@
 //! `backups` directory of the config directory, with one JSON manifest per file. A restore
 //! uploads the dump back into the running container and runs the restore command of the engine.
 
+use super::stop::{is_stopped, never, unless_stopped};
 use super::{Platform, is_local, proxy};
 use crate::clock::unix_ms;
 use crate::runtime::ContainerRuntime;
@@ -20,6 +21,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 /// The settings row of the backup configuration in the platform database.
 pub const BACKUP_CONFIG: &str = "backup_config";
@@ -682,15 +684,17 @@ impl Platform {
         let password = self.database_password(db_id, &info).await?;
         let plan = dump_plan(&engine, &info, &password)?;
         let dump = DumpFile::new(&self.backup_dir).await?;
-        take_dump_to(&runtime, &container, plan, &dump.path).await?;
-        let (size, sha256) = super::transfer::gzip_file(&dump.path, dump_path).await?;
+        let stop = self.shutdown_token();
+        take_dump_to(&runtime, &container, plan, &dump.path, stop).await?;
+        let (size, sha256) = super::transfer::gzip_file_until(&dump.path, dump_path, stop).await?;
         Ok((app, engine, size, sha256))
     }
 
     /// Dumps the database of the local target into the backup directory, and applies the
-    /// retention of the settings.
+    /// retention of the settings. A shutdown stops the dump and leaves no part of it behind; a
+    /// dump that is complete already stays as a local backup, and only its uploads stop.
     pub async fn run_backup(&self, db_id: ShortId) -> anyhow::Result<BackupEntry> {
-        let _guard = self.track_job();
+        let _guard = self.begin_job()?;
         let app = self.app(db_id).await?;
         let _lock = self.lock_app(&app)?;
         let dir = self.backup_dir(db_id).await?;
@@ -791,23 +795,10 @@ impl Platform {
                 err = format!("{err:#}"),
                 "failed to upload the backup to S3"
             );
-            let summary = format!(
-                "Remote S3 backup upload failed for database '{}'",
-                entry.name
-            );
-            let data = serde_json::json!({
-                "backup_id": entry.id,
-                "db_id": entry.app.to_string(),
-                "db_name": entry.name,
-                "target": "s3",
-                "error": err.to_string(),
-            });
-            self.dispatch_webhook_event(
-                r3v3rs3_api::webhook::WebhookEvent::BackupUploadFailed,
-                summary,
-                data,
-            )
-            .await;
+            // An upload that the shutdown stopped is no fault of the S3 target.
+            if !is_stopped(&err) {
+                self.notify_upload_failure(entry, &err).await;
+            }
         }
         if let Err(err) = self.upload_to_sftp(entry, dump_path, manifest_path).await {
             tracing::error!(
@@ -821,6 +812,27 @@ impl Platform {
                 "failed to sync the backup with rsync"
             );
         }
+    }
+
+    /// Sends the webhook event of a failed S3 upload.
+    async fn notify_upload_failure(&self, entry: &BackupEntry, err: &anyhow::Error) {
+        let summary = format!(
+            "Remote S3 backup upload failed for database '{}'",
+            entry.name
+        );
+        let data = serde_json::json!({
+            "backup_id": entry.id,
+            "db_id": entry.app.to_string(),
+            "db_name": entry.name,
+            "target": "s3",
+            "error": err.to_string(),
+        });
+        self.dispatch_webhook_event(
+            r3v3rs3_api::webhook::WebhookEvent::BackupUploadFailed,
+            summary,
+            data,
+        )
+        .await;
     }
 
     /// Removes one backup and its manifest. The manifest of a dump that is gone already is
@@ -977,7 +989,7 @@ impl Platform {
     ) -> anyhow::Result<()> {
         self.ensure_aof(db_id, runtime, container).await?;
         self.start_history(db_id).await?;
-        self.take_aof_base_locked(db_id).await?;
+        self.take_aof_base_locked(db_id, &never()).await?;
         Ok(())
     }
 
@@ -993,7 +1005,7 @@ impl Platform {
             let password = self.database_password(source_id, info).await?;
             let plan = dump_plan(engine, info, &password)?;
             let dump = DumpFile::new(&self.backup_dir).await?;
-            match take_dump_to(&runtime, &container, plan, &dump.path).await {
+            match take_dump_to(&runtime, &container, plan, &dump.path, &never()).await {
                 Ok(()) => return Ok(dump),
                 Err(err) => {
                     tracing::warn!(%source_id, err = format!("{err:#}"), "the running source gave no dump; the clone uses its latest backup");
@@ -1437,12 +1449,15 @@ impl Platform {
 
     /// Archives the current WAL or binary log segment from the running database container.
     pub async fn archive_wal(&self, db_id: ShortId) -> anyhow::Result<WalSegment> {
+        // The first call takes a base backup, which a shutdown stops.
+        let _guard = self.begin_job()?;
+        let stop = self.shutdown_token();
         let app = self.app(db_id).await?;
         match app.spec.database.as_deref() {
-            Some("postgres") => self.archive_postgres_wal(db_id).await,
-            Some("mysql" | "mariadb") => self.archive_binlog(db_id).await,
-            Some("mongodb") => self.archive_oplog(db_id).await,
-            Some("redis") => self.archive_aof(db_id).await,
+            Some("postgres") => self.archive_postgres_wal(db_id, stop).await,
+            Some("mysql" | "mariadb") => self.archive_binlog(db_id, stop).await,
+            Some("mongodb") => self.archive_oplog(db_id, stop).await,
+            Some("redis") => self.archive_aof(db_id, stop).await,
             _ => Err(pitr_unsupported(&app)),
         }
     }
@@ -1531,7 +1546,8 @@ impl Platform {
             secret_key: secret,
             ..s3
         };
-        super::s3::upload(self.http().await?, &s3, entry, dump_path).await
+        let stop = self.shutdown_token();
+        super::s3::upload(self.http().await?, &s3, entry, dump_path, stop).await
     }
 
     fn sftp_remote_spec(sftp: &r3v3rs3_api::platform::SftpConfig) -> String {
@@ -1631,7 +1647,8 @@ impl Platform {
         let temp_key = Self::prepare_sftp_key(&secret).await?;
         let key_path = temp_key.as_ref().map(UploadFile::path);
         let cmd = Self::build_sftp_cmd(&sftp, key_path, known_hosts.path());
-        Self::execute_sftp_batch(cmd, &batch).await
+        let upload = Self::execute_sftp_batch(cmd, &batch);
+        unless_stopped(self.shutdown_token(), upload).await
     }
 
     /// The rsync directory of the database of `entry`, named by the app id like the local one.
@@ -1680,13 +1697,7 @@ impl Platform {
         cmd.arg(manifest_path);
         cmd.arg(dest);
 
-        let output =
-            tokio::time::timeout(std::time::Duration::from_secs(300), cmd.output()).await??;
-        if !output.status.success() {
-            let msg = String::from_utf8_lossy(&output.stderr);
-            bail!("rsync failed: {msg}");
-        }
-        Ok(())
+        unless_stopped(self.shutdown_token(), execute_rsync(cmd)).await
     }
 
     async fn verify_backup_checksum(
@@ -1930,21 +1941,33 @@ impl Platform {
     }
 }
 
+/// Runs a prepared rsync command for at most five minutes.
+async fn execute_rsync(mut cmd: tokio::process::Command) -> anyhow::Result<()> {
+    let output = tokio::time::timeout(Duration::from_secs(300), cmd.output()).await??;
+    if !output.status.success() {
+        let msg = String::from_utf8_lossy(&output.stderr);
+        bail!("rsync failed: {msg}");
+    }
+    Ok(())
+}
+
 /// Runs the dump of the plan and writes the dump into the local file `dest`. The dump goes
 /// into a file in the container first, the standard output of the command or the file that an
 /// engine such as Redis writes itself, and leaves it in bounded pieces, so a dump of any size
-/// passes without being held in memory.
+/// passes without being held in memory. The dump ends once `stop` is cancelled, and its file in
+/// the container is removed then too.
 async fn take_dump_to(
     runtime: &Arc<dyn ContainerRuntime>,
     container: &ContainerName,
     plan: DumpPlan,
     dest: &std::path::Path,
+    stop: &CancellationToken,
 ) -> anyhow::Result<()> {
     if let Some(path) = &plan.file {
         runtime
-            .exec_capture(container, plan.command, plan.env)
+            .exec_capture_until(container, plan.command, plan.env, stop)
             .await?;
-        super::transfer::fetch_to_file(runtime, container, (path, 0), dest).await?;
+        super::transfer::fetch_to_file_until(runtime, container, (path, 0), dest, stop).await?;
         return Ok(());
     }
     // A clone can dump a database while its backup runs, so every dump has a file of its own.
@@ -1957,8 +1980,13 @@ async fn take_dump_to(
         "sh".to_string(),
     ];
     command.extend(plan.command);
-    let fetched = match runtime.exec_capture(container, command, plan.env).await {
-        Ok(_) => super::transfer::fetch_to_file(runtime, container, (&remote, 0), dest).await,
+    let written = runtime
+        .exec_capture_until(container, command, plan.env, stop)
+        .await;
+    let fetched = match written {
+        Ok(_) => {
+            super::transfer::fetch_to_file_until(runtime, container, (&remote, 0), dest, stop).await
+        }
         Err(err) => Err(err),
     };
     let removed = runtime.remove_path(container, &remote).await;
@@ -2226,7 +2254,7 @@ pub async fn dump_for_test(
 ) -> anyhow::Result<Vec<u8>> {
     let dump = DumpFile::new(&std::env::temp_dir()).await?;
     let plan = dump_plan(&info.engine, info, password)?;
-    take_dump_to(runtime, container, plan, &dump.path).await?;
+    take_dump_to(runtime, container, plan, &dump.path, &never()).await?;
     Ok(tokio::fs::read(&dump.path).await?)
 }
 
@@ -2497,7 +2525,7 @@ impl Platform {
 
     /// Checks every managed database for its due backup of `slot`. A database whose check
     /// fails does not stop the check of the other ones.
-    async fn check_database_backups(
+    pub(super) async fn check_database_backups(
         &self,
         slot: i64,
         now: i64,
@@ -2556,17 +2584,17 @@ impl Platform {
     }
 
     async fn execute_scheduled_backup(&self, app: &AppEntry, slot: i64, config: &BackupConfig) {
+        // The shutdown waits until a stopped backup removed what it left in the container.
+        let _guard = self.track_job();
         match self.run_backup(app.id).await {
             Ok(_) => {
                 self.record_backup_success(app.id);
                 ping_heartbeat(&config.heartbeat_url);
-                // A new base backup shortens the WAL that a recovery replays, and lets the
-                // retention drop the older WAL.
-                if super::wal::archives(app.spec.database.as_deref(), app.target)
-                    && let Err(err) = self.take_base_backup(app.id).await
-                {
-                    tracing::error!(err = format!("{err:#}"), database = %app.name, "the base backup failed");
-                }
+                self.renew_base_backup(app).await;
+            }
+            // The database stays due, so the next platform takes the backup at once.
+            Err(err) if is_stopped(&err) => {
+                tracing::info!(database = %app.name, "the shutdown stopped the scheduled backup");
             }
             Err(err) => {
                 // The wait starts when the backup fails, not when its round started: a dump
@@ -2579,6 +2607,23 @@ impl Platform {
                 );
                 self.dispatch_backup_failure(app.name.as_str(), app.id, &err)
                     .await;
+            }
+        }
+    }
+
+    /// Takes a new base backup of a database that archives its log. It shortens the WAL that a
+    /// recovery replays, and lets the retention drop the older WAL.
+    async fn renew_base_backup(&self, app: &AppEntry) {
+        if !super::wal::archives(app.spec.database.as_deref(), app.target) {
+            return;
+        }
+        match self.take_base_backup(app.id, self.shutdown_token()).await {
+            Ok(_) => {}
+            Err(err) if is_stopped(&err) => {
+                tracing::info!(database = %app.name, "the shutdown stopped the base backup");
+            }
+            Err(err) => {
+                tracing::error!(err = format!("{err:#}"), database = %app.name, "the base backup failed");
             }
         }
     }
@@ -4218,6 +4263,96 @@ mod tests {
             platform.is_backup_due(next.id, slot, slot),
             "the backup was tried during the shutdown"
         );
+        Ok(())
+    }
+
+    /// Runs `upload` against a backup server that accepts the connection and then never answers,
+    /// cancels the shutdown token as soon as the client is connected, and returns the error.
+    async fn cut_upload<F: Future<Output = anyhow::Result<()>>>(
+        platform: &Platform,
+        listener: &tokio::net::TcpListener,
+        upload: F,
+    ) -> anyhow::Result<anyhow::Error> {
+        let stop = async {
+            let (stream, _) = listener.accept().await?;
+            platform.shutdown_token().cancel();
+            anyhow::Ok(stream)
+        };
+        let both = async { tokio::join!(upload, stop) };
+        let (result, stream) = tokio::time::timeout(Duration::from_secs(20), both)
+            .await
+            .context("the upload outlives the shutdown")?;
+        let _stream = stream?;
+        result.err().context("the upload succeeded")
+    }
+
+    /// The user's decision: a shutdown stops a running backup. An upload to a server that stopped
+    /// answering would else hold the shutdown for its limit of five minutes.
+    #[tokio::test]
+    async fn a_shutdown_ends_an_sftp_upload() -> anyhow::Result<()> {
+        let (platform, dir) = crate::platform::tests::platform().await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut sftp = sftp_target(&public_key("ssh-ed25519"));
+        sftp.host = "127.0.0.1".into();
+        sftp.port = listener.local_addr()?.port();
+        let config = BackupConfig {
+            sftp: Some(sftp),
+            ..Default::default()
+        };
+        platform.set_backup_config(config).await?;
+        let (entry, file) = (shop_backup()?, dir.0.join("1a2b.dump.gz"));
+        std::fs::write(&file, b"dump")?;
+        let upload = platform.upload_to_sftp(&entry, &file, &file);
+        let err = cut_upload(&platform, &listener, upload).await?;
+        assert!(is_stopped(&err), "{err:#}");
+        Ok(())
+    }
+
+    /// A shutdown that stops the upload to one target must not start the upload to the next one.
+    #[tokio::test]
+    async fn no_upload_starts_after_the_shutdown_began() -> anyhow::Result<()> {
+        let (platform, dir) = crate::platform::tests::platform().await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        crate::platform::tests::set_s3(&platform, &format!("http://{address}"), "").await?;
+        let mut config = platform.backup_config().await?;
+        let mut sftp = sftp_target(&public_key("ssh-ed25519"));
+        (sftp.host, sftp.port) = ("127.0.0.1".into(), address.port());
+        config.sftp = Some(sftp);
+        config.rsync = Some(rsync_target(&format!("rsync://{address}/backups"), ""));
+        platform.set_backup_config(config).await?;
+        let file = dir.0.join("1a2b.dump.gz");
+        std::fs::write(&file, b"dump")?;
+
+        platform.shutdown_token().cancel();
+        let entry = shop_backup()?;
+        let connection = tokio::select! {
+            accepted = listener.accept() => Some(accepted?),
+            () = async {
+                platform.dispatch_remote_backups(&entry, &file, &file).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            } => None,
+        };
+        assert!(connection.is_none(), "an upload started");
+        Ok(())
+    }
+
+    /// The same rule as for an SFTP target.
+    #[tokio::test]
+    async fn a_shutdown_ends_an_rsync_upload() -> anyhow::Result<()> {
+        let (platform, dir) = crate::platform::tests::platform().await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let destination = format!("rsync://{}/backups", listener.local_addr()?);
+        let config = BackupConfig {
+            rsync: Some(rsync_target(&destination, "")),
+            ..Default::default()
+        };
+        platform.set_backup_config(config).await?;
+        let (entry, file) = (shop_backup()?, dir.0.join("1a2b.dump.gz"));
+        std::fs::write(&file, b"dump")?;
+        let upload = platform.upload_to_rsync(&entry, &file, &file);
+        let err = cut_upload(&platform, &listener, upload).await?;
+        assert!(is_stopped(&err), "{err:#}");
         Ok(())
     }
 

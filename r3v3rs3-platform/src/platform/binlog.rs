@@ -9,7 +9,10 @@
 
 use super::Platform;
 use super::history::{Archive, timeline_for};
-use super::transfer::{Scratch, fetch_to_file, gunzip_file, head_text, push_file};
+use super::stop::never;
+use super::transfer::{
+    Scratch, fetch_to_file, fetch_to_file_until, gunzip_file, head_text, push_file,
+};
 use super::wal::{
     BaseBackup, BaseStart, PREVIOUS_DIR, data_mount, fetch_native_segment, is_archive_name,
     pick_base, replay_files, rollback_script,
@@ -26,6 +29,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The start arguments of a server that writes its binary log. The official images pass
 /// arguments that start with `-` to the server. Row format records the changed rows, so a
@@ -308,11 +312,12 @@ impl Platform {
         &self,
         db_id: ShortId,
         force: bool,
+        stop: &CancellationToken,
     ) -> anyhow::Result<Vec<WalSegment>> {
         let session = self.my_session(db_id).await?;
         self.finish_history_moves(db_id).await?;
         self.drop_legacy_segments(db_id).await?;
-        let first = self.first_needed_log(db_id).await?;
+        let first = self.first_needed_log(db_id, stop).await?;
         let logs = flush_if_grew(&session, db_id, force).await?;
         let stored = self.native_segments(db_id).await?;
         let names = files_to_fetch(&logs, &stored, &first);
@@ -324,11 +329,15 @@ impl Platform {
     /// The log file where the replay from the oldest base backup starts. A database without a
     /// base backup gets one first: a MySQL server keeps its binary log by default, often for
     /// weeks, and the files before the first base are never needed.
-    async fn first_needed_log(&self, db_id: ShortId) -> anyhow::Result<String> {
+    async fn first_needed_log(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<String> {
         if let Some(base) = self.list_base_backups(db_id).await?.into_iter().next() {
             return Ok(base.start_wal);
         }
-        Ok(self.take_binlog_base_locked(db_id).await?.start_wal)
+        Ok(self.take_binlog_base_locked(db_id, stop).await?.start_wal)
     }
 
     /// Stores the given closed log files.
@@ -365,13 +374,14 @@ impl Platform {
     pub(super) async fn take_binlog_base_locked(
         &self,
         db_id: ShortId,
+        stop: &CancellationToken,
     ) -> anyhow::Result<BaseBackup> {
         let session = self.my_session(db_id).await?;
         let scratch = Scratch::new(&self.base_dir(db_id).await?).await?;
         let dump = scratch.path("base.sql");
-        dump_to_file(&session, &dump).await?;
+        dump_to_file(&session, &dump, stop).await?;
         let start = self.base_start(&session, &dump).await?;
-        let base = self.store_base_file(db_id, start, &dump).await?;
+        let base = self.store_base_file(db_id, start, &dump, stop).await?;
         self.prune_base_backups(db_id).await?;
         Ok(base)
     }
@@ -403,13 +413,17 @@ impl Platform {
 
     /// Closes the open log file, pulls the archive and returns the newest stored file. A
     /// database without a base backup gets one, so the archive can be replayed.
-    pub(super) async fn archive_binlog(&self, db_id: ShortId) -> anyhow::Result<WalSegment> {
+    pub(super) async fn archive_binlog(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<WalSegment> {
         let app = self.app(db_id).await?;
         let _lock = self.lock_app(&app)?;
-        self.pull_binlog_locked(db_id, true).await?;
+        self.pull_binlog_locked(db_id, true, stop).await?;
         let segment = self.archived_file(db_id, None).await?;
         if self.list_base_backups(db_id).await?.is_empty() {
-            self.take_binlog_base_locked(db_id).await?;
+            self.take_binlog_base_locked(db_id, stop).await?;
         }
         Ok(segment)
     }
@@ -473,7 +487,7 @@ impl Platform {
     ) -> anyhow::Result<(BaseBackup, Vec<WalSegment>, Upload)> {
         self.finish_history_moves(db_id).await?;
         if self.store.running_deployment(db_id).await?.is_some() {
-            self.archive_binlog(db_id).await?;
+            self.archive_binlog(db_id, &never()).await?;
         }
         let mut archives = self.archives(db_id).await?;
         let ends: Vec<u64> = archives.iter().filter_map(|a| a.end).collect();
@@ -489,15 +503,31 @@ impl Platform {
 
 /// Writes the base dump into a file in the container and copies it to the local `dest`. A
 /// server that kept its binary log before archiving has a large open file; the flush first
-/// keeps the first file of a replay small.
-async fn dump_to_file(session: &MySession, dest: &Path) -> anyhow::Result<()> {
+/// keeps the first file of a replay small. The file in the container is removed also after a
+/// failure and after `stop` is cancelled.
+async fn dump_to_file(
+    session: &MySession,
+    dest: &Path,
+    stop: &CancellationToken,
+) -> anyhow::Result<()> {
     session.query("FLUSH BINARY LOGS").await?;
     let remote = format!("{WORK_DIR}-base.sql");
     let script = base_dump_script(&session.engine, &session.tools);
-    session.shell(format!("{{ {script}; }} > {remote}")).await?;
-    let fetched = fetch_to_file(&session.runtime, &session.container, (&remote, 0), dest).await;
-    session.shell(format!("rm -f {remote}")).await?;
-    fetched.map(|_| ())
+    let command = ["sh", "-c", &format!("{{ {script}; }} > {remote}")]
+        .map(str::to_string)
+        .to_vec();
+    let (runtime, container) = (&session.runtime, &session.container);
+    let written = runtime
+        .exec_capture_until(container, command, session.env(), stop)
+        .await;
+    let fetched = match written {
+        Ok(_) => fetch_to_file_until(runtime, container, (&remote, 0), dest, stop).await,
+        Err(err) => Err(err),
+    };
+    let removed = runtime.remove_path(container, &remote).await;
+    // The error of the dump tells more than the error of the cleanup after it.
+    fetched?;
+    removed
 }
 
 /// The dump and the log files of a recovery, decompressed on disk. The first file is the dump.
@@ -710,7 +740,7 @@ impl Platform {
     /// starts the new one.
     async fn start_new_history(&self, db_id: ShortId) -> anyhow::Result<()> {
         remember_flush(db_id, None);
-        self.archive_binlog(db_id)
+        self.archive_binlog(db_id, &never())
             .await
             .context("the recovered database took no new base backup")?;
         Ok(())

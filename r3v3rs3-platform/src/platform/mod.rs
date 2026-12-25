@@ -45,6 +45,7 @@ mod repositories;
 pub mod rotate;
 mod s3;
 pub mod scheduler;
+mod stop;
 pub mod store;
 pub mod tenant;
 pub mod terminal;

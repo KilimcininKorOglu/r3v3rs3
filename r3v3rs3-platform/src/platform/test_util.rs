@@ -139,6 +139,12 @@ pub trait PlatformInternals {
         db_id: ShortId,
     ) -> impl Future<Output = anyhow::Result<Vec<WalSegment>>> + Send;
 
+    fn take_base_backup(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> impl Future<Output = anyhow::Result<BaseBackup>> + Send;
+
     fn list_base_backups(
         &self,
         db_id: ShortId,
@@ -181,6 +187,14 @@ impl PlatformInternals for Platform {
         db_id: ShortId,
     ) -> impl Future<Output = anyhow::Result<Vec<WalSegment>>> + Send {
         Platform::pull_wal(self, db_id)
+    }
+
+    fn take_base_backup(
+        &self,
+        db_id: ShortId,
+        stop: &CancellationToken,
+    ) -> impl Future<Output = anyhow::Result<BaseBackup>> + Send {
+        Platform::take_base_backup(self, db_id, stop)
     }
 
     fn list_base_backups(

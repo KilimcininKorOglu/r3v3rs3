@@ -10,6 +10,7 @@ use r3v3rs3_api::container::{
     ContainerStats, ContainerSummary, ImageInfo, ImageRef, NetworkName, ProjectName,
     ResourceLimits,
 };
+use r3v3rs3_api::error::Error;
 use r3v3rs3_api::git::{RelPath, RepoUrl};
 use r3v3rs3_api::platform::BuildKitConfig;
 use serde_json::Value;
@@ -65,10 +66,14 @@ pub struct FakeState {
     pub execs: Vec<(String, Vec<String>, Vec<String>)>,
     /// A captured command that contains the first text fails with the second one.
     pub exec_error: Option<(String, String)>,
+    /// A captured command that contains the first text prints the second one.
+    pub exec_answer: Option<(String, String)>,
     /// A captured command that contains this text waits until the field changes.
     pub exec_hang: Option<String>,
-    /// The captured commands that ran past their limit and were killed.
+    /// The captured commands that ran past their limit or into a shutdown and were killed.
     pub exec_kills: Vec<String>,
+    /// The paths that were removed inside the containers.
+    pub removed_paths: Vec<String>,
     /// The files inside the containers, keyed by the container and the path.
     pub files: BTreeMap<(String, String), Vec<u8>>,
     /// A log read waits this long before it answers.
@@ -90,6 +95,17 @@ pub struct FakeState {
     pub prune_delay: Option<std::time::Duration>,
     /// How many times a directory of a container was read. Every read fails.
     pub dir_reads: usize,
+}
+
+impl FakeState {
+    /// What the captured command `text` prints.
+    fn exec_result(&self, text: &str) -> anyhow::Result<Vec<u8>> {
+        match (&self.exec_error, &self.exec_answer) {
+            (Some((part, error)), _) if text.contains(part) => bail!("{error}"),
+            (_, Some((part, answer))) if text.contains(part) => Ok(answer.clone().into_bytes()),
+            _ => Ok(b"hook output".to_vec()),
+        }
+    }
 }
 
 /// One build of the fake runtime.
@@ -765,10 +781,7 @@ impl ContainerRuntime for FakeRuntime {
         while matches!(&self.check()?.exec_hang, Some(part) if text.contains(part)) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        match &self.check()?.exec_error {
-            Some((part, error)) if text.contains(part) => bail!("{error}"),
-            _ => Ok(b"hook output".to_vec()),
-        }
+        self.check()?.exec_result(&text)
     }
 
     async fn exec_capture_within(
@@ -785,6 +798,27 @@ impl ContainerRuntime for FakeRuntime {
             Err(_) => {
                 self.check()?.exec_kills.push(text);
                 bail!("the command still ran after {limit:?} and was killed")
+            }
+        }
+    }
+
+    async fn exec_capture_until(
+        &self,
+        name: &ContainerName,
+        command: Vec<String>,
+        env: Vec<String>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<Vec<u8>> {
+        if stop.is_cancelled() {
+            return Err(Error::PlatformDisabled.into());
+        }
+        let text = command.join(" ");
+        let run = self.exec_capture(name, command, env);
+        match stop.run_until_cancelled(run).await {
+            Some(result) => result,
+            None => {
+                self.check()?.exec_kills.push(text);
+                Err(Error::PlatformDisabled.into())
             }
         }
     }
@@ -808,6 +842,7 @@ impl ContainerRuntime for FakeRuntime {
     async fn remove_path(&self, name: &ContainerName, path: &str) -> anyhow::Result<()> {
         let mut state = self.check()?;
         state.files.remove(&(name.to_string(), path.to_string()));
+        state.removed_paths.push(path.to_string());
         Ok(())
     }
 }
