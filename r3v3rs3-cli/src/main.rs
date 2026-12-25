@@ -914,7 +914,7 @@ pub enum TargetCommand {
     CreateToken { id: String },
     /// Upgrades the agent binary on a target node.
     Upgrade { id: String },
-    /// Triggers binary upgrade on all connected agent target nodes.
+    /// Upgrades the agent binary on all connected target nodes that run an older version.
     UpgradeAll,
 }
 

@@ -1496,7 +1496,7 @@
   "targets.upgrade": "Upgrade",
   "targets.upgrade_all": "Upgrade All Agents",
   "targets.confirm_upgrade": "Push the latest agent binary to {name} and restart the agent?",
-  "targets.confirm_upgrade_all": "Push the latest agent binary to all connected agents and restart them?",
+  "targets.confirm_upgrade_all": "Push the latest agent binary to all connected agents that run an older version and restart them?",
   "targets.upgrade_started": "The agent upgrade has been sent.",
   "targets.prune_title": "Disk Hygiene & Prune Policy",
   "targets.prune_desc": "Automatically clean up unused Docker resources to prevent disk exhaustion.",

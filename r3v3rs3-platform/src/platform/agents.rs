@@ -8,6 +8,7 @@ use crate::agent::pki::{AgentPki, fingerprint, pem_certificates};
 use crate::agent::protocol::{AgentOutput, AgentRequest, EnrollRequest, Enrolled};
 use crate::agent::token::{EnrollmentToken, secret_hash};
 use crate::audit::AuditRecord;
+use crate::config::version_of;
 use crate::notify::NotificationEvent;
 use anyhow::{Context, anyhow, bail};
 use r3v3rs3_api::audit::AuditAction;
@@ -194,7 +195,7 @@ impl Platform {
         self.target(id).await
     }
 
-    /// Pushes the current r3v3rs3 binary to all online agent targets that have a different version.
+    /// Pushes the current r3v3rs3 binary to all online agent targets that have an older version.
     pub async fn upgrade_all_targets(&self) -> anyhow::Result<Vec<TargetEntry>> {
         let targets = self.targets().await?;
         let current_version = crate::release::version()?;
@@ -202,7 +203,10 @@ impl Platform {
         for target in targets {
             if target.kind != TargetKind::Agent
                 || !target.online
-                || target.version.as_deref() == Some(current_version)
+                || !is_older(
+                    target.version.as_deref().unwrap_or_default(),
+                    current_version,
+                )
             {
                 continue;
             }
@@ -227,7 +231,7 @@ impl Platform {
                 return;
             }
         };
-        if status.version == current_version {
+        if !is_older(&status.version, current_version) {
             return;
         }
         if !self.allow_upgrade_attempt(target) {
@@ -370,13 +374,75 @@ impl AgentDirectory for Platform {
     }
 }
 
+/// Whether an agent runs a release before the one of this server. An agent that is as new or
+/// newer gets no binary, because the push would downgrade it.
+fn is_older(agent: &str, server: &str) -> bool {
+    version_of(agent) < version_of(server)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{api_error, platform_with, request};
     use super::*;
+    use crate::agent::link::Link;
     use crate::agent::pki::new_agent_key;
     use r3v3rs3_api::platform::{LOCAL_TARGET, PlatformConfig};
+    use std::time::Duration;
     use tokio::sync::mpsc;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    /// The order is the one of Semantic Versioning (section 11): the numbers compare as numbers.
+    #[test]
+    fn only_an_older_agent_is_outdated() {
+        assert!(is_older("3.9.9", "3.10.0"));
+        assert!(is_older("3.10.2", "3.10.3"));
+        assert!(!is_older("3.10.3", "3.10.3"));
+        assert!(!is_older("3.10.3", "3.9.9"));
+        assert!(!is_older("4.0.0", "3.10.3"));
+    }
+
+    /// A platform with one online agent of a release after the one of this server, and the end
+    /// of the link that the agent holds. Nobody answers there, so a pushed binary never ends.
+    async fn newer_agent() -> anyhow::Result<(
+        Arc<Platform>,
+        ShortId,
+        tokio::io::DuplexStream,
+        super::super::tests::TempDir,
+    )> {
+        let (platform, dir) = agent_platform().await?;
+        let edge = platform.add_target(target_request("edge"), 1).await?.target;
+        let (master, agent) = tokio::io::duplex(64);
+        let (link, task) = Link::spawn(master.compat());
+        platform
+            .agents
+            .insert(edge.id, link, "9.9.9".into(), task.abort_handle(), 1);
+        let shown = platform.target(edge.id).await?;
+        assert!(shown.online);
+        assert_eq!(shown.version.as_deref(), Some("9.9.9"));
+        Ok((platform, edge.id, agent, dir))
+    }
+
+    /// A server that was rolled back must not take its agents back with it: an older binary may
+    /// not read what the newer one wrote.
+    #[tokio::test]
+    async fn a_newer_agent_is_not_downgraded_when_it_connects() -> anyhow::Result<()> {
+        let (platform, edge, _agent, _dir) = newer_agent().await?;
+        tokio::time::timeout(Duration::from_secs(10), platform.online(edge))
+            .await
+            .context("the server pushed its older binary")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_of_all_agents_skips_a_newer_one() -> anyhow::Result<()> {
+        let (platform, _edge, _agent, _dir) = newer_agent().await?;
+        let upgraded =
+            tokio::time::timeout(Duration::from_secs(10), platform.upgrade_all_targets())
+                .await
+                .context("the server pushed its older binary")??;
+        assert_eq!(upgraded, vec![]);
+        Ok(())
+    }
 
     /// A platform with the agent port, so it loads the agent CA.
     async fn agent_platform() -> anyhow::Result<(Arc<Platform>, super::super::tests::TempDir)> {

@@ -6191,7 +6191,7 @@ impl McpServer {
 
     /// Upgrade all agent target binaries to match the server version.
     #[tool(
-        description = "Push the binary of this server to every connected agent, so all agents run the server version. A failure on one agent is logged and does not stop the others. Returns the targets that were upgraded. Takes no arguments. Needs a token with the edit scope and an admin account."
+        description = "Push the binary of this server to every connected agent that runs an older version. An agent of the same or a newer version is left alone. A failure on one agent is logged and does not stop the others. Returns the targets that were upgraded. Takes no arguments. Needs a token with the edit scope and an admin account."
     )]
     async fn upgrade_all_targets(
         &self,

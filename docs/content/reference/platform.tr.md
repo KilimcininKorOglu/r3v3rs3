@@ -887,7 +887,7 @@ Agent, 1 saniyeden 60 saniyeye kadar uzayan bir beklemeden sonra yeniden bağlan
 Master sunucu yeni bir sürüme güncellendiğinde, güncel `r3v3rs3` çalıştırılabilir ikili dosyasını bağlı agent host'larına itebilir:
 
 - **Otomatik Güncelleme**: Sürümü master sürümünden eski olan bir agent bağlandığında, master yeni ikili dosyayı çoklu TLS bağlantısı üzerinden otomatik olarak iter. Agent ikili dosyayı alır, diskteki çalıştırılabilir dosyasını yenisiyle değiştirir ve temiz bir şekilde yeniden başlar (systemd aracılığıyla).
-- **Elle Güncelleme**: **Hedefler** sayfasında bir admin, bağlı bir agent satırındaki **Güncelle** butonuna veya tüm bağlı hedeflere en son ikili dosyayı itmek için **Tüm Agent'ları Güncelle** butonuna tıklayabilir.
+- **Elle Güncelleme**: **Hedefler** sayfasında bir admin, bağlı bir agent satırındaki **Güncelle** butonuna veya eski sürümlü bağlı hedeflerin tümüne en son ikili dosyayı itmek için **Tüm Agent'ları Güncelle** butonuna tıklayabilir.
 - **Yönetim API'si**: `POST /api/targets/{id}/upgrade` belirli bir agent'a güncellemeyi iter, `POST /api/targets/upgrade` ise tüm eski sürümlü bağlı agent'ları günceller.
 
 ### Bağlantı Kalitesi, Gecikme Matrisi & Dinamik Yük Dengeleme Ağırlık Azaltma
@@ -1070,7 +1070,7 @@ Admin hesabı ayrıca şunları görür:
 - Bir agent hedefinin satırındaki **Yeni token**. Onaydan sonra yeni bir kayıt token'ı oluşturur.
 - Bir agent hedefinin satırındaki **Sil**. Onaydan sonra hedefi siler.
 - Bir bağlı agent hedefinin satırındaki **Güncelle**. En son sunucu ikili dosyasını agent'a iter ve agent'ı yeniden başlatır.
-- Bağlı agent'lar varken listenin üstündeki **Tüm Agent'ları Güncelle** butonu. Tüm bağlı agent'lara güncellemeyi iter.
+- Bağlı agent'lar varken listenin üstündeki **Tüm Agent'ları Güncelle** butonu. Eski sürümlü bağlı agent'ların tümüne güncellemeyi iter.
 
 `agent_port` ayarlı değilse ekleme ve yeni token işlemleri `400 agent_port_missing` yanıtını alır.
 

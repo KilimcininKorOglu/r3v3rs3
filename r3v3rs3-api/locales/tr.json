@@ -1496,7 +1496,7 @@
   "targets.upgrade": "Güncelle",
   "targets.upgrade_all": "Tüm Agent'ları Güncelle",
   "targets.confirm_upgrade": "{name} hedefine en güncel agent ikili dosyasını itip agent yeniden başlatılsın mı?",
-  "targets.confirm_upgrade_all": "Tüm bağlı agent'lara en güncel agent ikili dosyasını itip yeniden başlatılsın mı?",
+  "targets.confirm_upgrade_all": "Eski sürümlü bağlı agent'ların tümü en güncel sürüme yükseltilip yeniden başlatılsın mı?",
   "targets.upgrade_started": "Agent güncellemesi gönderildi.",
   "targets.prune_title": "Disk Hijyeni ve Temizleme Politikası",
   "targets.prune_desc": "Diskin dolmasını önlemek için kullanılmayan Docker kaynaklarını otomatik olarak temizleyin.",

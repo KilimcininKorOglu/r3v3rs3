@@ -887,7 +887,7 @@ The agent connects again after a pause that grows from 1 to 60 seconds. When it 
 When the master server is updated to a newer version, it can push the updated `r3v3rs3` executable binary to connected agent hosts:
 
 - **Automatic Upgrade**: When an agent connects whose version is older than the master's version, the master automatically pushes the new binary over the multiplexed TLS link. The agent receives the binary, replaces its executable on disk, and cleanly restarts (via systemd).
-- **Manual Upgrade**: On the **Targets** page, an admin can click **Upgrade** on an individual connected agent or **Upgrade All Agents** to push the latest binary to all online targets.
+- **Manual Upgrade**: On the **Targets** page, an admin can click **Upgrade** on an individual connected agent or **Upgrade All Agents** to push the latest binary to all online targets that run an older version.
 - **Admin API**: `POST /api/targets/{id}/upgrade` pushes the upgrade to an individual agent, and `POST /api/targets/upgrade` upgrades all outdated online agents.
 
 ### Link Quality, Latency Matrix & Dynamic Load Balancer De-weighting
@@ -1070,7 +1070,7 @@ An admin account also sees:
 - **New token** on the row of an agent target, which creates a new enrollment token after a confirmation.
 - **Delete** on the row of an agent target, which deletes it after a confirmation.
 - **Upgrade** on the row of an online agent target, which pushes the current server binary to the agent and restarts it.
-- **Upgrade All Agents** above the list when online agents exist, which pushes the update to all connected agents.
+- **Upgrade All Agents** above the list when online agents exist, which pushes the update to all connected agents that run an older version.
 
 Without `agent_port` the add and the new token actions answer `400 agent_port_missing`.
 

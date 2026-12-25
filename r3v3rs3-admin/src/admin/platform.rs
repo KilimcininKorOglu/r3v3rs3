@@ -307,7 +307,7 @@ pub async fn set_target_region(
     Ok(Json(updated))
 }
 
-/// Upgrades all connected agents by pushing the latest server binary to them.
+/// Pushes the server binary to all connected agents that run an older version.
 #[utoipa::path(
     post,
     path = "/upgrade",
