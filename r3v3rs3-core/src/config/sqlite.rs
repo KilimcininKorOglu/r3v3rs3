@@ -191,6 +191,16 @@ impl SqliteStorage {
             .ok()
     }
 
+    /// Begins a transaction that reads the stored rows before it changes them. It takes the write
+    /// lock first: a transaction that already read does not wait for another writer, such as the
+    /// audit log, but fails at once.
+    async fn begin_save(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, Error> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(save_error)
+    }
+
     async fn try_save_app_config(&self, config: &AppConfig) -> anyhow::Result<()> {
         let config = serde_json::to_value(config)?;
         let keys = self.settings_keys().await;
@@ -697,14 +707,9 @@ impl Storage for SqliteStorage {
     }
 
     async fn save_ports(&self, entries: &[PortEntry]) -> Result<(), Error> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| Error::FailedToSaveConfig)?;
+        let mut tx = self.begin_save().await?;
         sync_ports(&mut tx, entries).await?;
-        tx.commit().await.map_err(|_| Error::FailedToSaveConfig)?;
-        Ok(())
+        tx.commit().await.map_err(save_error)
     }
 
     async fn load_ports(&self) -> Vec<PortEntry> {
@@ -713,14 +718,9 @@ impl Storage for SqliteStorage {
 
     async fn save_proxies(&self, proxies: &[ProxyEntry]) -> Result<(), Error> {
         let keys = self.settings_keys().await;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| Error::FailedToSaveConfig)?;
+        let mut tx = self.begin_save().await?;
         sync_proxies(&mut tx, keys.as_ref(), proxies).await?;
-        tx.commit().await.map_err(|_| Error::FailedToSaveConfig)?;
-        Ok(())
+        tx.commit().await.map_err(save_error)
     }
 
     async fn load_proxies(&self) -> Vec<ProxyEntry> {
@@ -781,14 +781,9 @@ impl Storage for SqliteStorage {
 
     async fn save_access_lists(&self, lists: &[AccessListEntry]) -> Result<(), Error> {
         let keys = self.settings_keys().await;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| Error::FailedToSaveConfig)?;
+        let mut tx = self.begin_save().await?;
         sync_access_lists(&mut tx, keys.as_ref(), lists).await?;
-        tx.commit().await.map_err(|_| Error::FailedToSaveConfig)?;
-        Ok(())
+        tx.commit().await.map_err(save_error)
     }
 
     async fn load_access_lists(&self) -> Vec<AccessListEntry> {
@@ -1209,6 +1204,11 @@ async fn delete_removed_ports(
         }
     }
     Ok(())
+}
+
+fn save_error(err: sqlx::Error) -> Error {
+    error!(%err, "failed to save the configuration");
+    Error::FailedToSaveConfig
 }
 
 async fn sync_ports(
@@ -1640,6 +1640,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.get::<i64, _>(0), expected);
+    }
+
+    /// Runs `save` while another connection writes, as the audit log does right after a request.
+    async fn save_during_a_write(
+        storage: &SqliteStorage,
+        save: impl Future<Output = Result<(), Error>>,
+    ) -> anyhow::Result<()> {
+        let mut other = storage.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut save = std::pin::pin!(save);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut save).await;
+        assert!(early.is_err(), "the save did not wait: {early:?}");
+        sqlx::query("INSERT INTO sent_notifications (id, sent_at) VALUES (?, 1)")
+            .bind(hex::encode(rand::random::<[u8; 8]>()))
+            .execute(&mut *other)
+            .await?;
+        other.commit().await?;
+        Ok(save.await?)
+    }
+
+    /// SQLite has one writer at a time. A change that an administrator saves while another part
+    /// of the server writes must wait for its turn and must not fail.
+    #[tokio::test]
+    async fn a_save_waits_for_another_writer() -> anyhow::Result<()> {
+        let dir = temp_test_dir("busy");
+        let storage = SqliteStorage::open(&dir).await?;
+        let port = make_test_port("p1", 80, "http");
+        let proxy = ProxyEntry::from((
+            "px1".parse()?,
+            Proxy {
+                active: true,
+                name: "web".into(),
+                ports: vec![],
+                kind: r3v3rs3_api::proxy::ProxyKind::Tcp(Default::default()),
+            },
+        ));
+        let list = AccessListEntry::from((
+            "al1".parse()?,
+            AccessList {
+                name: "office".into(),
+                ..Default::default()
+            },
+        ));
+
+        save_during_a_write(&storage, storage.save_ports(std::slice::from_ref(&port))).await?;
+        save_during_a_write(&storage, storage.save_proxies(std::slice::from_ref(&proxy))).await?;
+        save_during_a_write(
+            &storage,
+            storage.save_access_lists(std::slice::from_ref(&list)),
+        )
+        .await?;
+
+        assert_eq!(storage.load_ports().await, [port]);
+        assert_eq!(storage.load_proxies().await, [proxy]);
+        assert_eq!(storage.load_access_lists().await, [list]);
+        fs::remove_dir_all(&dir).await?;
+        Ok(())
     }
 
     #[tokio::test]
