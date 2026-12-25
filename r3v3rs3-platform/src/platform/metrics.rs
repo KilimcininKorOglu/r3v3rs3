@@ -9,8 +9,8 @@ use anyhow::Context as _;
 use r3v3rs3_api::container::{ContainerName, ContainerStats};
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::AppEntry;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// How often the collector takes a sample.
 const COLLECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -45,6 +45,20 @@ impl Previous {
             ),
             None => (0, 0, 0),
         }
+    }
+
+    /// Drops the state of every app that no longer exists, so the maps do not grow with each
+    /// deleted app.
+    fn retain_apps(&self, apps: &[AppEntry]) {
+        let ids: BTreeSet<ShortId> = apps.iter().map(|app| app.id).collect();
+        self.samples
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| ids.contains(id));
+        self.alerts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(id, _), _| ids.contains(id));
     }
 
     /// Checks whether an alert for (app, metric) can be fired or is within cooldown (5 minutes).
@@ -281,7 +295,9 @@ pub(super) async fn collect_round(
     let requests = crate::stats::snapshot_resources();
     let mut total_rx: u64 = 0;
     let mut total_tx: u64 = 0;
-    for app in platform.apps().await? {
+    let apps = platform.apps().await?;
+    previous.retain_apps(&apps);
+    for app in apps {
         match collect_app(platform, previous, &app, &requests).await {
             Ok((rx, tx)) => {
                 total_rx = total_rx.saturating_add(rx);
@@ -885,6 +901,42 @@ mod tests {
         app.target = "far".parse()?;
         let remote = app_stats(runtime.as_ref(), &app, &container).await?;
         assert_eq!(remote, ContainerStats::default());
+        Ok(())
+    }
+
+    /// The collector runs as long as the server, so a deleted app must leave nothing behind. The
+    /// counters and the alert waits of an existing app must stay: without them the next sample
+    /// has no delta and the same alert is sent again.
+    #[tokio::test]
+    async fn a_round_drops_the_state_of_deleted_apps() -> anyhow::Result<()> {
+        let (command, _) = tokio::sync::mpsc::channel(1);
+        let (platform, _runtime, _dir) = super::super::tests::platform_with(
+            &r3v3rs3_api::platform::PlatformConfig::default(),
+            command,
+        )
+        .await?;
+        let app = platform
+            .add_app(super::super::tests::request("m3"), 1)
+            .await?
+            .id;
+        let deleted: ShortId = "gone".parse()?;
+        let previous = Previous::default();
+        for id in [app, deleted] {
+            previous.deltas(id, 100, 200, 10);
+            previous.should_alert(id, "cpu", 1_000);
+        }
+
+        collect_round(&Arc::new(platform), &previous).await?;
+        let samples: Vec<ShortId> = previous.samples.lock().unwrap().keys().copied().collect();
+        assert_eq!(samples, [app]);
+        let alerts: Vec<ShortId> = previous
+            .alerts
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(alerts, [app]);
         Ok(())
     }
 
