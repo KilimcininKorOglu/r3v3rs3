@@ -1997,15 +1997,27 @@ mod tests {
         assert!(wrong.headers().get(RETRY_AFTER).is_none());
     }
 
-    #[test]
-    fn rate_limiter_pruner_prunes_state() {
+    /// An attacker with many addresses must not fill the memory of a rate limiter, so the pruner
+    /// forgets an address whose limit ended. An address that is still limited stays limited.
+    #[tokio::test]
+    async fn the_pruner_forgets_only_addresses_whose_limit_ended() {
         let governor_conf = GovernorConfigBuilder::default()
-            .per_second(2)
-            .burst_size(5)
+            .per_second(1)
+            .burst_size(1)
             .finish()
             .unwrap();
         let limiter = governor_conf.limiter().clone();
-        let pruner: RateLimiterPruner = Box::new(move || limiter.retain_recent());
-        pruner();
+        let [ended, limited] = [1, 2].map(|last| std::net::IpAddr::from([192, 0, 2, last]));
+        assert!(limiter.check_key(&ended).is_ok());
+        // The limiter keeps an address for one more period after its limit ended.
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        assert!(limiter.check_key(&limited).is_ok());
+        assert_eq!(limiter.len(), 2);
+
+        let pruned = limiter.clone();
+        spawn_rate_limiter_pruner(vec![Box::new(move || pruned.retain_recent())]);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(limiter.len(), 1);
+        assert!(limiter.check_key(&limited).is_err());
     }
 }

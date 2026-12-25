@@ -292,9 +292,27 @@ pub fn health_badge(locale: Locale, health: Option<ContainerHealth>) -> Html {
 mod tests {
     use super::*;
 
+    /// The class list of the outer element of a badge.
+    fn badge_class(badge: &Html) -> String {
+        let yew::virtual_dom::VNode::VTag(tag) = badge else {
+            panic!("the badge is no element: {badge:?}");
+        };
+        tag.attributes
+            .iter()
+            .find(|(name, _)| *name == "class")
+            .map(|(_, class)| class.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Green means that the service works, so no other state may look like `running`, and the
+    /// badge names the state that Docker reports.
     #[test]
-    fn state_badge_formats_running_and_other() {
-        let _ = state_badge("running");
-        let _ = state_badge("exited");
+    fn only_a_running_service_has_a_green_badge() {
+        assert!(badge_class(&state_badge("running")).contains("text-green-"));
+        for state in ["exited", "restarting", "paused", "dead"] {
+            let badge = state_badge(state);
+            assert!(!badge_class(&badge).contains("green"), "{state}");
+            assert!(format!("{badge:?}").contains(state), "{state}");
+        }
     }
 }
