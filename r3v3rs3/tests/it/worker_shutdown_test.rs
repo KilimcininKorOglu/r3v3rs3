@@ -7,8 +7,8 @@ use crate::worker_test::signal_worker;
 use anyhow::Context as _;
 use axum::{Router, routing::get};
 use common::process::{
-    PASSWORD, ServerDir, ServerProcess, USERNAME, localhost_url, send_signal, wait_for_exit,
-    wait_for_panel,
+    PASSWORD, ServerDir, ServerProcess, USERNAME, localhost_url, panel_proxy, send_signal,
+    stop_with_busy_database, wait_for_exit, wait_for_panel,
 };
 use common::{
     TestPort, alloc_tcp_port, http_proxy_entry, http_route, serve_http_upstream,
@@ -16,9 +16,10 @@ use common::{
 };
 use r3v3rs3_api::{
     app::{AppConfig, WorkerMode, WorkerStatusReport},
+    log::SystemLogRow,
     proxy::{HttpProxy, ProxyEntry},
 };
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpStream, sync::Notify, task::JoinHandle};
 
 /// Holds the answer of the upstream server back until the test releases it.
@@ -225,6 +226,62 @@ async fn a_stop_signal_ends_a_worker_without_a_master_at_once() -> anyhow::Resul
     }
     running.abort();
     ended
+}
+
+/// Stops a server right after a failed request, while another process holds the log database, and
+/// returns how many rows of `log.db` name the request.
+async fn logged_before_the_stop(name: &str, worker_mode: WorkerMode) -> anyhow::Result<usize> {
+    let config = AppConfig {
+        worker_mode,
+        ..Default::default()
+    };
+    let (panel, port) = (alloc_tcp_port().await?, alloc_tcp_port().await?);
+    let dir = ServerDir::new(name, &config).await?;
+    // Nothing listens on the upstream port, and the proxy logs that.
+    let refused = alloc_tcp_port().await?;
+    let proxy = panel_proxy("http", refused.socket_addr());
+    dir.save_http_proxy(&port, proxy).await?;
+    let mut process = ServerProcess::start(&dir.0, panel.socket_addr(), true)?;
+    wait_for_panel(&panel).await?;
+    let request = send_failing_request(&port);
+    stop_with_busy_database(&mut process.0, &dir.0.join("log.db"), request).await?;
+    count_rows_of_request(&dir.0).await
+}
+
+async fn send_failing_request(port: &TestPort) -> anyhow::Result<()> {
+    let answer = reqwest::Client::new()
+        .get(localhost_url(port, "/"))
+        .header("x-request-id", "last-request")
+        .send()
+        .await?;
+    assert_eq!(answer.status(), 502);
+    Ok(())
+}
+
+async fn count_rows_of_request(dir: &Path) -> anyhow::Result<usize> {
+    let reader = r3v3rs3::admin::logs::LogReader::new(&dir.join("log.db")).await?;
+    let rows = reader.fetch_system_log("panel", None, None, None).await?;
+    let of_request = |row: &&SystemLogRow| {
+        let id = row.fields.get("request_id");
+        id.is_some_and(|id| id == "last-request")
+    };
+    Ok(rows.iter().filter(of_request).count())
+}
+
+/// The last log rows tell why a server stopped, so a stop writes the rows that a busy log database
+/// did not take yet.
+#[tokio::test]
+async fn a_stop_writes_the_waiting_log_rows() -> anyhow::Result<()> {
+    let rows = logged_before_the_stop("stop-log", WorkerMode::Off).await?;
+    assert!(rows > 0, "the stop lost the log of the last request");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_writes_the_waiting_log_rows_of_a_worker() -> anyhow::Result<()> {
+    let rows = logged_before_the_stop("stop-log-workers", WorkerMode::Workers).await?;
+    assert!(rows > 0, "the stop lost the log of the last request");
+    Ok(())
 }
 
 /// The worker takes its orders from the master alone, so it must end by itself when the master

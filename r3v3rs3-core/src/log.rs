@@ -1,3 +1,4 @@
+use crate::write_queue::{FLUSH_TIMEOUT, WriteQueue};
 use clap::ValueEnum;
 use dashmap::DashMap;
 use sqlx::{ConnectOptions, SqlitePool, sqlite::SqliteConnectOptions};
@@ -10,7 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use time::OffsetDateTime;
-use tokio::runtime::Handle;
 use tracing::{
     Event,
     field::{Field, Visit},
@@ -105,9 +105,22 @@ where
 #[derive(Clone)]
 pub struct DatabaseLayer {
     pool: SqlitePool,
-    handle: Handle,
+    /// The rows that wait for the database.
+    queue: WriteQueue<LogRow>,
     span_map: Arc<DashMap<span::Id, ResourceSpan>>,
     level_filter: LevelFilter,
+}
+
+/// The rows that can wait for a slow database. A burst above it loses rows instead of memory.
+const MAX_WAITING_ROWS: usize = 8192;
+
+/// One row of the `system_log` table.
+struct LogRow {
+    timestamp: OffsetDateTime,
+    level: i32,
+    resource_id: String,
+    message: String,
+    fields: String,
 }
 
 /// The fields of a span that every log row of its events carries.
@@ -174,12 +187,28 @@ impl DatabaseLayer {
         .execute(&pool)
         .await?;
 
+        let writer = pool.clone();
+        let queue = WriteQueue::start(MAX_WAITING_ROWS, move |rows| {
+            let pool = writer.clone();
+            async move {
+                if let Err(err) = insert_system_logs(&pool, rows).await {
+                    report_log_failure(&err);
+                }
+            }
+        });
         Ok(Self {
             pool,
-            handle: Handle::current(),
+            queue,
             span_map: Arc::new(DashMap::new()),
             level_filter,
         })
+    }
+
+    /// Waits until the rows logged so far are in the database. Call it before the process ends.
+    pub async fn flush(&self) {
+        if !self.queue.flush(FLUSH_TIMEOUT).await {
+            report_log_failure(&"the process ended before it wrote every row");
+        }
     }
 
     pub async fn cleanup(&self, retention: Duration) -> anyhow::Result<()> {
@@ -239,26 +268,23 @@ fn serialize_fields(values: &HashMap<String, String>) -> String {
     }
 }
 
-async fn insert_system_log(
-    pool: &SqlitePool,
-    timestamp: OffsetDateTime,
-    level: i32,
-    resource_id: String,
-    message: String,
-    fields: String,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO system_log (timestamp, level, resource_id, message, fields)
-        VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(timestamp)
-    .bind(level)
-    .bind(resource_id)
-    .bind(message)
-    .bind(fields)
-    .execute(pool)
-    .await?;
-    Ok(())
+/// Writes the rows in one transaction, because each commit of SQLite waits for the disk.
+async fn insert_system_logs(pool: &SqlitePool, rows: Vec<LogRow>) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for row in rows {
+        sqlx::query(
+            "INSERT INTO system_log (timestamp, level, resource_id, message, fields)
+            VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(row.timestamp)
+        .bind(row.level)
+        .bind(row.resource_id)
+        .bind(row.message)
+        .bind(row.fields)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
 }
 
 impl<S> Layer<S> for DatabaseLayer
@@ -309,14 +335,16 @@ where
             let message = visitor.values.remove("message").unwrap_or_default();
             let fields = serialize_fields(&visitor.values);
 
-            let pool = self.pool.clone();
-            self.handle.spawn(async move {
-                if let Err(err) =
-                    insert_system_log(&pool, timestamp, level, resource_id, message, fields).await
-                {
-                    report_log_failure(&err);
-                }
-            });
+            let row = LogRow {
+                timestamp,
+                level,
+                resource_id,
+                message,
+                fields,
+            };
+            if !self.queue.push(row) {
+                report_log_failure(&"too many rows wait for the log database");
+            }
         }
     }
 }
@@ -454,6 +482,35 @@ mod tests {
         Ok(())
     }
 
+    /// The log of a burst just before a stop explains the stop, so no row of it may be lost, and
+    /// the rows stay in the order of the events.
+    #[tokio::test]
+    async fn a_flush_writes_every_row_in_the_order_of_the_events() -> anyhow::Result<()> {
+        use tracing_subscriber::layer::SubscriberExt;
+        let dir = std::env::temp_dir().join(format!("r3-log-flush-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let layer =
+            super::DatabaseLayer::new(&dir.join("log.db"), super::LevelFilter::INFO).await?;
+        let subscriber = tracing_subscriber::registry().with(layer.clone());
+        // A second subscriber keeps the callsite on while other tests run without one.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("http", resource_id = "prx");
+            span.in_scope(|| (0..600).for_each(|number| tracing::info!("event {number}")));
+        });
+        layer.flush().await;
+
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT message FROM system_log ORDER BY rowid")
+            .fetch_all(&layer.pool)
+            .await?;
+        let messages: Vec<String> = rows.into_iter().map(|(message,)| message).collect();
+        let expected: Vec<String> = (0..600).map(|number| format!("event {number}")).collect();
+        assert_eq!(messages, expected);
+        layer.pool.close().await;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn system_log_indices_exist() {
         use r3v3rs3_api::id::ShortId;
@@ -485,8 +542,14 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let layer = super::DatabaseLayer::new(&dir.join("log.db"), super::LevelFilter::OFF).await?;
         let written = time::OffsetDateTime::now_utc() - Duration::from_secs(3600);
-        let text = String::new;
-        super::insert_system_log(&layer.pool, written, 3, text(), text(), text()).await?;
+        let row = super::LogRow {
+            timestamp: written,
+            level: 3,
+            resource_id: String::new(),
+            message: String::new(),
+            fields: String::new(),
+        };
+        super::insert_system_logs(&layer.pool, vec![row]).await?;
 
         let kept = tokio::spawn({
             let layer = layer.clone();

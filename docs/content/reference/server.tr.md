@@ -26,6 +26,8 @@ Master, güncel yapılandırmayı ve dinleme socket'lerinin descriptor'larını 
 
 WebUI, admin API ve MCP endpoint'i, hem kendi adreslerinde hem de bir proxy arkasında aynı kurallara uyar. Örneğin bir uygulamaya süren dosya yüklemesi, sunucu sona ermeden tamamlanır. `worker_mode = "workers"` ile worker da bu kurallara uyar ve master, worker'dan sonra sona erer. Master, `shutdown_graceful_timeout` süresinden yaklaşık iki saniye sonra hâlâ sona ermeyen worker'ı zorla sonlandırır.
 
+Süren işlerden sonra sunucu, veritabanına yazılmayı bekleyen denetim kayıtlarını ve log satırlarını yazar. Bu normalde çok kısa sürer. Veritabanı meşgulse sunucu ikisinin her biri için en fazla 10 saniye bekler, ardından kalan kayıtları yazmadan sona erer.
+
 Yükseltmede HTTP/3 farklı davranır. Bir portun bütün HTTP/3 bağlantıları tek bir UDP socket'ini kullanır ve bu socket'i yeni süreç devralır. Bu yüzden eski süreç, süren isteği olanlar da dahil HTTP/3 bağlantılarını hemen kapatır. İstemci yeni sürece bağlanır.
 
 ## Kesintisiz Yükseltme

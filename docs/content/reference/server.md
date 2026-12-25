@@ -26,6 +26,8 @@ The master sends the current configuration and the descriptors of the listening 
 
 The WebUI, the admin API and the MCP endpoint follow the same rules, on their own address and behind a proxy. For example, a file upload to an app finishes before the server ends. With `worker_mode = "workers"` the worker follows these rules too, and the master ends after it. The master kills a worker that does not end about two seconds after `shutdown_graceful_timeout`.
 
+After the running work, the server writes the audit entries and the log rows that still wait for their databases. This normally takes a moment. When a database is busy, the server waits up to 10 seconds for each of the two and then ends without the remaining entries.
+
 An upgrade treats HTTP/3 differently. All HTTP/3 connections of a port use one UDP socket, and the new process takes it over. So the old process closes its HTTP/3 connections at once, also the ones with a running request, and the client connects to the new process.
 
 ## Zero-Downtime Upgrade

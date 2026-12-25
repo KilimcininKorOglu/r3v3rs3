@@ -119,11 +119,22 @@ async fn worker(args: r3v3rs3::args::WorkerArgs) -> anyhow::Result<()> {
     let config_dir = get_config_dir(args.config_dir)?;
     let log_dir = get_log_dir(args.log_dir)?;
     r3v3rs3::server::worker::ensure_dirs(&config_dir, &log_dir)?;
-    let _log_guards = init_logging(&args.logging, &log_dir).await?;
+    let logs = init_logging(&args.logging, &log_dir).await?;
+    let result = run_worker(args.ipc, &config_dir, &log_dir).await;
+    logs.finish().await;
+    result
+}
+
+/// Serves until the master orders the end, or until a stop signal without a master.
+async fn run_worker(
+    ipc: std::os::fd::RawFd,
+    config_dir: &Path,
+    log_dir: &Path,
+) -> anyhow::Result<()> {
     info!("the worker starts");
     let stopped = stop_signal_without_master()?;
     tokio::select! {
-        result = r3v3rs3::server::worker::run(args.ipc, &config_dir, &log_dir) => result,
+        result = r3v3rs3::server::worker::run(ipc, config_dir, log_dir) => result,
         () = stopped => {
             info!("received a stop signal, and the master is gone");
             Ok(())
@@ -155,12 +166,24 @@ async fn read_local_config(config_dir: &Path) -> anyhow::Result<AppConfig> {
     SqliteStorage::read_local_config(config_dir).await
 }
 
-/// The writers of the log file and the access log file. A dropped guard writes the waiting lines and
-/// ends its writer, and every later line is lost, so the process keeps them until its end.
-type LogGuards = (Option<WorkerGuard>, Option<WorkerGuard>);
+/// The writers of the log file, the access log file and the log database. The process keeps them
+/// until its end, because every later line is lost.
+struct LogWriters {
+    /// A dropped guard writes the waiting lines and ends its writer.
+    files: (Option<WorkerGuard>, Option<WorkerGuard>),
+    database: DatabaseLayer,
+}
+
+impl LogWriters {
+    /// Writes everything that waits.
+    async fn finish(self) {
+        self.database.flush().await;
+        drop(self.files);
+    }
+}
 
 /// Starts the log file, the access log file and the log database.
-async fn init_logging(args: &LogArgs, log_dir: &Path) -> anyhow::Result<LogGuards> {
+async fn init_logging(args: &LogArgs, log_dir: &Path) -> anyhow::Result<LogWriters> {
     let (log, log_guard) = r3v3rs3::log::create_layer(
         log_dir,
         args.log.clone(),
@@ -183,9 +206,12 @@ async fn init_logging(args: &LogArgs, log_dir: &Path) -> anyhow::Result<LogGuard
     tracing_subscriber::registry()
         .with(log.with_filter(access_log_filter.clone().not()))
         .with(access_log.with_filter(access_log_filter.or(is_span)))
-        .with(db)
+        .with(db.clone())
         .init();
-    Ok((log_guard, access_guard))
+    Ok(LogWriters {
+        files: (log_guard, access_guard),
+        database: db,
+    })
 }
 
 /// Builds the server that reads its state from the config directory.
@@ -254,10 +280,36 @@ impl StopSignals {
     }
 }
 
+/// What the process does after the server ended.
+enum Ended {
+    Exit,
+    Restart,
+}
+
 async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()> {
     let (requests, request_sender) = ProcessRequests::listen()?;
-    let (log_guards, app_info, local, server, channels, webui_listener) =
-        prepare(&mut args, requests.previous).await?;
+    let log_dir = get_log_dir(args.log_dir.take())?;
+    r3v3rs3::private_fs::create_dir(&log_dir, r3v3rs3::private_fs::LOG_DIR_MODE)?;
+    let logs = init_logging(&args.logging, &log_dir).await?;
+    let ended = serve(args, &log_dir, &exe_args, requests, request_sender).await;
+    // A restart replaces this program without running its destructors.
+    logs.finish().await;
+    match ended? {
+        Ended::Exit => Ok(()),
+        Ended::Restart => match r3v3rs3::server::upgrade::restart(&exe_args)? {},
+    }
+}
+
+/// Runs the server until it stops and its requests finished.
+async fn serve(
+    mut args: StartArgs,
+    log_dir: &Path,
+    exe_args: &[String],
+    requests: ProcessRequests,
+    request_sender: tokio::sync::mpsc::Sender<ProcessRequest>,
+) -> anyhow::Result<Ended> {
+    let (app_info, local, server, channels, webui_listener) =
+        prepare(&mut args, log_dir, requests.previous).await?;
     let mut stop_signals = StopSignals::listen()?;
     r3v3rs3::cdn::fetch::spawn_refresh_task(channels.command.clone());
     r3v3rs3::appstore::fetch::spawn_refresh_task(channels.command.clone());
@@ -287,13 +339,7 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
     r3v3rs3::server::notify::ready();
 
     let config_dir = app_info.config_path.clone();
-    let stop = wait_for_stop(
-        requests,
-        &mut stop_signals,
-        &exe_args,
-        handover,
-        &config_dir,
-    );
+    let stop = wait_for_stop(requests, &mut stop_signals, exe_args, handover, &config_dir);
     let stop = serve_admin(app_info, channels, webui_listener, request_sender, stop).await?;
 
     // A failed send means that the server ended, and its task gives the reason.
@@ -303,29 +349,25 @@ async fn start(mut args: StartArgs, exe_args: Vec<String>) -> anyhow::Result<()>
     let _ = event_send.send(r3v3rs3_api::event::ServerEvent::Shutdown);
     let drain = wait_for_drain(server_task, supervisor);
     match stop {
-        Stop::Restart => restart(drain, stop_signals, &exe_args, log_guards).await,
-        Stop::Requested | Stop::HandedOver => drain.await,
+        Stop::Restart => drain_for_restart(drain, stop_signals).await,
+        Stop::Requested | Stop::HandedOver => drain.await.map(|()| Ended::Exit),
     }
 }
 
-/// Starts this process again after its requests finished. A stop signal in the meantime ends the
+/// Waits for the end of the requests before a restart. A stop signal in the meantime ends the
 /// process instead, also when it arrives together with the end of the last request.
-async fn restart(
+async fn drain_for_restart(
     drain: impl Future<Output = anyhow::Result<()>>,
     mut stop_signals: StopSignals,
-    exe_args: &[String],
-    log_guards: LogGuards,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Ended> {
     tokio::pin!(drain);
     tokio::select! {
         biased;
-        () = stop_signals.recv() => return drain.await,
+        () = stop_signals.recv() => return drain.await.map(|()| Ended::Exit),
         result = &mut drain => result?,
     }
     info!("the server starts again");
-    // The new program replaces this one without running its destructors.
-    drop(log_guards);
-    match r3v3rs3::server::upgrade::restart(exe_args)? {}
+    Ok(Ended::Restart)
 }
 
 /// Waits until this process and its worker finished their requests.
@@ -370,13 +412,14 @@ fn manifest_with_webui(
     Ok(manifest)
 }
 
-/// The logging, the directories, the config and the server of a fresh start. Also returns how
-/// the admin API serves the panel.
+/// The directories, the config and the server of a fresh start. Also returns how the admin API
+/// serves the panel. The logging runs already, so a directory that the server may not change is
+/// reported.
 async fn prepare(
     args: &mut StartArgs,
+    log_dir: &Path,
     previous: Option<u32>,
 ) -> anyhow::Result<(
-    LogGuards,
     AppInfo,
     r3v3rs3_api::app::AppConfig,
     r3v3rs3::server::Server,
@@ -384,16 +427,12 @@ async fn prepare(
     AdminServe,
 )> {
     use r3v3rs3::private_fs::{CONFIG_DIR_MODE, LOG_DIR_MODE};
-    let log_dir = get_log_dir(args.log_dir.take())?;
-    r3v3rs3::private_fs::create_dir(&log_dir, LOG_DIR_MODE)?;
-    let log_guards = init_logging(&args.logging, &log_dir).await?;
-    // After the logging starts, so a directory that the server may not change is reported.
-    r3v3rs3::private_fs::tighten(&log_dir, LOG_DIR_MODE);
+    r3v3rs3::private_fs::tighten(log_dir, LOG_DIR_MODE);
 
     let config_dir = get_config_dir(args.config_dir.take())?;
     r3v3rs3::private_fs::private_dir(&config_dir, CONFIG_DIR_MODE)?;
 
-    let app_info = new_appinfo(&config_dir, &log_dir);
+    let app_info = new_appinfo(&config_dir, log_dir);
     let (local, (inherited, inherited_webui)) =
         load_state(&config_dir, args.webui, previous).await?;
     let webui_listener = admin_serve(args, &local, inherited_webui).await?;
@@ -401,14 +440,7 @@ async fn prepare(
 
     let (server, channels) =
         new_server(app_info.clone(), local.clone(), &config_dir, inherited).await?;
-    Ok((
-        log_guards,
-        app_info,
-        local,
-        server,
-        channels,
-        webui_listener,
-    ))
+    Ok((app_info, local, server, channels, webui_listener))
 }
 
 /// The server config and the listeners of the previous process. The config comes first, so a new
