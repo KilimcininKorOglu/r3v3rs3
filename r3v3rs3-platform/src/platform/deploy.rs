@@ -5403,6 +5403,24 @@ mod tests {
         Ok(())
     }
 
+    /// Docker removes the process limit of a running container (the Docker API reference of
+    /// `POST /containers/{id}/update`: 0 or -1 is unlimited), so a removed process limit reaches
+    /// the running container and needs no deployment.
+    #[tokio::test]
+    async fn a_removed_process_limit_needs_no_deployment() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let deployment = deploy(&setup).await?;
+        let container = container_of(&setup, &deployment);
+        let limited = state_after(&setup, |spec| spec.limits.pids_limit = Some(100));
+        assert_eq!(limited.await?, (false, false));
+
+        let removed = state_after(&setup, |spec| spec.limits.pids_limit = None);
+        assert_eq!(removed.await?, (false, false));
+        let taken = setup.runtime.state().limits.get(&container).copied();
+        assert_eq!(taken.context("the limits")?.pids_limit, None);
+        Ok(())
+    }
+
     /// The swap limit is a part of the memory limit: without its own value it is twice the memory
     /// limit (the Docker documentation of `--memory-swap`), and the running container takes that
     /// value with the memory limit. So a removed swap limit needs no deployment.

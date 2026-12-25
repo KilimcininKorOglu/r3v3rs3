@@ -673,7 +673,7 @@ Applications and databases can enforce fine-grained hardware resource quotas to 
 - **Memory Limit (MB)** (`memory_mb`): Maximum memory allocation for the container. Empty sets no limit.
 - **Swap Limit (MB)** (`swap_mb`): Additional swap memory allowance beyond the memory limit. Setting `0` disables swap completely for the container. Empty leaves swap behavior at the Docker engine default.
 - **CPU Limit** (`cpus`): Fractional or whole CPU quota, for example `1.5` for 1.5 CPU cores.
-- **Dynamic Vertical Scaling**: Updating resource limits in the WebUI or via `PUT /api/apps/{id}` instantly adjusts the running container's cgroups in-place on the Docker runtime without downtime or container restarts. This works for a new or changed limit on the local target. A removed limit and an app on an agent target need a deployment.
+- **Dynamic Vertical Scaling**: Updating resource limits in the WebUI or via `PUT /api/apps/{id}` instantly adjusts the running container's cgroups in-place on the Docker runtime without downtime or container restarts. This works for a new or changed limit on the local target. A removed process limit (`pids_limit`) also applies at once. A removed memory, swap or CPU limit and an app on an agent target need a deployment.
 - **OOM Protection & Threshold Alerts**: When a container has a memory limit configured, r3v3rs3 monitors memory saturation during periodic 30-second sweeps and sends an `app_alert` webhook if usage reaches 90% (OOM warning). If a container is terminated by the kernel OOM killer, an instant `oom_killed` alert is delivered.
 
 ### Container Resource Throttling & OOM Diagnostics

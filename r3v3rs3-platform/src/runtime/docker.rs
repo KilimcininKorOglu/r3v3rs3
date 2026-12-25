@@ -1313,7 +1313,9 @@ impl ContainerRuntime for DockerRuntime {
         let Some(found) = self.find_container(name).await? else {
             return Ok(false);
         };
-        let mut body = json!({});
+        // Zero removes the process limit. The engine ignores a zero memory or CPU limit, so
+        // those limits leave the body when they are not set.
+        let mut body = json!({ "PidsLimit": limits.pids_limit.unwrap_or(0) });
         if let Some(memory) = limits.memory_bytes {
             body["Memory"] = json!(memory);
         }
@@ -1326,9 +1328,6 @@ impl ContainerRuntime for DockerRuntime {
             // A new container gets this value from the engine. An update keeps the present swap
             // limit instead, and the engine refuses a memory limit above it.
             body["MemorySwap"] = json!(memory.saturating_mul(2));
-        }
-        if let Some(pids) = limits.pids_limit {
-            body["PidsLimit"] = json!(pids);
         }
         let path = format!("/containers/{}/update", found.id);
         self.call(Method::POST, &path, Some(&body), &[]).await?;

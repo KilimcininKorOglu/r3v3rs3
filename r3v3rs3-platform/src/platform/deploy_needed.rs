@@ -75,19 +75,20 @@ impl Platform {
     }
 
     /// Changes the limits on every target and records them in the snapshot of the running
-    /// deployment, so that they need no deployment. Docker cannot remove a limit from a running
-    /// container, so the snapshot keeps a limit that the saved app no longer has.
+    /// deployment, so that they need no deployment. Docker cannot remove a memory or CPU limit
+    /// from a running container, so the snapshot keeps one that the saved app no longer has.
     async fn update_running_limits(&self, app: &AppEntry) -> anyhow::Result<()> {
-        if app.spec.limits == ResourceLimits::default() {
-            return Ok(());
-        }
         let Some(deployment) = self.store.running_deployment(app.id).await? else {
             return Ok(());
         };
         let Some((running, _)) = self.store.deployment_snapshot(deployment).await? else {
             return Ok(());
         };
-        let limits = app.spec.limits.or(running.limits);
+        let none = ResourceLimits::default();
+        if app.spec.limits == none && running.limits == none {
+            return Ok(());
+        }
+        let limits = app.spec.limits.taken_over(running.limits);
         if self
             .set_limits_on_targets(app, deployment, &running)
             .await?

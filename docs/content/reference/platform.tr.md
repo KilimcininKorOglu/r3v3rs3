@@ -673,7 +673,7 @@ Uygulamalar ve veritabanları, bellek sızıntılarının veya aşırı CPU tük
 - **Bellek Sınırı (MB)** (`memory_mb`): Container için azami bellek tahsisi. Boş bırakıldığında sınır konmaz.
 - **Swap Sınırı (MB)** (`swap_mb`): Bellek sınırına ek olarak izin verilen swap bellek miktarı. `0` girildiğinde container için swap tamamen devre dışı bırakılır. Boş bırakıldığında Docker motoru varsayılanı geçerlidir.
 - **CPU Sınırı** (`cpus`): Kesirli veya tam CPU çekirdek kotası, örneğin 1.5 çekirdek için `1.5`.
-- **Dinamik Dikey Ölçekleme (Vertical Scaling)**: WebUI veya `PUT /api/apps/{id}` üzerinden kaynak sınırları güncellendiğinde, r3v3rs3 çalışan container'ın cgroup ayarlarını kesinti olmadan veya container'ı yeniden başlatmadan anında günceller. Bu, yerel target'ta yeni veya değişen bir sınır için geçerlidir. Kaldırılan bir sınır ve agent target'ındaki bir uygulama için deployment gerekir.
+- **Dinamik Dikey Ölçekleme (Vertical Scaling)**: WebUI veya `PUT /api/apps/{id}` üzerinden kaynak sınırları güncellendiğinde, r3v3rs3 çalışan container'ın cgroup ayarlarını kesinti olmadan veya container'ı yeniden başlatmadan anında günceller. Bu, yerel target'ta yeni veya değişen bir sınır için geçerlidir. Kaldırılan bir işlem sınırı (`pids_limit`) da hemen uygulanır. Kaldırılan bir bellek, swap veya CPU sınırı ve agent target'ındaki bir uygulama için deployment gerekir.
 - **OOM Koruması ve Eşik Uyarıları**: Bir container'a bellek sınırı tanımlandığında, r3v3rs3 30 saniyelik periyodik kontrollerde bellek doluluğunu izler ve kullanım %90'a ulaştığında webhook'a `app_alert` (OOM uyarısı) iletir. Container çekirdek OOM killer tarafından sonlandırılırsa anında `oom_killed` uyarısı gönderilir.
 
 ### Konteyner Kaynak Kısıtlama & OOM Teşhisleri

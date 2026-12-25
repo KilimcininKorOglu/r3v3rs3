@@ -372,19 +372,20 @@ pub struct ResourceLimits {
 }
 
 impl ResourceLimits {
-    /// These limits, with the value of `other` for each limit that is not set here. The memory
-    /// limit also decides the swap limit, so the swap limit of `other` holds only when no memory
-    /// limit is set here.
-    pub fn or(self, other: Self) -> Self {
+    /// The limits of a container that ran with `running` and then took these limits. Docker
+    /// removes only the process limit from a running container, so a memory or CPU limit that is
+    /// not set here stays. The memory limit also decides the swap limit, so the swap limit of
+    /// `running` holds only when no memory limit is set here.
+    pub fn taken_over(self, running: Self) -> Self {
         let swap = match self.memory_bytes {
             Some(_) => self.memory_swap_bytes,
-            None => self.memory_swap_bytes.or(other.memory_swap_bytes),
+            None => self.memory_swap_bytes.or(running.memory_swap_bytes),
         };
         Self {
-            memory_bytes: self.memory_bytes.or(other.memory_bytes),
-            nano_cpus: self.nano_cpus.or(other.nano_cpus),
+            memory_bytes: self.memory_bytes.or(running.memory_bytes),
+            nano_cpus: self.nano_cpus.or(running.nano_cpus),
             memory_swap_bytes: swap,
-            pids_limit: self.pids_limit.or(other.pids_limit),
+            pids_limit: self.pids_limit,
         }
     }
 }

@@ -494,6 +494,53 @@ async fn compare_with_new(
     runtime.remove_container(&spec.name).await
 }
 
+/// The Docker API reference of `POST /containers/{id}/update` says that a `PidsLimit` of 0 is
+/// unlimited and that a missing one changes nothing. An app without a process limit must run
+/// without one, so the kernel must report `max` for its container after the update.
+#[tokio::test]
+#[ignore = "needs a Docker Engine; run with make test-runtime-docker"]
+async fn a_removed_process_limit_leaves_the_running_container() -> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let names = Names::new()?;
+    let result = remove_process_limit(&runtime, &names).await;
+    let removed = runtime.remove_container(&names.container).await;
+    result?;
+    removed
+}
+
+/// Starts a container with a process limit and removes the limit while it runs.
+async fn remove_process_limit(runtime: &DockerRuntime, names: &Names) -> anyhow::Result<()> {
+    // The image needs `cat`, which the whoami image does not have.
+    let image: ImageRef = "redis:8-alpine".parse()?;
+    runtime.pull_image(&image).await?;
+    let mut spec = redis_spec(names, image);
+    spec.network = None;
+    spec.limits.pids_limit = Some(100);
+    runtime.create_container(&spec).await?;
+    runtime.start_container(&names.container).await?;
+    ensure_eq!(process_limit(&names.container).await?, "100");
+    let taken = runtime
+        .update_container_limits(&names.container, &ResourceLimits::default())
+        .await?;
+    ensure!(taken, "the running container did not take the limits");
+    ensure_eq!(process_limit(&names.container).await?, "max");
+    Ok(())
+}
+
+/// The process limit that the kernel applies to the container.
+async fn process_limit(name: &ContainerName) -> anyhow::Result<String> {
+    let output = tokio::process::Command::new("docker")
+        .args(["exec", name.as_str(), "cat", "/sys/fs/cgroup/pids.max"])
+        .output()
+        .await?;
+    ensure!(
+        output.status.success(),
+        "docker exec failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+}
+
 /// A container without a network and a published port, with only a memory limit.
 fn memory_spec(
     names: &Names,
