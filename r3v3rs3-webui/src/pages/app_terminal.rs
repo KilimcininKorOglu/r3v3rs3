@@ -6,6 +6,7 @@ use super::app_deployments::back_header;
 use super::settings::fetch_json;
 use crate::API_ENDPOINT;
 use crate::auth::use_ensure_auth;
+use crate::browser::copy_to_clipboard;
 use crate::components::action_button::play_icon;
 use crate::components::app_tabs::{AppTab, AppTabs};
 use crate::components::button::{Button, ButtonKind, ButtonSize};
@@ -1452,24 +1453,6 @@ impl TerminalSession {
         if let Some(size) = size_json(&self.term) {
             let _ = self.socket.send_with_str(&size);
         }
-    }
-}
-
-fn copy_to_clipboard(text: &str) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let Ok(nav) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator")) else {
-        return;
-    };
-    let Ok(cb) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")) else {
-        return;
-    };
-    let Ok(write) = js_sys::Reflect::get(&cb, &JsValue::from_str("writeText")) else {
-        return;
-    };
-    if let Ok(func) = write.dyn_into::<js_sys::Function>() {
-        let _ = func.call1(&cb, &JsValue::from_str(text));
     }
 }
 

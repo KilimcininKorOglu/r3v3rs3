@@ -1,8 +1,11 @@
 #[cfg(target_arch = "wasm32")]
+use crate::browser::js_error_message;
+#[cfg(target_arch = "wasm32")]
 use crate::format::format_passkey_error;
 use crate::{
     API_ENDPOINT,
     auth::{LoginQuery, test_token},
+    browser::is_web_authn_supported,
     components::{
         button::{Button, ButtonKind, ButtonSize, button_class},
         language_menu::LanguageMenu,
@@ -38,15 +41,8 @@ extern "C" {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(module = "/js/webauthn.js")]
 extern "C" {
-    #[wasm_bindgen(js_name = isWebAuthnSupported)]
-    fn is_web_authn_supported() -> bool;
     #[wasm_bindgen(js_name = getPasskey)]
     fn get_passkey(challenge_b64: &str) -> js_sys::Promise;
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn is_web_authn_supported() -> bool {
-    false
 }
 
 const MENU_BUTTON_CLASS: [&str; 6] = [
@@ -315,20 +311,6 @@ struct PasskeyAssertion {
     authenticator_data: String,
     client_data_json: String,
     signature: String,
-}
-
-/// The message of a browser passkey error. An error without a message gets the translated one.
-#[cfg(target_arch = "wasm32")]
-fn js_error_message(locale: Locale, err: wasm_bindgen::JsValue) -> String {
-    if let Some(s) = err.as_string() {
-        return s;
-    }
-    if let Ok(msg) = js_sys::Reflect::get(&err, &wasm_bindgen::JsValue::from_str("message"))
-        && let Some(s) = msg.as_string()
-    {
-        return s;
-    }
-    locale.t("accounts.passkey_failed").to_string()
 }
 
 async fn fetch_passkey_challenge(

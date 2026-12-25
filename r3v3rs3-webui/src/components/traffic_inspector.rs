@@ -1,6 +1,7 @@
 //! Live Request Inspector and Traffic Replay Console component.
 
 use crate::API_ENDPOINT;
+use crate::browser::copy_to_clipboard;
 use crate::components::http_proxy_config::{HINT_CLASS, INPUT_CLASS};
 use crate::components::tabs::{TabItem, Tabs};
 use crate::format::format_instant;
@@ -13,7 +14,6 @@ use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::traffic::{
     AccessLogEntry, HeaderEntry, RequestReplayRequest, RequestReplayResponse,
 };
-use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 use yew::prelude::*;
@@ -544,24 +544,6 @@ pub fn format_json_pretty(text: &str) -> String {
         serde_json::to_string_pretty(&val).unwrap_or_else(|_| text.to_string())
     } else {
         text.to_string()
-    }
-}
-
-fn copy_to_clipboard(text: &str) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let Ok(nav) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator")) else {
-        return;
-    };
-    let Ok(cb) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")) else {
-        return;
-    };
-    let Ok(write) = js_sys::Reflect::get(&cb, &JsValue::from_str("writeText")) else {
-        return;
-    };
-    if let Ok(func) = write.dyn_into::<js_sys::Function>() {
-        let _ = func.call1(&cb, &JsValue::from_str(text));
     }
 }
 

@@ -13,6 +13,7 @@ use yew_router::prelude::*;
 use yewdux::prelude::*;
 
 mod auth;
+mod browser;
 mod components;
 mod dialog;
 mod event;

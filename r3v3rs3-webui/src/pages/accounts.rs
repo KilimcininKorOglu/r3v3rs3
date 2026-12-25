@@ -7,6 +7,9 @@ use super::resource_page::{
 use super::settings::{fetch_json, post_json, send_json};
 use crate::API_ENDPOINT;
 use crate::auth::use_ensure_auth;
+use crate::browser::is_web_authn_supported;
+#[cfg(target_arch = "wasm32")]
+use crate::browser::js_error_message;
 use crate::components::action_button::{ActionIconButton, ActionVariant};
 use crate::components::button::{Button, ButtonKind, ButtonSize};
 use crate::components::data_list::{Column, Row, list_card};
@@ -36,8 +39,6 @@ use yewdux::prelude::*;
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/js/webauthn.js")]
 extern "C" {
-    #[wasm_bindgen(js_name = isWebAuthnSupported)]
-    fn is_web_authn_supported() -> bool;
     #[wasm_bindgen(js_name = createPasskey)]
     fn create_passkey(
         challenge_b64: &str,
@@ -46,11 +47,6 @@ extern "C" {
         user_name: &str,
         user_display_name: &str,
     ) -> js_sys::Promise;
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn is_web_authn_supported() -> bool {
-    false
 }
 
 pub(super) const INPUT_CLASS: &str = "bg-neutral-50 dark:text-neutral-200 dark:bg-neutral-800 dark:border-neutral-600 border border-neutral-300 text-neutral-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block w-full p-2.5 disabled:opacity-60";
@@ -785,20 +781,6 @@ fn token_item(
 async fn fetch_challenge(locale: Locale) -> Result<r3v3rs3_api::auth::PasskeyChallenge, String> {
     let path = format!("{API_ENDPOINT}/auth/passkey/challenge");
     fetch_json(locale, Request::get(&path)).await
-}
-
-/// The message of a browser passkey error. An error without a message gets the translated one.
-#[cfg(target_arch = "wasm32")]
-fn js_error_message(locale: Locale, err: wasm_bindgen::JsValue) -> String {
-    if let Some(s) = err.as_string() {
-        return s;
-    }
-    if let Ok(msg) = js_sys::Reflect::get(&err, &wasm_bindgen::JsValue::from_str("message"))
-        && let Some(s) = msg.as_string()
-    {
-        return s;
-    }
-    locale.t("accounts.passkey_failed").to_string()
 }
 
 async fn register_passkey_request(
