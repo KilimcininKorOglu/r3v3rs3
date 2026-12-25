@@ -684,7 +684,7 @@ Konteynerlerin sessizce bellek yetersizliği (OOM Killer) nedeniyle çökmesini 
 - **Bellek Doygunluğu ve Hata Sayacı**: Tanımlanan limite karşı aktif bellek doluluk oranını ve bellek tahsis hata sayısını (`failcnt` / `oom_kills`) izler.
 - **Otomatik Sağlık Durumu**: Konteyner kaynak durumunu `healthy`, `throttled_warning` (>= %20 kısıtlama), `throttled_critical` (>= %50 kısıtlama), `oom_risk` (>= %90 bellek doluluğu veya tahsis hatası) ve `oom_killed` (çıkış kodu 137 veya OOM flag'i) durumlarına ayırır.
 - **WebUI Teşhis Kartı**: Uygulama görünümünde metrikler panelinin altında canlı tanılama rozeti, sayaçlar ve pratik çözüm önerileriyle görüntülenir.
-- **REST API Endpoint'i**: `GET /api/apps/{id}/diagnostics` uç noktası tam `AppResourceDiagnostics` modelini döner.
+- **REST API Endpoint'i**: `GET /api/apps/{id}/diagnostics` uç noktası tam `AppResourceDiagnostics` modelini döner. Bu sunucuda çalışan bir container'ın istatistikleri okunamazsa endpoint sağlıklı durum yerine hata yanıtı verir.
 - **%100 MCP & CLI Parity**: `get_app_resource_diagnostics` MCP aracı veya CLI komutu ile doğrudan sorgulanabilir:
   ```bash
   r3 app get-resource-diagnostics <APP_ID>
@@ -1003,7 +1003,7 @@ Uygulama listesinden bir uygulamaya tıklandığında `/apps/{id}` adresindeki �
 
 ### Metrikler
 
-Uygulamanın sayfasında bir **Metrikler** kartı vardır. Uygulama çalıştığı sürece sunucu 30 saniyede bir bir örnek kaydeder: container'ın CPU'su, belleği, ağ arayüzlerinin baytları ve uygulamanın proxy'sinin karşıladığı istekler; her biri önceki örneğe göre değişim olarak. Kart en son değerleri, son saatlerin CPU ve istek grafiklerini ve son örneğin zamanını gösterir. Örnekleri 10 saniyede bir yeniden okur. Geçmiş bir gün boyunca platform veritabanında kalır; çalışmayan bir uygulama örnek kaydetmez. Agent target üzerindeki bir uygulamanın container istatistikleri alınmaz, yalnız istekleri kaydedilir.
+Uygulamanın sayfasında bir **Metrikler** kartı vardır. Uygulama çalıştığı sürece sunucu 30 saniyede bir bir örnek kaydeder: container'ın CPU'su, belleği, ağ arayüzlerinin baytları ve uygulamanın proxy'sinin karşıladığı istekler; her biri önceki örneğe göre değişim olarak. Kart en son değerleri, son saatlerin CPU ve istek grafiklerini ve son örneğin zamanını gösterir. Örnekleri 10 saniyede bir yeniden okur. Geçmiş bir gün boyunca platform veritabanında kalır; çalışmayan bir uygulama örnek kaydetmez. Agent target üzerindeki bir uygulamanın container istatistikleri alınmaz, yalnız istekleri kaydedilir. Bu sunucudaki bir container'ın istatistikleri okunamazsa o tur uygulama için örnek kaydedilmez ve sebep sunucu log'una yazılır. Sonraki örnek ağ trafiğini okunan son örneğe göre sayar.
 
 ### Deployment geçmişi
 

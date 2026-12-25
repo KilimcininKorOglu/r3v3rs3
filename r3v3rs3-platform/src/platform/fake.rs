@@ -7,7 +7,8 @@ use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, bail};
 use r3v3rs3_api::container::{
     APP_LABEL, AppName, COMPOSE_PROJECT_LABEL, ContainerInfo, ContainerName, ContainerSpec,
-    ContainerSummary, ImageInfo, ImageRef, NetworkName, ProjectName, ResourceLimits,
+    ContainerStats, ContainerSummary, ImageInfo, ImageRef, NetworkName, ProjectName,
+    ResourceLimits,
 };
 use r3v3rs3_api::git::{RelPath, RepoUrl};
 use r3v3rs3_api::platform::BuildKitConfig;
@@ -30,6 +31,10 @@ pub struct FakeState {
     pub networks: BTreeSet<String>,
     /// Every call fails.
     pub broken: bool,
+    /// The stats of every container.
+    pub stats: ContainerStats,
+    /// Every stats read fails with this error.
+    pub stats_error: Option<String>,
     /// A pull of an image whose reference contains this text fails.
     pub missing_image: Option<String>,
     /// A started container exits at once with code 1.
@@ -632,6 +637,14 @@ impl ContainerRuntime for FakeRuntime {
             })
             .collect();
         Ok(summaries)
+    }
+
+    async fn stats(&self, _name: &ContainerName) -> anyhow::Result<ContainerStats> {
+        let state = self.check()?;
+        match &state.stats_error {
+            Some(error) => bail!("{error}"),
+            None => Ok(state.stats),
+        }
     }
 
     async fn container_log_info(

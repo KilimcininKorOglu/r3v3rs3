@@ -1,8 +1,12 @@
 //! The background collector of the app metrics: every round it reads the container stats, the
 //! health and the request counters of the local apps, records one sample per app and trims the
-//! samples older than a day. An agent target carries no stats, so its apps get no samples.
+//! samples older than a day. An agent target carries no stats, so the sample of its app holds
+//! only the requests.
 
 use super::{Platform, proxy};
+use crate::runtime::ContainerRuntime;
+use anyhow::Context as _;
+use r3v3rs3_api::container::{ContainerName, ContainerStats};
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::AppEntry;
 use std::collections::BTreeMap;
@@ -16,7 +20,7 @@ const RETENTION: u64 = 24 * 60 * 60 * 1000;
 
 /// The cumulative counters of the previous round, per app, for the deltas.
 #[derive(Default)]
-struct Previous {
+pub(super) struct Previous {
     samples: Mutex<BTreeMap<ShortId, (u64, u64, u64)>>,
     alerts: Mutex<BTreeMap<(ShortId, &'static str), u64>>,
     node_alerts: Mutex<BTreeMap<&'static str, u64>>,
@@ -188,7 +192,13 @@ impl Platform {
             .inspect_container(&container)
             .await?
             .unwrap_or_default();
-        let stats = runtime.stats(&container).await.unwrap_or_default();
+        // An exited container has no usage to read. Its OOM mark and its exit code come from
+        // the inspection, so a failed stats read cannot hide them.
+        let stats = if info.running {
+            app_stats(runtime.as_ref(), app, &container).await?
+        } else {
+            ContainerStats::default()
+        };
 
         let mem_pct = if stats.memory_limit > 0 {
             (stats.memory_bytes as f64 / stats.memory_limit as f64 * 100.0).clamp(0.0, 100.0)
@@ -263,7 +273,10 @@ fn evaluate_resource_health(
 }
 
 /// Records one sample for every running local app, then trims the old samples.
-async fn collect_round(platform: &Arc<Platform>, previous: &Previous) -> anyhow::Result<()> {
+pub(super) async fn collect_round(
+    platform: &Arc<Platform>,
+    previous: &Previous,
+) -> anyhow::Result<()> {
     let now = crate::clock::unix_ms();
     let requests = crate::stats::snapshot_resources();
     let mut total_rx: u64 = 0;
@@ -290,7 +303,25 @@ async fn collect_round(platform: &Arc<Platform>, previous: &Previous) -> anyhow:
         .await
 }
 
-/// Reads the stats and the health of one app and records its sample.
+/// The stats of the container of an app. An agent target carries none, so the sample of its app
+/// holds only the requests. On this host a failed read is an error: a zero in its place would
+/// read as a real value and hide the failure.
+async fn app_stats(
+    runtime: &dyn ContainerRuntime,
+    app: &AppEntry,
+    container: &ContainerName,
+) -> anyhow::Result<ContainerStats> {
+    if !super::is_local(app.target) {
+        return Ok(ContainerStats::default());
+    }
+    runtime
+        .stats(container)
+        .await
+        .with_context(|| format!("failed to read the stats of the container {container}"))
+}
+
+/// Reads the stats and the health of one app and records its sample. A failed stats read
+/// records none, so the next sample counts its traffic from the last one that was read.
 async fn collect_app(
     platform: &Arc<Platform>,
     previous: &Previous,
@@ -311,7 +342,7 @@ async fn collect_app(
     if !info.running {
         return Ok((0, 0));
     }
-    let stats = runtime.stats(&container).await.unwrap_or_default();
+    let stats = app_stats(runtime.as_ref(), app, &container).await?;
     let requests = requests
         .iter()
         .find(|(id, _)| *id == app.name.as_str())
@@ -829,6 +860,31 @@ mod tests {
         assert_eq!(rows[1].health, "healthy");
         platform.store.trim_app_metrics(1_500).await?;
         assert_eq!(platform.store.app_metrics(id, 0).await?.len(), 1);
+        Ok(())
+    }
+
+    /// An agent target carries no container stats (the Metrics section of the platform
+    /// reference), so its app must get its request sample without a stats read. The same failed
+    /// read on this host is an error.
+    #[tokio::test]
+    async fn an_app_on_an_agent_target_reads_no_stats() -> anyhow::Result<()> {
+        let (command, _) = tokio::sync::mpsc::channel(1);
+        let (platform, runtime, _dir) = super::super::tests::platform_with(
+            &r3v3rs3_api::platform::PlatformConfig::default(),
+            command,
+        )
+        .await?;
+        let mut app = platform
+            .add_app(super::super::tests::request("m2"), 1)
+            .await?;
+        let container: ContainerName = "r3v3rs3-m2".parse()?;
+        runtime.state().stats_error = Some("the stats request timed out".into());
+        let local = app_stats(runtime.as_ref(), &app, &container).await;
+        assert!(local.is_err(), "{local:?}");
+
+        app.target = "far".parse()?;
+        let remote = app_stats(runtime.as_ref(), &app, &container).await?;
+        assert_eq!(remote, ContainerStats::default());
         Ok(())
     }
 

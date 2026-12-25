@@ -684,7 +684,7 @@ To prevent containers from silently crashing due to Out Of Memory (OOM) kills or
 - **Memory Saturation & Fail Counter**: Tracks actual container memory saturation against configured limits and records memory allocation failure attempts (`failcnt` / `oom_kills`).
 - **Automated Health Status**: Categorizes container resource state into `healthy`, `throttled_warning` (>= 20% throttling), `throttled_critical` (>= 50% throttling), `oom_risk` (>= 90% memory saturation or allocation failures), and `oom_killed` (process exit code 137 or OOM killer flag).
 - **WebUI Diagnostic Card**: Displayed in the application view under the metrics panel, showing live diagnostic badges, metric counters, and actionable remediation recommendations.
-- **REST API Endpoint**: `GET /api/apps/{id}/diagnostics` returns the full `AppResourceDiagnostics` payload.
+- **REST API Endpoint**: `GET /api/apps/{id}/diagnostics` returns the full `AppResourceDiagnostics` payload. When the stats of a running container on this host cannot be read, the endpoint answers an error instead of a healthy status.
 - **100% MCP & CLI Parity**: Queryable autonomously with the `get_app_resource_diagnostics` MCP tool or the CLI command:
   ```bash
   r3 app get-resource-diagnostics <APP_ID>
@@ -1003,7 +1003,7 @@ The **App Store** page lists the catalog of the apps that install in one click, 
 
 ### Metrics
 
-The page of an app carries a **Metrics** card. While an app runs, the server records a sample every 30 seconds: the CPU of the container, its memory, the bytes of its network interfaces, and the requests that the proxy of the app served, each as the change against the previous sample. The card shows the latest values, two small charts of the CPU and the requests of the last hours, and the time of the last sample. It reads the samples again every 10 seconds. The history stays in the platform database for a day, and an app keeps no samples while it does not run. An app on an agent target carries no container stats, so only its requests are recorded.
+The page of an app carries a **Metrics** card. While an app runs, the server records a sample every 30 seconds: the CPU of the container, its memory, the bytes of its network interfaces, and the requests that the proxy of the app served, each as the change against the previous sample. The card shows the latest values, two small charts of the CPU and the requests of the last hours, and the time of the last sample. It reads the samples again every 10 seconds. The history stays in the platform database for a day, and an app keeps no samples while it does not run. An app on an agent target carries no container stats, so only its requests are recorded. When the stats of a container on this host cannot be read, the round records no sample for the app and the server log names the reason. The next sample counts its traffic from the last sample that was read.
 
 ### Deployments
 

@@ -3944,6 +3944,82 @@ mod tests {
         Ok(())
     }
 
+    /// Runs one collector round for a container that received `rx` bytes since its start, or
+    /// whose stats read fails, and returns the received bytes of every recorded sample.
+    async fn metric_round(
+        setup: &Setup,
+        previous: &super::super::metrics::Previous,
+        rx: Option<u64>,
+    ) -> anyhow::Result<Vec<u64>> {
+        {
+            let mut state = setup.runtime.state();
+            state.stats_error = rx
+                .is_none()
+                .then(|| "the stats request timed out".to_string());
+            state.stats.net_rx_bytes = rx.unwrap_or(0);
+        }
+        // Each sample gets its own millisecond, so the samples read back in their order.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        super::super::metrics::collect_round(&setup.platform, previous).await?;
+        let rows = setup.platform.store.app_metrics(setup.app.id, 0).await?;
+        Ok(rows.iter().map(|row| row.rx_bytes).collect())
+    }
+
+    /// A stats read that fails must not become a sample. A zero in its place reads as a real
+    /// value, and the next good round would then count every byte since the container started
+    /// as new traffic.
+    #[tokio::test]
+    async fn a_failed_stats_read_records_no_sample_and_no_traffic_spike() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        deploy(&setup).await?;
+        let previous = super::super::metrics::Previous::default();
+        assert_eq!(metric_round(&setup, &previous, Some(1_000)).await?, [0]);
+        assert_eq!(
+            metric_round(&setup, &previous, Some(1_500)).await?,
+            [0, 500]
+        );
+        assert_eq!(metric_round(&setup, &previous, None).await?, [0, 500]);
+        // 300 bytes arrived since the last round that was read, not 1800.
+        assert_eq!(
+            metric_round(&setup, &previous, Some(1_800)).await?,
+            [0, 500, 300]
+        );
+        Ok(())
+    }
+
+    /// The diagnostics must not call a container healthy whose usage could not be read. A
+    /// failed read must also not hide that the kernel killed the container for its memory: an
+    /// exited container has no usage, and its OOM mark comes from the inspection.
+    #[tokio::test]
+    async fn the_diagnostics_report_a_failed_stats_read() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let deployment = deploy(&setup).await?;
+        setup.runtime.state().stats_error = Some("the stats request timed out".into());
+        let unread = setup.platform.app_resource_diagnostics(setup.app.id).await;
+        assert!(unread.is_err(), "{unread:?}");
+
+        {
+            let mut state = setup.runtime.state();
+            let container = state
+                .containers
+                .get_mut(&container_of(&setup, &deployment))
+                .context("the container of the deployment")?;
+            container.running = false;
+            container.oom_killed = true;
+            container.exit_code = 137;
+        }
+        let killed = setup
+            .platform
+            .app_resource_diagnostics(setup.app.id)
+            .await?;
+        assert_eq!(
+            killed.status,
+            r3v3rs3_api::container::ResourceHealthStatus::OomKilled
+        );
+        assert!(killed.oom_killed);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_failed_deployment_keeps_the_old_container() -> anyhow::Result<()> {
         let setup = setup().await?;
