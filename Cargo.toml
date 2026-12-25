@@ -77,6 +77,7 @@ include_dir = "0.7.3"
 indexmap = { version = "2.0.0", features = ["serde"] }
 ipnet = { version = "2.11.0", features = ["serde"] }
 instant-acme = { version = "0.8.5", default-features = false, features = ["aws-lc-rs"] }
+jsonschema = { version = "0.67.0", default-features = false }
 libc = "0.2.189"
 log = "0.4.19"
 maxminddb = "0.32.0"

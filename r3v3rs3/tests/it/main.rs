@@ -15,6 +15,7 @@ mod acme_rfc2136_test;
 mod acme_storage_test;
 mod acme_test;
 mod admin_certs_test;
+mod admin_contract_test;
 mod admin_login_test;
 mod admin_openapi_test;
 mod anomaly_test;

@@ -63,6 +63,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 ipnet.workspace = true
+jsonschema.workspace = true
 libc.workspace = true
 log.workspace = true
 mockito.workspace = true

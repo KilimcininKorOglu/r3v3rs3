@@ -39,7 +39,7 @@ const OWN_ACCOUNT_OR_PUBLIC: [&str; 15] = [
 ];
 
 /// Replaces each `{parameter}` of a route with a value that parses as an id.
-fn concrete_path(path: &str) -> String {
+pub(crate) fn concrete_path(path: &str) -> String {
     let mut out = String::new();
     let mut rest = path;
     while let Some(start) = rest.find('{') {
