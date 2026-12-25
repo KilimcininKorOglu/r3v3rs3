@@ -38,6 +38,7 @@ pub mod id;
 pub mod log;
 pub mod mirror;
 pub mod multiaddr;
+pub mod percent;
 pub mod platform;
 pub mod policy;
 pub mod port;

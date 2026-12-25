@@ -9,7 +9,7 @@ use super::Platform;
 use super::backup::{backup_id, gzip};
 use super::transfer::{Scratch, fetch_to_file, gunzip_file, gzip_file, push_file};
 use crate::clock::unix_ms;
-use crate::config::file::sync_file;
+use crate::config::file::write_atomic;
 use crate::runtime::ContainerRuntime;
 use anyhow::{Context as _, bail, ensure};
 use r3v3rs3_api::container::{
@@ -122,23 +122,6 @@ pub(super) struct BaseStart {
     pub log: String,
     pub position: Option<u64>,
     pub data_directory: String,
-}
-
-/// Writes a file through a temporary file in the same directory, so a crash leaves either
-/// the old file or the new one.
-pub(super) async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use tokio::io::AsyncWriteExt as _;
-    let name = path
-        .file_name()
-        .context("the file has no name")?
-        .to_string_lossy();
-    let temp = path.with_file_name(format!(".{name}.tmp"));
-    let mut file = tokio::fs::File::create(&temp).await?;
-    file.write_all(bytes).await?;
-    sync_file(&mut file).await?;
-    drop(file);
-    tokio::fs::rename(&temp, path).await?;
-    Ok(())
 }
 
 /// The order of a WAL file: its timeline, log and segment. A timeline history file has none.

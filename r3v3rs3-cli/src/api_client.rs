@@ -330,10 +330,7 @@ fn build_account_create_payload(
 
 /// The path of an account. A username can hold `?`, `#` and `%`.
 fn account_path(username: &str) -> String {
-    format!(
-        "/api/accounts/{}",
-        crate::oauth::urlencoding_escape(username)
-    )
+    format!("/api/accounts/{}", r3v3rs3_api::percent::encode(username))
 }
 
 /// The API replaces the role and the proxy list, so the update repeats the current values that the

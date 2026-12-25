@@ -4,6 +4,7 @@
 use crate::cdn::fetch::HttpClient;
 use crate::certs::dns::sigv4::{self, SigningInput};
 use crate::config::file::sync_file;
+use crate::xml;
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -206,7 +207,7 @@ async fn create_multipart(
     let xml = small_body(send(client, request).await?).await?;
     let upload_id = parse_xml_tag(&xml, "UploadId")
         .context("the S3 bucket answered the multipart upload without an upload id")?;
-    Ok(xml_unescape(upload_id))
+    Ok(xml::unescape(upload_id))
 }
 
 /// Sends the parts of `src` one after another and returns their ETags in order.
@@ -423,7 +424,7 @@ fn next_page_token(xml: &str) -> anyhow::Result<Option<String>> {
     }
     let token = parse_xml_tag(xml, "NextContinuationToken")
         .context("the S3 bucket answered a truncated list without a continuation token")?;
-    Ok(Some(xml_unescape(token)))
+    Ok(Some(xml::unescape(token)))
 }
 
 /// The canonical query of one page: SigV4 needs the parameters sorted by name.
@@ -491,7 +492,7 @@ pub(crate) fn parse_s3_contents(xml: &str) -> Vec<S3ObjectItem> {
                 .unwrap_or_default()
                 .to_string();
             items.push(S3ObjectItem {
-                key: xml_unescape(key),
+                key: xml::unescape(key),
                 size,
                 last_modified,
             });
@@ -499,59 +500,6 @@ pub(crate) fn parse_s3_contents(xml: &str) -> Vec<S3ObjectItem> {
         rest = &after_start[end + 11..];
     }
     items
-}
-
-pub(crate) fn xml_unescape(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(amp_pos) = rest.find('&') {
-        out.push_str(&rest[..amp_pos]);
-        let after_amp = &rest[amp_pos + 1..];
-        if let Some(semi_pos) = after_amp.find(';') {
-            let entity = &after_amp[..semi_pos];
-            if decode_xml_entity(entity, &mut out) {
-                rest = &after_amp[semi_pos + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after_amp;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn decode_xml_entity(entity: &str, out: &mut String) -> bool {
-    match entity {
-        "amp" => out.push('&'),
-        "lt" => out.push('<'),
-        "gt" => out.push('>'),
-        "quot" => out.push('"'),
-        "apos" => out.push('\''),
-        _ if entity.starts_with('#') => return decode_numeric_entity(&entity[1..], out),
-        _ => return false,
-    }
-    true
-}
-
-fn decode_numeric_entity(num_str: &str, out: &mut String) -> bool {
-    let code_point = if let Some(hex) = num_str
-        .strip_prefix('x')
-        .or_else(|| num_str.strip_prefix('X'))
-    {
-        u32::from_str_radix(hex, 16).ok()
-    } else {
-        num_str.parse::<u32>().ok()
-    };
-    if let Some(ch) = code_point.and_then(char::from_u32) {
-        out.push(ch);
-        true
-    } else {
-        false
-    }
 }
 
 fn parse_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {

@@ -5,16 +5,13 @@
 //! in a single unified SQLite database (`r3v3rs3.db`).
 
 use super::storage::{AccountEdit, Storage};
-use super::{
-    DATABASE_FILE, KEY_FILE, KEY_FILE_OLD, account, account_rows, acme_rows, config_secrets,
-    oidc_rows,
-};
+use super::{DATABASE_FILE, account, account_rows, acme_rows, config_secrets, oidc_rows};
 use crate::audit::AuditStore;
 use crate::cdn::CdnRanges;
 use crate::certs::{Cert, acme::AcmeEntry};
 use crate::dns_credential::StoredDnsCredential;
 use crate::keys::crypto::ClusterKeys;
-use crate::keys::key_file::{load_keys, write_new_key_file};
+use crate::keys::key_file::{ensure_key_files, load_keys};
 use anyhow::Context as _;
 use indexmap::map::IndexMap;
 use r3v3rs3_api::{
@@ -249,46 +246,6 @@ impl SqliteStorage {
     async fn secret_keys(&self) -> anyhow::Result<ClusterKeys> {
         load_keys(&self.dir).await
     }
-}
-
-async fn ensure_key_files(dir: &Path) -> anyhow::Result<()> {
-    ensure_primary_key(dir).await?;
-    ensure_old_key(dir).await
-}
-
-async fn ensure_primary_key(dir: &Path) -> anyhow::Result<()> {
-    let key_path = dir.join(KEY_FILE);
-    let legacy_key = dir.join("platform.key");
-    if fs::try_exists(&key_path).await? {
-        return Ok(());
-    }
-    if fs::try_exists(&legacy_key).await? {
-        fs::rename(&legacy_key, &key_path).await?;
-        info!("migrated legacy platform.key to r3v3rs3.key");
-        return Ok(());
-    }
-    let db_path = dir.join(DATABASE_FILE);
-    let legacy_db = dir.join("platform.db");
-    if fs::try_exists(&db_path).await.unwrap_or(false)
-        || fs::try_exists(&legacy_db).await.unwrap_or(false)
-    {
-        anyhow::bail!(
-            "refuse to create a new key file when the database already exists ({}); restore {KEY_FILE} or platform.key",
-            db_path.display()
-        );
-    }
-    write_new_key_file(&key_path).await?;
-    Ok(())
-}
-
-async fn ensure_old_key(dir: &Path) -> anyhow::Result<()> {
-    let old_key = dir.join(KEY_FILE_OLD);
-    let legacy_old = dir.join("platform.key.old");
-    if !fs::try_exists(&old_key).await? && fs::try_exists(&legacy_old).await? {
-        fs::rename(&legacy_old, &old_key).await?;
-        info!("migrated legacy platform.key.old to r3v3rs3.key.old");
-    }
-    Ok(())
 }
 
 async fn migrate_legacy_platform_db(dir: &Path, db_path: &Path) -> anyhow::Result<()> {
@@ -1548,7 +1505,7 @@ mod tests {
         fs::write(dir.join("config.toml"), config_toml).await?;
 
         let legacy_key = dir.join("platform.key");
-        write_new_key_file(&legacy_key).await?;
+        crate::keys::key_file::write_new_key_file(&legacy_key).await?;
 
         let account = crate::config::account::new_account("admin-pass-123", false)?;
         let accounts = HashMap::from([("operator".to_string(), account)]);

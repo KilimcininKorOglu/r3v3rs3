@@ -611,7 +611,7 @@ pub(super) async fn write_manifest(
 ) -> anyhow::Result<()> {
     let path = dr_dir(config_dir).join(format!("{}.json", entry.id));
     let json = serde_json::to_string_pretty(entry)?;
-    super::wal::write_atomic(&path, json.as_bytes()).await
+    crate::config::file::write_atomic(&path, json).await
 }
 
 /// Lists all disaster recovery backups in `config_dir`, newest first.

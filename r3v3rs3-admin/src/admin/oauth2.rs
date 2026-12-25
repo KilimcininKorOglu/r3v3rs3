@@ -28,6 +28,7 @@ use r3v3rs3_api::app::{McpClientConfig, McpConfig, McpSession, is_loopback_host}
 use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::i18n::Locale;
+use r3v3rs3_api::percent;
 use rand::distr::{Alphanumeric, SampleString};
 use sailfish::TemplateOnce;
 use serde::{Deserialize, Serialize};
@@ -1217,12 +1218,12 @@ fn consent_redirect_uri(
     error: Option<&str>,
 ) -> String {
     let separator = if redirect_uri.contains('?') { '&' } else { '?' };
-    let mut query = format!("{}state={}", separator, urlencoding_escape(state));
+    let mut query = format!("{}state={}", separator, percent::encode(state));
     if let Some(code) = code {
-        query.push_str(&format!("&code={}", urlencoding_escape(code)));
+        query.push_str(&format!("&code={}", percent::encode(code)));
     }
     if let Some(error) = error {
-        query.push_str(&format!("&error={}", urlencoding_escape(error)));
+        query.push_str(&format!("&error={}", percent::encode(error)));
     }
     format!("{redirect_uri}{query}")
 }
@@ -1309,20 +1310,6 @@ pub async fn consent(
         None,
     ))
     .into_response())
-}
-
-/// The percent encoding that a query value of a redirect URI needs.
-fn urlencoding_escape(value: &str) -> String {
-    let mut escaped = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                escaped.push(byte as char)
-            }
-            _ => escaped.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    escaped
 }
 
 /// The body of an OAuth error response.

@@ -65,7 +65,7 @@ use crate::build::compose::{ComposeRunner, DockerCompose};
 use crate::build::{GitCredential, GitFetcher, SourceFetcher};
 use crate::command::ServerCommand;
 use crate::keys::crypto::ClusterKeys;
-use crate::keys::key_file::{load_keys, write_new_key_file};
+use crate::keys::key_file::{ensure_key_files, load_keys};
 use crate::kv::http::ApiClient;
 use crate::runtime::ContainerRuntime;
 use crate::runtime::docker::{DockerCli, DockerRuntime, ExecHandle};
@@ -1878,39 +1878,6 @@ fn new_id() -> anyhow::Result<ShortId> {
 async fn open_keys(config_dir: &Path) -> anyhow::Result<ClusterKeys> {
     ensure_key_files(config_dir).await?;
     load_keys(config_dir).await
-}
-
-async fn database_exists(config_dir: &Path) -> bool {
-    let db_path = config_dir.join(DATABASE_FILE);
-    let legacy_db = config_dir.join("platform.db");
-    tokio::fs::try_exists(&db_path).await.unwrap_or(false)
-        || tokio::fs::try_exists(&legacy_db).await.unwrap_or(false)
-}
-
-async fn ensure_key_files(config_dir: &Path) -> anyhow::Result<()> {
-    let key_path = config_dir.join(KEY_FILE);
-    let legacy = config_dir.join("platform.key");
-    if !tokio::fs::try_exists(&key_path).await? {
-        if tokio::fs::try_exists(&legacy).await? {
-            tokio::fs::rename(&legacy, &key_path).await?;
-        } else if database_exists(config_dir).await {
-            anyhow::bail!(
-                "refuse to create a new platform key when the platform database already exists; restore {KEY_FILE} or platform.key"
-            );
-        } else {
-            write_new_key_file(&key_path).await?;
-        }
-    }
-    migrate_old_key_file(config_dir).await
-}
-
-async fn migrate_old_key_file(config_dir: &Path) -> anyhow::Result<()> {
-    let old_key = config_dir.join(KEY_FILE_OLD);
-    let legacy_old = config_dir.join("platform.key.old");
-    if !tokio::fs::try_exists(&old_key).await? && tokio::fs::try_exists(&legacy_old).await? {
-        tokio::fs::rename(&legacy_old, &old_key).await?;
-    }
-    Ok(())
 }
 
 /// The file in the backup directory that tells that its directories are named after app ids. It

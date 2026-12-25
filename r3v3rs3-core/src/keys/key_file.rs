@@ -3,7 +3,7 @@
 
 use super::crypto::{ClusterKey, ClusterKeys, KEY_LEN, KeyId};
 use crate::config::file::{sync_dir, sync_file};
-use crate::config::{KEY_FILE, KEY_FILE_NEW, KEY_FILE_OLD};
+use crate::config::{DATABASE_FILE, KEY_FILE, KEY_FILE_NEW, KEY_FILE_OLD};
 use anyhow::{Context as _, anyhow};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
+use tracing::info;
 
 pub fn parse_key_file(text: &str) -> anyhow::Result<ClusterKey> {
     let mut lines = text
@@ -57,6 +58,47 @@ pub async fn load_keys(config_dir: &Path) -> anyhow::Result<ClusterKeys> {
     let others = [new, old].into_iter().flatten();
     let keys = std::iter::once(primary).chain(others.filter(|key| ids.insert(key.id())));
     ClusterKeys::new(keys.collect())
+}
+
+/// Creates the key file at the first start, and gives the key files of an older release their
+/// current names. A directory that holds a database without its key is an error, because a new key
+/// opens none of its secrets.
+pub async fn ensure_key_files(config_dir: &Path) -> anyhow::Result<()> {
+    ensure_primary_key(config_dir).await?;
+    ensure_old_key(config_dir).await
+}
+
+async fn ensure_primary_key(dir: &Path) -> anyhow::Result<()> {
+    let key_path = dir.join(KEY_FILE);
+    let legacy_key = dir.join("platform.key");
+    if tokio::fs::try_exists(&key_path).await? {
+        return Ok(());
+    }
+    if tokio::fs::try_exists(&legacy_key).await? {
+        tokio::fs::rename(&legacy_key, &key_path).await?;
+        info!("migrated legacy platform.key to r3v3rs3.key");
+        return Ok(());
+    }
+    for name in [DATABASE_FILE, "platform.db"] {
+        let database = dir.join(name);
+        anyhow::ensure!(
+            !tokio::fs::try_exists(&database).await?,
+            "refuse to create a new key file when the database already exists ({}); restore {KEY_FILE} or platform.key",
+            database.display()
+        );
+    }
+    write_new_key_file(&key_path).await?;
+    Ok(())
+}
+
+async fn ensure_old_key(dir: &Path) -> anyhow::Result<()> {
+    let old_key = dir.join(KEY_FILE_OLD);
+    let legacy_old = dir.join("platform.key.old");
+    if !tokio::fs::try_exists(&old_key).await? && tokio::fs::try_exists(&legacy_old).await? {
+        tokio::fs::rename(&legacy_old, &old_key).await?;
+        info!("migrated legacy platform.key.old to r3v3rs3.key.old");
+    }
+    Ok(())
 }
 
 /// The text of a key file with a new random key.

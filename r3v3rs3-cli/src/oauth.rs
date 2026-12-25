@@ -3,6 +3,7 @@
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use r3v3rs3_api::percent;
 use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -239,10 +240,10 @@ pub async fn login(
         "{}?response_type=code&client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256&scope={}",
         metadata.authorization_endpoint,
         CLIENT_ID,
-        urlencoding_escape(&redirect_uri),
-        urlencoding_escape(&state),
-        urlencoding_escape(&challenge),
-        urlencoding_escape(scope),
+        percent::encode(&redirect_uri),
+        percent::encode(&state),
+        percent::encode(&challenge),
+        percent::encode(scope),
     );
     println!("Opening the consent page:");
     println!("{authorize_url}");
@@ -306,20 +307,6 @@ pub async fn valid_tokens(client: &reqwest::Client, server: &str) -> anyhow::Res
         return Ok(stored);
     }
     refresh(client, &stored).await
-}
-
-/// The percent encoding that a query value or a path segment needs.
-pub(crate) fn urlencoding_escape(value: &str) -> String {
-    let mut escaped = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                escaped.push(byte as char)
-            }
-            _ => escaped.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]
