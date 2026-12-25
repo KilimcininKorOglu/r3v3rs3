@@ -1,8 +1,6 @@
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 
 pub const TRACEPARENT: &str = "traceparent";
-#[allow(dead_code)]
-pub const TRACESTATE: &str = "tracestate";
 pub const X_REQUEST_ID: &str = "x-request-id";
 
 /// Parsed representation of a W3C Trace Context `traceparent` header.
@@ -210,10 +208,10 @@ mod tests {
     #[test]
     fn extract_and_propagate_preserves_tracestate() {
         let mut headers = HeaderMap::new();
-        headers.insert(TRACESTATE, HeaderValue::from_static("rojo=1,congo=2"));
+        headers.insert("tracestate", HeaderValue::from_static("rojo=1,congo=2"));
         let _ = extract_and_propagate_trace_context(&mut headers);
         assert_eq!(
-            headers.get(TRACESTATE).and_then(|v| v.to_str().ok()),
+            headers.get("tracestate").and_then(|v| v.to_str().ok()),
             Some("rojo=1,congo=2")
         );
     }

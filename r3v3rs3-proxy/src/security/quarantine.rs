@@ -142,16 +142,6 @@ impl AutoQuarantineTracker {
         }
     }
 
-    /// Prunes expired violation records from memory.
-    pub fn cleanup_violations(&self, now: Instant) {
-        let config = self.config.load();
-        let mut map = match self.violations.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        self.prune_violations(&mut map, now, config.window_seconds);
-    }
-
     /// Records violations for an IP address. If the threshold is exceeded, quarantines the IP.
     pub fn record_violation(
         &self,

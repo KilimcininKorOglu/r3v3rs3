@@ -128,28 +128,4 @@ impl PlatformStore {
             .await?;
         Ok(result.rows_affected() > 0)
     }
-
-    /// Reads all registry secrets for key rotation: returns (id, sealed_secret).
-    pub async fn all_registry_secrets(&self) -> anyhow::Result<Vec<(ShortId, Vec<u8>)>> {
-        let rows = sqlx::query("SELECT id, secret FROM registries")
-            .fetch_all(&self.pool)
-            .await?;
-        rows.into_iter()
-            .map(|r| {
-                let id = id_of(&r, "id")?;
-                let secret = r.get::<Vec<u8>, _>("secret");
-                Ok((id, secret))
-            })
-            .collect()
-    }
-
-    /// Updates only the sealed secret of a registry (used during key rotation).
-    pub async fn update_registry_secret(&self, id: ShortId, sealed: &[u8]) -> anyhow::Result<()> {
-        sqlx::query("UPDATE registries SET secret = ? WHERE id = ?")
-            .bind(sealed)
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
 }

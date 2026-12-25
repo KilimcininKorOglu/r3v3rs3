@@ -143,12 +143,6 @@ impl GeoIpResolver {
         }
     }
 
-    pub fn load_or_fallback(configured: Option<&Path>, config_dir: &Path) -> Self {
-        let resolver = Self::empty();
-        resolver.reload_or_fallback(configured, config_dir);
-        resolver
-    }
-
     /// Returns current GeoIP database status and metadata.
     pub fn status(&self, config_dir: &Path, config: &GeoIpConfig) -> GeoIpStatus {
         let meta = match self.meta.read() {
