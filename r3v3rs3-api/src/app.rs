@@ -61,19 +61,23 @@ pub struct AppConfig {
     #[serde(default)]
     pub discovery: crate::discovery::DiscoveryConfig,
 
-    /// Only `config.toml` sets this section. An update through the admin API keeps it.
+    /// The programs that the `exec` DNS provider may run. An update through the admin API
+    /// replaces this section.
     #[serde(default)]
     pub acme_exec: AcmeExecConfig,
 
-    /// The proxy worker processes. The default serves every port in this process.
+    /// The proxy worker processes. The default serves every port in this process. Only
+    /// `config.toml` sets this value: an update through the admin API keeps it.
     #[serde(default)]
     pub worker_mode: WorkerMode,
 
-    /// Only `config.toml` sets this section. An update through the admin API keeps it.
+    /// The deployment platform. An update through the admin API replaces this section and
+    /// applies it at once.
     #[serde(default)]
     pub platform: crate::platform::PlatformConfig,
 
-    /// Only `config.toml` sets this section. An update through the admin API keeps it.
+    /// The MCP endpoint. An update through the admin API replaces this section and applies it
+    /// at once.
     #[serde(default)]
     pub mcp: McpConfig,
 

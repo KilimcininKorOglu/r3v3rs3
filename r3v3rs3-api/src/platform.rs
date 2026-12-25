@@ -673,7 +673,7 @@ pub struct S3DownloadQuery {
 /// The longest health check path.
 const MAX_HEALTH_PATH_LENGTH: usize = 1024;
 
-/// The `[platform]` section of `config.toml`. The admin API does not change it.
+/// The `[platform]` section of the settings. An update through the admin API replaces it.
 #[derive(Debug, DefaultFromSerde, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PlatformConfig {
     /// Whether the server deploys apps. A cluster does not run the platform.
