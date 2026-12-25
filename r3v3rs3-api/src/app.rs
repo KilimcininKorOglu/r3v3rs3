@@ -71,13 +71,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub worker_mode: WorkerMode,
 
-    /// The deployment platform. An update through the admin API replaces this section and
-    /// applies it at once.
+    /// The deployment platform. An update through the admin API replaces this section.
     #[serde(default)]
     pub platform: crate::platform::PlatformConfig,
 
-    /// The MCP endpoint. An update through the admin API replaces this section and applies it
-    /// at once.
+    /// The MCP endpoint. An update through the admin API replaces this section.
     #[serde(default)]
     pub mcp: McpConfig,
 
