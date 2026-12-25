@@ -245,7 +245,7 @@ pub fn compression_view(
                     </div>
                     if form.show_add_dict {
                         <Button kind={ButtonKind::Secondary} size={ButtonSize::Sm} onclick={on_toggle_add_dict}>
-                            {locale.t("dialog.cancel")}
+                            {locale.t("common.cancel")}
                         </Button>
                     } else {
                         <Button kind={ButtonKind::Primary} size={ButtonSize::Sm} onclick={on_toggle_add_dict}>

@@ -132,6 +132,45 @@ mod tests {
         }
     }
 
+    /// The text literals that a source hands to `t(` or `tf(` as the key, also when the
+    /// formatter moved the literal to the next line.
+    fn translated_literals(source: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        for method in [".t", ".tf"] {
+            for (at, _) in source.match_indices(method) {
+                let Some(rest) = source[at + method.len()..].strip_prefix('(') else {
+                    continue;
+                };
+                let Some(rest) = rest.trim_start().strip_prefix('"') else {
+                    continue;
+                };
+                keys.extend(rest.split_once('"').map(|(key, _)| key.to_string()));
+            }
+        }
+        keys
+    }
+
+    /// A key that no locale file defines is shown to the user as the key itself
+    /// (`dialog.cancel`). Every literal key of a `t(` or `tf(` call must be defined, whatever
+    /// its namespace is, so a key of a namespace that does not exist fails too.
+    #[test]
+    fn every_translated_literal_is_defined() {
+        let mut sources = Vec::new();
+        read_sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut sources,
+        );
+        let keys = sources
+            .iter()
+            .flat_map(|source| translated_literals(source))
+            .collect::<Vec<_>>();
+        assert!(keys.len() > 150, "found only {} keys", keys.len());
+        for key in keys {
+            assert_ne!(Locale::En.t(&key), key, "missing key {key}");
+            assert_ne!(Locale::Tr.t(&key), key, "missing key {key}");
+        }
+    }
+
     #[test]
     fn every_referenced_asset_exists() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
