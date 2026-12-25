@@ -2,12 +2,14 @@
 //! store and does not wait for the write. On a local miss, a node reads the store once with a short
 //! timeout, so a slow store does not delay the request much.
 
+use crate::clock::unix_ms;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use r3v3rs3_api::id::ShortId;
 use serde_derive::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -94,6 +96,64 @@ enum ShareCommand {
     Delete(String),
 }
 
+/// The bytes of the responses that the share accepted, by key.
+#[derive(Default)]
+struct Budget {
+    used: u64,
+    /// The size of the response of each key and the Unix time in milliseconds when it expires.
+    entries: HashMap<String, (u64, u64)>,
+}
+
+impl Budget {
+    /// Whether `size` more bytes fit. A full budget first gives up the expired responses.
+    fn fits(&mut self, size: u64, replaced: u64, max_size: u64) -> bool {
+        let fits = |used: u64| used.saturating_sub(replaced).saturating_add(size) <= max_size;
+        if fits(self.used) {
+            return true;
+        }
+        let now = unix_ms();
+        self.entries.retain(|_, (_, expires_at)| *expires_at > now);
+        self.used = self.entries.values().map(|(size, _)| size).sum();
+        fits(self.used)
+    }
+
+    /// Takes the bytes of a response and gives up the bytes of the response that it replaces.
+    fn reserve(&mut self, key: &str, size: u64, expires_at: u64, max_size: u64) -> bool {
+        let replaced = self.entries.get(key).map_or(0, |(size, _)| *size);
+        if !self.fits(size, replaced, max_size) {
+            return false;
+        }
+        self.release(key);
+        self.used = self.used.saturating_add(size);
+        self.entries.insert(key.to_string(), (size, expires_at));
+        true
+    }
+
+    fn release(&mut self, key: &str) {
+        if let Some((size, _)) = self.entries.remove(key) {
+            self.used = self.used.saturating_sub(size);
+        }
+    }
+
+    /// Gives up the bytes of a response that did not reach the store, unless a newer response
+    /// of the key took its place.
+    fn release_failed(&mut self, key: &str, expires_at: u64) {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.1 == expires_at)
+        {
+            self.release(key);
+        }
+    }
+}
+
+fn lock(budget: &Mutex<Budget>) -> MutexGuard<'_, Budget> {
+    budget
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The shared responses of the cache of one proxy.
 pub struct CacheShare {
     proxy: ShortId,
@@ -102,7 +162,7 @@ pub struct CacheShare {
     /// The Unix time in milliseconds of the last purge. Older responses do not count.
     purged_at: AtomicU64,
     max_size: u64,
-    current_size: AtomicU64,
+    budget: Arc<Mutex<Budget>>,
 }
 
 impl fmt::Debug for CacheShare {
@@ -111,7 +171,7 @@ impl fmt::Debug for CacheShare {
             .field("proxy", &self.proxy)
             .field("purged_at", &self.purged_at)
             .field("max_size", &self.max_size)
-            .field("current_size", &self.current_size)
+            .field("current_size", &lock(&self.budget).used)
             .finish_non_exhaustive()
     }
 }
@@ -125,14 +185,20 @@ impl CacheShare {
         max_size: u64,
     ) -> Self {
         let (writes, queue) = mpsc::channel(WRITE_QUEUE);
-        tokio::spawn(write_responses(proxy, store.clone(), queue));
+        let budget = Arc::new(Mutex::new(Budget::default()));
+        let writer = Writer {
+            proxy,
+            store: store.clone(),
+            budget: budget.clone(),
+        };
+        tokio::spawn(writer.run(queue));
         Self {
             proxy,
             store,
             writes,
             purged_at: AtomicU64::new(purged_at),
             max_size,
-            current_size: AtomicU64::new(0),
+            budget,
         }
     }
 
@@ -143,11 +209,7 @@ impl CacheShare {
         let entry_size = encoded_len + ENTRY_OVERHEAD;
         remaining_freshness >= MIN_SHARED_FRESHNESS
             && entry_size <= self.store.max_value_size()
-            && self
-                .current_size
-                .load(Ordering::Relaxed)
-                .saturating_add(entry_size)
-                <= self.max_size
+            && lock(&self.budget).fits(entry_size, 0, self.max_size)
     }
 
     /// Queues a response for the other nodes. A full queue drops the response.
@@ -156,12 +218,8 @@ impl CacheShare {
         if size > self.store.max_value_size() || response.stored_at < self.purged_at() {
             return;
         }
-        if self
-            .current_size
-            .load(Ordering::Relaxed)
-            .saturating_add(size)
-            > self.max_size
-        {
+        let expires_at = response.expires_at();
+        if !lock(&self.budget).reserve(key, size, expires_at, self.max_size) {
             debug!(proxy = %self.proxy, "shared cache byte budget exceeded, so a response stays local");
             return;
         }
@@ -170,14 +228,14 @@ impl CacheShare {
             .try_send(ShareCommand::Put(key.to_string(), response))
             .is_err()
         {
+            lock(&self.budget).release_failed(key, expires_at);
             debug!(proxy = %self.proxy, "the shared cache queue is full, so a response stays local");
-        } else {
-            self.current_size.fetch_add(size, Ordering::Relaxed);
         }
     }
 
     /// Queues an invalidation for the other nodes.
     pub fn invalidate(&self, key: &str) {
+        lock(&self.budget).release(key);
         if self
             .writes
             .try_send(ShareCommand::Delete(key.to_string()))
@@ -206,7 +264,7 @@ impl CacheShare {
 
     pub fn purge(&self, at: u64) {
         self.purged_at.fetch_max(at, Ordering::Relaxed);
-        self.current_size.store(0, Ordering::Relaxed);
+        *lock(&self.budget) = Budget::default();
     }
 
     fn purged_at(&self) -> u64 {
@@ -214,21 +272,28 @@ impl CacheShare {
     }
 }
 
-async fn write_responses(
+/// The task that writes the queued responses of one share.
+struct Writer {
     proxy: ShortId,
     store: Arc<dyn SharedCacheStore>,
-    mut queue: mpsc::Receiver<ShareCommand>,
-) {
-    while let Some(cmd) = queue.recv().await {
-        match cmd {
-            ShareCommand::Put(key, response) => {
-                if let Err(err) = store.put_response(proxy, &key, &response).await {
-                    warn!(%proxy, "failed to share a cached response: {err:#}");
+    budget: Arc<Mutex<Budget>>,
+}
+
+impl Writer {
+    async fn run(self, mut queue: mpsc::Receiver<ShareCommand>) {
+        let proxy = self.proxy;
+        while let Some(cmd) = queue.recv().await {
+            match cmd {
+                ShareCommand::Put(key, response) => {
+                    if let Err(err) = self.store.put_response(proxy, &key, &response).await {
+                        lock(&self.budget).release_failed(&key, response.expires_at());
+                        warn!(%proxy, "failed to share a cached response: {err:#}");
+                    }
                 }
-            }
-            ShareCommand::Delete(key) => {
-                if let Err(err) = store.delete_response(proxy, &key).await {
-                    warn!(%proxy, "failed to delete a shared cached response: {err:#}");
+                ShareCommand::Delete(key) => {
+                    if let Err(err) = self.store.delete_response(proxy, &key).await {
+                        warn!(%proxy, "failed to delete a shared cached response: {err:#}");
+                    }
                 }
             }
         }
@@ -238,12 +303,12 @@ async fn write_responses(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
 
     #[derive(Default)]
     struct MemoryCache {
         responses: Mutex<HashMap<String, SharedResponse>>,
+        /// Makes every write fail.
+        refuses_writes: bool,
     }
 
     #[async_trait::async_trait]
@@ -258,6 +323,7 @@ mod tests {
             key: &str,
             response: &SharedResponse,
         ) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.refuses_writes, "the store refuses the write");
             let mut responses = self.responses.lock().unwrap();
             responses.insert(key.to_string(), response.clone());
             Ok(())
@@ -329,7 +395,7 @@ mod tests {
         let store = Arc::new(MemoryCache::default());
         let share = CacheShare::new("web".parse().unwrap(), store.clone(), 0, 600);
         // An entry of ~300 bytes fits within 600
-        let r1 = response(1000, b"first");
+        let r1 = response(unix_ms(), b"first");
         share.offer("first", r1);
         let mut shared = None;
         for _ in 0..50 {
@@ -342,7 +408,10 @@ mod tests {
         assert!(shared.is_some());
 
         // A second entry would push total above 600 bytes, so it is rejected
-        let r2 = response(1000, b"second-larger-body-that-exceeds-remaining-budget");
+        let r2 = response(
+            unix_ms(),
+            b"second-larger-body-that-exceeds-remaining-budget",
+        );
         assert!(!share.accepts(Duration::from_secs(120), 200));
         share.offer("second", r2);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -371,5 +440,54 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!store.responses.lock().unwrap().contains_key("key1"));
+    }
+
+    /// Whether a response with a body of 200 bytes (524 bytes in the store) still fits.
+    fn has_room(share: &CacheShare) -> bool {
+        share.accepts(Duration::from_secs(120), 200)
+    }
+
+    /// The byte budget limits the responses that the store holds now, not every response that
+    /// the share ever accepted. A response that was invalidated, replaced or that expired must
+    /// give its bytes back, or the share refuses every response after `max_size` bytes of
+    /// traffic until a purge.
+    #[tokio::test]
+    async fn the_budget_counts_only_the_responses_that_the_store_still_holds() {
+        let store = Arc::new(MemoryCache::default());
+        let share = CacheShare::new("web".parse().unwrap(), store, 0, 600);
+
+        // Each response takes 288 bytes: the second update of one key replaces the first.
+        share.offer("page", response(unix_ms(), b"first"));
+        share.offer("page", response(unix_ms(), b"again"));
+        assert!(
+            share.accepts(Duration::from_secs(120), 30),
+            "a replaced key"
+        );
+        assert!(!has_room(&share));
+
+        share.invalidate("page");
+        assert!(has_room(&share), "an invalidated key");
+
+        // Stored in 1970, so no node uses this response any more.
+        share.offer("old", response(1000, b"first"));
+        assert!(has_room(&share), "an expired response");
+    }
+
+    /// A response that the store refused is not in the store, so it must not use the budget.
+    #[tokio::test]
+    async fn a_failed_write_gives_its_bytes_back() {
+        let store = Arc::new(MemoryCache {
+            refuses_writes: true,
+            ..Default::default()
+        });
+        let share = CacheShare::new("web".parse().unwrap(), store, 0, 600);
+        share.offer("page", response(unix_ms(), b"first"));
+        for _ in 0..50 {
+            if has_room(&share) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(has_room(&share));
     }
 }
