@@ -579,8 +579,7 @@ fn check_error_statuses(document: &Value) {
     let mut checked = 0;
     let mut missing = Vec::new();
     for (path, method, operation) in operations {
-        // The consent page answers a browser with HTML, not with the error schema.
-        if operation["security"] == serde_json::json!([{}]) || path == "/oauth/authorize" {
+        if operation["security"] == serde_json::json!([{}]) {
             continue;
         }
         checked += 1;

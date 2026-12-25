@@ -1066,8 +1066,13 @@ pub async fn protected_resource_metadata(
     path = "/authorize",
     tag = "mcp",
     operation_id = "authorize_mcp_client",
+    security(()),
     params(AuthorizeQuery),
-    responses((status = 200, description = "The consent form.", content_type = "text/html"))
+    responses(
+        (status = 200, description = "The consent form.", content_type = "text/html"),
+        (status = 303, description = "The redirect to the sign-in page, when the browser has no session."),
+        ErrorResponses
+    )
 )]
 pub async fn authorize(
     State(state): State<AppState>,
@@ -1235,7 +1240,10 @@ fn consent_redirect_uri(
     tag = "mcp",
     operation_id = "approve_mcp_client",
     request_body = ConsentForm,
-    responses((status = 303, description = "The redirect to the client with the code or an error."))
+    responses(
+        (status = 303, description = "The redirect to the client with the code or an error."),
+        ErrorResponses
+    )
 )]
 pub async fn consent(
     State(state): State<AppState>,
