@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.11.0] - 2026-12-25
+
+### Changed
+- A saved platform setting or a stop of the server now ends a running database backup. The command in the container stops, the partial files are removed and the uploads end. A scheduled backup stays due and runs again after the start, without a failure notification. A backup that you started by hand answers with an error and must be started again. A restore still runs to its end.
+- Saved platform settings close the agent port and its connections, and the agents connect to the new platform by themselves. Apps on an agent target answer `502` until their agent is connected again.
+- The deployment is refused once the shutdown of the platform began. An image auto-update that is refused this way is found again at the next check.
+- The documentation calls the server binary `r3-server` in every command.
+- The code of the MCP tools, the command line client, the database backups and the deploy pipeline is split into one file per topic. The tools, the commands and their output do not change.
+
+### Fixed
+- The server keeps taking connections and answering commands while a saved setting restarts the platform. Before, it stopped for up to five seconds plus the start of the platform.
+- The agent port works after the platform restarts. Before, the port and the connections stayed with the old platform, so the new one saw no agent until the server restarted.
+- The metrics, image check, prune and proxy jobs stop when the platform shuts down. Before, a round that waited for Docker or a registry went on and could start a deployment.
+- A Redis base backup that a stop cut is finished at the next run. Before, the archive started a new timeline, and no target between the last archive run and the next base backup could be recovered.
+- The webhook events of the IP quarantine, the anomaly monitor, the Certificate Transparency monitor and the GeoIP update, and the readiness probe, use the running platform. Before, they used the platform of the server start, so an event was lost after the platform was turned on or restarted.
+- With `worker_mode = "workers"`, a panel request that takes longer than the request timeout no longer ends with `504`, for example the download of a disaster recovery backup from S3.
+- Every refused sign-in answers `429` with `Retry-After`: the sign-in page of a protected site, the OIDC callback and `/oauth/token`. Before, only the panel sign-in did.
+- A failed automatic verification of a database backup and an unreadable disaster recovery backup are written to the server log.
+
 ## [3.10.3] - 2026-12-25
 
 Read "Before you upgrade" first. The first start of this release changes the stored data, so a return to 3.10.2 needs a backup from before the upgrade.
