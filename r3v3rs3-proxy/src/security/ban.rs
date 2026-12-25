@@ -12,6 +12,14 @@ use std::time::{Duration, Instant};
 /// The shortest ban of an address, also when the failed sign-ins are forgotten earlier.
 const MIN_BAN_DURATION: Duration = Duration::from_secs(300);
 
+/// The time until the ban of a refused address ends, or one second for another error.
+pub fn ban_wait(err: &Error) -> Duration {
+    match err {
+        Error::IpBanned { seconds } => Duration::from_secs(*seconds),
+        _ => Duration::from_secs(1),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct IpAttempt {
     failures: u32,

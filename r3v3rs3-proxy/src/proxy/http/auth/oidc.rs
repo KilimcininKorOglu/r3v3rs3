@@ -4,6 +4,7 @@ use super::super::page::PagePreferences;
 use super::session::{ENDPOINT_PREFIX, safe_redirect};
 use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
 use crate::hyper_tls::client::HttpsConnector;
+use crate::security::login_attempts::retry_after_seconds;
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use base64::Engine;
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use hyper::{
     body::Body,
     header::{
         ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, HeaderValue,
-        LOCATION, PRAGMA, SET_COOKIE,
+        LOCATION, PRAGMA, RETRY_AFTER, SET_COOKIE,
     },
 };
 use hyper_util::{
@@ -196,8 +197,15 @@ impl OidcAuthenticator {
         ctx: &AuthContext<'_>,
         locale: Locale,
     ) -> Response<Full<Bytes>> {
-        let Some(exchange) = self.sessions.reserve_exchange(ctx.client) else {
-            return text_response(StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts\n");
+        let exchange = match self.sessions.reserve_exchange(ctx.client) {
+            Ok(exchange) => exchange,
+            Err(wait) => {
+                let status = StatusCode::TOO_MANY_REQUESTS;
+                let mut res = text_response(status, "Too many sign-in attempts\n");
+                res.headers_mut()
+                    .insert(RETRY_AFTER, retry_after_seconds(wait).into());
+                return res;
+            }
         };
         let user = match self.exchange_code_for_user(code, ctx).await {
             Ok(user) => user,

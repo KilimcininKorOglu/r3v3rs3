@@ -66,6 +66,13 @@ impl Refusal {
     }
 }
 
+/// The whole seconds that a client waits, never zero: `Retry-After: 0` asks for a request at
+/// once (RFC 9110 section 10.2.3).
+pub fn retry_after_seconds(wait: Duration) -> u64 {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    seconds.max(1)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LoginAttempt {
     failures: u32,

@@ -7,6 +7,7 @@ use crate::proxy::panel;
 use crate::running::RunningWork;
 use crate::security::ban::SharedIpBans;
 use crate::security::login_attempts::SharedLoginAttempts;
+use crate::security::login_attempts::retry_after_seconds;
 use crate::server::rpc::auth::{
     GetAdminListeners, GetAuditLog, GetLoginAttempts, GetPlatform, GetSessionBackend, GetSqlitePool,
 };
@@ -1486,13 +1487,6 @@ impl std::fmt::Display for AppError {
             Self::R3v3rs3(err) | Self::RetryAfter(err, _) => write!(f, "{err}"),
         }
     }
-}
-
-/// The whole seconds that a client waits, never zero: `Retry-After: 0` asks for a request at
-/// once (RFC 9110 section 10.2.3).
-fn retry_after_seconds(wait: std::time::Duration) -> u64 {
-    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-    seconds.max(1)
 }
 
 /// The answer of an API error. A ban of the address knows its own end.

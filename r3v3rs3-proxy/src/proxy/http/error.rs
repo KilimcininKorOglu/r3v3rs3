@@ -1,4 +1,5 @@
 use super::page::PagePreferences;
+use crate::security::login_attempts::retry_after_seconds;
 use hyper::StatusCode;
 use hyper::header::{HeaderMap, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
 use r3v3rs3_api::i18n::Locale;
@@ -110,8 +111,7 @@ pub fn error_headers(err: &anyhow::Error) -> HeaderMap {
     let mut headers = HeaderMap::new();
     match err.downcast_ref::<ProxyError>() {
         Some(ProxyError::TooManyRequests { retry_after }) => {
-            let seconds = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
-            headers.insert(RETRY_AFTER, HeaderValue::from(seconds.max(1)));
+            headers.insert(RETRY_AFTER, retry_after_seconds(*retry_after).into());
         }
         Some(ProxyError::TooManyConcurrentRequests) => {
             headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));

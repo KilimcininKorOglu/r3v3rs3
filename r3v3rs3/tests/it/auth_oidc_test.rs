@@ -1268,6 +1268,11 @@ async fn refused_oidc_exchanges_of_an_address_have_a_limit() -> anyhow::Result<(
             "a blocked callback keeps the cookie"
         );
         assert!(!sets_session(&blocked));
+        // RFC 6585 section 4: the answer names the seconds until the sign-in limit ends.
+        let reset = r3v3rs3_api::app::AdminConfig::default().login_attempts_reset;
+        let wait: u64 = blocked.headers()["retry-after"].to_str()?.parse()?;
+        let reset = reset.as_secs();
+        assert!((reset - 60..=reset).contains(&wait), "{wait}");
         // The blocked callback sent no request to the provider.
         token_mock.assert_async().await;
         Ok(())

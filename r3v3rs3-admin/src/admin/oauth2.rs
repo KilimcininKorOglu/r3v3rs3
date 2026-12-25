@@ -13,6 +13,8 @@ use crate::accounts::Caller;
 use crate::audit::AuditRecord;
 use crate::proxy::http::client_ip::ProxiedClient;
 use crate::proxy::http::page::PagePreferences;
+use crate::security::ban::ban_wait;
+use crate::security::login_attempts::retry_after_seconds;
 use crate::server::rpc::auth::GetPlatform;
 use axum::{
     Extension, Json,
@@ -1540,8 +1542,10 @@ pub async fn token(
     {
         let data = state.data.lock().await;
         if let Err(err) = data.ip_bans.check_banned(&ip, now) {
+            let seconds = retry_after_seconds(ban_wait(&err));
             return (
                 StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, HeaderValue::from(seconds))],
                 Json(json!({ "error": "slow_down", "error_description": err.to_string() })),
             )
                 .into_response();

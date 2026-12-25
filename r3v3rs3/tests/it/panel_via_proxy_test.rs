@@ -908,6 +908,32 @@ async fn send_unknown_tokens(panel: &Panel, client: &str, count: u32) -> anyhow:
     Ok(())
 }
 
+/// Source: RFC 6585 section 4 and RFC 9110 section 10.2.3. A client whose address is banned after
+/// 5 unknown tokens learns from `Retry-After` when the ban ends, and the body stays an OAuth error
+/// (RFC 6749 section 5.2). The ban lasts `login_attempts_reset`.
+#[tokio::test]
+async fn a_banned_token_request_names_the_time_to_wait() -> anyhow::Result<()> {
+    with_panel_listening(true, one_attempt(), "waiting", |panel| async move {
+        let client = "203.0.113.75";
+        send_unknown_tokens(&panel, client, 5).await?;
+        let banned = panel
+            .browser(client)?
+            .post(panel.url("/oauth/token"))
+            .form(&[("grant_type", "refresh_token"), ("refresh_token", "x")])
+            .send()
+            .await?;
+        assert_eq!(banned.status(), StatusCode::TOO_MANY_REQUESTS);
+        let header = banned.headers().get("retry-after");
+        let wait: u64 = header.expect("no Retry-After").to_str()?.parse()?;
+        let reset = AdminConfig::default().login_attempts_reset.as_secs();
+        assert!((reset - 60..=reset).contains(&wait), "{wait}");
+        let body: serde_json::Value = banned.json().await?;
+        assert_eq!(body["error"], "slow_down");
+        Ok(())
+    })
+    .await
+}
+
 /// A complete sign-in ends the count of the failures of its address, so an owner with a few
 /// failures before and after it is not banned. The ban starts at 5 failures here, and counts an
 /// IPv6 client by its /64 network.

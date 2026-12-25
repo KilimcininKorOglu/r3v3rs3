@@ -28,7 +28,7 @@ Durations use a human-readable format, for example `30s`, `15m`, `1h`, or `7days
 
 ### Failed Sign-ins
 
-Three limits stop password guessing. They end after Login Attempts Reset. The ban of an address lasts at least 5 minutes. A `429` answer of the panel sign-in carries a `Retry-After` header with the seconds until the limit or the ban ends.
+Three limits stop password guessing. They end after Login Attempts Reset. The ban of an address lasts at least 5 minutes. A `429` answer of the panel sign-in, of the sign-in of a protected site and of `/oauth/token` carries a `Retry-After` header with the seconds until the limit or the ban ends.
 
 - One client IP address may fail Max Login Attempts times for one username.
 - All addresses together may fail 10 times that number for one username, 100 with the default. The account is then closed for new addresses, and they get `429` even with the right password. An address that signed in to the account before still gets in, so an attacker cannot lock the owner out. A sign-in of the owner does not clear this count.

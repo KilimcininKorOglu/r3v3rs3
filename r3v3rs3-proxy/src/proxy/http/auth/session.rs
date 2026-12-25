@@ -3,9 +3,10 @@ use super::super::page::PagePreferences;
 use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
 use crate::accounts::AccountDirectory;
 use crate::config::storage::Storage;
-use crate::security::ban::SharedIpBans;
+use crate::security::ban::{SharedIpBans, ban_wait};
 use crate::security::login_attempts::{
-    LoginAttempts, LoginReservation, SharedLoginAttempts, TotpReservation,
+    LoginAttempts, LoginReservation, Refusal, SharedLoginAttempts, TotpReservation,
+    retry_after_seconds,
 };
 use crate::sessions::{self, SessionBackend, SessionRecord, SessionScope};
 use bytes::Bytes;
@@ -15,7 +16,7 @@ use hyper::{
     body::Body,
     header::{
         ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderMap, HeaderName,
-        HeaderValue, LOCATION, PRAGMA, REFERRER_POLICY, SET_COOKIE,
+        HeaderValue, LOCATION, PRAGMA, REFERRER_POLICY, RETRY_AFTER, SET_COOKIE,
     },
 };
 use r3v3rs3_api::{
@@ -116,8 +117,9 @@ enum Verification {
     Success,
     TotpRequired,
     Failed,
-    /// The password was right, but the account sent too many wrong TOTP codes.
-    Blocked,
+    /// The password was right, but the account sent too many wrong TOTP codes. The block ends
+    /// after this time.
+    Blocked(Duration),
     /// The server could not check the credentials, so they are neither right nor wrong.
     Unavailable,
 }
@@ -215,17 +217,21 @@ impl SessionService {
         self.state().attempts.clone()
     }
 
-    /// Reserves a token exchange of an OIDC callback for the client address. Returns `None` while
-    /// the exchanges of the address that run, together with the ones the provider refused, reach
-    /// `max_login_attempts`, so a client cannot make the server send requests to the provider
-    /// without a limit.
-    pub(super) fn reserve_exchange(&self, client: IpAddr) -> Option<ExchangeReservation> {
+    /// Reserves a token exchange of an OIDC callback for the client address. Returns the time to
+    /// wait while the exchanges of the address that run, together with the ones the provider
+    /// refused, reach `max_login_attempts`, so a client cannot make the server send requests to
+    /// the provider without a limit.
+    pub(super) fn reserve_exchange(&self, client: IpAddr) -> Result<ExchangeReservation, Duration> {
         let client = canonical_client_ip(client);
         let mut state = self.state();
         let max = state.config.max_login_attempts;
         let reset = state.config.login_attempts_reset;
-        let reserved = state.exchanges.acquire(&client, max, reset, Instant::now());
-        reserved.then(|| ExchangeReservation {
+        let now = Instant::now();
+        if !state.exchanges.acquire(&client, max, reset, now) {
+            let refusal = state.exchanges.refusal(&client, max, reset, now);
+            return Err(refusal.unwrap_or(Refusal::Busy).wait());
+        }
+        Ok(ExchangeReservation {
             state: self.state.clone(),
             client,
             settled: false,
@@ -321,23 +327,33 @@ impl SessionService {
         }
     }
 
+    /// Reserves a sign-in, or returns why it is refused and the time to wait.
     fn reserve_attempt(
         &self,
         client_ip: IpAddr,
         username: &str,
-    ) -> Result<LoginReservation, Error> {
+    ) -> Result<LoginReservation, (Error, Duration)> {
         let mut state = self.state();
         let now = Instant::now();
         if !state.check_rate_limit(&client_ip, now) {
-            return Err(Error::TooManyLoginAttempts);
+            // The limit counts the requests of one second.
+            return Err((Error::TooManyLoginAttempts, Duration::from_secs(1)));
         }
-        state.bans.check_banned(&client_ip, now)?;
+        if let Err(err) = state.bans.check_banned(&client_ip, now) {
+            let wait = ban_wait(&err);
+            return Err((err, wait));
+        }
         let reset = state.config.login_attempts_reset;
         let max = state.config.max_login_attempts;
+        let key = (client_ip, username.to_string());
         state
             .attempts
-            .reserve(&(client_ip, username.to_string()), max, reset, now)
-            .ok_or(Error::TooManyLoginAttempts)
+            .reserve(&key, max, reset, now)
+            .ok_or_else(|| {
+                let refusal = state.attempts.refusal(&key, max, reset, now);
+                let wait = refusal.unwrap_or(Refusal::Busy).wait();
+                (Error::TooManyLoginAttempts, wait)
+            })
     }
 
     fn record_failure(&self, client_ip: IpAddr, attempt: LoginReservation) {
@@ -372,8 +388,9 @@ impl SessionService {
     async fn verify_totp(&self, form: &LoginForm) -> Verification {
         // Reserved before the check, so codes that arrive together cannot pass the limit of the
         // account. Without a result the drop gives the check back.
-        let Some(reserved) = self.reserve_totp(&form.username) else {
-            return Verification::Blocked;
+        let reserved = match self.reserve_totp(&form.username) {
+            Ok(reserved) => reserved,
+            Err(wait) => return Verification::Blocked(wait),
         };
         let totp = LoginMethod::Totp {
             token: form.totp.clone(),
@@ -393,14 +410,20 @@ impl SessionService {
         verification
     }
 
-    /// Reserves the check of a TOTP code of the account, or `None` when it has no code left.
-    fn reserve_totp(&self, username: &str) -> Option<TotpReservation> {
+    /// Reserves the check of a TOTP code of the account, or returns the time to wait when it has
+    /// no code left.
+    fn reserve_totp(&self, username: &str) -> Result<TotpReservation, Duration> {
         let state = self.state();
         let max = state.config.max_login_attempts;
         let reset = state.config.login_attempts_reset;
+        let now = Instant::now();
         state
             .attempts
-            .reserve_totp(None, username, max, reset, Instant::now())
+            .reserve_totp(None, username, max, reset, now)
+            .ok_or_else(|| {
+                let block = state.attempts.totp_block(username, now);
+                block.unwrap_or_else(|| Refusal::Busy.wait())
+            })
     }
 
     /// Verifies the credential on a blocking thread, bounded by PASSWORD_HASH_SEMAPHORE.
@@ -558,15 +581,9 @@ impl SessionAuthenticator {
         let client_ip = canonical_client_ip(ctx.peer);
         let attempt = match self.service.reserve_attempt(client_ip, &form.username) {
             Ok(attempt) => attempt,
-            Err(err) => {
+            Err((err, wait)) => {
                 warn!(peer = %ctx.peer, %err, "sign-in blocked");
-                return render_login_page(
-                    &form,
-                    ctx,
-                    TOO_MANY_ATTEMPTS,
-                    false,
-                    StatusCode::TOO_MANY_REQUESTS,
-                );
+                return blocked_page(&form, ctx, wait);
             }
         };
         let record = SessionRecord::proxy(
@@ -607,15 +624,9 @@ impl SessionAuthenticator {
             }
             // The password was right, so the drop gives the attempt of the address back: the
             // limit of the wrong codes holds the account.
-            Verification::Blocked => {
+            Verification::Blocked(wait) => {
                 warn!(peer = %ctx.peer, "sign-in blocked");
-                render_login_page(
-                    form,
-                    ctx,
-                    TOO_MANY_ATTEMPTS,
-                    false,
-                    StatusCode::TOO_MANY_REQUESTS,
-                )
+                blocked_page(form, ctx, wait)
             }
             // The drop of the attempt gives it back: nobody guessed a password.
             Verification::Unavailable => {
@@ -806,6 +817,15 @@ fn render_login_page(
         preferences: ctx.preferences,
     };
     login_page(template, status)
+}
+
+/// The sign-in page for a client that must wait before the next attempt.
+fn blocked_page(form: &LoginForm, ctx: &AuthContext<'_>, wait: Duration) -> Response<Full<Bytes>> {
+    let status = StatusCode::TOO_MANY_REQUESTS;
+    let mut res = render_login_page(form, ctx, TOO_MANY_ATTEMPTS, false, status);
+    res.headers_mut()
+        .insert(RETRY_AFTER, retry_after_seconds(wait).into());
+    res
 }
 
 #[derive(TemplateOnce)]
@@ -1145,6 +1165,40 @@ mod tests {
         let blocked = site.post("203.0.113.107", &right, OWN_PAGE).await;
         assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(!blocked.headers().contains_key(SET_COOKIE));
+        assert_waits_for_the_reset(&blocked);
+        std::fs::remove_dir_all(&site.dir).unwrap();
+    }
+
+    /// Source: RFC 6585 section 4 (a 429 tells how long to wait) and RFC 9110 section 10.2.3
+    /// (`Retry-After` in seconds). The block of a sign-in, of a TOTP code and of an address ends
+    /// after `login_attempts_reset`, so the answer names that time, less what already passed.
+    fn assert_waits_for_the_reset(response: &Response<Full<Bytes>>) {
+        let reset = AdminConfig::default().login_attempts_reset.as_secs();
+        let seconds: u64 = response
+            .headers()
+            .get("retry-after")
+            .expect("a refused sign-in names no time")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((reset - 60..=reset).contains(&seconds), "{seconds}");
+    }
+
+    /// A client that used up its attempts for one account learns when it can sign in again.
+    #[tokio::test]
+    async fn a_blocked_sign_in_names_the_time_to_wait() {
+        let site = Site::new("session-retry-after", 1, false).await;
+        let peer = "203.0.113.121";
+        let wrong = "username=owner&password=wrong";
+        let refused = site.post(peer, wrong, OWN_PAGE).await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert!(!refused.headers().contains_key("retry-after"));
+
+        let right = "username=owner&password=secret";
+        let blocked = site.post(peer, right, OWN_PAGE).await;
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_waits_for_the_reset(&blocked);
         std::fs::remove_dir_all(&site.dir).unwrap();
     }
 
@@ -1213,6 +1267,7 @@ mod tests {
         let banned = submit(&page, peer, "owner").await;
         assert_eq!(banned.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(!banned.headers().contains_key(SET_COOKIE));
+        assert_waits_for_the_reset(&banned);
 
         assert!(service.ip_bans().unban(&peer), "the handle holds the ban");
         let signed_in = submit(&page, peer, "owner").await;
