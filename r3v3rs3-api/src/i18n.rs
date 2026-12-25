@@ -429,6 +429,10 @@ mod tests {
             },
             Error::InvalidCompressionDictionary { reason: text() },
             Error::InvalidScheduledCommand { reason: text() },
+            Error::ScheduledCommandRunning {
+                id: "abc".parse().unwrap(),
+            },
+            Error::ImageUpdateUnsupported { reason: text() },
             Error::InvalidCtConfig { reason: text() },
             Error::InvalidPrunePolicy { reason: text() },
             Error::CompressionDictionaryNotFound {

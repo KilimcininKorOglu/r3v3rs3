@@ -650,6 +650,8 @@
   "error.error_page_theme_in_use": "Bir proxy bu hata sayfası temasını kullanıyor: {id}",
   "error.invalid_compression_dictionary": "Geçersiz sıkıştırma sözlüğü: {reason}",
   "error.invalid_scheduled_command": "Geçersiz zamanlanmış komut: {reason}",
+  "error.scheduled_command_running": "{id} zamanlanmış komutu zaten çalışıyor. Bitmesini bekleyin.",
+  "error.image_update_unsupported": "Uygulamanın denetlenecek bir image güncellemesi yok: {reason}",
   "error.invalid_ct_config": "Geçersiz Sertifika Şeffaflığı yapılandırması: {reason}",
   "error.invalid_prune_policy": "Geçersiz temizleme politikası: {reason}",
   "error.compression_dictionary_not_found": "Sıkıştırma sözlüğü bulunamadı: {id}",

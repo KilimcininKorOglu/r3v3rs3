@@ -765,6 +765,78 @@ mod tests {
         Ok(())
     }
 
+    /// The HTTP status of the API error that a refused call carries; `None` is the answer 500.
+    fn api_status(refused: &anyhow::Error) -> Option<u16> {
+        refused.downcast_ref::<Error>().map(Error::status_code)
+    }
+
+    /// A run that cannot start is a mistake of the caller, not a failure of the server (RFC 9110
+    /// section 15.6.1), so the API must name it: a command that still runs conflicts with its
+    /// state (409, section 15.5.10), and an app without a running deployment has no container
+    /// to run in (404, as every other call that needs one).
+    #[tokio::test]
+    async fn a_run_that_cannot_start_names_its_reason() -> anyhow::Result<()> {
+        let mut setup = setup().await?;
+        let (id, cmd) = app_with_endless_command(&mut setup).await?;
+        let run = setup.platform.execute_scheduled_command(id, cmd);
+        let gone = tokio::time::timeout(Duration::from_millis(50), run).await;
+        assert!(gone.is_err(), "the command ended before the caller left");
+        let second = setup.platform.execute_scheduled_command(id, cmd).await;
+        let busy = second.err().context("a second copy started")?;
+        assert_eq!(api_status(&busy), Some(409), "{busy}");
+
+        let idle = setup.platform.add_app(request("idle"), 1).await?;
+        let command = r3v3rs3_api::platform::ScheduledCommandRequest {
+            name: "report".into(),
+            schedule: "@every 5m".into(),
+            command: "true".into(),
+            enabled: true,
+        };
+        let cmd = setup
+            .platform
+            .add_scheduled_command(idle.id, command)
+            .await?;
+        let run = setup.platform.execute_scheduled_command(idle.id, cmd.id);
+        let stopped = run
+            .await
+            .err()
+            .context("a command ran without a container")?;
+        assert_eq!(api_status(&stopped), Some(404), "{stopped}");
+        Ok(())
+    }
+
+    /// The registry can name a newer image only for an app that is deployed from an image. A
+    /// check of a database server or of a Compose app is an invalid request of the caller (400,
+    /// RFC 9110 section 15.5.1), and the answer names the reason.
+    #[tokio::test]
+    async fn an_update_check_without_an_image_names_its_reason() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let source = AppSource::Compose {
+            repository: None,
+            branch: "main".parse()?,
+            file: None,
+            service: "web".parse()?,
+            connection: None,
+            compose_yaml: None,
+        };
+        let (compose, _) = deployed(&setup.platform, Some(source)).await?;
+        let mut db = setup.platform.add_app(request("db"), 1).await?;
+        db.spec.database = Some("postgres".into());
+        setup.platform.store.update_app(&db).await?;
+
+        for id in [compose, db.id] {
+            let check = crate::platform::image_check::check_app(&setup.platform, id).await;
+            let refused = check.err().context("an app without an image was checked")?;
+            assert_eq!(api_status(&refused), Some(400), "{refused}");
+            let named = matches!(
+                refused.downcast_ref::<Error>(),
+                Some(Error::ImageUpdateUnsupported { reason }) if !reason.is_empty()
+            );
+            assert!(named, "{refused}");
+        }
+        Ok(())
+    }
+
     /// A stopped app whose deploy window is open, with a pending deployment; returns its id.
     async fn stopped_app_with_pending_deployment(setup: &Setup) -> anyhow::Result<ShortId> {
         let (id, _) = deployed(&setup.platform, None).await?;

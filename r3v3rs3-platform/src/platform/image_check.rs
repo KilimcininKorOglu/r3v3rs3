@@ -359,16 +359,22 @@ pub async fn check_image_update(
     })
 }
 
+/// The app has no image whose registry can name a newer one. The caller asked for it, so the
+/// answer names the reason.
+fn unsupported(reason: &str) -> anyhow::Error {
+    let reason = reason.to_string();
+    r3v3rs3_api::error::Error::ImageUpdateUnsupported { reason }.into()
+}
+
 pub async fn check_app(platform: &Platform, app_id: ShortId) -> anyhow::Result<ImageUpdateStatus> {
     let app = platform.app(app_id).await?;
     if app.spec.database.is_some() {
-        anyhow::bail!(
-            "app {} is a database server; the engine catalog of the Databases page decides its version",
-            app.id
-        );
+        return Err(unsupported(
+            "the app is a database server, and the engine catalog of the Databases page decides its version",
+        ));
     }
     let AppSource::Image { image } = &app.spec.source else {
-        anyhow::bail!("app {} does not have an image source", app.id);
+        return Err(unsupported("the app is not deployed from an image"));
     };
 
     let running_id = platform.store.running_deployment(app_id).await?;

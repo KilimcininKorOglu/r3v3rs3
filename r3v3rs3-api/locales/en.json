@@ -650,6 +650,8 @@
   "error.error_page_theme_in_use": "A proxy uses the error page theme: {id}",
   "error.invalid_compression_dictionary": "Invalid compression dictionary: {reason}",
   "error.invalid_scheduled_command": "Invalid scheduled command: {reason}",
+  "error.scheduled_command_running": "The scheduled command {id} is already running. Wait until it ends.",
+  "error.image_update_unsupported": "The app has no image update to check: {reason}",
   "error.invalid_ct_config": "Invalid Certificate Transparency configuration: {reason}",
   "error.invalid_prune_policy": "Invalid prune policy: {reason}",
   "error.compression_dictionary_not_found": "Compression dictionary not found: {id}",

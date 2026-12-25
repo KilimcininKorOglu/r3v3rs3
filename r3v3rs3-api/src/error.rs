@@ -629,6 +629,15 @@ pub enum Error {
     #[error("invalid scheduled command: {reason}")]
     InvalidScheduledCommand { reason: String },
 
+    #[error("the scheduled command is already running: {id}")]
+    ScheduledCommandRunning {
+        #[schema(value_type = String)]
+        id: ShortId,
+    },
+
+    #[error("the app has no image update to check: {reason}")]
+    ImageUpdateUnsupported { reason: String },
+
     #[error("invalid certificate transparency configuration: {reason}")]
     InvalidCtConfig { reason: String },
 
@@ -695,6 +704,7 @@ impl Error {
             | Self::AppBusy { .. }
             | Self::UpgradeRunning
             | Self::CtCheckRunning
+            | Self::ScheduledCommandRunning { .. }
             | Self::TargetNameExists { .. }
             | Self::GitConnectionNameExists { .. }
             | Self::GitConnectionNotConnected { .. }

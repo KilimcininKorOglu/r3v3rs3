@@ -131,7 +131,7 @@ impl Platform {
             return Err(r3v3rs3_api::error::Error::ScheduledCommandNotFound { id: cmd_id }.into());
         }
         let Some(lock) = self.lock_scheduled_command(cmd_id) else {
-            anyhow::bail!("scheduled command {cmd_id} is already running");
+            return Err(r3v3rs3_api::error::Error::ScheduledCommandRunning { id: cmd_id }.into());
         };
         // The run is its own task: a caller that goes away must not release the lock while the
         // command still runs in the container.
@@ -149,14 +149,13 @@ impl Platform {
     ) -> anyhow::Result<ScheduledCommandRunResult> {
         let _guard = self.track_job();
         let Some(cmd) = self.store.scheduled_command(cmd_id).await? else {
-            anyhow::bail!("scheduled command {cmd_id} not found");
+            return Err(r3v3rs3_api::error::Error::ScheduledCommandNotFound { id: cmd_id }.into());
         };
         let app = self.app(cmd.app_id).await?;
-        let deployment = self
-            .store
-            .running_deployment(cmd.app_id)
-            .await?
-            .context("the app has no running deployment")?;
+        let Some(deployment) = self.store.running_deployment(cmd.app_id).await? else {
+            let name = app.name.to_string();
+            return Err(r3v3rs3_api::error::Error::AppNotRunning { name }.into());
+        };
         let container = proxy::container_name(cmd.app_id, deployment)?;
         let runtime = self.runtime(app.target);
 
