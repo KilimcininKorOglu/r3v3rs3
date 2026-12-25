@@ -32,6 +32,7 @@ Kurulumun son adımı `admin` hesabını oluşturur. `--password` verilmezse scr
 r3-server v2.6.7 is running.
 
   WebUI:    http://127.0.0.1:46492/
+  Binary:   /opt/r3v3rs3/bin/r3-server
   Server:   /usr/local/bin/r3-server
   Agent:    /usr/local/bin/r3-agent
   CLI:      /usr/local/bin/r3
@@ -90,12 +91,12 @@ ProtectHome=true
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
-ReadWritePaths=/etc/r3v3rs3 /var/log/r3v3rs3 /usr/local/bin -/var/lib/docker/containers
+ReadWritePaths=/etc/r3v3rs3 /var/log/r3v3rs3 /opt/r3v3rs3/bin -/var/lib/docker/containers
 Environment=R3V3RS3_CONFIG_DIR=/etc/r3v3rs3
 Environment=R3V3RS3_LOG_DIR=/var/log/r3v3rs3
 Environment=R3V3RS3_WEBUI=127.0.0.1:46492
 Environment=MALLOC_ARENA_MAX=2
-ExecStart=/usr/local/bin/r3-server start
+ExecStart=/opt/r3v3rs3/bin/r3-server start
 ExecReload=/bin/kill -USR2 $MAINPID
 KillSignal=SIGINT
 Restart=on-failure
@@ -121,26 +122,29 @@ $ ssh -L 46492:127.0.0.1:46492 kullanici@sunucunuz
 
 ## Dosyalar nerede
 
-| Yol                        | İçerik                                                                                                                 |
-|----------------------------|------------------------------------------------------------------------------------------------------------------------|
-| `/usr/local/bin/r3-server` | Sunucu binary'si.                                                                                                      |
-| `/usr/local/bin/r3-agent`  | Agent binary'si (`r3-server` sembolik linki).                                                                          |
-| `/usr/local/bin/r3`        | CLI istemci binary'si.                                                                                                 |
-| `/etc/r3v3rs3`             | `r3v3rs3.db` (birleşik veritabanı), `r3v3rs3.key` (ana şifreleme anahtarı) ve `certs/`. Dizinin modu `0700` değeridir. |
-| `/var/log/r3v3rs3`         | Denetim kaydını tutan `log.db`. Dizinin modu `0750` değeridir.                                                         |
+| Yol                          | İçerik                                                                                                                 |
+|------------------------------|------------------------------------------------------------------------------------------------------------------------|
+| `/opt/r3v3rs3/bin/r3-server` | Sunucunun ve agent'ın binary'si. Dizinde başka dosya yoktur.                                                           |
+| `/usr/local/bin/r3-server`   | Binary'nin sembolik linki.                                                                                             |
+| `/usr/local/bin/r3-agent`    | Binary'nin sembolik linki.                                                                                             |
+| `/usr/local/bin/r3`          | CLI istemci binary'si.                                                                                                 |
+| `/etc/r3v3rs3`               | `r3v3rs3.db` (birleşik veritabanı), `r3v3rs3.key` (ana şifreleme anahtarı) ve `certs/`. Dizinin modu `0700` değeridir. |
+| `/var/log/r3v3rs3`           | Denetim kaydını tutan `log.db`. Dizinin modu `0750` değeridir.                                                         |
 
 Sunucu log'unu `journalctl -u r3-server` gösterir. `/etc/r3v3rs3/r3v3rs3.db` tüm yapılandırma ve durum verilerini, `r3v3rs3.key` ise ana şifreleme anahtarını tutar; bu yüzden bütün dizini yedekleyin ve yedeği koruyun.
 
 Bu modları sunucu da korur: her açılışta iki dizinden diğer izin bitlerini kaldırır, `r3v3rs3.db` ve `log.db` dosyalarını `0600` yapar. Hiçbir bit eklemez, bu yüzden daha sıkı bir mod aynı kalır. Bir dizini değiştirme yetkisi yoksa log'a bir uyarı yazar ve açılır.
 
+Sunucu ve agent güncellemede kendi binary'sini değiştirir, bu yüzden servisler `/opt/r3v3rs3/bin` dizinine yazabilir. Servis dosyaları artık `/usr/local/bin` dizinini onlar için yazılabilir yapmaz. İki sembolik link yine de servis kullanıcısının değiştirebildiği bir dosyaya gider: komut root gerektirmiyorsa onları `sudo` ile çalıştırmayın. 3.10.3 öncesi sürümler binary'yi `/usr/local/bin` dizinine kurdu; taşımak için script'i yeniden çalıştırın.
+
 Çalışan sunucu ayrıca `/etc/r3v3rs3/control.sock` dosyasını `0600` moduyla açar. Bu dosyaya yalnız root ve servis kullanıcısı bağlanabilir.
 
 ## Engellenen bir adresi serbest bırakma
 
-Otomatik karantina ve giriş yasağı bir istemci adresini engeller. Engellenen istemci paneli açamaz. Adresi sunucuda root ile serbest bırakın:
+Otomatik karantina ve giriş yasağı bir istemci adresini engeller. Engellenen istemci paneli açamaz. Adresi sunucuda servis kullanıcısıyla serbest bırakın:
 
 ```bash
-$ sudo /usr/local/bin/r3-server unblock 203.0.113.9 --config-dir /etc/r3v3rs3
+$ sudo -u r3v3rs3 /usr/local/bin/r3-server unblock 203.0.113.9 --config-dir /etc/r3v3rs3
 203.0.113.9 released: quarantine=true login_ban=false
 ```
 
@@ -173,6 +177,7 @@ $ curl -fsSL https://raw.githubusercontent.com/KilimcininKorOglu/r3v3rs3/main/in
 ```bash
 $ sudo systemctl disable --now r3-server
 $ sudo rm /etc/systemd/system/r3-server.service /usr/local/bin/r3-server /usr/local/bin/r3-agent /usr/local/bin/r3
+$ sudo rm -r /opt/r3v3rs3
 $ sudo systemctl daemon-reload
 ```
 
@@ -200,7 +205,7 @@ CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
 Environment=R3V3RS3_AGENT_MASTER=master.example.com:9443
 Environment=R3V3RS3_AGENT_DATA_DIR=/var/lib/r3v3rs3-agent
 EnvironmentFile=-/var/lib/r3v3rs3-agent/token.env
-ExecStart=/usr/local/bin/r3-agent agent
+ExecStart=/opt/r3v3rs3/bin/r3-server agent
 KillSignal=SIGINT
 Restart=always
 RestartSec=5

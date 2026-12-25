@@ -32,6 +32,7 @@ The last step of an install creates the admin account `admin`. Without a `--pass
 r3-server v2.6.7 is running.
 
   WebUI:    http://127.0.0.1:46492/
+  Binary:   /opt/r3v3rs3/bin/r3-server
   Server:   /usr/local/bin/r3-server
   Agent:    /usr/local/bin/r3-agent
   CLI:      /usr/local/bin/r3
@@ -90,12 +91,12 @@ ProtectHome=true
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
-ReadWritePaths=/etc/r3v3rs3 /var/log/r3v3rs3 /usr/local/bin -/var/lib/docker/containers
+ReadWritePaths=/etc/r3v3rs3 /var/log/r3v3rs3 /opt/r3v3rs3/bin -/var/lib/docker/containers
 Environment=R3V3RS3_CONFIG_DIR=/etc/r3v3rs3
 Environment=R3V3RS3_LOG_DIR=/var/log/r3v3rs3
 Environment=R3V3RS3_WEBUI=127.0.0.1:46492
 Environment=MALLOC_ARENA_MAX=2
-ExecStart=/usr/local/bin/r3-server start
+ExecStart=/opt/r3v3rs3/bin/r3-server start
 ExecReload=/bin/kill -USR2 $MAINPID
 KillSignal=SIGINT
 Restart=on-failure
@@ -121,26 +122,29 @@ Open [http://localhost:46492/](http://localhost:46492/) and sign in with the acc
 
 ## Where the Files Are
 
-| Path                       | Content                                                                                                                 |
-|----------------------------|-------------------------------------------------------------------------------------------------------------------------|
-| `/usr/local/bin/r3-server` | The server binary.                                                                                                      |
-| `/usr/local/bin/r3-agent`  | The agent binary (symlink to `r3-server`).                                                                              |
-| `/usr/local/bin/r3`        | The CLI client binary.                                                                                                  |
-| `/etc/r3v3rs3`             | `r3v3rs3.db` (unified database), `r3v3rs3.key` (master encryption key) and `certs/`. The directory has the mode `0700`. |
-| `/var/log/r3v3rs3`         | `log.db`, which holds the audit log. The directory has the mode `0750`.                                                 |
+| Path                         | Content                                                                                                                 |
+|------------------------------|-------------------------------------------------------------------------------------------------------------------------|
+| `/opt/r3v3rs3/bin/r3-server` | The binary of the server and the agent. The directory holds nothing else.                                               |
+| `/usr/local/bin/r3-server`   | A symlink to the binary.                                                                                                |
+| `/usr/local/bin/r3-agent`    | A symlink to the binary.                                                                                                |
+| `/usr/local/bin/r3`          | The CLI client binary.                                                                                                  |
+| `/etc/r3v3rs3`               | `r3v3rs3.db` (unified database), `r3v3rs3.key` (master encryption key) and `certs/`. The directory has the mode `0700`. |
+| `/var/log/r3v3rs3`           | `log.db`, which holds the audit log. The directory has the mode `0750`.                                                 |
 
 `journalctl -u r3-server` shows the server log. `/etc/r3v3rs3/r3v3rs3.db` holds configuration and operational state, and `r3v3rs3.key` holds the master encryption key, so back up the whole directory and protect the backup.
 
 The server itself also keeps these modes: at every start it takes the other permission bits from the two directories and sets `r3v3rs3.db` and `log.db` to `0600`. It adds no bit, so a stricter mode stays. When it may not change a directory, it writes a warning to the log and starts.
 
+The server and the agent replace their own binary at an upgrade, so the services can write `/opt/r3v3rs3/bin`. The service files no longer make `/usr/local/bin` writable for them. The two symlinks still lead to a file that the service user can replace: do not run them with `sudo` unless the command needs root. A release before 3.10.3 installed the binary in `/usr/local/bin`; run the script again to move it.
+
 The running server also opens `/etc/r3v3rs3/control.sock` with the mode `0600`. Only root and the service user can connect to it.
 
 ## Release a Blocked Address
 
-The auto-quarantine and the sign-in ban block a client address, and a blocked client cannot open the panel. Release the address on the server with root:
+The auto-quarantine and the sign-in ban block a client address, and a blocked client cannot open the panel. Release the address on the server as the service user:
 
 ```bash
-$ sudo /usr/local/bin/r3-server unblock 203.0.113.9 --config-dir /etc/r3v3rs3
+$ sudo -u r3v3rs3 /usr/local/bin/r3-server unblock 203.0.113.9 --config-dir /etc/r3v3rs3
 203.0.113.9 released: quarantine=true login_ban=false
 ```
 
@@ -173,6 +177,7 @@ Without `--version`, the script installs the latest release. Pin a release with 
 ```bash
 $ sudo systemctl disable --now r3-server
 $ sudo rm /etc/systemd/system/r3-server.service /usr/local/bin/r3-server /usr/local/bin/r3-agent /usr/local/bin/r3
+$ sudo rm -r /opt/r3v3rs3
 $ sudo systemctl daemon-reload
 ```
 
@@ -200,7 +205,7 @@ CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN
 Environment=R3V3RS3_AGENT_MASTER=master.example.com:9443
 Environment=R3V3RS3_AGENT_DATA_DIR=/var/lib/r3v3rs3-agent
 EnvironmentFile=-/var/lib/r3v3rs3-agent/token.env
-ExecStart=/usr/local/bin/r3-agent agent
+ExecStart=/opt/r3v3rs3/bin/r3-server agent
 KillSignal=SIGINT
 Restart=always
 RestartSec=5

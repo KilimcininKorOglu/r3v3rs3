@@ -8,7 +8,11 @@
 set -euo pipefail
 
 REPO="KilimcininKorOglu/r3v3rs3"
-BIN="/usr/local/bin/r3-server"
+# The services replace their own binary at an upgrade, so its directory is writable for them.
+# It holds nothing else: /usr/local/bin has only links to it and stays read-only for them.
+INSTALL_DIR="/opt/r3v3rs3/bin"
+BIN="$INSTALL_DIR/r3-server"
+SERVER_LINK="/usr/local/bin/r3-server"
 AGENT_BIN="/usr/local/bin/r3-agent"
 CLI_BIN="/usr/local/bin/r3"
 CONFIG_DIR="/etc/r3v3rs3"
@@ -181,6 +185,8 @@ install_binary() {
 	info "Downloading r3-server $tag for $target"
 	curl -fsSL -o "$tmp/$file" "https://github.com/$REPO/releases/download/$tag/$file"
 	echo "$digest  $tmp/$file" | sha256sum -c --quiet - || die "the sha256 digest of $file does not match"
+	# Both modes are explicit: the service user must enter the directories under any umask.
+	install -d -m 0755 "$(dirname "$INSTALL_DIR")" "$INSTALL_DIR"
 	if tar -tf "$tmp/$file" | grep -q "r3-server"; then
 		tar -xJf "$tmp/$file" -C "$tmp" r3-server
 		install -m 0755 "$tmp/r3-server" "$BIN.new"
@@ -191,8 +197,16 @@ install_binary() {
 
 	# Replace the file with a rename, because the running service holds the old binary open.
 	mv -f "$BIN.new" "$BIN"
-	ln -sf "$BIN" "$AGENT_BIN"
-	ln -sf "$BIN" "/usr/local/bin/r3v3rs3"
+	# A directory under /opt does not get the label of a program by itself on an SELinux host.
+	if command -v restorecon >/dev/null 2>&1; then
+		restorecon -R "$(dirname "$INSTALL_DIR")"
+	fi
+	# Each name is a link to the binary. A link also replaces the binary that an earlier
+	# release of this script installed under the same name.
+	local link
+	for link in "$SERVER_LINK" "$AGENT_BIN" "/usr/local/bin/r3v3rs3"; do
+		ln -sfn "$BIN" "$link"
+	done
 	"$BIN" --help >/dev/null || die "$BIN does not start on this system; the release needs a newer glibc"
 	installed_tag=$tag
 
@@ -310,7 +324,8 @@ ProtectKernelTunables=true
 ProtectControlGroups=true
 # The panel upgrade writes the new binary next to the running one and renames it over the
 # old one, so the directory of the binary must stay writable under ProtectSystem=strict.
-ReadWritePaths=$CONFIG_DIR $LOG_DIR $(dirname "$BIN") -$(docker_logs_dir)
+# That directory holds only this binary.
+ReadWritePaths=$CONFIG_DIR $LOG_DIR $INSTALL_DIR -$(docker_logs_dir)
 Environment=R3V3RS3_CONFIG_DIR=$CONFIG_DIR
 Environment=R3V3RS3_LOG_DIR=$LOG_DIR
 Environment=R3V3RS3_WEBUI=$webui
@@ -587,13 +602,14 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 # The automatic upgrade of the agent writes the new binary next to the running one and
-# renames it over the old one, so the directory of the binary must stay writable.
-ReadWritePaths=$AGENT_DATA_DIR $(dirname "$AGENT_BIN") -$(docker_logs_dir)
+# renames it over the old one, so the directory of the binary must stay writable. That
+# directory holds only this binary.
+ReadWritePaths=$AGENT_DATA_DIR $INSTALL_DIR -$(docker_logs_dir)
 Environment=R3V3RS3_AGENT_MASTER=$master
 Environment=R3V3RS3_AGENT_DATA_DIR=$AGENT_DATA_DIR
 # Holds the enrollment token until the agent is enrolled.
 EnvironmentFile=-$AGENT_TOKEN_FILE
-ExecStart=$AGENT_BIN agent
+ExecStart=$BIN agent
 # The agent closes its connection gracefully on SIGINT.
 KillSignal=SIGINT
 Restart=always
@@ -677,7 +693,8 @@ main_agent() {
 
 The r3-agent $installed_tag is running and connected to $master.
 
-  Binary:   $AGENT_BIN
+  Binary:   $BIN
+  Command:  $AGENT_BIN
   Data:     $AGENT_DATA_DIR
   Logs:     journalctl -u r3-agent
   Service:  systemctl status|restart|stop r3-agent
@@ -733,13 +750,14 @@ main() {
 r3-server $installed_tag is running.
 
   WebUI:    $webui_line
-  Server:   $BIN
+  Binary:   $BIN
+  Server:   $SERVER_LINK
   Agent:    $AGENT_BIN
   CLI:      $CLI_BIN
   Config:   $CONFIG_DIR
   Logs:     $LOG_DIR and journalctl -u r3-server
   Service:  systemctl status|restart|stop r3-server
-  Add user: $BIN add-user --config-dir $CONFIG_DIR <name>
+  Add user: $SERVER_LINK add-user --config-dir $CONFIG_DIR <name>
 EOF
 	if [ "$account_created" = true ]; then
 		cat <<EOF
