@@ -20,7 +20,9 @@ use gloo_net::http::Request;
 use gloo_timers::callback::Interval;
 use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::id::ShortId;
-use r3v3rs3_api::platform::{AppDashboardSummary, DeploymentEntry, DeploymentStatus};
+use r3v3rs3_api::platform::{
+    AppDashboardSection, AppDashboardSummary, DeploymentEntry, DeploymentStatus,
+};
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -195,6 +197,12 @@ fn render_dashboard_content(p: DashboardParams) -> Html {
             }
 
             { render_quick_actions(&p) }
+
+            if let Some(text) = unavailable_text(p.locale, &p.summary.unavailable) {
+                <div class="p-4 rounded-lg border bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-sm">
+                    {text}
+                </div>
+            }
 
             if let Some(diag) = &p.summary.diagnostics {
                 { render_diagnostics_alert(p.locale, diag) }
@@ -371,6 +379,28 @@ fn rollback_click_callback(p: &DashboardParams) -> Callback<MouseEvent> {
             reload.set(*reload + 1);
         });
     })
+}
+
+/// The notice that names the parts of the dashboard that the server could not read, so an
+/// unread part is not taken for an empty one.
+fn unavailable_text(locale: Locale, sections: &[AppDashboardSection]) -> Option<String> {
+    if sections.is_empty() {
+        return None;
+    }
+    let names = sections
+        .iter()
+        .map(|section| locale.t(section_key(*section)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(locale.tf("apps.dashboard_unavailable", &[("sections", &names)]))
+}
+
+fn section_key(section: AppDashboardSection) -> &'static str {
+    match section {
+        AppDashboardSection::Services => "apps.dashboard_section_services",
+        AppDashboardSection::Diagnostics => "apps.dashboard_section_diagnostics",
+        AppDashboardSection::LogSize => "apps.dashboard_section_log_size",
+    }
 }
 
 fn render_diagnostics_alert(
@@ -684,5 +714,23 @@ mod tests {
         );
         assert_eq!(header_status(&summary(false, Some("superseded"))), None);
         assert_eq!(header_status(&summary(false, None)), None);
+    }
+
+    /// The server names the parts it could not read with `unavailable` of the dashboard
+    /// response. The panel must show each of them in its own language, and show no notice for
+    /// a summary that was read in full.
+    #[test]
+    fn the_dashboard_names_the_unread_parts_in_the_language_of_the_panel() {
+        let mut unread = summary(false, Some("running"));
+        assert_eq!(unavailable_text(Locale::Tr, &unread.unavailable), None);
+
+        unread.unavailable = serde_json::from_value(json!(["services", "log_size"])).unwrap();
+        let text = unavailable_text(Locale::Tr, &unread.unavailable).unwrap();
+        assert!(text.contains("Servisler"), "{text}");
+        assert!(text.contains("Log boyutu"), "{text}");
+        assert!(!text.contains("Kaynak"), "{text}");
+        assert!(!text.contains("{sections}"), "{text}");
+        let text = unavailable_text(Locale::En, &unread.unavailable).unwrap();
+        assert!(text.contains("Services, Log size"), "{text}");
     }
 }

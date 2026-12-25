@@ -3037,9 +3037,22 @@ pub struct ScheduledCommandRunResult {
     pub duration_ms: u64,
 }
 
+/// A part of the app dashboard that the container runtime answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AppDashboardSection {
+    Services,
+    Diagnostics,
+    LogSize,
+}
+
 /// Unified dashboard summary of an application.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AppDashboardSummary {
+    /// The parts that the container runtime did not answer. Such a part is empty in this
+    /// summary, and the server log holds the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<AppDashboardSection>,
     pub app: AppEntry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_deployment: Option<DeploymentEntry>,
@@ -4110,6 +4123,7 @@ EMPTY_VAL=
             updated_at: 1000,
         };
         let summary = AppDashboardSummary {
+            unavailable: Vec::new(),
             app: entry,
             latest_deployment: None,
             running_deployment: None,

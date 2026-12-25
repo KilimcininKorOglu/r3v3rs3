@@ -2154,7 +2154,9 @@ mod tests {
     use super::*;
     use crate::build::compose::{ComposePort, DockerCompose};
     use crate::command::ServerCommand;
-    use r3v3rs3_api::platform::{AppRequest, ComposeNodeKind, EnvEntry, PlatformConfig};
+    use r3v3rs3_api::platform::{
+        AppDashboardSection, AppRequest, ComposeNodeKind, EnvEntry, PlatformConfig,
+    };
 
     /// Installs the embedded engine catalog for the tests that connect apps to a database.
     fn catalog() {
@@ -3941,6 +3943,59 @@ mod tests {
         let error = summary.logs_error.unwrap_or_default();
         assert!(error.contains("did not answer"), "{error}");
         assert!(summary.running_deployment.is_some(), "the other parts load");
+        Ok(())
+    }
+
+    /// A part that the container runtime did not answer must not read as an empty part of a
+    /// healthy app: the dashboard names it, and the parts that were read stay.
+    #[tokio::test]
+    async fn the_dashboard_names_the_parts_it_could_not_read() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        deploy(&setup).await?;
+        let summary = setup.platform.app_dashboard(setup.app.id).await?;
+        assert_eq!(summary.unavailable, []);
+
+        setup.runtime.state().stats_error = Some("the stats request timed out".into());
+        let summary = setup.platform.app_dashboard(setup.app.id).await?;
+        assert_eq!(summary.unavailable, [AppDashboardSection::Diagnostics]);
+        assert_eq!(summary.diagnostics, None);
+        assert!(summary.log_size_bytes.is_some(), "the log size was read");
+
+        {
+            let mut state = setup.runtime.state();
+            state.stats_error = None;
+            state.log_info_error = Some("the log file cannot be read".into());
+        }
+        let summary = setup.platform.app_dashboard(setup.app.id).await?;
+        assert_eq!(summary.unavailable, [AppDashboardSection::LogSize]);
+        assert_eq!(summary.log_size_bytes, None);
+        assert!(summary.diagnostics.is_some(), "the diagnostics were read");
+        Ok(())
+    }
+
+    /// The services of a Compose app come from the container list of its project. When the
+    /// runtime does not answer, the services and the log size are unread, not empty, and the
+    /// response names each part once.
+    #[tokio::test]
+    async fn the_dashboard_names_the_unread_services_of_a_compose_app() -> anyhow::Result<()> {
+        let setup = setup_with(compose_request()?).await?;
+        deploy(&setup).await?;
+        setup.runtime.state().broken = true;
+        let summary = setup.platform.app_dashboard(setup.app.id).await?;
+        assert_eq!(
+            summary.unavailable,
+            [
+                AppDashboardSection::Services,
+                AppDashboardSection::LogSize,
+                AppDashboardSection::Diagnostics
+            ]
+        );
+        assert!(summary.services.is_empty());
+        assert_eq!(summary.log_size_bytes, None);
+        assert!(
+            summary.running_deployment.is_some(),
+            "the database parts load"
+        );
         Ok(())
     }
 

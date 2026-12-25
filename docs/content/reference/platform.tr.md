@@ -980,6 +980,7 @@ Uygulama listesinden bir uygulamaya tıklandığında `/apps/{id}` adresindeki �
 - **Hızlı Aksiyonlar Barı**: Tek tıkla **Deploy**, **Yeniden Başlat** (Restart), önceki sürüme **Geri Al** (Rollback), **Terminal** ve **Loglar** butonları.
 - **Compose Mimarisi ve Topoloji**: Compose çok servisli uygulamalar için görsel mimari bağlantı şeması ve konteyner yönetim tablosu.
 - **Son Loglar Önizlemesi**: En son 15 log satırını gösteren terminal önizleme kutusu. Pano log için en fazla 5 saniye bekler. Container runtime zamanında yanıt vermezse önizleme nedeni gösterir (API yanıtında `logs_error`) ve panonun geri kalanı log olmadan yüklenir.
+- **Okunamayan Bölümler**: Container runtime servisler, kaynak teşhisi veya log boyutu için yanıt vermezse pano o bölüm olmadan yüklenir ve bölümün adını bir uyarıda gösterir (API yanıtında `unavailable`; değerleri `services`, `diagnostics` ve `log_size`). Sebep sunucu log'una yazılır. Platform veritabanı okunamazsa isteğin tamamı hata yanıtı alır.
 - **API, MCP ve CLI Eşitliği**: `GET /api/apps/{id}/dashboard`, MCP aracı `get_app_dashboard` ve CLI komutu `r3 app get-dashboard <APP_ID>` ile tam yönetim eşitliği.
 
 ### App Store

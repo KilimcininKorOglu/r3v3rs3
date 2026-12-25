@@ -35,6 +35,8 @@ pub struct FakeState {
     pub stats: ContainerStats,
     /// Every stats read fails with this error.
     pub stats_error: Option<String>,
+    /// Every read of the log files of a container fails with this error.
+    pub log_info_error: Option<String>,
     /// A pull of an image whose reference contains this text fails.
     pub missing_image: Option<String>,
     /// A started container exits at once with code 1.
@@ -652,6 +654,9 @@ impl ContainerRuntime for FakeRuntime {
         name: &ContainerName,
     ) -> anyhow::Result<Option<r3v3rs3_api::container::ContainerLogInfo>> {
         let state = self.check()?;
+        if let Some(error) = &state.log_info_error {
+            bail!("{error}");
+        }
         let Some(container) = state.containers.get(name.as_str()) else {
             return Ok(None);
         };

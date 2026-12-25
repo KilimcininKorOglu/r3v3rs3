@@ -980,6 +980,7 @@ Clicking an application in the list opens its dedicated dashboard console at `/a
 - **Quick Actions Toolbar**: One-click **Deploy**, **Restart** container, **Rollback** to previous deployment, **Terminal**, and **Logs**.
 - **Compose Topology & Container Management**: Interactive visual architecture topology graph and service container inspection table for multi-service Compose applications.
 - **Recent Logs Tail**: Direct terminal preview of the latest 15 container log lines. The dashboard waits at most 5 seconds for the log. When the container runtime does not answer in time, the preview shows the reason (`logs_error` in the API response) and the rest of the dashboard loads without it.
+- **Unread Parts**: When the container runtime does not answer for the services, the resource diagnostics or the log size, the dashboard loads without that part and names it in a notice (`unavailable` in the API response, with the values `services`, `diagnostics` and `log_size`). The server log holds the reason. A failed read of the platform database fails the whole request.
 - **API, MCP & CLI Management**: Complete parity via `GET /api/apps/{id}/dashboard`, MCP tool `get_app_dashboard`, and CLI command `r3 app get-dashboard <APP_ID>`.
 
 ### App Store

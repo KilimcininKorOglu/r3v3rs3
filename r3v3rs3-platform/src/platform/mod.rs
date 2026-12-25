@@ -81,10 +81,10 @@ use r3v3rs3_api::git::GitRef;
 use r3v3rs3_api::git_connection::PublicUrl;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{
-    AppDashboardSummary, AppEntry, AppLog, AppRequest, AppSource, AppSpec, ComposeServiceStatus,
-    ComposeTopology, DeploymentEntry, EnvEntry, EnvGroup, EnvGroupSpec, EnvGroupSummary, FileEntry,
-    ImageUpdateStatus, LOCAL_TARGET, MAX_REPLICAS_PER_PRIMARY, PlatformConfig, PreviewParent,
-    parse_compose_topology,
+    AppDashboardSection, AppDashboardSummary, AppEntry, AppLog, AppRequest, AppSource, AppSpec,
+    ComposeServiceStatus, ComposeTopology, DeploymentEntry, EnvEntry, EnvGroup, EnvGroupSpec,
+    EnvGroupSummary, FileEntry, ImageUpdateStatus, LOCAL_TARGET, MAX_REPLICAS_PER_PRIMARY,
+    PlatformConfig, PreviewParent, parse_compose_topology,
 };
 use rand::seq::IndexedRandom;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1347,22 +1347,31 @@ impl Platform {
     /// seconds, so the app, its running deployment and the containers of its Compose project
     /// are read once and every part uses them. The parts load at the same time, so a slow part
     /// does not add its time to the others.
+    ///
+    /// A failed read of the platform database fails the whole summary, like the read of the app
+    /// itself. A part that the container runtime did not answer is empty and named in
+    /// `unavailable`, so the other parts still load.
     pub async fn app_dashboard(&self, id: ShortId) -> anyhow::Result<AppDashboardSummary> {
         let app = self.app(id).await?;
-        let deployments = self.store.deployments(id, DEPLOYMENT_LIST_LIMIT).await;
-        let deployments = deployments.unwrap_or_default();
+        let deployments = self.store.deployments(id, DEPLOYMENT_LIST_LIMIT).await?;
         let latest_deployment = deployments.first().cloned();
-        let running_id = self.store.running_deployment(id).await.ok().flatten();
+        let running_id = self.store.running_deployment(id).await?;
         let running_deployment =
             running_id.and_then(|rid| deployments.iter().find(|d| d.id == rid).cloned());
+        let mut unavailable = Vec::new();
         let ((services, log_size_bytes), diagnostics, metrics, (logs_preview, logs_error)) = tokio::join!(
-            self.dashboard_containers(&app, running_id),
+            self.dashboard_containers(&app, running_id, &mut unavailable),
             self.resource_diagnostics_of(&app, running_id),
             self.metrics_points(id, 1),
             self.dashboard_log(&app, running_id),
         );
-        let diagnostics = diagnostics.ok();
-        let metrics = metrics.unwrap_or_default();
+        let diagnostics = dashboard_part(
+            &app,
+            AppDashboardSection::Diagnostics,
+            diagnostics,
+            &mut unavailable,
+        );
+        let metrics = metrics?;
         let uptime_seconds = running_deployment.as_ref().map(|d| {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1372,6 +1381,7 @@ impl Platform {
         });
 
         Ok(AppDashboardSummary {
+            unavailable,
             app,
             latest_deployment,
             running_deployment,
@@ -1408,25 +1418,31 @@ impl Platform {
     }
 
     /// The services of the dashboard and the size of the container logs, from one list of the
-    /// containers. A part that could not be read is empty.
+    /// containers. A part that could not be read is empty and goes into `unavailable`. Without
+    /// the list of the containers neither part can be read.
     async fn dashboard_containers(
         &self,
         app: &AppEntry,
         running: Option<ShortId>,
+        unavailable: &mut Vec<AppDashboardSection>,
     ) -> (Vec<ComposeServiceStatus>, Option<u64>) {
         let Some(deployment) = running else {
             return (Vec::new(), Some(0));
         };
-        let Ok(containers) = self.project_containers(app).await else {
+        let containers = self.project_containers(app).await;
+        let services = AppDashboardSection::Services;
+        let Some(containers) = dashboard_part(app, services, containers, unavailable) else {
+            unavailable.push(AppDashboardSection::LogSize);
             return (Vec::new(), None);
         };
         let runtime = self.runtime(app.target);
-        let names = container_names(app, deployment, &containers).unwrap_or_default();
-        let (services, overview) = tokio::join!(
+        let names = container_names(app, deployment, &containers);
+        let (services, size) = tokio::join!(
             service_statuses(runtime.as_ref(), containers),
-            log_overview(runtime.as_ref(), app.id, &names),
+            log_size(runtime.as_ref(), app.id, names),
         );
-        (services, overview.ok().map(|o| o.total_size_bytes))
+        let size = dashboard_part(app, AppDashboardSection::LogSize, size, unavailable);
+        (services, size)
     }
 
     /// Returns the architecture dependency graph and topology of a Compose app.
@@ -2022,6 +2038,40 @@ fn container_names(
     }
     let names = containers.iter().filter_map(|item| item.name.parse().ok());
     Ok(names.collect())
+}
+
+/// Keeps a part of the dashboard that the container runtime answered. A failed part goes into
+/// the log with its reason and into `unavailable` by its name only, so the response tells an
+/// unread part from an empty one and carries no detail of the failure.
+fn dashboard_part<T>(
+    app: &AppEntry,
+    section: AppDashboardSection,
+    part: anyhow::Result<T>,
+    unavailable: &mut Vec<AppDashboardSection>,
+) -> Option<T> {
+    match part {
+        Ok(part) => Some(part),
+        Err(err) => {
+            tracing::warn!(
+                app = %app.name,
+                ?section,
+                err = format!("{err:#}"),
+                "a part of the app dashboard could not be read"
+            );
+            unavailable.push(section);
+            None
+        }
+    }
+}
+
+/// The size of the log files of the named containers.
+async fn log_size(
+    runtime: &dyn ContainerRuntime,
+    app: ShortId,
+    names: anyhow::Result<Vec<ContainerName>>,
+) -> anyhow::Result<u64> {
+    let overview = log_overview(runtime, app, &names?).await?;
+    Ok(overview.total_size_bytes)
 }
 
 /// The state of every service, sorted by its name. The containers are inspected at the same
