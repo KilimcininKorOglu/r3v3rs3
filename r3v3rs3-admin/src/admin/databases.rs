@@ -36,10 +36,10 @@ use std::sync::Arc;
     responses((status = 200, description = "The engines.", body = Vec<EngineInfo>), ErrorResponses)
 )]
 pub async fn engines(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
 ) -> Result<Json<Vec<EngineInfo>>, AppError> {
-    caller.authorize(Permission::Read)?;
+    state.platform(&caller, Permission::Read).await?;
     Ok(Json(r3v3rs3_api::platform::engines()))
 }
 
@@ -55,7 +55,7 @@ pub async fn refresh_engines(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
 ) -> Result<Json<Vec<EngineInfo>>, AppError> {
-    caller.authorize(Permission::Edit)?;
+    state.platform(&caller, Permission::Edit).await?;
     let catalog = crate::engines::fetch::fetch_catalog()
         .await
         .map_err(|err| {

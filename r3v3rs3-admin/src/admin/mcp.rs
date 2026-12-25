@@ -3987,15 +3987,20 @@ impl McpServer {
 
     /// List available database engines.
     #[tool(
-        description = "List the database engines that `create_database` accepts (`postgres`, `mariadb`, `mysql`, `mongodb`, `redis` in the shipped catalog) with their label, container port, default user and database, and the version tags to choose from. Takes no arguments. Read-only; any account can call it."
+        description = "List the database engines that `create_database` accepts (`postgres`, `mariadb`, `mysql`, `mongodb`, `redis` in the shipped catalog) with their label, container port, default user and database, and the version tags to choose from. Takes no arguments. Read-only; any account without a proxy list can call it."
     )]
     async fn list_database_engines(
         &self,
         Extension(parts): Extension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        let _caller = caller_of(&parts)?;
-        let engines = r3v3rs3_api::platform::engines();
-        json_result(engines)
+        let caller = caller_of(&parts)?;
+        let engines = super::databases::engines(
+            axum::extract::State(self.state.clone()),
+            axum::Extension(caller),
+        )
+        .await
+        .map_err(any_error)?;
+        json_result(engines.0)
     }
 
     /// Create and deploy a new managed database.

@@ -5397,6 +5397,27 @@ async fn an_account_with_a_proxy_list_reads_no_app_store_over_mcp() -> anyhow::R
     .await
 }
 
+/// Source: tenant isolation (OWASP A01, broken access control), as for the app store above: the
+/// engine catalog belongs to the databases of the platform.
+#[tokio::test]
+async fn an_account_with_a_proxy_list_reads_no_database_engines_over_mcp() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-engine-scope")?;
+    with_admin(&dir.0, |addr| async move {
+        create_scoped_viewer(addr).await?;
+        let token = access_token_for_scope(&addr, "scoped", "password", "read").await?;
+        let client = mcp_client(addr, &token).await?;
+        let refused = mcp_call(&client, "list_database_engines", json!({})).await;
+        client.cancel().await?;
+        let err = refused.err().map(|err| err.to_string());
+        assert!(
+            err.as_deref().is_some_and(|err| err.contains("forbidden")),
+            "{err:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// Creates the viewer `scoped`, whose proxy list holds one proxy.
 async fn create_scoped_viewer(addr: SocketAddr) -> anyhow::Result<()> {
     let admin = mcp_client(addr, &access_token(&addr).await?).await?;
