@@ -388,6 +388,7 @@ impl Platform {
             log,
             position: Some(position),
             data_directory: session.datadir().await?,
+            taken_at: None,
         })
     }
 

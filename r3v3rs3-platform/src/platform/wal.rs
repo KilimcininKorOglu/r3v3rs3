@@ -104,7 +104,8 @@ pub(super) fn container_volumes(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaseBackup {
     pub id: String,
-    /// Unix milliseconds after the backup ended; a recovery can stop at this time or later.
+    /// Unix milliseconds after the backup ended, or of the AOF rewrite of a Redis backup; a
+    /// recovery can stop at this time or later.
     pub created_at: u64,
     /// The log file that was current when the backup started; a recovery replays from it.
     pub start_wal: String,
@@ -122,6 +123,9 @@ pub(super) struct BaseStart {
     pub log: String,
     pub position: Option<u64>,
     pub data_directory: String,
+    /// Unix milliseconds from which a recovery starts from this backup, when that is not the
+    /// end of its copy.
+    pub taken_at: Option<u64>,
 }
 
 /// The order of a WAL file: its timeline, log and segment. A timeline history file has none.
@@ -486,6 +490,7 @@ impl Platform {
             log: start_wal,
             position: None,
             data_directory,
+            taken_at: None,
         };
         let base = self.store_base_file(db_id, start, &archive).await?;
         self.prune_base_backups(db_id).await?;
@@ -506,7 +511,7 @@ impl Platform {
         let (size, sha256) = gzip_file(src, &dir.join(format!("{id}.tar.gz"))).await?;
         let base = BaseBackup {
             id,
-            created_at: unix_ms(),
+            created_at: start.taken_at.unwrap_or_else(unix_ms),
             start_wal: start.log,
             start_position: start.position,
             data_directory: start.data_directory,

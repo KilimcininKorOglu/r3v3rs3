@@ -368,6 +368,50 @@ async fn refuse_a_target_in_a_gap(platform: &Arc<Platform>, name: &str) -> anyho
     Ok(())
 }
 
+/// Leaves the AOF as a server does that stopped inside a base backup: the platform linked the
+/// incr file and rewrote the AOF, and the copy of the new base file never ended.
+async fn interrupt_a_base_backup(platform: &Arc<Platform>, id: ShortId) -> anyhow::Result<()> {
+    let link = "d=/data/appendonlydir; k=/data/r3v3rs3-incr.kept; \
+ln \"$d/$(awk '$6 == \"i\" {print $2}' $d/appendonly.aof.manifest)\" $k && touch $k";
+    let (_, container, runtime) = platform.database_container(id).await?;
+    let command = vec!["sh".into(), "-c".into(), link.into()];
+    runtime.exec_capture(&container, command, vec![]).await?;
+    cli(platform, id, "BGREWRITEAOF").await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    Ok(())
+}
+
+/// A base backup that a stop of the server cut after its rewrite of the AOF loses nothing: the
+/// link holds every byte of the old incr file, and the new incr file every write since the
+/// rewrite. So a target before the cut and a target between the cut and the next pull are both
+/// recovered, as in an archive without the cut (the promise of a point-in-time recovery).
+async fn finish_an_interrupted_base(platform: &Arc<Platform>, name: &str) -> anyhow::Result<()> {
+    let (db, target_time) = six_items(platform, name).await?;
+    interrupt_a_base_backup(platform, db.id).await?;
+    let seventh = push(platform, db.id, 7).await?;
+    // The pull runs later than the target below, so a base backup that carries the time of its
+    // completion would lie after that target.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    platform.pull_wal(db.id).await?;
+    let before = branch_items(platform, db.id, &format!("{name}-b"), target_time).await?;
+    ensure!(
+        before == "1,2,3",
+        "the branch before the cut holds {before}"
+    );
+    let after = branch_items(platform, db.id, &format!("{name}-a"), seventh + 1000).await?;
+    ensure!(
+        after == "1,2,3,4,5,6,7",
+        "the branch after the cut holds {after}"
+    );
+    let left = "ls -A /data";
+    let (_, container, runtime) = platform.database_container(db.id).await?;
+    let command = vec!["sh".into(), "-c".into(), left.into()];
+    let files = runtime.exec_capture(&container, command, vec![]).await?;
+    let files = String::from_utf8_lossy(&files);
+    ensure!(!files.contains(".kept"), "the link stays: {files}");
+    Ok(())
+}
+
 /// A plain Redis on the volume of `name`, as the platform started every Redis before: it saves
 /// `dump.rdb` and has no AOF.
 fn plain_spec(container: &ContainerName, name: &str) -> anyhow::Result<ContainerSpec> {
@@ -804,5 +848,14 @@ async fn redis_refuses_a_target_in_an_aof_gap_on_the_docker_engine() -> anyhow::
     catalog();
     let (platform, _dir) = docker_platform().await?;
     let run = refuse_a_target_in_a_gap(&platform, &name()).await;
+    run.and(remove_apps(&platform).await)
+}
+
+#[tokio::test]
+#[ignore = "needs a Docker Engine; run with make test-runtime-docker"]
+async fn redis_finishes_an_interrupted_base_backup_on_the_docker_engine() -> anyhow::Result<()> {
+    catalog();
+    let (platform, _dir) = docker_platform().await?;
+    let run = finish_an_interrupted_base(&platform, &name()).await;
     run.and(remove_apps(&platform).await)
 }

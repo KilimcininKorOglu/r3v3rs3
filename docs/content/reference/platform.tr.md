@@ -473,7 +473,7 @@ Gecelik veya periyodik tam dump'ların ötesinde r3v3rs3, yerel her yönetilen v
 - **PostgreSQL**: Sunucu, kapanan WAL dosyalarını arşivler (`archive_mode`, 60 saniyelik `archive_timeout`). Temel yedek bir `pg_basebackup` çıktısıdır. Kurtarma, WAL'ı `recovery_target_time` ile yeniden uygular.
 - **MySQL / MariaDB**: Sunucu satır tabanlı bir binary log yazar. Temel yedek, binary log koordinatlarını taşıyan bir dump'tır. Kurtarma, günlüğü `mysqlbinlog` veya `mariadb-binlog --stop-datetime` ile yeniden uygular.
 - **MongoDB**: Veritabanı tek üyeli bir replica set (`rs0`) olarak çalışır, çünkü oplog'u yalnız bir replica set yazar. Temel yedek bir `mongodump --oplog` arşividir. Kurtarma, arşivlenmiş oplog'u `mongorestore --oplogLimit` ile yeniden uygular. Bağlantı adresleri `directConnection=true` taşır.
-- **Redis**: Sunucu, zaman damgalı bir append-only dosyası (AOF) tutar. Temel yedek AOF'u yeniden yazar. Kurtarma, arşivlenmiş AOF'u `redis-check-aof --truncate-to-timestamp` ile hedefte keser.
+- **Redis**: Sunucu, zaman damgalı bir append-only dosyası (AOF) tutar. Temel yedek AOF'u yeniden yazar. Kurtarma, arşivlenmiş AOF'u `redis-check-aof --truncate-to-timestamp` ile hedefte keser. Sunucu temel yedeği kopyalarken durursa sonraki arşivleme, o yedeği AOF'u yeniden yazmadan tamamlar. Böylece arşivde boşluk oluşmaz.
 
 Yeniden uygulama, hedefin saniyesinden önce durur. Platformun hesap kayıtları hiçbir yeniden uygulamaya girmez. Bu yüzden bir kurtarma, silinmiş bir kullanıcıyı veya eski bir parolayı geri getirmez. Arşivlemeden önce çalışan bir veritabanı verisini korur ve bir sonraki deployment'ında arşivlemeye başlar. Agent hedefindeki bir veritabanı günlüğünü arşivlemez.
 

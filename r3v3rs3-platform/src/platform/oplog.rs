@@ -260,6 +260,7 @@ impl Platform {
             log: oplog_name(start),
             position: None,
             data_directory: "/data/db".to_string(),
+            taken_at: None,
         };
         let base = self.store_base_file(db_id, start, &archive).await?;
         self.prune_base_backups(db_id).await?;

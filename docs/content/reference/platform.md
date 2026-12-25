@@ -473,7 +473,7 @@ Beyond nightly or periodic full dumps, r3v3rs3 recovers every local managed data
 - **PostgreSQL**: the server archives its closed WAL files (`archive_mode`, `archive_timeout` of 60 seconds). A base backup is a `pg_basebackup`, and a recovery replays the WAL with `recovery_target_time`.
 - **MySQL / MariaDB**: the server writes a row-based binary log. A base backup is a dump with its binary log coordinates, and a recovery replays the log with `mysqlbinlog` or `mariadb-binlog --stop-datetime`.
 - **MongoDB**: the database runs as a single-member replica set (`rs0`), because only a replica set writes an oplog. A base backup is a `mongodump --oplog` archive, and a recovery replays the archived oplog with `mongorestore --oplogLimit`. Connection URLs carry `directConnection=true`.
-- **Redis**: the server keeps an append-only file with timestamps. A base backup rewrites the AOF, and a recovery cuts the archived AOF at the target with `redis-check-aof --truncate-to-timestamp`.
+- **Redis**: the server keeps an append-only file with timestamps. A base backup rewrites the AOF, and a recovery cuts the archived AOF at the target with `redis-check-aof --truncate-to-timestamp`. When the server stops while it copies a base backup, the next archive run finishes that backup without another rewrite, so the archive has no gap.
 
 The replay stops before the second of the target, and the account records of the platform stay out of every replay: a recovery never brings back a deleted user or an old password. A database that ran before archiving keeps its data and starts archiving on its next deployment. A database on an agent target does not archive its log.
 

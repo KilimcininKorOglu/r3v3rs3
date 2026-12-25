@@ -50,7 +50,8 @@ const AOF_DIR: &str = "/data/appendonlydir";
 
 const MANIFEST: &str = "/data/appendonlydir/appendonly.aof.manifest";
 
-/// The hard link that keeps the incr file of a rewrite until its last bytes are archived.
+/// The hard link that keeps the incr file of a rewrite until its last bytes are archived and
+/// the base backup of the rewrite is stored.
 const KEPT_INCR: &str = "/data/r3v3rs3-incr.kept";
 
 /// `redis-cli` arguments that a test runs against a database right before its in-place
@@ -233,8 +234,57 @@ impl RedisSession {
         }
     }
 
+    /// Links the incr file and rewrites the AOF, which starts a new one. Returns the sequence
+    /// of the linked file.
+    async fn rewrite(&self) -> anyhow::Result<u64> {
+        let (incr, seq) = incr_of(&self.manifest().await?)?;
+        self.text(&format!(
+            "rm -f {KEPT_INCR} && ln '{AOF_DIR}/{incr}' {KEPT_INCR} && touch {KEPT_INCR}"
+        ))
+        .await?;
+        self.cli("BGREWRITEAOF").await?;
+        self.wait_rewrite().await?;
+        Ok(seq)
+    }
+
+    /// The Unix milliseconds from which a recovery needs the AOF after the rewrite: the second
+    /// after the last write to the linked incr file. `None` without a link, and when the link
+    /// still names the current incr file `incr`, so no rewrite replaced it.
+    async fn kept_since(&self, incr: &str) -> anyhow::Result<Option<u64>> {
+        let script = format!(
+            "if [ -e {KEPT_INCR} ] && ! [ {KEPT_INCR} -ef '{incr}' ]; then stat -c %Y {KEPT_INCR}; fi"
+        );
+        let time = self.text(&script).await?;
+        if time.is_empty() {
+            return Ok(None);
+        }
+        let second: u64 = time
+            .parse()
+            .with_context(|| format!("unexpected time of {KEPT_INCR}: {time}"))?;
+        Ok(Some((second + 1) * 1000))
+    }
+
+    /// The sequence of the incr file that the rewrite started, and the time of the rewrite.
+    async fn rewritten(&self) -> anyhow::Result<(u64, u64)> {
+        let (incr, seq) = incr_of(&self.manifest().await?)?;
+        let taken_at = self
+            .kept_since(&format!("{AOF_DIR}/{incr}"))
+            .await?
+            .context("the incr file from before the rewrite is gone")?;
+        Ok((seq, taken_at))
+    }
+
     async fn manifest(&self) -> anyhow::Result<String> {
         self.text(&format!("cat {MANIFEST}")).await
+    }
+
+    /// The name of the base file of the manifest.
+    async fn base_file(&self) -> anyhow::Result<String> {
+        let name = self
+            .text(&format!("awk '$6 == \"b\" {{print $2}}' {MANIFEST}"))
+            .await?;
+        ensure!(is_aof_name(&name), "unexpected AOF base file: {name}");
+        Ok(name)
     }
 
     async fn size(&self, path: &str) -> anyhow::Result<u64> {
@@ -300,14 +350,15 @@ impl Platform {
     }
 
     /// Copies the new bytes of the incr file into the backup directory. A database without a
-    /// base backup gets one first. When the incr file is not the one the archive follows, a
-    /// rewrite that the platform did not make replaced it: the archive has a gap, and a new
-    /// timeline starts.
+    /// base backup gets one first. When the incr file is not the one the archive follows, either
+    /// a base backup of the platform was cut after its rewrite and is finished now, or a rewrite
+    /// that the platform did not make replaced the file. The archive then has a gap, so its
+    /// files move into a history that ends now, and a target inside the gap is refused.
     pub(super) async fn pull_aof_locked(&self, db_id: ShortId) -> anyhow::Result<Vec<WalSegment>> {
         let (session, (seq, offset)) = self.aof_position(db_id).await?;
         let (incr, current) = incr_of(&session.manifest().await?)?;
         if current != seq {
-            self.restart_after_rewrite(db_id).await?;
+            self.follow_rewrite(&session, db_id).await?;
             return Ok(Vec::new());
         }
         let path = format!("{AOF_DIR}/{incr}");
@@ -331,13 +382,34 @@ impl Platform {
         Ok((session, position))
     }
 
-    /// Starts a new timeline after a rewrite that the platform did not make: the old archive
-    /// moves into a history that ends now, so a target inside the gap is refused.
-    async fn restart_after_rewrite(&self, db_id: ShortId) -> anyhow::Result<()> {
-        tracing::error!(database = %db_id, "the AOF was rewritten outside the archive; a new timeline starts");
-        self.start_history(db_id).await?;
+    /// Takes the base backup of a rewrite that the archive does not follow yet. A rewrite that
+    /// the platform did not make starts a new timeline first.
+    async fn follow_rewrite(&self, session: &RedisSession, db_id: ShortId) -> anyhow::Result<()> {
+        if self.cut_base(session, db_id).await?.is_none() {
+            tracing::error!(database = %db_id, "the AOF was rewritten outside the archive; a new timeline starts");
+            self.start_history(db_id).await?;
+        }
         self.take_aof_base_locked(db_id).await?;
         Ok(())
+    }
+
+    /// The sequence of the incr file that a cut base backup of the platform replaced. One rewrite
+    /// raises the sequence by one, so the kept link holds the rest of the archived file only
+    /// when the current file is its direct successor. A link that a finished base backup left
+    /// behind is not newer than that backup.
+    async fn cut_base(
+        &self,
+        session: &RedisSession,
+        db_id: ShortId,
+    ) -> anyhow::Result<Option<u64>> {
+        let Some(base) = self.list_base_backups(db_id).await?.pop() else {
+            return Ok(None);
+        };
+        let (incr, current) = incr_of(&session.manifest().await?)?;
+        let (seq, _) = unpack(self.archived_after(db_id, &base).await?);
+        let kept = session.kept_since(&format!("{AOF_DIR}/{incr}")).await?;
+        let cut = current == seq + 1 && kept.is_some_and(|time| time > base.created_at);
+        Ok(cut.then_some(seq))
     }
 
     /// Stores the bytes of `path` after `offset` as one piece of incr file `seq`.
@@ -368,6 +440,11 @@ impl Platform {
             Some(base) => base,
             None => self.take_aof_base_locked(db_id).await?,
         };
+        self.archived_after(db_id, &base).await
+    }
+
+    /// The newest archived AOF position from the start of the newest base backup `base` on.
+    async fn archived_after(&self, db_id: ShortId, base: &BaseBackup) -> anyhow::Result<u64> {
         let start = packed_of(&base.start_wal).context("the base backup names no AOF offset")?;
         let stored = self.native_segments(db_id).await?;
         let newest = stored.iter().filter_map(|s| packed_of(&s.filename)).max();
@@ -375,36 +452,32 @@ impl Platform {
     }
 
     /// Rewrites the AOF and stores the new base file with the manifest. The old incr file stays
-    /// linked through the rewrite, so its last bytes reach the archive before it goes.
+    /// linked until the base backup is stored, so its last bytes reach the archive before it
+    /// goes, and a base backup that was cut after its rewrite is finished without another one.
     pub(super) async fn take_aof_base_locked(&self, db_id: ShortId) -> anyhow::Result<BaseBackup> {
         let session = self.redis_session(db_id).await?;
-        let (old_incr, old_seq) = incr_of(&session.manifest().await?)?;
-        session
-            .text(&format!(
-                "rm -f {KEPT_INCR}; ln '{AOF_DIR}/{old_incr}' {KEPT_INCR}"
-            ))
+        session.wait_rewrite().await?;
+        let old_seq = match self.cut_base(&session, db_id).await? {
+            Some(seq) => seq,
+            None => session.rewrite().await?,
+        };
+        self.archive_incr_file(&session, db_id, KEPT_INCR, old_seq)
             .await?;
-        session.wait_rewrite().await?;
-        session.cli("BGREWRITEAOF").await?;
-        session.wait_rewrite().await?;
-        self.archive_kept_incr(&session, db_id, old_seq).await?;
-        self.store_aof_base(&session, db_id).await
+        let base = self.store_aof_base(&session, db_id).await?;
+        session.text(&format!("rm -f {KEPT_INCR}")).await?;
+        Ok(base)
     }
 
-    /// Stores the base file and the manifest of the current AOF as a base backup.
+    /// Stores the base file and the manifest of the current AOF as a base backup of the time of
+    /// its rewrite. The writes since then are in the new incr file, so with the time of the
+    /// copy, a target in between would replay the old incr file and miss them.
     async fn store_aof_base(
         &self,
         session: &RedisSession,
         db_id: ShortId,
     ) -> anyhow::Result<BaseBackup> {
-        let (_, seq) = incr_of(&session.manifest().await?)?;
-        let base_file = session
-            .text(&format!("awk '$6 == \"b\" {{print $2}}' {MANIFEST}"))
-            .await?;
-        ensure!(
-            is_aof_name(&base_file),
-            "unexpected AOF base file: {base_file}"
-        );
+        let (seq, taken_at) = session.rewritten().await?;
+        let base_file = session.base_file().await?;
         let scratch = Scratch::new(&self.base_dir(db_id).await?).await?;
         let archive = scratch.path("base.tar");
         session.pack_base(&base_file, &archive).await?;
@@ -412,24 +485,11 @@ impl Platform {
             log: piece_name(seq, 0),
             position: None,
             data_directory: "/data".to_string(),
+            taken_at: Some(taken_at),
         };
         let base = self.store_base_file(db_id, start, &archive).await?;
         self.prune_base_backups(db_id).await?;
         Ok(base)
-    }
-
-    /// Archives the bytes of the old incr file after the newest piece of its sequence, then
-    /// removes the link.
-    async fn archive_kept_incr(
-        &self,
-        session: &RedisSession,
-        db_id: ShortId,
-        seq: u64,
-    ) -> anyhow::Result<()> {
-        self.archive_incr_file(session, db_id, KEPT_INCR, seq)
-            .await?;
-        session.text(&format!("rm -f {KEPT_INCR}")).await?;
-        Ok(())
     }
 
     /// Archives the bytes of the incr file `path` of sequence `seq` after the newest piece of
