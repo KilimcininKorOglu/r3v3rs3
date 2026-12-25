@@ -129,7 +129,7 @@ $ ssh -L 46492:127.0.0.1:46492 kullanici@sunucunuz
 | `/usr/local/bin/r3-agent`    | Binary'nin sembolik linki.                                                                                             |
 | `/usr/local/bin/r3`          | CLI istemci binary'si.                                                                                                 |
 | `/etc/r3v3rs3`               | `r3v3rs3.db` (birleşik veritabanı), `r3v3rs3.key` (ana şifreleme anahtarı) ve `certs/`. Dizinin modu `0700` değeridir. |
-| `/var/log/r3v3rs3`           | Denetim kaydını tutan `log.db`. Dizinin modu `0750` değeridir.                                                         |
+| `/var/log/r3v3rs3`           | Log sayfasının veritabanı olan `log.db`. Dizinin modu `0750` değeridir.                                                |
 
 Sunucu log'unu `journalctl -u r3-server` gösterir. `/etc/r3v3rs3/r3v3rs3.db` tüm yapılandırma ve durum verilerini, `r3v3rs3.key` ise ana şifreleme anahtarını tutar; bu yüzden bütün dizini yedekleyin ve yedeği koruyun.
 

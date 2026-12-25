@@ -115,9 +115,9 @@ r3v3rs3, bir hesabın WebUI veya yönetim API'si ile yaptığı değişiklikleri
 
 Her kayıtta zaman, hesap, istemci IP adresi, işlem, değişen kaynağın id'si ve kısa bir özet bulunur. Özet isimleri, adresleri ve rolleri içerir. Parola, token veya key içermez.
 
-Bir kaydın işlem adı, değişikliği yapan API işleminin operation id'sidir. Bu ad, işlemin MCP aracının adıyla aynıdır: `create_proxy`, `upload_app_file`, `run_prune`. İki işlemin kendine ait bir API işlemi yoktur: `login_failed` (reddedilen bir oturum açma denemesi) ve `enroll_agent` (kendini kaydeden bir agent). Eski sürümlerin `add_proxy` veya `backup_database` gibi önceki adlarla yazdığı kayıtlar, sunucu `log.db` dosyasını açtığında güncel adlara taşınır. Birden fazla işlemi kapsayan eski bir ad, bu işlemlerin ilkine taşınır.
+Bir kaydın işlem adı, değişikliği yapan API işleminin operation id'sidir. Bu ad, işlemin MCP aracının adıyla aynıdır: `create_proxy`, `upload_app_file`, `run_prune`. İki işlemin kendine ait bir API işlemi yoktur: `login_failed` (reddedilen bir oturum açma denemesi) ve `enroll_agent` (kendini kaydeden bir agent). Eski sürümlerin `add_proxy` veya `backup_database` gibi önceki adlarla yazdığı kayıtlar, sunucu denetim kaydını açtığında güncel adlara taşınır. Birden fazla işlemi kapsayan eski bir ad, bu işlemlerin ilkine taşınır.
 
-Tek sunucu denetim kaydını log dizinindeki `log.db` dosyasının `audit_log` tablosunda tutar.
+Sunucu denetim kaydını yapılandırma dizinindeki `r3v3rs3.db` dosyasının `audit_log` tablosunda tutar.
 
 Bir kaydın ne kadar tutulacağını "Denetim Kaydı Saklama Süresi" ayarı belirler. Varsayılan değer `1year` olur.
 
@@ -147,7 +147,7 @@ $ r3v3rs3 start --log /var/log/r3v3rs3/r3v3rs3.log --access-log /var/log/r3v3rs3
 
 Dizin içeren bir yol o dizine yazar. Yalnız dosya adı verilirse dosya log dizinine yazılır. r3v3rs3 her saat yeni bir dosya açar ve ada tarihle saati ekler, örneğin `r3v3rs3.log.2026-09-25-10`.
 
-Log dizini bu dosyaları ve log sayfasıyla denetim kaydının veritabanı olan `log.db` dosyasını tutar. Dizini `R3V3RS3_LOG_DIR` ortam değişkeni veya `--log-dir` komut satırı seçeneği belirler. Varsayılan dizin `$XDG_DATA_HOME/r3v3rs3/logs` veya `$HOME/.local/share/r3v3rs3/logs` olur. Periyodik log veritabanı temizliği ana sunucu event loop'u dışına alınarak arka planda asenkron çalışır, böylece döngü tıkanması ve bağlantı gecikmesi sıçramaları önlenir.
+Log dizini bu dosyaları ve log sayfasının veritabanı olan `log.db` dosyasını tutar. Dizini `R3V3RS3_LOG_DIR` ortam değişkeni veya `--log-dir` komut satırı seçeneği belirler. Varsayılan dizin `$XDG_DATA_HOME/r3v3rs3/logs` veya `$HOME/.local/share/r3v3rs3/logs` olur. Periyodik log veritabanı temizliği ana sunucu event loop'u dışına alınarak arka planda asenkron çalışır, böylece döngü tıkanması ve bağlantı gecikmesi sıçramaları önlenir.
 
 Log seviyesini değiştirmek için `R3V3RS3_LOG_LEVEL`, `R3V3RS3_ACCESS_LOG_LEVEL` ortam değişkenlerini veya `--log-level`, `--access-log-level` komut satırı seçeneklerini kullanın. Varsayılan seviye `info` olur. `off` log'u kapatır. `R3V3RS3_LOG_FORMAT` veya `--log-format` iki log için `text` (varsayılan) veya `json` biçimini seçer.
 

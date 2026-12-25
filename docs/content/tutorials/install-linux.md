@@ -129,7 +129,7 @@ Open [http://localhost:46492/](http://localhost:46492/) and sign in with the acc
 | `/usr/local/bin/r3-agent`    | A symlink to the binary.                                                                                                |
 | `/usr/local/bin/r3`          | The CLI client binary.                                                                                                  |
 | `/etc/r3v3rs3`               | `r3v3rs3.db` (unified database), `r3v3rs3.key` (master encryption key) and `certs/`. The directory has the mode `0700`. |
-| `/var/log/r3v3rs3`           | `log.db`, which holds the audit log. The directory has the mode `0750`.                                                 |
+| `/var/log/r3v3rs3`           | `log.db`, the database of the log page. The directory has the mode `0750`.                                              |
 
 `journalctl -u r3-server` shows the server log. `/etc/r3v3rs3/r3v3rs3.db` holds configuration and operational state, and `r3v3rs3.key` holds the master encryption key, so back up the whole directory and protect the backup.
 

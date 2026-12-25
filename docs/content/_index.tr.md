@@ -59,7 +59,7 @@ Ayarları tarayıcıdan yaparsınız. Tek bir binary hem proxy'yi hem de İngili
 - OAuth 2.1 ve PKCE ile `read` ve `edit` scope'lu `/api/mcp` üzerindeki MCP sunucusu; adresi doğrudan bağlanan Claude Code gibi AI host'ları için, ayrıca script'ler ve terminal için `r3` komut satırı istemcisi ([MCP sunucusu](@/reference/mcp-and-cli.tr.md)).
 - Düğüm eşik alarmları ve sistem anomali algılama: düşük disk alanı, bant genişliği sıçraması, dosya tanımlayıcı (fd) tükenmesi ve TCP TIME_WAIT soket tükenmesi için sürekli izleme ve webhook bildirimleri.
 - `admin`, `editor` ve `viewer` rolleri olan hesaplar, hesap başına proxy listesi, TOTP ve saklama süreli denetim kaydı ([Hesaplar](@/reference/accounts.tr.md)).
-- Saatlik dosya döndürmesi, text veya JSON biçimi olan erişim ve sunucu log'ları. Log ve denetim sayfalarının arkasındaki `log.db` veritabanı ([Loglama](@/reference/administration.tr.md#log)).
+- Saatlik dosya döndürmesi, text veya JSON biçimi olan erişim ve sunucu log'ları. Log sayfasının arkasındaki `log.db` veritabanı ([Loglama](@/reference/administration.tr.md#log)).
 - Portları sunan, master admin API'sini tutan isteğe bağlı worker süreci. Worker çökmesi paneli düşürmez ([Worker süreçleri](@/reference/server.tr.md)).
 - SIGUSR2 ile kesintisiz yükseltme (`systemctl reload r3-server`), sha256 özetini doğrulayan panel içi yükseltme butonu ve panelin her sayfasında banner'la saat başı daha yeni bir release kontrolü ([Kesintisiz yükseltme](@/reference/server.tr.md#kesintisiz-yukseltme), [Panelden yükseltme](@/reference/server.tr.md#panelden-yukseltme)).
 - Docker etiketleri ve etcd ile servis keşfi. Keşfedilen proxy'ler salt okunurdur ve proxy olamayan bir tanım, proxy listesinde sorun olarak raporlanır ([Servis keşfi](@/reference/discovery.tr.md)).
