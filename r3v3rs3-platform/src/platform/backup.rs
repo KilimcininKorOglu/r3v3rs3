@@ -697,31 +697,46 @@ impl Platform {
         tokio::fs::create_dir_all(&dir).await?;
         let id = backup_id();
         let dump_path = dir.join(format!("{id}.dump.gz"));
-        let res = async {
-            let (app, engine, size, sha256) = self.capture_database_dump(db_id, &dump_path).await?;
+        let (app, engine, size, sha256) = match self.capture_database_dump(db_id, &dump_path).await
+        {
+            Ok(captured) => captured,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&dump_path).await;
+                return Err(err);
+            }
+        };
+        let entry = BackupEntry {
+            id,
+            app: db_id,
+            name: app.name.to_string(),
+            engine,
+            size,
+            sha256,
+            created_at: unix_ms() as i64,
+            verified_at: None,
+            verification_status: None,
+            drill: None,
+        };
+        self.keep_backup(&entry, &dump_path).await?;
+        Ok(entry)
+    }
 
-            let entry = BackupEntry {
-                id,
-                app: db_id,
-                name: app.name.to_string(),
-                engine,
-                size,
-                sha256,
-                created_at: unix_ms() as i64,
-                verified_at: None,
-                verification_status: None,
-                drill: None,
-            };
-            self.store_backup(db_id, &entry, &dump_path).await?;
-            self.apply_retention(db_id).await?;
-            Ok(entry)
+    /// Stores a captured dump as a backup and deletes the backups that it replaces. A dump that
+    /// cannot be stored is removed. A stored backup is complete, so a failed deletion of an old
+    /// one is logged and costs nothing of the new one.
+    async fn keep_backup(
+        &self,
+        entry: &BackupEntry,
+        dump_path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        if let Err(err) = self.store_backup(entry.app, entry, dump_path).await {
+            let _ = tokio::fs::remove_file(dump_path).await;
+            return Err(err);
         }
-        .await;
-
-        if res.is_err() {
-            let _ = tokio::fs::remove_file(&dump_path).await;
+        if let Err(err) = self.apply_retention(entry.app).await {
+            tracing::error!(database = %entry.name, "failed to delete the old backups: {err:#}");
         }
-        res
+        Ok(())
     }
 
     /// Writes one backup file manifest, uploads it to remote targets, and runs initial
@@ -808,11 +823,15 @@ impl Platform {
         }
     }
 
-    /// Removes one backup and its manifest.
+    /// Removes one backup and its manifest. The manifest of a dump that is gone already is
+    /// removed too, so that it does not stay in the list.
     pub async fn delete_backup(&self, db_id: ShortId, backup_id: &str) -> anyhow::Result<()> {
         let entry = self.backup_entry(db_id, backup_id).await?;
         let dir = self.backup_dir(db_id).await?;
-        tokio::fs::remove_file(dir.join(format!("{}.dump.gz", entry.id))).await?;
+        match tokio::fs::remove_file(dir.join(format!("{}.dump.gz", entry.id))).await {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
         tokio::fs::remove_file(dir.join(format!("{}.json", entry.id))).await?;
         Ok(())
     }
@@ -4211,6 +4230,75 @@ mod tests {
         // The backup is tried again later: the wait ends.
         let later = unix_ms() as i64 + 3_600_000;
         assert!(platform.is_backup_due(failing.id, round_start, later));
+        Ok(())
+    }
+
+    /// A database whose settings keep one backup, with the manifest of an older backup.
+    async fn database_with_old_backup(
+        platform: &Platform,
+    ) -> anyhow::Result<(AppEntry, std::path::PathBuf)> {
+        let db = database(platform, "shop-db", 1).await?;
+        let config = BackupConfig {
+            keep: 1,
+            ..platform.backup_config().await?
+        };
+        platform.set_backup_config(config).await?;
+        let dir = platform.backup_dir(db.id).await?;
+        tokio::fs::create_dir_all(&dir).await?;
+        let old = serde_json::to_vec(&backup_of(&db, "0ld", 1))?;
+        tokio::fs::write(dir.join("0ld.json"), old).await?;
+        Ok((db, dir))
+    }
+
+    fn backup_of(db: &AppEntry, id: &str, created_at: i64) -> BackupEntry {
+        BackupEntry {
+            id: id.into(),
+            app: db.id,
+            name: db.name.to_string(),
+            engine: "postgres".into(),
+            size: 4,
+            sha256: String::new(),
+            created_at,
+            verified_at: None,
+            verification_status: None,
+            drill: None,
+        }
+    }
+
+    /// Stores a new dump as a backup and returns the ids that the list shows after it.
+    async fn keep_new_backup(
+        platform: &Platform,
+        db: &AppEntry,
+        dir: &std::path::Path,
+    ) -> anyhow::Result<Vec<String>> {
+        let dump = dir.join("2e3.dump.gz");
+        tokio::fs::write(&dump, b"dump").await?;
+        let entry = backup_of(db, "2e3", 2);
+        platform.keep_backup(&entry, &dump).await?;
+        assert_eq!(tokio::fs::read(&dump).await?, b"dump");
+        let listed = platform.list_backups(db.id).await?;
+        Ok(listed.into_iter().map(|entry| entry.id).collect())
+    }
+
+    /// The retention deletes the oldest backups beyond `keep`. The dump of an old backup that an
+    /// operator removed by hand is what the deletion wants, so its manifest goes too, and the
+    /// new backup must survive.
+    #[tokio::test]
+    async fn an_old_backup_without_its_dump_leaves_the_list() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let (db, dir) = database_with_old_backup(&platform).await?;
+        assert_eq!(keep_new_backup(&platform, &db, &dir).await?, ["2e3"]);
+        Ok(())
+    }
+
+    /// A finished backup is the only copy of the newest data. An old backup that cannot be
+    /// deleted, here a directory where its dump belongs, must not cost the new one.
+    #[tokio::test]
+    async fn a_failed_retention_keeps_the_new_backup() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let (db, dir) = database_with_old_backup(&platform).await?;
+        tokio::fs::create_dir(dir.join("0ld.dump.gz")).await?;
+        assert_eq!(keep_new_backup(&platform, &db, &dir).await?, ["2e3", "0ld"]);
         Ok(())
     }
 
