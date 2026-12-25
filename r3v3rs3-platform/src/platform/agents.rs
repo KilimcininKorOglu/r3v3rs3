@@ -13,7 +13,6 @@ use crate::notify::NotificationEvent;
 use anyhow::{Context, anyhow, bail};
 use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::error::Error;
-use r3v3rs3_api::event::ServerEvent;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{
     AgentLinkQuality, TargetEntry, TargetKind, TargetRequest, TargetToken,
@@ -21,17 +20,12 @@ use r3v3rs3_api::platform::{
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
 use tokio_rustls::TlsAcceptor;
-use tracing::info;
+use tracing::{error, info};
 
 impl Platform {
-    /// Listens for agents on `port` of every IPv4 address until the server shuts down.
-    pub(super) async fn start_agent_listener(
-        self: &Arc<Self>,
-        port: u16,
-        events: broadcast::Receiver<ServerEvent>,
-    ) -> anyhow::Result<()> {
+    /// Listens for agents on `port` of every IPv4 address until the platform shuts down.
+    pub(super) async fn start_agent_listener(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
         let pki = self.pki.as_ref().context("the agent CA is not loaded")?;
         let acceptor = TlsAcceptor::from(Arc::new(pki.server_config()?));
         let socket = TcpListener::bind(("0.0.0.0", port))
@@ -45,8 +39,22 @@ impl Platform {
             self.agents.clone(),
             LinkTiming::default(),
         );
-        tokio::spawn(listener.run(socket, events));
+        *self.agent_listener.lock().await = Some(tokio::spawn(listener.run(socket)));
         Ok(())
+    }
+
+    /// Closes the agent port and the connections of the agents. The port is free when this
+    /// returns, so the next platform can open it, and the agents connect to that one.
+    pub(super) async fn stop_agent_listener(&self) {
+        let Some(listener) = self.agent_listener.lock().await.take() else {
+            return;
+        };
+        listener.abort();
+        if let Err(err) = listener.await
+            && !err.is_cancelled()
+        {
+            error!(%err, "the task of the agent port failed");
+        }
     }
 
     /// The targets with the state of their agents.
@@ -383,10 +391,16 @@ fn is_older(agent: &str, server: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::PlatformHandle;
     use super::super::tests::{api_error, platform_with, request};
     use super::*;
+    use crate::agent::client::{AgentClient, AgentTiming};
     use crate::agent::link::Link;
     use crate::agent::pki::new_agent_key;
+    use crate::agent::tests::executor;
+    use crate::audit::AuditLog;
+    use crate::command::ServerCommand;
+    use r3v3rs3_api::app::AppConfig;
     use r3v3rs3_api::platform::{LOCAL_TARGET, PlatformConfig};
     use std::time::Duration;
     use tokio::sync::mpsc;
@@ -454,6 +468,164 @@ mod tests {
         };
         let (platform, _, dir) = platform_with(&config, command).await?;
         Ok((Arc::new(platform), dir))
+    }
+
+    type AgentEvents = Arc<std::sync::Mutex<Vec<NotificationEvent>>>;
+
+    /// Reads the commands of the platforms like the server, and keeps the agent notifications.
+    fn agent_events(mut commands: mpsc::Receiver<ServerCommand>) -> AgentEvents {
+        let events = AgentEvents::default();
+        let kept = events.clone();
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                if let ServerCommand::Notify { notification } = command
+                    && notification.target.is_some()
+                {
+                    kept.lock().unwrap().push(notification.event);
+                }
+            }
+        });
+        events
+    }
+
+    fn config_dir() -> anyhow::Result<super::super::tests::TempDir> {
+        let name = format!("r3v3rs3-agents-{}", hex::encode(rand::random::<[u8; 8]>()));
+        let dir = super::super::tests::TempDir(std::env::temp_dir().join(name));
+        std::fs::create_dir_all(&dir.0)?;
+        Ok(dir)
+    }
+
+    /// A port that nothing listens on.
+    async fn free_port() -> anyhow::Result<u16> {
+        let socket = TcpListener::bind(("0.0.0.0", 0)).await?;
+        Ok(socket.local_addr()?.port())
+    }
+
+    /// Opens the platform of `dir` as the server does. No Docker Engine answers it.
+    async fn start_platform(
+        dir: &std::path::Path,
+        port: u16,
+        command: mpsc::Sender<ServerCommand>,
+    ) -> PlatformHandle {
+        let mut config = AppConfig::default();
+        config.platform.enabled = true;
+        config.platform.docker = format!("unix://{}", dir.join("docker.sock").display());
+        config.platform.agent_port = Some(port);
+        let audit = Arc::new(AuditLog::new(
+            Arc::new(crate::audit::SqliteAuditStore::new(dir.join("audit.db"))),
+            String::new(),
+        ));
+        PlatformHandle::start(&config, dir, command, audit, None).await
+    }
+
+    /// Waits until the agent of `target` answers a request of `platform`.
+    async fn wait_for_answer(platform: &PlatformHandle, target: ShortId) -> anyhow::Result<()> {
+        let platform = platform.get()?;
+        let answered = async {
+            loop {
+                if let Some(link) = platform.agents.link(target)
+                    && link.request(&AgentRequest::Ping).await.is_ok()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), answered)
+            .await
+            .context("the agent answers no request")
+    }
+
+    /// Waits until nothing holds the platform any more.
+    async fn wait_until_dropped(platform: &std::sync::Weak<Platform>) -> anyhow::Result<()> {
+        let dropped = async {
+            while platform.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), dropped)
+            .await
+            .context("the old platform still runs")
+    }
+
+    /// Adds a target, enrolls an agent for it over the port and keeps the agent connected.
+    async fn add_agent(
+        platform: &PlatformHandle,
+        dir: &std::path::Path,
+        port: u16,
+    ) -> anyhow::Result<(ShortId, tokio::task::JoinHandle<anyhow::Result<()>>)> {
+        let added = platform
+            .get()?
+            .add_target(target_request("edge"), 1)
+            .await?;
+        let token: EnrollmentToken = added.token.parse()?;
+        let timing = AgentTiming {
+            connect: Duration::from_secs(5),
+            backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let agent = AgentClient::new(
+            format!("127.0.0.1:{port}"),
+            dir.join("agent"),
+            timing,
+            executor(dir),
+        );
+        let identity = agent.identity(Some(&token)).await?;
+        let running = tokio::spawn(async move { agent.run(&identity).await });
+        Ok((added.target.id, running))
+    }
+
+    /// The decision of the owner: saved platform settings close the agent connections, and the
+    /// agents connect to the new platform on the same port. The agent did not fail, so no
+    /// notification says that it is offline. The old platform is gone, so nothing of it can send
+    /// one later.
+    #[tokio::test]
+    async fn an_agent_moves_to_the_platform_that_replaces_its_own() -> anyhow::Result<()> {
+        let dir = config_dir()?;
+        let port = free_port().await?;
+        let (command, commands) = mpsc::channel(64);
+        let events = agent_events(commands);
+        let old = start_platform(&dir.0, port, command.clone()).await;
+        let (edge, agent) = add_agent(&old, &dir.0, port).await?;
+        wait_for_answer(&old, edge)
+            .await
+            .context("the first platform")?;
+
+        let replaced = Arc::downgrade(old.get()?);
+        old.shutdown(Duration::from_secs(5)).await;
+        drop(old);
+        let new = start_platform(&dir.0, port, command).await;
+        wait_for_answer(&new, edge)
+            .await
+            .context("the new platform")?;
+        wait_until_dropped(&replaced).await?;
+
+        agent.abort();
+        new.shutdown(Duration::from_secs(5)).await;
+        let sent = events.lock().unwrap().clone();
+        assert!(!sent.contains(&NotificationEvent::AgentOffline), "{sent:?}");
+        Ok(())
+    }
+
+    /// The platform closes every connection of its agent port, also one that has no session yet:
+    /// it would hold the old platform until the handshake times out after 10 seconds.
+    #[tokio::test]
+    async fn a_shutdown_closes_a_connection_without_a_session() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let dir = config_dir()?;
+        let port = free_port().await?;
+        let (command, commands) = mpsc::channel(64);
+        let _events = agent_events(commands);
+        let platform = start_platform(&dir.0, port, command).await;
+        let mut silent = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        platform.shutdown(Duration::from_secs(5)).await;
+        let mut buf = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(3), silent.read(&mut buf))
+            .await
+            .context("the connection stays open")?;
+        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+        Ok(())
     }
 
     fn target_request(name: &str) -> TargetRequest {

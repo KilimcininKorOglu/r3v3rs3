@@ -878,6 +878,8 @@ The master pings every agent every 10 seconds. An agent that closes its connecti
 
 The agent connects again after a pause that grows from 1 to 60 seconds. When it is back, the routes of its apps work again within 15 seconds.
 
+When the platform settings are saved, the master closes the agent connections and opens the agent port again. The agents then connect again by themselves. The apps on agent targets answer `502` until then. r3v3rs3 sends no `agent_offline` notification for this, but it sends `agent_online` when an agent is back.
+
 ### Replace or Delete an Agent
 
 **New token** on the **Targets** page, or `POST /api/targets/{id}/token`, gives a target a new enrollment token. The enrolled agent keeps working until another agent enrolls with that token. Then the master disconnects the old agent and refuses its certificate. Use it to move a target to a new server or to replace a lost agent key.

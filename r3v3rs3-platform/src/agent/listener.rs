@@ -8,20 +8,18 @@ use super::protocol::{AgentOutput, AgentRequest, EnrollRequest, EnrollResponse, 
 use super::registry::AgentRegistry;
 use crate::clock::unix_ms;
 use anyhow::{anyhow, bail};
-use r3v3rs3_api::event::ServerEvent;
 use r3v3rs3_api::id::ShortId;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tokio_util::compat::TokioAsyncReadCompatExt;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// The targets and the enrollment of the agents.
 #[async_trait::async_trait]
@@ -64,6 +62,16 @@ impl Default for LinkTiming {
     }
 }
 
+/// Closes the link of a session when the session ends, also when its task is aborted. The task
+/// that drives a link runs on its own and would keep the connection open.
+struct CloseOnDrop(AbortHandle);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct AgentListener {
     acceptor: TlsAcceptor,
     directory: Arc<dyn AgentDirectory>,
@@ -86,24 +94,23 @@ impl AgentListener {
         })
     }
 
-    /// Accepts agents on `listener` until the server shuts down.
-    pub async fn run(
-        self: Arc<Self>,
-        listener: TcpListener,
-        mut events: broadcast::Receiver<ServerEvent>,
-    ) {
+    /// Accepts agents on `listener` until the task is aborted. The task owns the port and every
+    /// connection, so its end closes them all, and no session reports its agent offline.
+    pub async fn run(self: Arc<Self>, listener: TcpListener) {
+        let mut connections = JoinSet::new();
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, peer)) => {
-                        tokio::spawn(self.clone().connection(stream, peer));
+                        connections.spawn(self.clone().connection(stream, peer));
                     }
                     Err(err) => warn!(%err, "failed to accept an agent connection"),
                 },
-                event = events.recv() => match event {
-                    Ok(ServerEvent::Shutdown) | Err(RecvError::Closed) => break,
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
-                },
+                Some(ended) = connections.join_next() => {
+                    if let Err(err) = ended {
+                        error!(%err, "the task of an agent connection failed");
+                    }
+                }
             }
         }
     }
@@ -152,17 +159,11 @@ impl AgentListener {
             bail!("the agent certificate belongs to no target");
         };
         let (link, task) = Link::spawn(tls.compat());
+        let _closed_at_end = CloseOnDrop(task.abort_handle());
         let ping_start = Instant::now();
-        let version = match self.ping(&link).await {
-            Ok(version) => version,
-            Err(err) => {
-                task.abort();
-                return Err(err);
-            }
-        };
+        let version = self.ping(&link).await?;
         let current_target = self.directory.target_of(certificate).await?;
         if current_target != Some(target) {
-            task.abort();
             bail!("the agent certificate is no longer valid for target {target}");
         }
         let initial_latency_ms = ping_start.elapsed().as_secs_f64() * 1000.0;

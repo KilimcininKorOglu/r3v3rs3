@@ -878,6 +878,8 @@ Master her agent'a 10 saniyede bir ping gönderir. Bağlantısını kapatan veya
 
 Agent, 1 saniyeden 60 saniyeye kadar uzayan bir beklemeden sonra yeniden bağlanır. Agent geri gelince uygulamalarının route'ları 15 saniye içinde yeniden çalışır.
 
+Platform ayarları kaydedilince master agent bağlantılarını kapatır ve agent portunu yeniden açar. Ardından agent'lar kendiliğinden yeniden bağlanır. O zamana kadar agent hedeflerindeki uygulamalar `502` yanıtı verir. r3v3rs3 bu durum için `agent_offline` bildirimi göndermez, ancak agent geri gelince `agent_online` bildirimi gönderir.
+
 ### Agent'ı değiştirme veya silme
 
 **Hedefler** sayfasındaki **Yeni token** işlemi veya `POST /api/targets/{id}/token` isteği, hedefe yeni bir kayıt token'ı verir. Kayıtlı agent, başka bir agent bu token ile kaydolana kadar çalışmaya devam eder. Sonra master eski agent'ın bağlantısını keser ve sertifikasını reddeder. Bu işlemi bir hedefi yeni bir sunucuya taşımak veya kaybolan bir agent key'inin yerine yenisini almak için kullanın.

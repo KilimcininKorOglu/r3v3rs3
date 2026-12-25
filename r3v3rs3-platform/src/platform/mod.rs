@@ -77,7 +77,6 @@ use r3v3rs3_api::container::{
 };
 use r3v3rs3_api::discovery::Endpoint;
 use r3v3rs3_api::error::Error;
-use r3v3rs3_api::event::ServerEvent;
 use r3v3rs3_api::git::GitRef;
 use r3v3rs3_api::git_connection::PublicUrl;
 use r3v3rs3_api::id::ShortId;
@@ -94,7 +93,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use store::{GIT_TOKEN, PlatformStore, StoredEnv, StoredEnvGroup, Write};
-use tokio::sync::{Mutex, Semaphore, broadcast, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -171,7 +170,6 @@ impl PlatformHandle {
         config: &AppConfig,
         config_dir: &Path,
         command: mpsc::Sender<ServerCommand>,
-        events: &broadcast::Sender<ServerEvent>,
         audit: Arc<AuditLog>,
         pool: Option<sqlx::SqlitePool>,
     ) -> Self {
@@ -203,9 +201,7 @@ impl PlatformHandle {
                 scheduler::spawn_command_scheduler(&platform);
                 prune::spawn_prune_scheduler(&platform);
                 if let Some(port) = config.platform.agent_port
-                    && let Err(err) = platform
-                        .start_agent_listener(port, events.subscribe())
-                        .await
+                    && let Err(err) = platform.start_agent_listener(port).await
                 {
                     // The local target keeps working without the agents.
                     error!(err = format!("{err:#}"), "failed to start the agent port");
@@ -299,6 +295,8 @@ pub struct Platform {
     pki: Option<AgentPki>,
     /// The connected agents.
     agents: Arc<AgentRegistry>,
+    /// The task that owns the agent port and its connections.
+    agent_listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The loopback listeners of the published ports on the agents.
     forwarders: Arc<Forwarders>,
     /// Records the enrollments of the agents. The tests run without it.
@@ -382,6 +380,7 @@ impl Platform {
             pki,
             forwarders: Arc::new(Forwarders::new(agents.clone())),
             agents,
+            agent_listener: Mutex::new(None),
             audit,
             store,
             keys,
@@ -530,6 +529,8 @@ impl Platform {
         } else {
             info!("platform drained all background jobs");
         }
+        // After the jobs: a cancelled deployment takes its containers back through the agent.
+        self.stop_agent_listener().await;
         self.close().await;
     }
 
@@ -2264,7 +2265,6 @@ mod tests {
     async fn the_platform_stays_off_unless_enabled_and_outside_a_cluster() {
         let dir = std::env::temp_dir();
         let (command, _commands) = mpsc::channel(1);
-        let (events, _) = broadcast::channel(1);
         let audit = Arc::new(AuditLog::new(
             Arc::new(crate::audit::SqliteAuditStore::new(
                 dir.join("r3v3rs3-unused-audit.db"),
@@ -2273,13 +2273,12 @@ mod tests {
         ));
         let mut config = AppConfig::default();
         let handle =
-            PlatformHandle::start(&config, &dir, command.clone(), &events, audit.clone(), None)
-                .await;
+            PlatformHandle::start(&config, &dir, command.clone(), audit.clone(), None).await;
         assert!(matches!(handle.get(), Err(Error::PlatformDisabled)));
 
         config.platform.enabled = true;
         config.platform.docker = "https://docker.example:2376".into();
-        let handle = PlatformHandle::start(&config, &dir, command, &events, audit, None).await;
+        let handle = PlatformHandle::start(&config, &dir, command, audit, None).await;
         assert!(matches!(handle.get(), Err(Error::PlatformFailed)));
     }
 

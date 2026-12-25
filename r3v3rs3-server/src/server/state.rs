@@ -362,7 +362,6 @@ impl ServerState {
                 &config,
                 config_dir,
                 command_sender.clone(),
-                &br_sender,
                 audit.clone(),
                 storage.sqlite_pool(),
             )
@@ -2331,7 +2330,6 @@ impl ServerState {
             &self.config,
             &self.config_dir,
             self.command_sender.clone(),
-            &self.br_sender,
             self.audit.clone(),
             self.storage.sqlite_pool(),
         )

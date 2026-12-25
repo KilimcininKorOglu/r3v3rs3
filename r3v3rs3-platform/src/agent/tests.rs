@@ -10,7 +10,6 @@ use super::registry::AgentRegistry;
 use super::token::{EnrollmentToken, secret_hash};
 use crate::platform::fake::{FakeCompose, FakeRuntime};
 use anyhow::{Context, anyhow};
-use r3v3rs3_api::event::ServerEvent;
 use r3v3rs3_api::id::ShortId;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -18,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
 use tokio_rustls::TlsAcceptor;
 
 /// The targets of a test in memory.
@@ -77,7 +75,7 @@ struct Master {
     directory: Arc<Directory>,
     registry: Arc<AgentRegistry>,
     address: String,
-    events: broadcast::Sender<ServerEvent>,
+    listening: tokio::task::JoinHandle<()>,
     dir: PathBuf,
 }
 
@@ -102,13 +100,12 @@ impl Master {
         let listener = AgentListener::new(acceptor, directory.clone(), registry.clone(), timing);
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let address = socket.local_addr()?.to_string();
-        let (events, receiver) = broadcast::channel(4);
-        tokio::spawn(listener.run(socket, receiver));
+        let listening = tokio::spawn(listener.run(socket));
         Ok(Self {
             directory,
             registry,
             address,
-            events,
+            listening,
             dir,
         })
     }
@@ -152,13 +149,13 @@ impl Master {
 
 impl Drop for Master {
     fn drop(&mut self) {
-        let _ = self.events.send(ServerEvent::Shutdown);
+        self.listening.abort();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 /// An executor on a fake runtime, with its Compose directory in `dir`.
-fn executor(dir: &std::path::Path) -> Executor {
+pub(crate) fn executor(dir: &std::path::Path) -> Executor {
     let runtime = Arc::new(FakeRuntime::default());
     let compose = Arc::new(FakeCompose::new(runtime.clone()));
     Executor::new(runtime, AgentCompose::new(compose, dir.join("compose")))

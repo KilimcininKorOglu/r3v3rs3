@@ -233,6 +233,57 @@ async fn a_job_that_does_not_end_delays_the_stop_for_one_timeout() -> anyhow::Re
     Ok(())
 }
 
+/// Checks for half a second that `addr` takes connections.
+async fn stays_open(addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    for _ in 0..10 {
+        tokio::net::TcpStream::connect(addr).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// Starts a job of the platform, which runs until the guard is dropped, and waits until the
+/// server listens on `ports`.
+async fn start_job(
+    channels: &mut ServerChannels,
+    ports: [std::net::SocketAddr; 2],
+) -> anyhow::Result<r3v3rs3::platform::JobGuard> {
+    let platform = common::call(channels, GetPlatform).await??;
+    for port in ports {
+        wait_for_listener(port).await?;
+    }
+    Ok(platform.get()?.track_job())
+}
+
+/// The requirement: a stop lets the running jobs of the platform finish. A deployment that the
+/// stop cancels starts the old container again, on an agent target through the agent. So the
+/// agent port stays open until the last job ended.
+#[tokio::test]
+async fn the_agent_port_stays_open_while_a_job_ends_the_stop() -> anyhow::Result<()> {
+    let dir = new_config_dir()?;
+    let proxy_port = alloc_tcp_port().await?;
+    let agent_port = alloc_tcp_port().await?;
+    let agent_addr = agent_port.socket_addr();
+    let mut config = AppConfig::default();
+    config.platform.enabled = true;
+    config.platform.agent_port = Some(agent_addr.port());
+    let storage = tcp_proxy_storage(config, &proxy_port, &agent_port);
+    let (server, mut channels) = Server::new(new_appinfo(&dir, &dir), storage).await;
+    let server = tokio::spawn(server.start());
+    let job = start_job(&mut channels, [proxy_port.socket_addr(), agent_addr]).await?;
+
+    channels.shutdown();
+    wait_for_refusal(proxy_port.socket_addr()).await?;
+    let open = stays_open(agent_addr).await;
+    drop(job);
+    server.await??;
+    std::fs::remove_dir_all(&dir)?;
+    open.context("the agent port closed before the job ended")?;
+    let late = tokio::net::TcpStream::connect(agent_addr).await;
+    assert!(late.is_err(), "the agent port outlives the server");
+    Ok(())
+}
+
 /// Turns the platform on in the settings and returns whether the server opened it.
 async fn enable_platform(channels: &mut ServerChannels) -> anyhow::Result<bool> {
     let mut config = AppConfig::default();
