@@ -125,7 +125,7 @@ Yeni bir sunucuda `r3v3rs3` kurulduktan sonra önce sunucuyu durdurun. Bir proce
 $ sudo systemctl stop r3-server
 
 # Şifreli yedek paketinden tüm platform durumunu geri yükleme
-$ sudo r3v3rs3 disaster-recovery restore --config-dir /etc/r3v3rs3 --file backup.r3bundle --passphrase "gizli-parolam"
+$ sudo r3-server disaster-recovery restore --config-dir /etc/r3v3rs3 --file backup.r3bundle --passphrase "gizli-parolam"
 
 # Geri yüklenen dosyaları servisin hesabına verme
 $ sudo chown -R r3v3rs3:r3v3rs3 /etc/r3v3rs3
@@ -140,7 +140,7 @@ CLI üzerinden anlık felaket kurtarma yedeği alma:
 
 ```bash
 # Parola ile felaket kurtarma yedeği oluşturma
-$ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "gizli-parolam"
+$ sudo r3-server disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "gizli-parolam"
 ```
 
 Sunucu bu sırada çalışmaya devam edebilir. `--output` verilmezse paket yapılandırma dizinindeki `disaster-recovery` dizinine yazılır; panel, API, MCP ve `r3 dr list` onu sunucunun aldığı bir yedek gibi gösterir. Bu durumda komutu servisin hesabıyla çalıştırın (`sudo -u r3v3rs3`); böylece sunucu dosyaları okuyabilir ve silebilir. `--output` ile verilen yoldaki paket bu listede yer almaz. Paketi yedek ayarlarındaki S3 bucket'ına, `{prefix}/disaster-recovery/` altına da kopyalamak için `--upload-s3` ekleyin. Bu seçenekle, bucket yapılandırılmamışsa veya yükleme başarısız olursa komut hata verir. Başarısız bir yüklemeden sonra yerel paket kalır; sunucunun dizinindeki paket listede S3 kopyası olmadan görünür. Yerel veritabanı ve volume yedeklerini de eklemek için `--include-backups` kullanın.

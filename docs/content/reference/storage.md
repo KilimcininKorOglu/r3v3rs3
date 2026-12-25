@@ -125,7 +125,7 @@ On a new server after installing `r3v3rs3`, stop the server first. The command r
 $ sudo systemctl stop r3-server
 
 # Restore entire platform state from an encrypted bundle
-$ sudo r3v3rs3 disaster-recovery restore --config-dir /etc/r3v3rs3 --file backup.r3bundle --passphrase "my-secret-passphrase"
+$ sudo r3-server disaster-recovery restore --config-dir /etc/r3v3rs3 --file backup.r3bundle --passphrase "my-secret-passphrase"
 
 # Give the restored files to the account of the service
 $ sudo chown -R r3v3rs3:r3v3rs3 /etc/r3v3rs3
@@ -140,7 +140,7 @@ To create a disaster recovery backup via CLI:
 
 ```bash
 # Create backup bundle with passphrase
-$ sudo r3v3rs3 disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "my-secret-passphrase"
+$ sudo r3-server disaster-recovery backup --config-dir /etc/r3v3rs3 --output /var/backups/r3v3rs3.r3bundle --passphrase "my-secret-passphrase"
 ```
 
 The server can keep running. Without `--output` the bundle goes to the `disaster-recovery` directory of the configuration directory, and the panel, the API, MCP and `r3 dr list` show it like a backup that the server made. Run the command as the account of the service then (`sudo -u r3v3rs3`), so the server can read and delete the files. A bundle at an `--output` path is not in that list. Add `--upload-s3` to also copy the bundle to `{prefix}/disaster-recovery/` in the S3 bucket of the backup settings. With this flag the command fails when no bucket is configured or the upload fails. After a failed upload the local bundle stays, and a bundle in the directory of the server is listed without an S3 copy. Add `--include-backups` to add the local database and volume backups.

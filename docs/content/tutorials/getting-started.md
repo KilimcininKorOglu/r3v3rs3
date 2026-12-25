@@ -15,14 +15,14 @@ Install r3v3rs3 first. The [home page](@/_index.md#installation) lists every way
 r3v3rs3 starts with no account. Create one on the command line. The command asks for the password, which needs at least 8 characters:
 
 ```bash
-$ r3v3rs3 add-user admin
+$ r3-server add-user admin
 $ password?: ******
 ```
 
 For two-factor authentication, add `--totp`. The command prints the secret once. Add it to your authenticator app at that time:
 
 ```bash
-$ r3v3rs3 add-user admin --totp
+$ r3-server add-user admin --totp
 $ password?: ******
 
 Use this code to setup your TOTP client:
@@ -34,7 +34,7 @@ EXAMPLECODEEXAMPLECODE
 ## Step 2: Start the Server
 
 ```bash
-$ r3v3rs3 start
+$ r3-server start
 ```
 
 The admin WebUI listens on [http://localhost:46492/](http://localhost:46492/). Sign in with the account of Step 1.

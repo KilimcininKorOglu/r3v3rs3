@@ -61,8 +61,8 @@ WebUI'daki "Hesaplar" sayfası hesapları listeler, ekler, değiştirir ve siler
 Komut satırında `add-user` bir hesap ekler. `--role` verilmezse hesap admin olur:
 
 ```bash
-$ r3v3rs3 add-user alice --role editor
-$ r3v3rs3 add-user bob --role viewer --totp
+$ r3-server add-user alice --role editor
+$ r3-server add-user bob --role viewer --totp
 ```
 
 `--role` şu değerleri kabul eder: `admin`, `editor` veya `viewer`. `--password` verilmezse komut parolayı sorar. Komut satırından eklenen hesabın proxy listesi olmaz. Proxy listesini "Hesaplar" sayfasında veya yönetim API'si ile ayarlayın.

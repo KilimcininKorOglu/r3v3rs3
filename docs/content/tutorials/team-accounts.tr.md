@@ -30,8 +30,8 @@ Admin her zaman bütün proxy'leri görür, bu yüzden admin hesabının proxy l
 WebUI'da **Hesaplar** sayfasını açın. Sayfayı yalnız admin görür. Komut satırında:
 
 ```bash
-$ r3v3rs3 add-user alice --role editor
-$ r3v3rs3 add-user bob --role viewer --totp
+$ r3-server add-user alice --role editor
+$ r3-server add-user bob --role viewer --totp
 ```
 
 `--role` verilmezse hesap admin olur. `--password` verilmezse komut parolayı sorar. Komut satırından açılan hesabın proxy listesi olmaz; listeyi **Hesaplar** sayfasından veya API'den verin.

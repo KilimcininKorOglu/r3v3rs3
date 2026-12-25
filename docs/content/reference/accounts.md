@@ -61,8 +61,8 @@ The "Accounts" page of the WebUI lists, adds, changes and deletes the accounts. 
 On the command line, `add-user` adds an account. Without `--role`, the account is an admin:
 
 ```bash
-$ r3v3rs3 add-user alice --role editor
-$ r3v3rs3 add-user bob --role viewer --totp
+$ r3-server add-user alice --role editor
+$ r3-server add-user bob --role viewer --totp
 ```
 
 `--role` accepts `admin`, `editor` or `viewer`. The command asks for the password when `--password` is not set. An account from the command line has no proxy list. Set a proxy list on the "Accounts" page or through the admin API.

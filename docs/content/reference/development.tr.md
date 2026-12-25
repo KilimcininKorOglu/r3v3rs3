@@ -22,7 +22,7 @@ git clone https://github.com/KilimcininKorOglu/r3v3rs3
 cd r3v3rs3
 
 # Create an admin account
-cargo run --bin r3v3rs3 -- add-user admin
+cargo run --bin r3-server -- add-user admin
 
 # Start the server
 make run
@@ -48,7 +48,7 @@ trunk serve
 make release
 
 # Start the server
-target/release/r3v3rs3 start
+target/release/r3-server start
 ```
 
 `make release` önce WebUI'ı `r3v3rs3/dist/webui` dizinine, sonra sunucuyu build eder. Sunucu bu dizini derleme sırasında içine gömer. Bu yüzden WebUI önce build edilir.

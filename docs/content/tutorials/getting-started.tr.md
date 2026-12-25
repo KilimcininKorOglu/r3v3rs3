@@ -15,14 +15,14 @@ Bu rehber, kurulu bir r3v3rs3 ile çalışan ilk proxy'nizi kurar. Birkaç dakik
 r3v3rs3 hiç hesap olmadan başlar. Komut satırından bir hesap oluşturun. Komut parolayı sorar, parola en az 8 karakter olmalıdır:
 
 ```bash
-$ r3v3rs3 add-user admin
+$ r3-server add-user admin
 $ password?: ******
 ```
 
 İki faktörlü doğrulama için `--totp` ekleyin. Komut secret'ı bir kez yazar. O anda doğrulama uygulamanıza ekleyin:
 
 ```bash
-$ r3v3rs3 add-user admin --totp
+$ r3-server add-user admin --totp
 $ password?: ******
 
 Use this code to setup your TOTP client:
@@ -34,7 +34,7 @@ EXAMPLECODEEXAMPLECODE
 ## Adım 2: Sunucuyu başlatın
 
 ```bash
-$ r3v3rs3 start
+$ r3-server start
 ```
 
 Yönetim paneli [http://localhost:46492/](http://localhost:46492/) adresinde dinler. Adım 1'deki hesapla giriş yapın.

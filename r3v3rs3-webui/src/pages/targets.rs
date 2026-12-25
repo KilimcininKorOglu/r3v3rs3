@@ -1,5 +1,5 @@
 //! The targets of the deployment platform: the Docker Engine of the server and the servers that
-//! run `r3v3rs3 agent`. An admin adds an agent target and gets its one-time enrollment token with
+//! run `r3-server agent`. An admin adds an agent target and gets its one-time enrollment token with
 //! the commands that start the agent.
 
 use super::Route;

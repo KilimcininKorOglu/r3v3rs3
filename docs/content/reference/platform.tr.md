@@ -824,7 +824,7 @@ Proxy'deki bir değişiklik hemen uygulanır ve deployment gerektirmez. r3v3rs3 
 
 ## Agent hedefleri
 
-Agent hedefi, uygulamaları uzak bir sunucuda çalıştırır. Bu sunucu `r3v3rs3 agent` komutunu çalıştırır. Agent, bu sunucunun (master'ın) agent portuna bağlanır ve master'ın isteklerini kendi Docker Engine'inde çalıştırır. Agent hiçbir port açmaz: master'a kendisi bağlanır ve bir uygulamaya giden her istek bu bağlantı üzerinden gelir. Uzak sunucu NAT arkasında olabilir.
+Agent hedefi, uygulamaları uzak bir sunucuda çalıştırır. Bu sunucu `r3-server agent` komutunu çalıştırır. Agent, bu sunucunun (master'ın) agent portuna bağlanır ve master'ın isteklerini kendi Docker Engine'inde çalıştırır. Agent hiçbir port açmaz: master'a kendisi bağlanır ve bir uygulamaya giden her istek bu bağlantı üzerinden gelir. Uzak sunucu NAT arkasında olabilir.
 
 ### Agent portunu açma
 
@@ -888,7 +888,7 @@ Platform ayarları kaydedilince master agent bağlantılarını kapatır ve agen
 
 ### Agent'a Uzaktan Kendi Başına Güncelleme
 
-Master sunucu yeni bir sürüme güncellendiğinde, güncel `r3v3rs3` çalıştırılabilir ikili dosyasını bağlı agent host'larına itebilir:
+Master sunucu yeni bir sürüme güncellendiğinde, güncel `r3-server` çalıştırılabilir ikili dosyasını bağlı agent host'larına itebilir:
 
 - **Otomatik Güncelleme**: Sürümü master sürümünden eski olan bir agent bağlandığında, master yeni ikili dosyayı çoklu TLS bağlantısı üzerinden otomatik olarak iter. Agent ikili dosyayı alır, diskteki çalıştırılabilir dosyasını yenisiyle değiştirir ve temiz bir şekilde yeniden başlar (systemd aracılığıyla).
 - **Elle Güncelleme**: **Hedefler** sayfasında bir admin, bağlı bir agent satırındaki **Güncelle** butonuna veya eski sürümlü bağlı hedeflerin tümüne en son ikili dosyayı itmek için **Tüm Agent'ları Güncelle** butonuna tıklayabilir.

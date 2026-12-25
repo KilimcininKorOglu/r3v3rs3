@@ -824,7 +824,7 @@ A change of the proxy applies at once and needs no deployment. r3v3rs3 stores it
 
 ## Agent Targets
 
-An agent target runs apps on a remote server. That server runs `r3v3rs3 agent`, which connects to the agent port of this server (the master) and runs the requests of the master on its own Docker Engine. The agent opens no port: it dials the master, and every request to an app comes back through that connection. The remote server can sit behind NAT.
+An agent target runs apps on a remote server. That server runs `r3-server agent`, which connects to the agent port of this server (the master) and runs the requests of the master on its own Docker Engine. The agent opens no port: it dials the master, and every request to an app comes back through that connection. The remote server can sit behind NAT.
 
 ### Enable the Agent Port
 
@@ -888,7 +888,7 @@ When the platform settings are saved, the master closes the agent connections an
 
 ### Agent Remote Self-Upgrade
 
-When the master server is updated to a newer version, it can push the updated `r3v3rs3` executable binary to connected agent hosts:
+When the master server is updated to a newer version, it can push the updated `r3-server` executable binary to connected agent hosts:
 
 - **Automatic Upgrade**: When an agent connects whose version is older than the master's version, the master automatically pushes the new binary over the multiplexed TLS link. The agent receives the binary, replaces its executable on disk, and cleanly restarts (via systemd).
 - **Manual Upgrade**: On the **Targets** page, an admin can click **Upgrade** on an individual connected agent or **Upgrade All Agents** to push the latest binary to all online targets that run an older version.

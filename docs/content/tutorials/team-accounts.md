@@ -30,8 +30,8 @@ An admin always sees every proxy, so an admin cannot have a proxy list. An accou
 Open **Accounts** in the WebUI. Only an admin sees the page. On the command line:
 
 ```bash
-$ r3v3rs3 add-user alice --role editor
-$ r3v3rs3 add-user bob --role viewer --totp
+$ r3-server add-user alice --role editor
+$ r3-server add-user bob --role viewer --totp
 ```
 
 Without `--role` the account is an admin. The command asks for the password when `--password` is not set. An account from the command line has no proxy list; set one on the **Accounts** page or through the API.
