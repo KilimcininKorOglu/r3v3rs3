@@ -8,11 +8,12 @@ use crate::stats;
 use axum::{
     Extension,
     extract::State,
-    http::{HeaderMap, HeaderName, StatusCode, header},
+    http::{HeaderMap, HeaderName, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::CookieJar;
+use r3v3rs3_api::error::Error;
 
 /// The exported metrics with their Prometheus HELP and TYPE lines. They count the traffic of the
 /// whole server, also what a worker process serves.
@@ -85,7 +86,7 @@ pub async fn verify_metrics(
         // The same check as the admin API: a grant from before the last change of the account
         // is refused, and a grant without the edit scope gets the rights of a viewer.
         let Ok((caller, _)) = super::auth::bearer_caller(&state, token).await else {
-            return StatusCode::UNAUTHORIZED.into_response();
+            return AppError::from(Error::Unauthorized).into_response();
         };
         request.extensions_mut().insert(caller);
         return next.run(request).await;
@@ -96,10 +97,10 @@ pub async fn verify_metrics(
                 request.extensions_mut().insert(caller);
                 return next.run(request).await;
             }
-            Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+            Err(_) => return AppError::from(Error::Unauthorized).into_response(),
         }
     }
-    StatusCode::UNAUTHORIZED.into_response()
+    AppError::from(Error::Unauthorized).into_response()
 }
 
 fn format_basic_metrics(out: &mut String, values: &[(&str, u64)]) {
@@ -402,7 +403,11 @@ fn format_system_memory_metrics(
     tag = "metrics",
     operation_id = "get_metrics",
     responses(
-        (status = 200, description = "The metrics in the Prometheus text format.", body = String),
+        (
+            status = 200,
+            description = "The metrics in the Prometheus text format, or the system metrics as JSON when the `Accept` header asks for `application/json`.",
+            content((String = "text/plain"), (serde_json::Value = "application/json"))
+        ),
         super::openapi::ErrorResponses,
     )
 )]
@@ -452,7 +457,7 @@ const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
     tag = "metrics",
     operation_id = "get_grafana_dashboard",
     responses(
-        (status = 200, description = "The ready-to-import Grafana dashboard JSON.", body = String),
+        (status = 200, description = "The ready-to-import Grafana dashboard JSON.", body = serde_json::Value, content_type = "application/json"),
         super::openapi::ErrorResponses,
     )
 )]
