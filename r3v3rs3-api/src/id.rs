@@ -6,6 +6,7 @@ use utoipa::ToSchema;
 #[derive(
     Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ToSchema, schemars::JsonSchema,
 )]
+#[schema(value_type = String)]
 #[schemars(with = "String")]
 pub struct ShortId([u8; 8]);
 
@@ -86,6 +87,15 @@ mod test {
     fn each_new_id_is_different() {
         let ids: std::collections::HashSet<ShortId> = (0..1000).map(|_| ShortId::new()).collect();
         assert_eq!(ids.len(), 1000);
+    }
+
+    /// An id travels as JSON text, so the OpenAPI schema of the clients must name a string.
+    #[test]
+    fn the_schema_of_an_id_is_a_string() {
+        use utoipa::PartialSchema;
+        assert!(serde_json::to_value(ShortId::new()).unwrap().is_string());
+        let schema = serde_json::to_value(ShortId::schema()).unwrap();
+        assert_eq!(schema["type"], "string", "{schema}");
     }
 
     #[test]
