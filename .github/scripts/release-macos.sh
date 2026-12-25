@@ -18,6 +18,9 @@ cd "$(git rev-parse --show-toplevel)"
 TARGETS="x86_64-apple-darwin:10.12 aarch64-apple-darwin:11.0"
 OUT=target/release-macos
 DRAFT_TIMEOUT=${DRAFT_TIMEOUT:-1200}
+# Compiles through cargo-gc when it is installed, like the targets of the Makefile.
+COMPILE=(cargo)
+if command -v cargo-gc >/dev/null 2>&1; then COMPILE=(cargo gc); fi
 
 fail() {
     echo "release-macos: $*" >&2
@@ -53,7 +56,7 @@ check_binary() {
 build_target() {
     local target=$1 minos=$2 bin archive
     rustup target add "$target" >/dev/null
-    MACOSX_DEPLOYMENT_TARGET=$minos cargo build --release --locked -p r3v3rs3-cli --target "$target"
+    MACOSX_DEPLOYMENT_TARGET=$minos "${COMPILE[@]}" build --release --locked -p r3v3rs3-cli --target "$target"
     bin=target/$target/release/r3
     check_binary "$bin" "$minos"
     archive=$OUT/r3-$target.tar.gz
