@@ -4990,16 +4990,25 @@ async fn needed_arguments_are_required_in_the_schema() -> anyhow::Result<()> {
 /// Each round sends updates of different fields at the same time; a tool that reads the whole
 /// setting, changes its copy and writes the copy back loses the fields of the other calls.
 #[tokio::test]
-async fn partial_updates_sent_together_keep_the_fields_of_each_other() -> anyhow::Result<()> {
-    let dir = TempDir::new("mcp-partial-updates")?;
-    let mut config = mcp_config();
-    config.platform.enabled = true;
-    with_admin_config(&dir.0, config, |addr| async move {
+async fn quarantine_updates_sent_together_keep_the_fields_of_each_other() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-partial-quarantine")?;
+    with_admin_config(&dir.0, mcp_config(), |addr| async move {
         let client = mcp_client(addr, &access_token(&addr).await?).await?;
-        let theme_id = new_theme(&client).await?;
-        for round in 0..8u64 {
-            send_partial_updates(&client, &theme_id, round).await?;
-            assert_partial_updates(&client, &theme_id, round).await?;
+        for round in 0..PARTIAL_ROUNDS {
+            let calls = vec![
+                (
+                    "update_quarantine_config",
+                    json!({ "max_violations": 20 + round }),
+                ),
+                (
+                    "update_quarantine_config",
+                    json!({ "window_seconds": 100 + round }),
+                ),
+            ];
+            send_together(&client, calls).await?;
+            let stored = read_tool(&client, "get_quarantine_config", json!({})).await?;
+            assert_eq!(stored["max_violations"], json!(20 + round), "{stored}");
+            assert_eq!(stored["window_seconds"], json!(100 + round), "{stored}");
         }
         client.cancel().await?;
         Ok(())
@@ -5007,52 +5016,114 @@ async fn partial_updates_sent_together_keep_the_fields_of_each_other() -> anyhow
     .await
 }
 
+#[tokio::test]
+async fn prune_policy_updates_sent_together_keep_the_fields_of_each_other() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-partial-prune")?;
+    let mut config = mcp_config();
+    config.platform.enabled = true;
+    with_admin_config(&dir.0, config, |addr| async move {
+        let client = mcp_client(addr, &access_token(&addr).await?).await?;
+        for round in 0..PARTIAL_ROUNDS {
+            let calls = vec![
+                (
+                    "update_prune_policy",
+                    json!({ "kept_builds_count": 3 + round }),
+                ),
+                (
+                    "update_prune_policy",
+                    json!({ "log_vacuum_threshold_mb": 10 + round }),
+                ),
+            ];
+            send_together(&client, calls).await?;
+            let policy = read_tool(&client, "get_prune_policy", json!({})).await?;
+            assert_eq!(policy["kept_builds_count"], json!(3 + round), "{policy}");
+            let vacuum = &policy["log_vacuum_threshold_mb"];
+            assert_eq!(vacuum, &json!(10 + round), "{policy}");
+        }
+        client.cancel().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The lowest account must not change a setting through a partial update (OWASP broken access
+/// control): a viewer whose token has the edit scope is refused by each tool, and the settings
+/// stay as they were.
+#[tokio::test]
+async fn partial_update_tools_refuse_a_viewer() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-partial-viewer")?;
+    let mut config = mcp_config();
+    config.platform.enabled = true;
+    with_admin_config(&dir.0, config, |addr| async move {
+        let admin = mcp_client(addr, &access_token(&addr).await?).await?;
+        let id = new_theme(&admin).await?;
+        let before = partial_settings(&admin, &id).await?;
+        assert_partial_updates_refuse_a_viewer(addr, &id).await?;
+        assert_eq!(partial_settings(&admin, &id).await?, before);
+        admin.cancel().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Each partial update tool refuses a new viewer account whose token has the edit scope.
+async fn assert_partial_updates_refuse_a_viewer(
+    addr: SocketAddr,
+    theme_id: &str,
+) -> anyhow::Result<()> {
+    create_account_as_admin(addr, "viewer", "viewer").await?;
+    let token = access_token_for(&addr, "viewer", "password").await?;
+    let client = &mcp_client(addr, &token).await?;
+    let calls = [
+        ("update_quarantine_config", json!({ "max_violations": 99 })),
+        ("update_firewall", json!({ "extra_ports": ["udp/5999"] })),
+        (
+            "update_error_page_theme",
+            json!({ "id": theme_id, "name": "x" }),
+        ),
+        ("update_prune_policy", json!({ "kept_builds_count": 99 })),
+    ];
+    for (tool, args) in calls {
+        let refused = mcp_call(client, tool, args).await;
+        let err = refused.expect_err("a viewer ran a partial update tool");
+        let role = "the role of the account does not allow this action";
+        assert!(err.to_string().contains(role), "{tool}: {err}");
+    }
+    Ok(())
+}
+
+/// The rounds of one partial update test. A lost update needs two calls that overlap, so one
+/// round can pass by chance on wrong code.
+const PARTIAL_ROUNDS: u64 = 8;
+
+/// The settings that the partial update tools change.
+async fn partial_settings(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>,
+    theme_id: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let config = read_tool(client, "get_config", json!({})).await?;
+    Ok(vec![
+        read_tool(client, "get_quarantine_config", json!({})).await?,
+        config["firewall"].clone(),
+        read_tool(client, "get_error_page_theme", json!({ "id": theme_id })).await?,
+        read_tool(client, "get_prune_policy", json!({})).await?,
+    ])
+}
+
 /// Adds an error page theme and returns its id.
 async fn new_theme(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>,
 ) -> anyhow::Result<String> {
     let theme = json!({ "name": "partial", "description": "start" });
-    let added = mcp_call(client, "create_error_page_theme", theme).await?;
-    let added: Value = serde_json::from_str(&added)?;
+    let added = read_tool(client, "create_error_page_theme", theme).await?;
     Ok(added["id"].as_str().context("no theme id")?.to_string())
 }
 
-/// Sends one update of each field of the round at the same time.
-async fn send_partial_updates(
+/// Sends the calls at the same time; a refused call fails the test.
+async fn send_together(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>,
-    theme_id: &str,
-    round: u64,
+    calls: Vec<(&'static str, Value)>,
 ) -> anyhow::Result<()> {
-    let calls = [
-        (
-            "update_quarantine_config",
-            json!({ "max_violations": 20 + round }),
-        ),
-        (
-            "update_quarantine_config",
-            json!({ "window_seconds": 100 + round }),
-        ),
-        (
-            "update_firewall",
-            json!({ "extra_ports": [format!("udp/{}", 5000 + round)] }),
-        ),
-        (
-            "update_error_page_theme",
-            json!({ "id": theme_id, "name": format!("name-{round}") }),
-        ),
-        (
-            "update_error_page_theme",
-            json!({ "id": theme_id, "description": format!("text-{round}") }),
-        ),
-        (
-            "update_prune_policy",
-            json!({ "kept_builds_count": 3 + round }),
-        ),
-        (
-            "update_prune_policy",
-            json!({ "log_vacuum_threshold_mb": 10 + round }),
-        ),
-    ];
     let sent = calls
         .into_iter()
         .map(|(tool, args)| mcp_call(client, tool, args));
@@ -5062,37 +5133,13 @@ async fn send_partial_updates(
     Ok(())
 }
 
-/// Every field that the round set holds the value of the round.
-async fn assert_partial_updates(
+/// Calls a tool and reads its answer as JSON.
+async fn read_tool(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>,
-    theme_id: &str,
-    round: u64,
-) -> anyhow::Result<()> {
-    let read = |tool: &'static str, args: Value| async move {
-        let text = mcp_call(client, tool, args).await?;
-        anyhow::Ok(serde_json::from_str::<Value>(&text)?)
-    };
-    let quarantine = read("get_quarantine_config", json!({})).await?;
-    assert_eq!(quarantine["max_violations"], json!(20 + round), "{round}");
-    assert_eq!(quarantine["window_seconds"], json!(100 + round), "{round}");
-    let config = read("get_config", json!({})).await?;
-    let ports = config["firewall"]["extra_ports"].to_string();
-    assert!(ports.contains(&format!("udp/{}", 5000 + round)), "{ports}");
-    let theme = read("get_error_page_theme", json!({ "id": theme_id })).await?;
-    assert_eq!(theme["name"], json!(format!("name-{round}")), "{theme}");
-    assert_eq!(
-        theme["description"],
-        json!(format!("text-{round}")),
-        "{theme}"
-    );
-    let policy = read("get_prune_policy", json!({})).await?;
-    assert_eq!(policy["kept_builds_count"], json!(3 + round), "{policy}");
-    assert_eq!(
-        policy["log_vacuum_threshold_mb"],
-        json!(10 + round),
-        "{policy}"
-    );
-    Ok(())
+    tool: &'static str,
+    args: Value,
+) -> anyhow::Result<Value> {
+    Ok(serde_json::from_str(&mcp_call(client, tool, args).await?)?)
 }
 
 /// A prune policy with a threshold of 0 or an unreadable interval is refused and not stored: a

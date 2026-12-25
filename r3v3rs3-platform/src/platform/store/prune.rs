@@ -123,3 +123,59 @@ impl PlatformStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database file under the temporary directory, removed after the test.
+    struct TempDb(std::path::PathBuf);
+
+    impl TempDb {
+        fn new() -> Self {
+            let unique = hex::encode(rand::random::<[u8; 8]>());
+            Self(std::env::temp_dir().join(format!("r3v3rs3-prune-policy-{unique}.db")))
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A prune run reads the policy at its start and reports its results at its end. It does
+    /// not configure: the settings that were saved while it ran must stay.
+    #[tokio::test]
+    async fn the_results_of_a_prune_run_keep_the_settings_saved_meanwhile() -> anyhow::Result<()> {
+        let db = TempDb::new();
+        let store = PlatformStore::open(&db.0).await?;
+        let at_start = PrunePolicy {
+            kept_builds_count: Some(3),
+            ..Default::default()
+        };
+        store.save_prune_policy(&at_start).await?;
+        let saved_meanwhile = PrunePolicy {
+            kept_builds_count: Some(7),
+            interval: "12h".to_string(),
+            ..Default::default()
+        };
+        store.save_prune_policy(&saved_meanwhile).await?;
+
+        let results = PrunePolicy {
+            last_pruned_at: Some(1_700_000_000),
+            last_pressure_pruned_at: Some(1_700_000_001),
+            last_reclaimed_bytes: Some(4096),
+            ..at_start
+        };
+        store.save_prune_stats(&results).await?;
+
+        let stored = store.get_prune_policy().await?;
+        assert_eq!(stored.kept_builds_count, Some(7));
+        assert_eq!(stored.interval, "12h");
+        assert_eq!(stored.last_pruned_at, Some(1_700_000_000));
+        assert_eq!(stored.last_pressure_pruned_at, Some(1_700_000_001));
+        assert_eq!(stored.last_reclaimed_bytes, Some(4096));
+        Ok(())
+    }
+}
