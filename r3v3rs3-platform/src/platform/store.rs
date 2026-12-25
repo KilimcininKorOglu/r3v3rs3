@@ -1169,7 +1169,9 @@ impl PlatformStore {
 
     /// Ends the deployments that a stopped server left unfinished, and returns them.
     pub async fn fail_unfinished(&self, now: u64) -> anyhow::Result<Vec<UnfinishedDeployment>> {
-        let mut tx = self.pool.begin().await?;
+        // It reads before it writes, so it takes the write lock first. Otherwise it fails at once
+        // when another connection writes, such as the old server process of an upgrade.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let rows = sqlx::query(
             "SELECT d.id, d.app_id, d.trigger, a.name FROM deployments d
                 JOIN apps a ON a.id = d.app_id
@@ -2135,6 +2137,27 @@ mod tests {
         assert_eq!(entry.status, DeploymentStatus::Failed);
         assert_eq!(entry.finished_at, Some(8));
         assert!(store.running_deployments().await?.is_empty());
+        Ok(())
+    }
+
+    /// The platform of a new server process starts while the old process of an upgrade can still
+    /// write. The start must wait for that write and must not fail.
+    #[tokio::test]
+    async fn a_restart_waits_for_another_writer() -> anyhow::Result<()> {
+        let (store, _path) = store().await?;
+        let shop = app("abc-def", "shop");
+        store.insert_app(&shop).await?;
+        let deployment = new_deployment("fff-bcd", &shop, &[]);
+        store.insert_deployment(&deployment).await?;
+
+        let other = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut start = std::pin::pin!(store.fail_unfinished(8));
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut start).await;
+        assert!(early.is_err(), "the start did not wait for the other write");
+        other.commit().await?;
+        assert_eq!(start.await?.len(), 1);
+        let entry = store.deployment(deployment.id).await?.context("entry")?;
+        assert_eq!(entry.status, DeploymentStatus::Failed);
         Ok(())
     }
 
