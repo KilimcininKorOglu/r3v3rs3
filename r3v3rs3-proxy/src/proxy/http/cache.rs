@@ -157,8 +157,10 @@ impl HttpCache {
     pub fn invalidate_target(&self, key: &str, host: &str, path: &str) {
         self.invalidate_key(key);
         if !host.is_empty() && !path.is_empty() {
-            self.invalidate_key(&format!("http {host} {path}"));
-            self.invalidate_key(&format!("https {host} {path}"));
+            // Every protocol that a request key can start with, and the key of older releases.
+            for proto in ["http", "https", "h3"] {
+                self.invalidate_key(&format!("{proto} {host} {path}"));
+            }
             self.invalidate_key(&format!("{host} {path}"));
         }
     }
@@ -1768,6 +1770,28 @@ mod tests {
         assert!(cache.entries.get("http example.com /resource").is_none());
         assert!(cache.entries.get("example.com /resource").is_none());
         assert!(cache.entries.get("https example.com /other").is_some());
+    }
+
+    /// A successful unsafe request invalidates the stored responses of its target URI (RFC 9111
+    /// section 4.4). The key of a request starts with its protocol, so the response that an
+    /// HTTP/3 client stored must go too, and a write over HTTP/3 must reach the other keys.
+    #[test]
+    fn an_unsafe_request_invalidates_the_http3_entry_too() {
+        let cache = HttpCache::new(CacheConfig::default(), None);
+        let keys = [
+            "h3 example.com /resource",
+            "https example.com /resource",
+            "http example.com /resource",
+        ];
+        for written in keys {
+            for key in keys {
+                cache.entries.insert(key.into(), Arc::new(stored_entry()));
+            }
+            cache.invalidate_target(written, "example.com", "/resource");
+            for key in keys {
+                assert!(cache.entries.get(key).is_none(), "{key} after {written}");
+            }
+        }
     }
 
     /// A 304 answer updates the stored header fields, also `Vary` (RFC 9111 sections 3.2 and
