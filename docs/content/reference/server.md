@@ -148,6 +148,8 @@ Stream prioritization can be managed directly from the WebUI:
 - `r3v3rs3_process_open_fds`, `r3v3rs3_process_max_fds`: open and maximum allowed file descriptors.
 - `r3v3rs3_process_resident_memory_bytes`, `r3v3rs3_process_virtual_memory_bytes`: resident and virtual memory usage in bytes.
 - `r3v3rs3_event_loop_lag_seconds`: current Tokio event loop latency in seconds.
+- `r3v3rs3_admin_requests_total`: the requests of the admin API, labeled by method (`method="..."`), route (`route="..."`) and status class (`status="2xx"` to `"5xx"`). The route is the route template (`/api/apps/{id}`), never the path of the request, and a method that the API does not use is `other`. A request that matches no route (a WebUI file, an unknown path) is not counted.
+- `r3v3rs3_admin_request_duration_seconds`: the time until an admin API response starts, as a histogram labeled by method and route with the same buckets (`0.005s` to `10s`), sum, and count. An account with a proxy list gets no series of these two metrics.
 
 Sending `Accept: application/json` returns the system self-monitoring metrics as a JSON object.
 

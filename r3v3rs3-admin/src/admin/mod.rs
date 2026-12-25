@@ -98,6 +98,7 @@ mod platform;
 mod ports;
 mod proxies;
 mod quarantine;
+mod request_metrics;
 mod security_headers;
 pub mod static_file;
 mod store;
@@ -444,6 +445,7 @@ fn admin_router(app_state: AppState) -> anyhow::Result<Router> {
         // layer, and inside the request id layer, which adds the id to the JSON it produces.
         .layer(middleware::from_fn(map_extractor_rejections))
         .layer(middleware::from_fn(request_id_middleware))
+        .layer(middleware::from_fn(request_metrics::record))
         .layer(stopping)
         .layer(CompressionLayer::new())
         // Every admin response carries the config of the server, so no cache may keep it. The

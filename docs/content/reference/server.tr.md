@@ -148,6 +148,8 @@ Akış önceliklendirmesi doğrudan WebUI üzerinden yönetilebilir:
 - `r3v3rs3_process_open_fds`, `r3v3rs3_process_max_fds`: açık ve izin verilen maksimum dosya tanımlayıcı (fd) sayısı.
 - `r3v3rs3_process_resident_memory_bytes`, `r3v3rs3_process_virtual_memory_bytes`: bayt cinsinden yerleşik (RSS) ve sanal bellek kullanımı.
 - `r3v3rs3_event_loop_lag_seconds`: saniye cinsinden anlık Tokio event loop gecikmesi.
+- `r3v3rs3_admin_requests_total`: yönetim API'sine gelen istekler; method (`method="..."`), route (`route="..."`) ve durum sınıfı (`status="2xx"` ile `"5xx"` arası) etiketleriyle. Route, isteğin yolu değil route şablonudur (`/api/apps/{id}`). API'nin kullanmadığı bir method `other` olarak sayılır. Hiçbir route ile eşleşmeyen istek (bir WebUI dosyası, bilinmeyen bir yol) sayılmaz.
+- `r3v3rs3_admin_request_duration_seconds`: yönetim API'sinde yanıtın başlamasına kadar geçen süre; method ve route etiketli histogram, aynı bucket'lar (`0.005s` ile `10s` arası), toplam ve sayı ile. Proxy listesi olan bir hesap bu iki metriğin serilerini almaz.
 
 `Accept: application/json` başlığı gönderildiğinde sistem öz izleme (self-monitoring) metrikleri JSON formatında döner.
 

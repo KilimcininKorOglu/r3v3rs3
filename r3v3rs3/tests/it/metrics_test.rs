@@ -86,6 +86,88 @@ async fn the_metrics_need_a_session_or_a_bearer_token() -> anyhow::Result<()> {
     .await
 }
 
+/// The metrics text that the session reads.
+async fn scrape(client: &Client, addr: &SocketAddr, cookie: &str) -> anyhow::Result<String> {
+    let url = format!("http://{addr}/api/metrics");
+    let res = client.get(url).header("cookie", cookie).send().await?;
+    Ok(res.error_for_status()?.text().await?)
+}
+
+/// The value of the series with exactly this name and these labels.
+fn series(body: &str, name_and_labels: &str) -> Option<u64> {
+    let prefix = format!("{name_and_labels} ");
+    let line = body.lines().find(|line| line.starts_with(&prefix))?;
+    line[prefix.len()..].parse().ok()
+}
+
+/// An operator must see the call volume, the error rate and the latency of every admin API
+/// endpoint. The label is the route template of the router, so the requests for two IDs are
+/// one series. The `+Inf` bucket of a histogram equals its count (Prometheus exposition
+/// format, histograms).
+#[tokio::test]
+async fn the_admin_api_requests_are_counted_by_route_template() -> anyhow::Result<()> {
+    let dir = TempDir::new("metrics-admin-routes")?;
+    with_admin(&dir.0, |addr| async move {
+        let client = Client::new();
+        let cookie = sign_in(&addr).await?;
+        for id in ["abc-def", "ghi-jkl"] {
+            let url = format!("http://{addr}/api/proxies/{id}");
+            let res = client.get(url).header("cookie", &cookie).send().await?;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        let body = scrape(&client, &addr, &cookie).await?;
+        let labels = "method=\"GET\",route=\"/api/proxies/{id}\"";
+        let missing = series(
+            &body,
+            &format!("r3v3rs3_admin_requests_total{{{labels},status=\"4xx\"}}"),
+        );
+        assert!(missing >= Some(2), "the 404 answers: {missing:?}");
+        let name = "r3v3rs3_admin_request_duration_seconds";
+        let count = series(&body, &format!("{name}_count{{{labels}}}"));
+        assert!(count >= Some(2), "the durations: {count:?}");
+        let all = series(&body, &format!("{name}_bucket{{{labels},le=\"+Inf\"}}"));
+        assert_eq!(all, count);
+        assert!(!body.contains("abc-def") && !body.contains("ghi-jkl"));
+        Ok(())
+    })
+    .await
+}
+
+/// The attack: a client sends paths and methods of its own to create a series for each (the
+/// memory of the server and of Prometheus grows without a limit), or a path holds a secret that
+/// a reader of the metrics must not see. A path that matches no route creates no series, a
+/// path value never becomes a label, and an unknown method has one label.
+#[tokio::test]
+async fn a_client_cannot_create_admin_api_series() -> anyhow::Result<()> {
+    let dir = TempDir::new("metrics-admin-hostile")?;
+    with_admin(&dir.0, |addr| async move {
+        let client = Client::new();
+        let cookie = sign_in(&addr).await?;
+        let method = reqwest::Method::from_bytes(b"BREW9X")?;
+        let unknown = [
+            (reqwest::Method::GET, "/api/no-such-route-token9x7"),
+            (reqwest::Method::GET, "/api/proxies/secret9x7"),
+            (method, "/api/ports"),
+        ];
+        for (method, path) in unknown {
+            let url = format!("http://{addr}{path}");
+            let request = client.request(method, url).header("cookie", &cookie);
+            request.send().await?;
+        }
+
+        let body = scrape(&client, &addr, &cookie).await?;
+        for token in ["token9x7", "secret9x7", "BREW9X"] {
+            assert!(!body.contains(token), "the metrics hold {token}");
+        }
+        let other =
+            "r3v3rs3_admin_requests_total{method=\"other\",route=\"/api/ports\",status=\"4xx\"}";
+        assert!(series(&body, other) >= Some(1), "the unknown method");
+        Ok(())
+    })
+    .await
+}
+
 /// Checks that a request without credentials and a request with an unknown Bearer token are
 /// unauthorized.
 async fn check_unauthorized(client: &Client, url: &str) -> anyhow::Result<()> {

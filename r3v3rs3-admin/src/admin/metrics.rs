@@ -1,5 +1,6 @@
-//! The Prometheus metrics of the proxy. An admin session or an MCP Bearer token reads them, so a
-//! scrape job can use `bearer_token` while the WebUI uses its cookie.
+//! The Prometheus metrics of the proxy and of the admin API (`request_metrics`). An admin session
+//! or an MCP Bearer token reads them, so a scrape job can use `bearer_token` while the WebUI uses
+//! its cookie.
 
 use super::{AppError, AppState};
 use crate::accounts::Caller;
@@ -133,7 +134,7 @@ fn format_upstream_error_metrics(out: &mut String) {
     }
 }
 
-fn escape_label_value(s: &str) -> String {
+pub(super) fn escape_label_value(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
@@ -430,6 +431,7 @@ pub async fn metrics(
     format_latency_quantile_metrics(&mut out);
     format_tls_handshake_histogram_metrics(&mut out);
     format_tls_handshake_quantile_metrics(&mut out);
+    super::request_metrics::format(&mut out, visible.is_none());
     format_system_metrics(&mut out, &sys);
     Ok((
         [(
