@@ -5,7 +5,8 @@ use crate::id::ShortId;
 use serde_derive::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
-use utoipa::ToSchema;
+use utoipa::openapi::{ObjectBuilder, RefOr, Schema, Type};
+use utoipa::{PartialSchema, ToSchema};
 
 fn default_true() -> bool {
     true
@@ -43,7 +44,7 @@ impl WebhookEventCategory {
 }
 
 /// One event type that r3v3rs3 can publish to outbound webhooks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WebhookEvent {
     // Deployment events
     DeploySuccess,
@@ -262,6 +263,21 @@ impl<'de> serde::Deserialize<'de> for WebhookEvent {
         WebhookEvent::from_str(&s).map_err(serde::de::Error::custom)
     }
 }
+
+/// The schema names the events as they travel (`deploy.success`), not as the Rust variants.
+impl PartialSchema for WebhookEvent {
+    fn schema() -> RefOr<Schema> {
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .description(Some(
+                "One event type that r3v3rs3 can publish to outbound webhooks.",
+            ))
+            .enum_values(Some(Self::ALL.map(|event| event.as_str())))
+            .into()
+    }
+}
+
+impl ToSchema for WebhookEvent {}
 
 /// A configured outbound webhook endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -589,6 +605,16 @@ mod tests {
         for url in ["not a url path-token", "mailto:path-token", ""] {
             assert_eq!(url_origin(url), "invalid URL");
         }
+    }
+
+    /// A client picks the events from the enum of the OpenAPI schema, so each value there must be
+    /// one that the API accepts, and no event may be missing.
+    #[test]
+    fn the_schema_names_every_event_as_it_travels() {
+        let schema = serde_json::to_value(WebhookEvent::schema()).unwrap();
+        assert_eq!(schema["type"], "string", "{schema}");
+        let named: Vec<WebhookEvent> = serde_json::from_value(schema["enum"].clone()).unwrap();
+        assert_eq!(named, WebhookEvent::ALL);
     }
 
     #[test]
