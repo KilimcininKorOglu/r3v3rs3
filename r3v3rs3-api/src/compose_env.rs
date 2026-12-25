@@ -1,6 +1,6 @@
 //! Automatic Docker Compose and application environment variable template resolver and secret generator.
 
-use crate::platform::EnvEntry;
+use crate::platform::{EnvEntry, parse_env_value};
 use serde_derive::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -191,21 +191,21 @@ fn process_template_line(
 
     let key = key_str.trim();
     let is_secret = is_secret_key(key);
-    let val_trimmed = val_str.trim();
-    let needs_generation = is_secret && (is_empty_or_placeholder(val_trimmed) || overwrite);
-
-    let (final_val, generated_key) = if needs_generation {
-        let secret_val = generator(key);
-        (secret_val, Some(key.to_string()))
-    } else {
-        (extract_clean_value(val_trimmed), None)
-    };
+    let value = parse_env_value(val_str);
+    let needs_generation = is_secret && (is_empty_or_placeholder(&value) || overwrite);
 
     let Ok(env_key) = key.parse() else {
         return (line.to_string(), None, None);
     };
 
-    let new_line = format!("{prefix}{key}={final_val}");
+    // A line that keeps its value stays as it was written, with its quotes and its comment.
+    let (new_line, final_val, generated_key) = if needs_generation {
+        let secret_val = generator(key);
+        let new_line = format!("{prefix}{key}={secret_val}");
+        (new_line, secret_val, Some(key.to_string()))
+    } else {
+        (line.to_string(), value, None)
+    };
     let entry = EnvEntry {
         key: env_key,
         value: Some(final_val),
@@ -213,20 +213,6 @@ fn process_template_line(
     };
 
     (new_line, Some(entry), generated_key)
-}
-
-fn extract_clean_value(val_str: &str) -> String {
-    if (val_str.starts_with('"') && val_str.ends_with('"') && val_str.len() >= 2)
-        || (val_str.starts_with('\'') && val_str.ends_with('\'') && val_str.len() >= 2)
-    {
-        val_str[1..val_str.len() - 1].to_string()
-    } else {
-        val_str
-            .split_once(" #")
-            .map_or(val_str, |(v, _)| v)
-            .trim()
-            .to_string()
-    }
 }
 
 /// Resolves a slice of `EnvEntry`, generating values for missing or placeholder secrets.
@@ -308,6 +294,38 @@ EXISTING_KEY=secret_preserved
         assert!(resolved.contains("APP_SECRET=gen_APP_SECRET"));
         assert!(resolved.contains("EXISTING_KEY=secret_preserved"));
         assert_eq!(entries.len(), 4);
+    }
+
+    /// A known placeholder is no password, whatever quotes or comment stand around it: an app
+    /// that starts with `changeme` is open to everybody who read the template. A value that the
+    /// person set stays, and its line can be used again without a change of the value.
+    #[test]
+    fn a_placeholder_with_a_comment_gets_a_secret() {
+        for line in [
+            "DB_PASSWORD=changeme # local",
+            r#"DB_PASSWORD="changeme" # local"#,
+            "DB_PASSWORD='changeme' # local",
+            "DB_PASSWORD= # set me",
+            r#"DB_PASSWORD="" # set me"#,
+        ] {
+            let (resolved, entries, generated) =
+                resolve_env_template(line, false, |_| "generated".to_string());
+            assert_eq!(generated, ["DB_PASSWORD"], "{line}");
+            assert_eq!(resolved, "DB_PASSWORD=generated", "{line}");
+            assert_eq!(entries[0].value.as_deref(), Some("generated"), "{line}");
+        }
+
+        for (line, value) in [
+            (r#"DB_PASSWORD="my # pass" # mine"#, "my # pass"),
+            (r#"TITLE="My App" # shown"#, "My App"),
+            ("export TITLE='a$b'", "a$b"),
+        ] {
+            let (resolved, entries, generated) =
+                resolve_env_template(line, false, |_| "generated".to_string());
+            assert!(generated.is_empty(), "{line}");
+            assert_eq!(resolved, line);
+            assert_eq!(entries[0].value.as_deref(), Some(value), "{line}");
+        }
     }
 
     #[test]

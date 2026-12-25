@@ -1561,23 +1561,77 @@ pub fn parse_env_file(content: &str) -> Vec<(EnvKey, String)> {
         let Ok(key) = key_str.parse::<EnvKey>() else {
             continue;
         };
-        let val = parse_env_value(val_str.trim());
-        vars.push((key, val));
+        vars.push((key, parse_env_value(val_str)));
     }
     vars
 }
 
-fn parse_env_value(val: &str) -> String {
-    if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
-        || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
-    {
-        val[1..val.len() - 1].to_string()
-    } else {
-        val.split_once(" #")
-            .map_or(val, |(v, _)| v)
+/// The value of a `.env` line, from the text after its `=`: without the quotes around it and
+/// without an inline comment. A `#` starts a comment only after a space or a closing quote.
+pub(crate) fn parse_env_value(raw: &str) -> String {
+    quoted_env_value(raw.trim()).unwrap_or_else(|| {
+        raw.match_indices('#')
+            .find(|(at, _)| raw[..*at].ends_with(char::is_whitespace))
+            .map_or(raw, |(at, _)| &raw[..at])
             .trim()
             .to_string()
+    })
+}
+
+/// The text between the quotes of a quoted value, or `None` for a value without them.
+fn quoted_env_value(value: &str) -> Option<String> {
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let body = &value[1..];
+    let end = closing_quote(body, quote)
+        .filter(|end| {
+            let rest = body[end + 1..].trim_start();
+            rest.is_empty() || rest.starts_with('#')
+        })
+        // A quote inside the value that no backslash marks: the last one closes the value.
+        .or_else(|| body.strip_suffix(quote).map(str::len))?;
+    let inner = &body[..end];
+    Some(if quote == '"' {
+        unescape_env_value(inner)
+    } else {
+        inner.to_string()
+    })
+}
+
+/// The position of the first `quote` that ends the value. Only a double-quoted value has
+/// escapes.
+fn closing_quote(body: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (at, c) in body.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote == '"' {
+            escaped = true;
+        } else if c == quote {
+            return Some(at);
+        }
     }
+    None
+}
+
+/// Replaces the escapes of a double-quoted value. An unknown escape stays as it is.
+fn unescape_env_value(text: &str) -> String {
+    let mut value = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            value.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => value.push('\n'),
+            Some('r') => value.push('\r'),
+            Some('t') => value.push('\t'),
+            Some(escaped @ ('"' | '\\')) => value.push(escaped),
+            Some(other) => value.extend(['\\', other]),
+            None => value.push('\\'),
+        }
+    }
+    value
 }
 
 impl AppSpec {
@@ -3925,6 +3979,37 @@ EMPTY_VAL=
         assert_eq!(vars[3].1, "another-secret");
         assert_eq!(vars[4].0.as_str(), "EMPTY_VAL");
         assert_eq!(vars[4].1, "");
+    }
+
+    /// The `.env` syntax of Docker Compose: an inline comment follows a space or a closing quote,
+    /// a `#` inside quotes or inside a word belongs to the value, double quotes know escapes and
+    /// single quotes are literal.
+    #[test]
+    fn a_quoted_env_value_can_have_an_inline_comment() {
+        for (line, value) in [
+            (
+                r#"A="postgres://u:p@host/db" # production"#,
+                "postgres://u:p@host/db",
+            ),
+            ("A=\"value\"# comment", "value"),
+            ("A='value' # it's a comment", "value"),
+            (r#"A="value" # say "hi""#, "value"),
+            (r#"A="a # b" # comment"#, "a # b"),
+            (r#"A="say \"hi\" # now" # comment"#, r#"say "hi" # now"#),
+            (r#"A="line 1\nline 2""#, "line 1\nline 2"),
+            (r#"A="C:\\data""#, r"C:\data"),
+            (r"A='line 1\nline 2'", r"line 1\nline 2"),
+            ("A=pass#word", "pass#word"),
+            ("A=#ff0000", "#ff0000"),
+            ("A= # only a comment", ""),
+            ("A=value\t# comment", "value"),
+            (r#"A="" # empty"#, ""),
+            (r#"A=""#, "\""),
+        ] {
+            let vars = parse_env_file(line);
+            assert_eq!(vars.len(), 1, "{line}");
+            assert_eq!(vars[0].1, value, "{line}");
+        }
     }
 
     #[test]

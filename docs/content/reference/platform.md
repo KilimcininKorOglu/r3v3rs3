@@ -301,7 +301,7 @@ An app can also load environment variables directly from a `.env` file in a Git 
 - In the app form, specify the **Config File Path** (e.g. `.env` or `config/production.env`), or configure `git_config` in `AppSpec`.
 - For Git and Compose apps, the file is read from the app's repository checkout by default. You can optionally specify a dedicated **Config Repository** and **Config Branch**.
 - For Image apps, specify both the repository URL and the file path.
-- The file supports standard `.env` format, including comments (`#`), quotes, and `export` prefixes.
+- The file supports standard `.env` format, including comments (`#`), quotes, and `export` prefixes. An inline comment starts with a `#` after a space or after the closing quote. A `#` inside quotes belongs to the value. Double quotes know the escapes `\n`, `\r`, `\t`, `\"` and `\\`; text in single quotes stays as it is.
 - The file must be a regular file of at most 1 MiB. The path can be a symbolic link only when its target stays inside the repository. Otherwise the deployment fails.
 - Explicit panel environment variables override variables loaded from the Git repository, allowing panel-managed secrets to take precedence over repository defaults.
 
