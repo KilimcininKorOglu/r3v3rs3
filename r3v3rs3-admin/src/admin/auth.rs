@@ -667,6 +667,7 @@ pub async fn get_passkey_challenge(
     request_body = PasskeyRegisterRequest,
     responses(
         (status = 200, description = "The passkey is registered."),
+        super::openapi::ErrorResponses,
         (status = 400, description = "The passkey details, the current password or the TOTP code are invalid.", body = ErrorMessage),
         (status = 401, description = "Unauthorized.", body = ErrorMessage),
         (status = 403, description = "The request signed in with a token, not with a session.", body = ErrorMessage),
@@ -728,6 +729,7 @@ pub async fn register_passkey(
     request_body = Reauthentication,
     responses(
         (status = 200, description = "The passkey is deleted."),
+        super::openapi::ErrorResponses,
         (status = 400, description = "The current password or the TOTP code is invalid.", body = ErrorMessage),
         (status = 401, description = "Unauthorized.", body = ErrorMessage),
         (status = 403, description = "The request signed in with a token, not with a session.", body = ErrorMessage),

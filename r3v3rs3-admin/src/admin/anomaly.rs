@@ -370,7 +370,7 @@ async fn dispatch_anomaly_webhook(state: &AppState, alert: &AnomalyAlert) {
     operation_id = "get_system_anomalies",
     responses(
         (status = 200, description = "Current anomaly detection snapshot.", body = SystemAnomaliesSnapshot),
-        (status = 401, description = "Unauthorized.")
+        super::openapi::ErrorResponses
     )
 )]
 pub async fn get_snapshot(
@@ -414,7 +414,7 @@ pub async fn get_snapshot(
     operation_id = "get_anomaly_rules",
     responses(
         (status = 200, description = "Current anomaly alert rules.", body = AnomalyAlertRules),
-        (status = 401, description = "Unauthorized.")
+        super::openapi::ErrorResponses
     )
 )]
 pub async fn get_rules(
@@ -439,8 +439,7 @@ pub async fn get_rules(
     request_body = AnomalyAlertRules,
     responses(
         (status = 200, description = "Anomaly alert rules updated.", body = AnomalyAlertRules),
-        (status = 400, description = "Invalid anomaly alert rules."),
-        (status = 401, description = "Unauthorized.")
+        super::openapi::ErrorResponses
     )
 )]
 pub async fn update_rules(
@@ -475,7 +474,7 @@ pub async fn update_rules(
     operation_id = "dismiss_anomalies",
     responses(
         (status = 200, description = "Active anomalies dismissed."),
-        (status = 401, description = "Unauthorized.")
+        super::openapi::ErrorResponses
     )
 )]
 pub async fn dismiss(

@@ -1637,7 +1637,10 @@ async fn record_token_failure(state: &AppState, ip: IpAddr) {
     path = "/sessions",
     tag = "mcp",
     operation_id = "list_mcp_sessions",
-    responses((status = 200, description = "The active MCP sessions.", body = Vec<McpSession>))
+    responses(
+        (status = 200, description = "The active MCP sessions.", body = Vec<McpSession>),
+        super::openapi::ErrorResponses
+    )
 )]
 pub async fn list_mcp_sessions(
     State(state): State<AppState>,
@@ -1658,7 +1661,7 @@ pub async fn list_mcp_sessions(
     params(("id" = String, Path, description = "The session id to revoke")),
     responses(
         (status = 200, description = "Session revoked successfully."),
-        (status = 404, description = "Session not found.")
+        super::openapi::ErrorResponses
     )
 )]
 pub async fn revoke_mcp_session(

@@ -403,7 +403,7 @@ fn format_system_memory_metrics(
     operation_id = "get_metrics",
     responses(
         (status = 200, description = "The metrics in the Prometheus text format.", body = String),
-        (status = 401, description = "No active admin session or Bearer token."),
+        super::openapi::ErrorResponses,
     )
 )]
 pub async fn metrics(
@@ -453,7 +453,7 @@ const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
     operation_id = "get_grafana_dashboard",
     responses(
         (status = 200, description = "The ready-to-import Grafana dashboard JSON.", body = String),
-        (status = 401, description = "No active admin session or Bearer token."),
+        super::openapi::ErrorResponses,
     )
 )]
 pub async fn grafana_dashboard(

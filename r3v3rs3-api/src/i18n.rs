@@ -497,6 +497,19 @@ mod tests {
         }
     }
 
+    /// The OpenAPI document lists `ERROR_STATUSES` for every operation, so a client knows each
+    /// status that an error can carry. A status that is missing there is missing in the document.
+    #[test]
+    fn every_error_status_is_listed() {
+        for error in all_errors() {
+            let status = error.status_code();
+            assert!(
+                crate::error::ERROR_STATUSES.contains(&status),
+                "{status} of {error:?}"
+            );
+        }
+    }
+
     #[test]
     fn every_error_has_a_message() {
         for locale in Locale::ALL {

@@ -530,6 +530,41 @@ fn check_probes_are_public(document: &Value) {
     }
 }
 
+/// A client reads the answers of an operation from its `responses` (OpenAPI 3.1, Responses
+/// Object: the document should cover the known errors). An operation that asks for a session
+/// can answer with every status of an API error: a conflict is 409, a body over the limit 413,
+/// a banned address 429, a failed service 502 or 503. Each must be there with the error schema.
+fn check_error_statuses(document: &Value) {
+    let paths = document["paths"].as_object().expect("paths is an object");
+    let operations = paths.iter().flat_map(|(path, item)| {
+        HTTP_METHODS
+            .iter()
+            .filter_map(move |method| Some((path, *method, item.get(*method)?)))
+    });
+    let mut checked = 0;
+    let mut missing = Vec::new();
+    for (path, method, operation) in operations {
+        // The consent page answers a browser with HTML, not with the error schema.
+        if operation["security"] == serde_json::json!([{}]) || path == "/oauth/authorize" {
+            continue;
+        }
+        checked += 1;
+        // 415 and 422 are the answers of a request body that the server could not read.
+        for status in r3v3rs3_api::error::ERROR_STATUSES
+            .into_iter()
+            .chain([415, 422])
+        {
+            let schema = &operation["responses"][status.to_string()]["content"]["application/json"]
+                ["schema"]["$ref"];
+            if schema != "#/components/schemas/ErrorMessage" {
+                missing.push(format!("{method} {path} {status}"));
+            }
+        }
+    }
+    assert!(checked > 250, "checked only {checked} operations");
+    assert!(missing.is_empty(), "undocumented: {missing:#?}");
+}
+
 fn check_document(document: &Value) {
     let expected = OPERATIONS
         .iter()
@@ -560,6 +595,7 @@ fn check_document(document: &Value) {
     // The name is the panel's own, so the proxy can keep it away from the apps.
     assert_eq!(session["name"], "r3v3rs3_token");
     check_probes_are_public(document);
+    check_error_statuses(document);
 
     let mut references = Vec::new();
     collect_references(document, &mut references);

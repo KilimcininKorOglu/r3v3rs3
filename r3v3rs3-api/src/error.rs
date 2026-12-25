@@ -675,6 +675,10 @@ pub enum Error {
     CtEntryNotFound { id: String },
 }
 
+/// Every HTTP status that [`Error::status_code`] returns. The OpenAPI document lists them for
+/// each operation, so a status that the function gains goes here too.
+pub const ERROR_STATUSES: [u16; 11] = [400, 401, 403, 404, 409, 413, 429, 500, 502, 503, 507];
+
 impl Error {
     pub fn status_code(&self) -> u16 {
         match self {

@@ -34,8 +34,8 @@ pub async fn list(
     request_body = NewAccount,
     responses(
         (status = 200, description = "The account is added.", body = AccountCreated),
-        (status = 409, description = "An account with this username already exists."),
-        ErrorResponses
+        ErrorResponses,
+        (status = 409, description = "An account with this username already exists.", body = r3v3rs3_api::error::ErrorMessage)
     )
 )]
 pub async fn add(

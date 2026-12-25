@@ -72,12 +72,39 @@ pub struct ErrorResponses;
 
 impl IntoResponses for ErrorResponses {
     fn responses() -> BTreeMap<String, RefOr<Response>> {
-        error_responses(&[
-            ("400", "The request is not valid."),
-            ("401", "The session cookie is missing or expired."),
-            ("403", "The role of the account does not allow the request."),
-            ("500", "The server failed to handle the request."),
-        ])
+        let entries = r3v3rs3_api::error::ERROR_STATUSES
+            .iter()
+            .chain(&REJECTED_BODY_STATUSES)
+            .map(|status| (status.to_string(), status_description(*status)))
+            .collect::<Vec<_>>();
+        let entries = entries
+            .iter()
+            .map(|(status, description)| (status.as_str(), *description))
+            .collect::<Vec<_>>();
+        error_responses(&entries)
+    }
+}
+
+/// The statuses of a request body that the server could not read. No `Error` carries them: the
+/// extractors answer, and `map_extractor_rejections` gives the answer the error schema.
+pub const REJECTED_BODY_STATUSES: [u16; 2] = [415, 422];
+
+/// What an error status of the API means.
+fn status_description(status: u16) -> &'static str {
+    match status {
+        415 => "The content type of the request body is not the expected one.",
+        422 => "The request body does not have the expected fields.",
+        400 => "The request is not valid.",
+        401 => "The session cookie is missing or expired.",
+        403 => "The role of the account does not allow the request.",
+        404 => "No resource has this id.",
+        409 => "The request conflicts with the state of the resource.",
+        413 => "The request body is larger than the operation accepts.",
+        429 => "The address sent too many requests or sign-in attempts.",
+        502 => "A service that the server called failed.",
+        503 => "The server or the deployment platform is not available.",
+        507 => "The server has no disk space for the request.",
+        _ => "The server failed to handle the request.",
     }
 }
 
