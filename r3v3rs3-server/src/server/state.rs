@@ -794,6 +794,11 @@ impl ServerState {
         self.platform.borrow().clone()
     }
 
+    /// The platform that runs, for a task that can outlive a restart of the platform.
+    pub fn running_platform(&self) -> watch::Receiver<PlatformHandle> {
+        self.platform.subscribe()
+    }
+
     pub fn admin_listeners(&self) -> RunningWork {
         self.admin_listeners.clone()
     }

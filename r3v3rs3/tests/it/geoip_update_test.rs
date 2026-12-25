@@ -8,7 +8,11 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use futures::{StreamExt, stream};
+use r3v3rs3::platform::Platform;
+use r3v3rs3::server::rpc::auth::GetPlatform;
+use r3v3rs3::server::rpc::config::SetConfig;
 use r3v3rs3::server::rpc::geoip::RefreshGeoIpDatabase;
+use r3v3rs3::server::{Server, ServerChannels};
 use r3v3rs3::{
     admin::start_admin, command::ServerCommand, config::new_appinfo, log::DatabaseLayer,
 };
@@ -22,7 +26,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{io::AsyncWriteExt, sync::Semaphore, sync::mpsc, task::JoinHandle};
 use tracing_subscriber::filter::LevelFilter;
@@ -56,6 +60,16 @@ struct Download {
     fault: Mutex<Option<Fault>>,
     /// The `Referer` header of each request that followed a redirect to the file storage.
     referers: Mutex<Vec<Option<HeaderValue>>>,
+}
+
+impl Download {
+    async fn wait_for_request(&self) -> anyhow::Result<()> {
+        wait_until(
+            || async { Ok(self.requests.load(Ordering::SeqCst) == 1) },
+            "the download did not start",
+        )
+        .await
+    }
 }
 
 /// An answer other than the requested file.
@@ -370,11 +384,7 @@ impl Panel {
     }
 
     async fn wait_for_download(&self) -> anyhow::Result<()> {
-        wait_until(
-            || async { Ok(self.requests() == 1) },
-            "the download did not start",
-        )
-        .await
+        self.download.wait_for_request().await
     }
 
     /// Lets the waiting download end, and every later one too.
@@ -516,6 +526,63 @@ async fn an_update_ends_after_its_client_went_away() -> anyhow::Result<()> {
         panel.wait_for_audited("update_geoip_database", 1).await
     })
     .await
+}
+
+/// The running platform, without keeping it in memory.
+async fn weak_platform(channels: &mut ServerChannels) -> anyhow::Result<Weak<Platform>> {
+    let platform = common::call(channels, GetPlatform).await??;
+    Ok(Arc::downgrade(platform.get()?))
+}
+
+async fn wait_until_dropped(platform: &Weak<Platform>) -> anyhow::Result<()> {
+    wait_until(
+        || async { Ok(platform.upgrade().is_none()) },
+        "the download keeps the stopped platform",
+    )
+    .await
+}
+
+/// Turns the platform off during a download and waits until nothing holds the stopped one.
+async fn turn_off_during_a_download(
+    channels: &mut ServerChannels,
+    mut config: AppConfig,
+    download: &Download,
+) -> anyhow::Result<()> {
+    let stopped = weak_platform(channels).await?;
+    let update = common::call(channels, RefreshGeoIpDatabase).await??;
+    download.wait_for_request().await?;
+    config.platform.enabled = false;
+    common::call(channels, SetConfig { config }).await??;
+    wait_until_dropped(&stopped).await?;
+    download.gate.add_permits(1);
+    assert!(update.await??.loaded);
+    Ok(())
+}
+
+/// The requirement: a notification goes to the platform that runs when the event happens. A
+/// download takes minutes, and one that keeps the platform of its start notifies a closed one.
+#[tokio::test]
+async fn a_download_does_not_keep_a_platform_that_was_turned_off() -> anyhow::Result<()> {
+    let name = "geoip-platform";
+    let download = add_download(name).await?;
+    let dir = server_dir(name).await?;
+    let mut config = AppConfig {
+        geoip: GeoIpConfig {
+            database: Some(dir.join("GeoLite2-Country.mmdb")),
+            license_key: Some(name.to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    config.platform.enabled = true;
+    let storage = TestStorage::builder().config(config.clone()).build();
+    let (server, mut channels) = Server::new(new_appinfo(&dir, &dir), storage).await;
+    let server = tokio::spawn(server.start());
+    let result = turn_off_during_a_download(&mut channels, config, &download).await;
+    channels.shutdown();
+    server.await??;
+    std::fs::remove_dir_all(&dir)?;
+    result
 }
 
 /// Starts a master without a database whose worker serves a proxy for clients in GB only.

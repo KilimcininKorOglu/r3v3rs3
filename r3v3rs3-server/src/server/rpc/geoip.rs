@@ -111,7 +111,7 @@ fn join_or_start_update(state: &mut ServerState, trigger: UpdateTrigger) -> GeoI
     let resolver = state.registries.geoip.clone();
     let config = state.config().geoip.clone();
     let config_dir = state.config_dir().to_path_buf();
-    let platform = state.platform();
+    let running_platform = state.running_platform();
     let command = state.command_sender();
     tokio::spawn(async move {
         let result = resolver.update_database(&config_dir, &config).await;
@@ -124,6 +124,8 @@ fn join_or_start_update(state: &mut ServerState, trigger: UpdateTrigger) -> GeoI
         if updated {
             let _ = command.send(ServerCommand::GeoIpUpdated).await;
         }
+        // The platform can restart during the download.
+        let platform = running_platform.borrow().clone();
         platform
             .dispatch_webhook_event(event, summary, payload)
             .await;
