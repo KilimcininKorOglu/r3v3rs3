@@ -22,8 +22,13 @@ use tokio::sync::broadcast;
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
+use common::process::{
+    PASSWORD, ServerDir, ServerProcess, USERNAME, localhost_url, stop_with_busy_database,
+    wait_for_panel,
+};
 use common::{
-    TestStorage, alloc_tcp_port, login_when_allowed, session_cookie, wait_for_listener, wait_until,
+    TestStorage, alloc_tcp_port, login_when_allowed, session_cookie, session_cookie_from,
+    wait_for_listener, wait_until,
 };
 
 /// The action, the account, the resource id and the summary of each entry.
@@ -128,6 +133,30 @@ async fn the_audit_log_records_the_changes_and_the_sign_ins_of_an_account() -> a
     check_audit_api(&client, panel.addr).await?;
 
     panel.stop().await
+}
+
+/// An audit log must hold every change that took effect, so a stop waits for the entries that a
+/// busy database did not take yet.
+#[tokio::test]
+async fn a_stop_writes_the_waiting_entries() -> anyhow::Result<()> {
+    let panel = alloc_tcp_port().await?;
+    let dir = ServerDir::new("audit-stop", &AppConfig::default()).await?;
+    let mut process = ServerProcess::start(&dir.0, panel.socket_addr(), true)?;
+    wait_for_panel(&panel).await?;
+    let url = localhost_url(&panel, "");
+    let sign_in = async {
+        session_cookie_from(&url, USERNAME, PASSWORD).await?;
+        Ok(())
+    };
+    let database = dir.0.join("r3v3rs3.db");
+    stop_with_busy_database(&mut process.0, &database, sign_in).await?;
+
+    let filter = AuditFilter::new(&Default::default(), u64::MAX);
+    let filter = AuditFilter { since: 0, ..filter };
+    let stored = SqliteAuditStore::new(database).query(&filter).await?;
+    let actions = stored.iter().map(|entry| entry.action).collect::<Vec<_>>();
+    assert_eq!(actions, [AuditAction::Login]);
+    Ok(())
 }
 
 /// Source: the project naming rule that an audit action carries the operation id of the API

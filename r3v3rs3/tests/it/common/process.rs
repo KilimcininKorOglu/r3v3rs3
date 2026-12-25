@@ -85,6 +85,25 @@ pub async fn wait_for_exit(process: &mut Child) -> anyhow::Result<ExitStatus> {
     anyhow::bail!("the process did not exit within 15 s")
 }
 
+/// Runs `action` and asks the server to stop while another writer holds its database at `path`.
+/// The writer lets go two seconds later, and the server must end without an error.
+pub async fn stop_with_busy_database(
+    process: &mut Child,
+    path: &Path,
+    action: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let database = r3v3rs3::log::open_database(path).await?;
+    let lock = database.begin_with("BEGIN IMMEDIATE").await?;
+    action.await?;
+    send_signal(process, libc::SIGTERM);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    lock.commit().await?;
+    database.close().await;
+    let status = wait_for_exit(process).await?;
+    anyhow::ensure!(status.success(), "the server failed: {status}");
+    Ok(())
+}
+
 /// A server process that is killed at the end of the test.
 pub struct ServerProcess(pub Child);
 

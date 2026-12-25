@@ -3,6 +3,7 @@
 
 use crate::clock::unix_ms;
 use crate::log::open_database;
+use crate::write_queue::{FLUSH_TIMEOUT, WriteQueue};
 use anyhow::Context;
 use r3v3rs3_api::audit::{
     AuditAction, AuditEntry, AuditQuery, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT, MAX_SUMMARY_LENGTH,
@@ -23,6 +24,9 @@ pub const MAX_QUERY_DAYS: u64 = 31;
 
 /// The longest username of an entry in bytes. A failed sign-in keeps the typed username.
 const MAX_USERNAME_LENGTH: usize = 128;
+
+/// The entries that can wait for a slow store.
+const MAX_WAITING_ENTRIES: usize = 4096;
 
 /// The entries to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,25 +192,41 @@ impl AuditRecord {
 /// The audit log of a server.
 pub struct AuditLog {
     store: Arc<dyn AuditStore>,
+    /// The entries that wait for the store.
+    queue: WriteQueue<AuditEntry>,
     /// The name of the cluster node. Empty without a cluster.
     node: String,
 }
 
 impl AuditLog {
+    /// Starts the writer of the log, so the caller needs a Tokio runtime.
     pub fn new(store: Arc<dyn AuditStore>, node: String) -> Self {
-        Self { store, node }
+        let writer = store.clone();
+        let queue = WriteQueue::start(MAX_WAITING_ENTRIES, move |entries| {
+            append_all(writer.clone(), entries)
+        });
+        Self { store, queue, node }
     }
 
     /// Writes an entry in the background, so a slow store does not delay the server. A failed
     /// write is logged, and the recorded change stays.
     pub fn record(&self, username: &str, client: Option<IpAddr>, record: AuditRecord) {
         let entry = record.into_entry(username, client, self.node.clone());
-        let store = self.store.clone();
-        tokio::spawn(async move {
-            if let Err(err) = store.append(&entry).await {
-                error!(action = ?entry.action, "failed to record the audit entry: {err:#}");
-            }
-        });
+        let (action, resource_id) = (entry.action, entry.resource_id.clone());
+        if !self.queue.push(entry) {
+            error!(
+                ?action,
+                ?resource_id,
+                "the audit entry is lost: too many entries wait for the audit log"
+            );
+        }
+    }
+
+    /// Waits until the entries recorded so far are in the store, for a stop of the server.
+    pub async fn flush(&self) {
+        if !self.queue.flush(FLUSH_TIMEOUT).await {
+            error!("the server stopped before it wrote every audit entry");
+        }
     }
 
     /// The entries that the filter matches, newest first.
@@ -216,6 +236,14 @@ impl AuditLog {
 
     pub async fn remove_before(&self, time: u64) -> anyhow::Result<()> {
         self.store.remove_before(time).await
+    }
+}
+
+async fn append_all(store: Arc<dyn AuditStore>, entries: Vec<AuditEntry>) {
+    for entry in entries {
+        if let Err(err) = store.append(&entry).await {
+            error!(action = ?entry.action, "failed to record the audit entry: {err:#}");
+        }
     }
 }
 
@@ -407,6 +435,54 @@ mod tests {
         assert_eq!(truncate("abc", 5), "abc");
         assert_eq!(truncate("aç", 2), "a");
         assert_eq!(truncate("açb", 3), "aç");
+    }
+
+    /// A store whose first append takes longer than the later ones.
+    #[derive(Default)]
+    struct SlowStart {
+        slow: std::sync::atomic::AtomicBool,
+        entries: MemoryAuditStore,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditStore for SlowStart {
+        async fn append(&self, entry: &AuditEntry) -> anyhow::Result<()> {
+            if !self.slow.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            self.entries.append(entry).await
+        }
+
+        async fn query(&self, filter: &AuditFilter) -> anyhow::Result<Vec<AuditEntry>> {
+            self.entries.query(filter).await
+        }
+
+        async fn remove_before(&self, time: u64) -> anyhow::Result<()> {
+            self.entries.remove_before(time).await
+        }
+    }
+
+    /// The log shows what happened first, so a slow write must not move an entry behind the
+    /// later ones.
+    #[tokio::test]
+    async fn the_entries_reach_the_store_in_their_order() -> anyhow::Result<()> {
+        let log = AuditLog::new(Arc::new(SlowStart::default()), String::new());
+        for id in ["a", "b", "c"] {
+            log.record(
+                "admin",
+                None,
+                AuditRecord::new(AuditAction::CreateProxy).id(id),
+            );
+        }
+        log.flush().await;
+        let ids: Vec<Option<String>> = log
+            .query(&all_entries())
+            .await?
+            .into_iter()
+            .map(|entry| entry.resource_id)
+            .collect();
+        assert_eq!(ids, ["a", "b", "c"].map(|id| Some(id.to_string())));
+        Ok(())
     }
 
     /// A store on its own database file, with three entries.

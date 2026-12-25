@@ -2449,6 +2449,7 @@ impl ServerState {
         for port in self.ports.as_mut_slice() {
             port.reset();
         }
+        self.audit.flush().await;
         if let Some(pool) = self.storage.sqlite_pool() {
             pool.close().await;
         }
