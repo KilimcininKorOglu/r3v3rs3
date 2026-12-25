@@ -486,6 +486,9 @@ pub enum Error {
     )]
     InvalidFixedStatus { status: u16 },
 
+    #[error("maintenance status must be an HTTP status code from 100 to 599: {status}")]
+    InvalidMaintenanceStatus { status: u16 },
+
     #[error("fixed response body cannot be longer than {max} bytes")]
     FixedBodyTooLarge { max: usize },
 
@@ -595,6 +598,9 @@ pub enum Error {
 
     #[error("invalid auto-quarantine configuration: {reason}")]
     InvalidAutoQuarantineConfig { reason: String },
+
+    #[error("invalid IP address: {ip}")]
+    InvalidIpAddress { ip: String },
 
     #[error("{ip} is on the allowed list of the quarantine")]
     QuarantineAllowedIp { ip: String },

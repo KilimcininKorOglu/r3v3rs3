@@ -538,7 +538,7 @@ impl MaintenanceConfig {
 
     pub fn validate(&self) -> Result<(), Error> {
         if self.status < 100 || self.status > 599 {
-            return Err(Error::InvalidFixedStatus {
+            return Err(Error::InvalidMaintenanceStatus {
                 status: self.status,
             });
         }
@@ -949,6 +949,35 @@ pub struct ProxyDryRunResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Maintenance mode answers with any HTTP status code (RFC 9110 section 15: 100 to 599). A
+    /// status outside that range must be refused with a message that names this range, not the
+    /// short list of statuses that a fixed response allows.
+    #[test]
+    fn a_maintenance_status_outside_the_http_range_names_that_range() {
+        for status in [99, 600] {
+            let config = MaintenanceConfig {
+                status,
+                ..Default::default()
+            };
+            let Err(err) = config.validate() else {
+                panic!("status {status} was accepted");
+            };
+            let message = crate::i18n::Locale::En.error_message(&err);
+            assert!(
+                message.contains("100") && message.contains("599"),
+                "{message}"
+            );
+            assert!(message.ends_with(&status.to_string()), "{message}");
+        }
+        for status in [100, 418, 599] {
+            let config = MaintenanceConfig {
+                status,
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "status {status} was refused");
+        }
+    }
 
     fn proxy_with_route_path(path: &str) -> ProxyKind {
         let route = Route {

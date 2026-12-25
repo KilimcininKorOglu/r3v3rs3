@@ -86,9 +86,7 @@ pub async fn delete(
 ) -> Result<Json<Box<bool>>, AppError> {
     let ip: IpAddr = ip_str
         .parse()
-        .map_err(|_| Error::InvalidAutoQuarantineConfig {
-            reason: format!("invalid IP address: {ip_str}"),
-        })?;
+        .map_err(|_| Error::InvalidIpAddress { ip: ip_str })?;
     Ok(Json(state.call(&caller, UnquarantineIp { ip }).await?))
 }
 

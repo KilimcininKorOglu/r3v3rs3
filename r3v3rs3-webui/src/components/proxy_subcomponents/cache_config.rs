@@ -574,7 +574,7 @@ pub fn parse_maintenance(
     if !(100..=599).contains(&status) {
         errors.insert(
             "maintenance_status".into(),
-            locale.error_message(&Error::InvalidFixedStatus { status }),
+            locale.error_message(&Error::InvalidMaintenanceStatus { status }),
         );
     }
     let retry_after = if form.retry_after.trim().is_empty() {

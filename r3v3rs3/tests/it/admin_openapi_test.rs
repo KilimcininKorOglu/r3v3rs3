@@ -358,7 +358,35 @@ async fn check_the_admin_routes(addr: SocketAddr) -> anyhow::Result<()> {
     check_document(&fetch_document(&client, addr, &cookie).await?);
     check_docs_page(&client, addr, &cookie).await?;
     check_health_routes(&client, addr).await?;
+    check_error_answers(&client, addr, &cookie).await?;
     check_routes_still_answer(&client, addr, &cookie).await
+}
+
+/// An address in the path that is no IP address is named as such: the caller did not send a
+/// CIDR block or a quarantine configuration.
+async fn check_error_answers(
+    client: &Client,
+    addr: SocketAddr,
+    cookie: &str,
+) -> anyhow::Result<()> {
+    for path in [
+        "/api/security/quarantine/not-an-ip",
+        "/api/banned-ips/not-an-ip",
+    ] {
+        let refused = client
+            .delete(format!("http://{addr}{path}"))
+            .header(COOKIE, cookie)
+            .send()
+            .await?;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{path}");
+        let body: Value = refused.json().await?;
+        assert_eq!(
+            body["error"]["message"], "invalid_ip_address",
+            "{path}: {body}"
+        );
+        assert_eq!(body["error"]["ip"], "not-an-ip", "{path}: {body}");
+    }
+    Ok(())
 }
 
 /// Reads the OpenAPI document with the session cookie.

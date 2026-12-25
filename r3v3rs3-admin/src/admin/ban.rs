@@ -61,7 +61,7 @@ pub async fn unban_ip(
     caller.authorize(Permission::Admin)?;
     let ip: IpAddr = ip_str
         .parse()
-        .map_err(|_| Error::InvalidCidr { cidr: ip_str })?;
+        .map_err(|_| Error::InvalidIpAddress { ip: ip_str })?;
     if release_address(&state, ip).await {
         let record = AuditRecord::new(AuditAction::UnbanIp).id(ip.to_string());
         state
