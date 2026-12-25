@@ -9,13 +9,15 @@ use r3v3rs3::agent::executor::Executor;
 use r3v3rs3::agent::token::EnrollmentToken;
 use r3v3rs3::args::{AgentArgs, Command, LogArgs, StartArgs};
 use r3v3rs3::build::compose::DockerCompose;
-use r3v3rs3::command::ServerCommand;
+use r3v3rs3::command::{SERVER_TIMEOUT, ServerCommand};
 use r3v3rs3::config::new_appinfo;
 use r3v3rs3::config::sqlite::SqliteStorage;
 use r3v3rs3::config::storage::Storage;
+use r3v3rs3::fdmanifest::ListenerFd;
 use r3v3rs3::log::DatabaseLayer;
 use r3v3rs3::platform::dr_restore::{apply_pending_restore, discard_uploads, has_pending_restore};
 use r3v3rs3::runtime::docker::DockerCli;
+use r3v3rs3::security::AutoQuarantineTracker;
 use r3v3rs3::server::supervisor::WorkerProgram;
 use r3v3rs3::server::upgrade::{Handover, Inherited, ProcessRequest, UPGRADE_IPC_FD};
 use r3v3rs3::server::{Server, ServerChannels};
@@ -328,8 +330,9 @@ async fn serve(
     let handover = if local.worker_mode == r3v3rs3_api::app::WorkerMode::Workers {
         None
     } else {
-        Some(Handover {
-            listeners: manifest_with_webui(&server, webui_listener.listener())?,
+        Some(HandoverSource {
+            command: channels.command.clone(),
+            webui: webui_listener.listener().map(webui_fd).transpose()?,
             quarantine: server.quarantine(),
         })
     };
@@ -393,23 +396,46 @@ enum Stop {
     Restart,
 }
 
-/// The listeners of an upgrade: the ports of the server plus the listener of the WebUI.
-fn manifest_with_webui(
-    server: &r3v3rs3::server::Server,
-    webui_listener: Option<&tokio::net::TcpListener>,
-) -> std::io::Result<Vec<r3v3rs3::fdmanifest::ListenerFd>> {
+/// Where an upgrade gets the listeners. The ports change while the server runs, so the server gives
+/// their sockets only when the upgrade asks for them. A list from the start would miss the later
+/// ports, and its copies would keep the deleted ports open.
+struct HandoverSource {
+    command: tokio::sync::mpsc::Sender<ServerCommand>,
+    webui: Option<ListenerFd>,
+    quarantine: Arc<AutoQuarantineTracker>,
+}
+
+impl HandoverSource {
+    /// The listeners of the ports that are open now, and the listener of the WebUI.
+    async fn collect(&self) -> anyhow::Result<Handover> {
+        let mut listeners = tokio::time::timeout(SERVER_TIMEOUT, self.port_listeners())
+            .await
+            .context("the server did not give its listeners in time")??;
+        if let Some(webui) = &self.webui {
+            listeners.push(webui.try_clone()?);
+        }
+        Ok(Handover {
+            listeners,
+            quarantine: self.quarantine.clone(),
+        })
+    }
+
+    async fn port_listeners(&self) -> anyhow::Result<Vec<ListenerFd>> {
+        let (reply, listeners) = tokio::sync::oneshot::channel();
+        self.command
+            .send(ServerCommand::ListenerManifest { reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("the server ended"))?;
+        Ok(listeners.await.context("the server ended")??)
+    }
+}
+
+/// A duplicate of the listener of the WebUI.
+fn webui_fd(listener: &tokio::net::TcpListener) -> std::io::Result<ListenerFd> {
     use std::os::fd::AsFd as _;
-    let mut manifest = server.listener_manifest()?;
-    let Some(listener) = webui_listener else {
-        return Ok(manifest);
-    };
     let fd = listener.as_fd().try_clone_to_owned()?;
-    manifest.push(r3v3rs3::fdmanifest::ListenerFd::new(
-        r3v3rs3::fdmanifest::ListenerProto::Tcp,
-        listener.local_addr()?,
-        fd,
-    ));
-    Ok(manifest)
+    let proto = r3v3rs3::fdmanifest::ListenerProto::Tcp;
+    Ok(ListenerFd::new(proto, listener.local_addr()?, fd))
 }
 
 /// The directories, the config and the server of a fresh start. Also returns how the admin API
@@ -596,8 +622,8 @@ fn spawn_supervisor(
     })))
 }
 
-/// Waits for a reason to stop. A failed upgrade is none: this process keeps serving. The listeners
-/// of `handover` close when this returns, because an open copy would keep the ports open.
+/// Waits for a reason to stop. A failed upgrade is none: this process keeps serving. The copy
+/// of the WebUI listener in `handover` closes when this returns, because it would keep the port open.
 ///
 /// SQLite forbids to replace a database that another process has open
 /// (https://www.sqlite.org/howtocorrupt.html, 4.2), so after an upgrade a restart waits until the
@@ -606,7 +632,7 @@ async fn wait_for_stop(
     requests: ProcessRequests,
     stop_signals: &mut StopSignals,
     exe_args: &[String],
-    handover: Option<Handover>,
+    handover: Option<HandoverSource>,
     config_dir: &Path,
 ) -> Stop {
     let ProcessRequests {
@@ -741,8 +767,12 @@ fn admin_api(
 
 /// Hands the listeners to a new process. Returns `false` when the handover failed and this
 /// process must keep serving.
-async fn try_hand_over(exe_args: &[String], handover: &Handover) -> bool {
-    match r3v3rs3::server::upgrade::hand_over(exe_args, handover).await {
+async fn try_hand_over(exe_args: &[String], source: &HandoverSource) -> bool {
+    let handed_over = match source.collect().await {
+        Ok(handover) => r3v3rs3::server::upgrade::hand_over(exe_args, &handover).await,
+        Err(err) => Err(err),
+    };
+    match handed_over {
         Ok(()) => true,
         Err(err) => {
             error!(err = ?err, "the upgrade failed, this process keeps serving");

@@ -9,9 +9,12 @@ use common::{
     alloc_tcp_port, alloc_udp_port, http_port_entry, http_proxy_entry, http_route,
     pki::{Pki, tls_port},
     port_entry,
-    process::{send_signal, wait_for_exit},
+    process::{
+        PASSWORD, SERVER_EXE, ServerDir, ServerProcess, USERNAME, localhost_url, panel_proxy,
+        send_signal, wait_for_exit, wait_for_panel,
+    },
     quic::{H3Client, h3_get, quic_endpoint, wait_for_quic},
-    serve_http_upstream,
+    serve_http_upstream, session_cookie_from,
 };
 use h3_quinn::quinn;
 use r3v3rs3::config::sqlite::SqliteStorage;
@@ -22,7 +25,8 @@ use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::port::{PortEntry, UpstreamServer};
 use r3v3rs3_api::proxy::{HttpProxy, Proxy, ProxyEntry, ProxyKind, TcpProxy};
 use r3v3rs3_api::tls::ClientAuthMode;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -129,6 +133,101 @@ async fn a_sigusr2_hands_the_listeners_to_a_new_process() -> anyhow::Result<()> 
     stop_new_process(exe, &dir).await?;
     std::fs::remove_dir_all(&dir)?;
     Ok(())
+}
+
+/// The requirement: an upgrade refuses no connection, also on a port that an administrator added
+/// after the start of the server.
+#[tokio::test]
+async fn an_upgrade_hands_over_a_port_added_after_the_start() -> anyhow::Result<()> {
+    let mut server = ChangedServer::start("upgrade-added").await?;
+    let added = alloc_tcp_port().await?;
+    let port = json!({ "name": "added", "listen": added.multiaddr_tcp().to_string() });
+    server.change(Method::POST, "/api/ports", &port).await?;
+    drop(wait_for_proxy(&added.socket_addr()).await?);
+
+    send_signal(&server.process.0, libc::SIGUSR2);
+    let refused = refused_until_exit(&mut server.process.0, added.socket_addr()).await?;
+    let served = tokio::net::TcpStream::connect(added.socket_addr()).await;
+    stop_new_process(SERVER_EXE, &server.dir.0).await?;
+    assert_eq!(
+        refused, 0,
+        "the port refused connections during the upgrade"
+    );
+    assert!(served.is_ok(), "the new process does not serve the port");
+    Ok(())
+}
+
+/// The requirement: a deleted port takes no connection. A copy of its socket that waits for an
+/// upgrade would keep it open, and its clients would wait for an answer without end.
+#[tokio::test]
+async fn a_deleted_port_closes_before_an_upgrade() -> anyhow::Result<()> {
+    let server = ChangedServer::start("upgrade-deleted").await?;
+    drop(wait_for_proxy(&server.port.socket_addr()).await?);
+    server
+        .change(Method::DELETE, "/api/ports/http", &json!(null))
+        .await?;
+    let addr = server.port.socket_addr();
+    let closed = || async move { Ok(tokio::net::TcpStream::connect(addr).await.is_err()) };
+    common::wait_until(closed, "the deleted port still takes connections").await
+}
+
+/// A server that started with one port, `http`. The tests change its ports over the panel.
+struct ChangedServer {
+    process: ServerProcess,
+    panel: common::TestPort,
+    port: common::TestPort,
+    cookie: String,
+    dir: ServerDir,
+}
+
+impl ChangedServer {
+    async fn start(name: &str) -> anyhow::Result<Self> {
+        let (panel, port) = (alloc_tcp_port().await?, alloc_tcp_port().await?);
+        let dir = ServerDir::new(name, &AppConfig::default()).await?;
+        dir.save_http_proxy(&port, panel_proxy("http", panel.socket_addr()))
+            .await?;
+        let process = ServerProcess::start(&dir.0, panel.socket_addr(), true)?;
+        wait_for_panel(&panel).await?;
+        let cookie = session_cookie_from(&localhost_url(&panel, ""), USERNAME, PASSWORD).await?;
+        Ok(Self {
+            process,
+            panel,
+            port,
+            cookie,
+            dir,
+        })
+    }
+
+    async fn change(&self, method: Method, path: &str, body: &Value) -> anyhow::Result<()> {
+        reqwest::Client::new()
+            .request(method, localhost_url(&self.panel, path))
+            .header("cookie", &self.cookie)
+            .json(body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+}
+
+/// Opens one connection after the other until the process ends, and counts the refused ones.
+async fn refused_until_exit(
+    process: &mut std::process::Child,
+    addr: SocketAddr,
+) -> anyhow::Result<usize> {
+    let mut refused = 0;
+    let deadline = tokio::time::Instant::now() + HANDOVER_LIMIT;
+    while process.try_wait()?.is_none() {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the old process did not end"
+        );
+        if tokio::net::TcpStream::connect(addr).await.is_err() {
+            refused += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    Ok(refused)
 }
 
 /// The requirement: an upgrade with a pending disaster recovery restore ends with one process

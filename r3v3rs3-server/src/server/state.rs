@@ -706,6 +706,10 @@ impl ServerState {
             ServerCommand::SetQuarantineNotifier { sender } => {
                 self.registries.quarantine.set_notifier(sender);
             }
+            ServerCommand::ListenerManifest { reply } => {
+                // A caller that went away needs no answer.
+                let _ = reply.send(self.listener_manifest());
+            }
             ServerCommand::ListenersHandedOver => self.quic_pool = QuicListenerPool::new(),
             // `handle_command` handles the other commands before it calls this method.
             _ => {}
@@ -921,8 +925,8 @@ impl ServerState {
         self.reload_certs().await;
     }
 
-    /// The listeners that the worker processes take over.
-    pub fn listener_manifest(&self) -> std::io::Result<Vec<crate::fdmanifest::ListenerFd>> {
+    /// Duplicates of the listening sockets, for the worker or for the new process of an upgrade.
+    fn listener_manifest(&self) -> std::io::Result<Vec<crate::fdmanifest::ListenerFd>> {
         let mut fds = self.tcp_pool.listener_fds()?;
         fds.extend(self.udp_pool.listener_fds()?);
         fds.extend(self.quic_pool.listener_fds()?);

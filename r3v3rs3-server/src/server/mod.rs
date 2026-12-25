@@ -88,11 +88,6 @@ impl Server {
         (server, channels)
     }
 
-    /// The listeners that the worker processes take over.
-    pub fn listener_manifest(&self) -> std::io::Result<Vec<fdmanifest::ListenerFd>> {
-        self.server_state.listener_manifest()
-    }
-
     /// The addresses that the server refuses. The value stays current while the server runs.
     pub fn quarantine(&self) -> Arc<AutoQuarantineTracker> {
         self.server_state.quarantine()
