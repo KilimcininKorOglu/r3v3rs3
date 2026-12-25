@@ -730,11 +730,14 @@ fn validate_jwt_claims(payload: &serde_json::Value, config: &OidcAuth) -> Result
     extract_user_from_json(payload).ok_or_else(|| "no user identity in ID token".to_string())
 }
 
+/// OpenID Connect Core requires the `exp` claim. RFC 7519 defines it as a JSON number that can
+/// have a fraction, so a token with any other type of value is refused like one without it.
 fn validate_exp(payload: &serde_json::Value) -> Result<(), String> {
-    let now = crate::clock::unix_ms() / 1000;
-    if let Some(exp) = payload.get("exp").and_then(|v| v.as_i64())
-        && exp + 60 < now as i64
-    {
+    const CLOCK_SKEW_SECS: f64 = 60.0;
+    let Some(exp) = payload.get("exp").and_then(|v| v.as_f64()) else {
+        return Err("missing or invalid exp claim in ID token".to_string());
+    };
+    if exp + CLOCK_SKEW_SECS < crate::clock::unix_secs() as f64 {
         return Err("ID token has expired".to_string());
     }
     Ok(())
@@ -1050,6 +1053,33 @@ mod tests {
             "exp": (crate::clock::unix_ms() / 1000) + 3600
         });
         assert!(validate_jwt_claims(&wrong_aud, &config).is_err());
+    }
+
+    /// OpenID Connect Core 1.0, section 2: `exp` is REQUIRED, and the token must not be accepted
+    /// on or after that time. RFC 7519 section 2: its value is a JSON number, which can have a
+    /// fraction. A token without a readable expiry would open a session forever.
+    #[test]
+    fn an_id_token_needs_a_numeric_expiry() {
+        let config = OidcAuth::default();
+        let accepts = |exp: serde_json::Value| {
+            let claims = serde_json::json!({ "sub": "user1", "exp": exp });
+            validate_jwt_claims(&claims, &config).is_ok()
+        };
+        let now = crate::clock::unix_secs();
+        assert!(validate_jwt_claims(&serde_json::json!({ "sub": "user1" }), &config).is_err());
+        for exp in [
+            serde_json::json!(null),
+            serde_json::json!("9999999999"),
+            serde_json::json!(true),
+            serde_json::json!([9_999_999_999u64]),
+            serde_json::json!(now as f64 - 100.5),
+            serde_json::json!(i64::MIN),
+        ] {
+            assert!(!accepts(exp.clone()), "accepted the expiry {exp}");
+        }
+        assert!(accepts(serde_json::json!(now as f64 + 100.5)));
+        // The largest integer must not overflow when the clock skew is added.
+        assert!(accepts(serde_json::json!(i64::MAX)));
     }
 
     #[test]
