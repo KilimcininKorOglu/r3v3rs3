@@ -687,9 +687,11 @@ fn ensure_no_unseen_port_conflict(
     let Some(allowed) = &caller.proxies else {
         return Ok(());
     };
-    let ProxyKind::Tcp(_) = &proxy.kind else {
+    // One proxy serves a TCP port and one a UDP port, so a second proxy on the port takes the
+    // traffic of the first or stops it.
+    if matches!(proxy.kind, ProxyKind::Http(_)) {
         return Ok(());
-    };
+    }
     for unseen in state.proxies.entries() {
         if Some(unseen.id) == proxy_id || allowed.contains(&unseen.id) {
             continue;

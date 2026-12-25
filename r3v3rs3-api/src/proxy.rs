@@ -122,11 +122,30 @@ impl ProxyKind {
                 validate_timeout(udp.session_idle_timeout)?;
                 validate_weights(udp.upstream_servers.iter().map(|server| server.weight))?;
                 validate_datagram_size(udp.max_datagram_size)?;
+                validate_udp_servers(&udp.upstream_servers)?;
                 udp.health_check.validate(false)
             }
             Self::Http(http) => validate_http_upstream(http),
         }
     }
+}
+
+/// A UDP port sends to a host and a port, so each upstream server needs both. A server without
+/// them is refused when the proxy is saved, because the port could not set up with it.
+fn validate_udp_servers(servers: &[UpstreamServer]) -> Result<(), Error> {
+    servers.iter().try_for_each(|server| {
+        let host = match (server.addr.ip_addr(), server.addr.host()) {
+            (Ok(_), _) => true,
+            (_, Ok(name)) => rustls_pki_types::ServerName::try_from(name).is_ok(),
+            _ => false,
+        };
+        if host && server.addr.port_range().is_ok() {
+            return Ok(());
+        }
+        Err(Error::InvalidServerAddress {
+            addr: server.addr.clone(),
+        })
+    })
 }
 
 fn validate_http_features(http: &HttpProxy) -> Result<(), Error> {

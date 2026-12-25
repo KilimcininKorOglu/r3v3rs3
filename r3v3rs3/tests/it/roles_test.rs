@@ -420,6 +420,68 @@ async fn a_restricted_editor_cannot_take_tcp_port_of_an_unseen_proxy() -> anyhow
     .await
 }
 
+fn udp_proxy_with_port(port: ShortId) -> Proxy {
+    let server = r3v3rs3_api::port::UpstreamServer::new("/ip4/127.0.0.1/udp/5353".parse().unwrap());
+    Proxy {
+        kind: ProxyKind::Udp(r3v3rs3_api::proxy::UdpProxy {
+            upstream_servers: vec![server],
+            ..Default::default()
+        }),
+        ports: vec![port],
+        ..Default::default()
+    }
+}
+
+/// The attack: one proxy serves a UDP port, so an editor with a proxy list that puts its own
+/// UDP proxy on the port of a proxy it cannot see gets the datagrams of that proxy. The server
+/// must refuse it as it refuses a shared TCP port, also when an update changes the kind of an
+/// allowed proxy to UDP, and the stored proxies must stay as they were.
+#[tokio::test]
+async fn a_restricted_editor_cannot_take_udp_port_of_an_unseen_proxy() -> anyhow::Result<()> {
+    let p1: ShortId = "p1".parse().unwrap();
+    let p2: ShortId = "p2".parse().unwrap();
+    let web_id: ShortId = "web".parse().unwrap();
+    let other_id: ShortId = "other".parse().unwrap();
+
+    let storage = TestStorage::builder()
+        .proxies(vec![
+            ProxyEntry {
+                id: web_id,
+                proxy: tcp_proxy_with_port(p1),
+                source: None,
+                status: None,
+            },
+            ProxyEntry {
+                id: other_id,
+                proxy: udp_proxy_with_port(p2),
+                source: None,
+                status: None,
+            },
+        ])
+        .account("admin", "admin-secret", Role::Admin, None)
+        .account("editor", "editor-secret", Role::Editor, web_only())
+        .build();
+
+    with_server(storage, |mut channels| async move {
+        let editor = caller(Role::Editor, web_only());
+        let before = stored_proxies(&mut channels).await?;
+
+        let taken = udp_proxy_with_port(p2);
+        assert_update_rejected(&mut channels, editor.clone(), web_id, taken.clone()).await;
+        assert_add_rejected(&mut channels, editor.clone(), taken.clone()).await;
+        assert_eq!(stored_proxies(&mut channels).await?, before);
+
+        let add = AddProxy {
+            entry: taken,
+            owner: None,
+        };
+        let res = call_as(&mut channels, caller(Role::Admin, None), add).await?;
+        assert!(res.is_ok(), "{res:?}");
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_restricted_editor_cannot_use_stored_client_certificates() -> anyhow::Result<()> {
     let pki = common::pki::Pki::new();

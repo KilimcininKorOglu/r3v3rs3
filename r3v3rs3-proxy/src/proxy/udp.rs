@@ -305,39 +305,43 @@ impl Default for UdpUpstream {
 }
 
 impl UdpUpstream {
-    /// Uses the upstream servers of the first proxy of the port that has a server.
+    /// Uses the upstream servers of the first proxy of the port that has a server. Only the
+    /// addresses of that proxy are read, so a later proxy with an invalid address cannot stop
+    /// the port. An invalid address of the first proxy is an error: the next proxy must not
+    /// take the port over.
     fn from_proxies(proxies: Vec<ProxyEntry>, groups: &GroupRegistry) -> Result<Self, Error> {
-        let mut upstream = Self::default();
-        for entry in proxies {
-            let ProxyKind::Udp(proxy) = entry.proxy.kind else {
-                continue;
-            };
-            let servers = proxy
-                .upstream_servers
-                .iter()
-                .map(|server| multiaddr_to_host(&server.addr))
-                .collect::<Result<Vec<_>, _>>()?;
-            if upstream.group.is_some() || servers.is_empty() {
-                continue;
-            }
-            let group = groups.group(
-                (entry.id, None),
-                health::members(&proxy.upstream_servers),
-                proxy.load_balancing,
-                proxy.health_check.clone(),
-                Default::default(),
-                Probe::Resolve(Probe::targets(&proxy.upstream_servers)),
-            );
-            upstream = Self {
-                servers,
-                idle_timeout: proxy.session_idle_timeout,
-                max_datagram_size: proxy.max_datagram_size,
-                load_balancing: proxy.load_balancing,
-                health_check: proxy.health_check,
-                group: Some(group),
-            };
-        }
-        Ok(upstream)
+        let first = proxies
+            .into_iter()
+            .find_map(|entry| match entry.proxy.kind {
+                ProxyKind::Udp(proxy) if !proxy.upstream_servers.is_empty() => {
+                    Some((entry.id, proxy))
+                }
+                _ => None,
+            });
+        let Some((id, proxy)) = first else {
+            return Ok(Self::default());
+        };
+        let servers = proxy
+            .upstream_servers
+            .iter()
+            .map(|server| multiaddr_to_host(&server.addr))
+            .collect::<Result<Vec<_>, _>>()?;
+        let group = groups.group(
+            (id, None),
+            health::members(&proxy.upstream_servers),
+            proxy.load_balancing,
+            proxy.health_check.clone(),
+            Default::default(),
+            Probe::Resolve(Probe::targets(&proxy.upstream_servers)),
+        );
+        Ok(Self {
+            servers,
+            idle_timeout: proxy.session_idle_timeout,
+            max_datagram_size: proxy.max_datagram_size,
+            load_balancing: proxy.load_balancing,
+            health_check: proxy.health_check,
+            group: Some(group),
+        })
     }
 
     fn same_settings(&self, other: &Self) -> bool {
@@ -665,6 +669,32 @@ mod tests {
             .map(|server| server.port)
             .collect::<Vec<_>>();
         assert_eq!(ports, [5353, 5354]);
+    }
+
+    /// One proxy serves a UDP port. The address of a proxy that does not serve it must not
+    /// decide whether the port works: such a proxy can come from discovery, which no save
+    /// check reads. The proxy that serves the port must not lose it to the next one either.
+    #[tokio::test]
+    async fn setup_reads_only_the_addresses_of_the_proxy_that_serves() {
+        let groups = GroupRegistry::default();
+        let without_port = |id: &str| {
+            let mut entry = proxy_entry(id, &[5353]);
+            if let ProxyKind::Udp(udp) = &mut entry.proxy.kind {
+                udp.upstream_servers[0].addr = "/ip4/127.0.0.1".parse().unwrap();
+            }
+            entry
+        };
+
+        let mut ctx = UdpPortContext::new(&port_entry()).unwrap();
+        let proxies = vec![proxy_entry("udpfirst", &[5353]), without_port("udplater")];
+        ctx.setup(proxies, &groups).await.unwrap();
+        let ports = ctx.upstream.servers.iter().map(|server| server.port);
+        assert_eq!(ports.collect::<Vec<_>>(), [5353]);
+
+        let mut ctx = UdpPortContext::new(&port_entry()).unwrap();
+        let proxies = vec![without_port("udpfirst"), proxy_entry("udplater", &[5354])];
+        let refused = ctx.setup(proxies, &groups).await;
+        assert!(refused.is_err(), "the next proxy took the port over");
     }
 
     #[tokio::test]

@@ -926,6 +926,28 @@ mod tests {
         assert!(zero.validate().is_err());
     }
 
+    /// A UDP port sends to a host and a port, so a server without one of them is refused when
+    /// the proxy is saved and cannot stop the port later.
+    #[test]
+    fn a_udp_server_needs_a_host_and_a_port() {
+        let udp_with = |addr: &str| {
+            ProxyKind::Udp(UdpProxy {
+                upstream_servers: vec![crate::port::UpstreamServer::new(addr.parse().unwrap())],
+                ..Default::default()
+            })
+        };
+        for addr in ["/ip4/127.0.0.1", "/udp/53", "/dns/bad_name!/udp/53"] {
+            let refused = udp_with(addr).validate_upstream();
+            assert!(
+                matches!(refused, Err(Error::InvalidServerAddress { .. })),
+                "{addr}: {refused:?}"
+            );
+        }
+        for addr in ["/ip4/127.0.0.1/udp/53", "/dns/example.com/udp/5000-5009"] {
+            assert!(udp_with(addr).validate_upstream().is_ok(), "{addr}");
+        }
+    }
+
     #[test]
     fn zero_timeouts_are_rejected() {
         let zero = UpstreamTimeouts {
