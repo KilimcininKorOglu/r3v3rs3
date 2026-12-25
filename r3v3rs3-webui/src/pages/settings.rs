@@ -1502,13 +1502,47 @@ pub async fn send_request(locale: Locale, request: Request) -> Result<Response, 
 pub async fn error_message(locale: Locale, response: Response) -> String {
     let status = response.status();
     let status_text = response.status_text();
-    match response.json::<ErrorMessage>().await {
-        Ok(ErrorMessage {
-            error: Some(error), ..
-        }) => locale.error_message(&error),
-        Ok(err) if !err.message.is_empty() => err.message,
-        _ => fallback_status_error(locale, status, &status_text),
+    let header_id = response.headers().get("x-request-id");
+    let body = response.json::<ErrorMessage>().await.ok();
+    api_error_text(locale, (status, &status_text), body, header_id)
+}
+
+/// The text of a failed API response. A named error gets its own message. An answer without
+/// one gets the message of its status, because its English text comes from the server or from
+/// a parser and is not for the user. The request id follows such an answer and every server
+/// error, so the user can report it and the administrator can find the request in the log.
+fn api_error_text(
+    locale: Locale,
+    (status, status_text): (u16, &str),
+    body: Option<ErrorMessage>,
+    header_id: Option<String>,
+) -> String {
+    let (error, body_id) = match body {
+        Some(body) => (body.error, body.request_id),
+        None => (None, None),
+    };
+    let named = error.is_some();
+    let text = match error {
+        Some(error) => locale.error_message(&error),
+        None => status_message(locale, status, status_text),
+    };
+    match body_id.or(header_id).filter(|id| !id.is_empty()) {
+        Some(id) if !named || status >= 500 => {
+            format!("{text} ({}: {id})", locale.t("common.request_id"))
+        }
+        _ => text,
     }
+}
+
+/// The message of a response that names no error.
+fn status_message(locale: Locale, status: u16, status_text: &str) -> String {
+    let key = match status {
+        404 => "common.error_not_found",
+        400 | 415 | 422 => "common.error_invalid_request",
+        500 => "common.error_server",
+        _ => return fallback_status_error(locale, status, status_text),
+    };
+    locale.t(key).to_string()
 }
 
 #[function_component(CdnStatusCard)]
@@ -2144,6 +2178,65 @@ mod tests {
             error_of(&invalid, "etcd_endpoints").as_deref(),
             Some(Locale::En.t("settings.invalid_endpoint"))
         );
+    }
+
+    fn untyped(message: &str, request_id: Option<&str>) -> Option<ErrorMessage> {
+        Some(ErrorMessage {
+            message: message.to_string(),
+            error: None,
+            request_id: request_id.map(str::to_string),
+        })
+    }
+
+    /// The panel shows every message in the language of the user. An answer of the server that
+    /// names no error carries English text of the server or of a parser (`NOT_FOUND`,
+    /// `Internal server error`, `multipart read error: ...`): the user must get the message of
+    /// the status in their language instead, with the request id that the server sent.
+    #[test]
+    fn an_answer_without_a_named_error_is_shown_in_the_language_of_the_user() {
+        let tr = Locale::Tr;
+        let id = tr.t("common.request_id");
+        let missing = api_error_text(
+            tr,
+            (404, "Not Found"),
+            untyped("NOT_FOUND", Some("r-1")),
+            None,
+        );
+        assert_eq!(
+            missing,
+            format!("{} ({id}: r-1)", tr.t("common.error_not_found"))
+        );
+        let parser = untyped("multipart read error: stream ended", None);
+        let refused = api_error_text(tr, (400, "Bad Request"), parser, Some("r-2".into()));
+        assert_eq!(
+            refused,
+            format!("{} ({id}: r-2)", tr.t("common.error_invalid_request"))
+        );
+        let failed = api_error_text(tr, (500, ""), untyped("Internal server error", None), None);
+        assert_eq!(failed, tr.t("common.error_server"));
+        // The three keys exist: a missing key answers with its own name.
+        for key in ["not_found", "invalid_request", "server"] {
+            let key = format!("common.error_{key}");
+            assert_ne!(tr.t(&key), key);
+        }
+    }
+
+    /// A named error keeps its own message. Its request id is shown only for a server error:
+    /// a refused form value needs no report.
+    #[test]
+    fn a_named_error_shows_the_request_id_only_for_a_server_error() {
+        let named = |error: Error, id: &str| {
+            Some(ErrorMessage {
+                message: error.to_string(),
+                error: Some(error),
+                request_id: Some(id.to_string()),
+            })
+        };
+        let en = Locale::En;
+        let refused = api_error_text(en, (400, ""), named(Error::Forbidden, "r-3"), None);
+        assert_eq!(refused, en.error_message(&Error::Forbidden));
+        let failed = api_error_text(en, (502, ""), named(Error::Forbidden, "r-4"), None);
+        assert!(failed.ends_with("(Request ID: r-4)"), "{failed}");
     }
 
     #[test]
