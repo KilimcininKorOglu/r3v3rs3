@@ -77,8 +77,8 @@ r3v3rs3 OpenAPI dokümanını sunucu kodundan üretir, yani doküman her zaman �
 
 ```bash
 $ curl -s -b cookies.txt http://localhost:46492/api/openapi.json | jq '.info.version, (.paths | length)'
-"3.10.2"
-207
+"3.10.3"
+220
 ```
 
 Dokümanı bir istemci üretmek için veya bir endpoint'in gövdesini tahmin etmek yerine görmek için kullanın.
