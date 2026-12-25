@@ -624,17 +624,27 @@ pub async fn list_dr_backups(
     }
     let mut list = Vec::new();
     let entries = fs::read_dir(dir)?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json")
-            && let Ok(text) = fs::read_to_string(&path)
-            && let Ok(parsed) = serde_json::from_str::<DisasterRecoveryBackupEntry>(&text)
-        {
-            list.push(parsed);
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        match read_manifest(&path) {
+            Ok(entry) => list.push(entry),
+            // One damaged backup must not hide the others.
+            Err(err) => tracing::warn!(
+                err = format!("{err:#}"),
+                path = %path.display(),
+                "the list leaves out a disaster recovery backup that it cannot read"
+            ),
         }
     }
     list.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     Ok(list)
+}
+
+fn read_manifest(path: &Path) -> anyhow::Result<DisasterRecoveryBackupEntry> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
 /// Validates that a disaster recovery backup ID strictly conforms to expected alphanumeric format.

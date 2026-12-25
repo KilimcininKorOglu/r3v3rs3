@@ -777,11 +777,22 @@ impl Platform {
         )
         .await;
 
-        let config = self.backup_config().await.unwrap_or_default();
-        if config.restore_test_enabled {
-            let _ = self.verify_backup(db_id, &entry.id).await;
+        match self.backup_config().await {
+            Ok(config) if config.restore_test_enabled => {
+                self.verify_stored_backup(db_id, &entry.id).await;
+            }
+            Ok(_) => {}
+            Err(err) => log_unverified_backup(db_id, &err),
         }
         Ok(())
+    }
+
+    /// Verifies a backup that is already stored. A failure leaves the backup in place and goes to
+    /// the log, because no caller waits for the result.
+    async fn verify_stored_backup(&self, db_id: ShortId, backup_id: &str) {
+        if let Err(err) = self.verify_backup(db_id, backup_id).await {
+            log_unverified_backup(db_id, &err.context(format!("backup {backup_id}")));
+        }
     }
 
     async fn dispatch_remote_backups(
@@ -2629,12 +2640,22 @@ impl Platform {
     }
 
     async fn verify_untested_backup(&self, db_id: ShortId) {
-        if let Ok(backups) = self.list_backups(db_id).await
-            && let Some(entry) = backups.into_iter().find(|b| b.verified_at.is_none())
-        {
-            let _ = self.verify_backup(db_id, &entry.id).await;
+        let backups = match self.list_backups(db_id).await {
+            Ok(backups) => backups,
+            Err(err) => return log_unverified_backup(db_id, &err),
+        };
+        if let Some(entry) = backups.into_iter().find(|b| b.verified_at.is_none()) {
+            self.verify_stored_backup(db_id, &entry.id).await;
         }
     }
+}
+
+fn log_unverified_backup(db_id: ShortId, err: &anyhow::Error) {
+    tracing::error!(
+        err = format!("{err:#}"),
+        database = %db_id,
+        "the automatic verification of a database backup did not run"
+    );
 }
 
 fn strip_create_table_prefix<'a>(lower: &str, line: &'a str) -> Option<&'a str> {
