@@ -942,6 +942,41 @@ mod tests {
         assert!(format!("{err:#}").contains("403"), "{err:#}");
     }
 
+    /// `disaster-recovery backup --upload-s3` without `--output` keeps its bundle in the backup
+    /// directory of the server, also when the bucket refuses the copy. The operator must then see
+    /// the bundle in the list, without an S3 copy, to download or delete it. A copy that the
+    /// bucket took is named in the list.
+    #[tokio::test]
+    async fn a_command_backup_in_the_server_directory_is_listed_with_its_copy_state() {
+        use crate::platform::disaster_recovery::{list_dr_backups, run_cli_backup};
+        use crate::platform::tests::{platform, set_s3};
+        let (platform, dir) = platform().await.unwrap();
+        let backup = async || run_cli_backup(&dir.0, None, "passphrase", true, false).await;
+
+        let mut refusing = mockito::Server::new_async().await;
+        let refused = refusing
+            .mock("PUT", mockito::Matcher::Any)
+            .with_status(403)
+            .create_async()
+            .await;
+        set_s3(&platform, &refusing.url(), "db").await.unwrap();
+        let err = backup().await.unwrap_err();
+        refused.assert_async().await;
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+        let listed = list_dr_backups(&dir.0).await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(!listed[0].s3_replicated);
+        let bundle = format!("disaster-recovery/{}.r3bundle", listed[0].id);
+        assert!(dir.0.join(bundle).is_file());
+
+        let (server, _seen) = multipart_bucket(None).await;
+        set_s3(&platform, &server.url(), "db").await.unwrap();
+        let (entry, _) = backup().await.unwrap();
+        assert!(entry.s3_replicated);
+        let listed = list_dr_backups(&dir.0).await.unwrap();
+        assert!(listed.contains(&entry), "{listed:?}");
+    }
+
     /// A part that the bucket refuses fails the upload, and the upload is aborted, so the parts
     /// sent before it do not stay in the bucket.
     #[tokio::test]

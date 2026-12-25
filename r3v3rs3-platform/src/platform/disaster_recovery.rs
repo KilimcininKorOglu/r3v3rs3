@@ -740,24 +740,38 @@ pub async fn run_cli_backup(
         None => dr_dir(config_dir).join(format!("{id}.r3bundle")),
     };
     let bundle = write_bundle(config_dir, &dest_path, pass, include_backups).await?;
-    let s3_replicated = copy_to_s3(s3.as_ref(), &id, &dest_path).await?;
-
-    let entry = DisasterRecoveryBackupEntry {
+    let mut entry = DisasterRecoveryBackupEntry {
         id,
         created_at: now,
         size: bundle.size,
         sha256: bundle.sha256,
         encrypted: true,
-        s3_replicated,
+        s3_replicated: false,
         files_count: bundle.files_count,
     };
     // A bundle in the directory of the server is listed like one that the server made. A bundle
     // at a path of the operator is theirs to keep.
-    if output.is_none() {
+    let listed = output.is_none();
+    if listed {
+        // Before the copy: a failed copy leaves the bundle, and it must be in the list then.
         keep_listed(config_dir, &entry, &dest_path).await?;
     }
+    entry.s3_replicated = copy_to_s3(s3.as_ref(), &entry.id, &dest_path).await?;
+    note_the_copy(config_dir, listed, &entry).await?;
 
     Ok((entry, dest_path))
+}
+
+/// Writes the manifest of a listed backup again after its bundle got an S3 copy.
+async fn note_the_copy(
+    config_dir: &Path,
+    listed: bool,
+    entry: &DisasterRecoveryBackupEntry,
+) -> anyhow::Result<()> {
+    if listed && entry.s3_replicated {
+        write_manifest(config_dir, entry).await?;
+    }
+    Ok(())
 }
 
 /// Writes the manifest of a bundle in the backup directory. Without its manifest the bundle is
