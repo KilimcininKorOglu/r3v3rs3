@@ -549,6 +549,7 @@ impl PlatformStore {
     }
 
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
+        crate::private_fs::private_database(path)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)

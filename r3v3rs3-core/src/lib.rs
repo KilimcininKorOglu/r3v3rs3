@@ -26,6 +26,7 @@ pub mod kv;
 pub mod log;
 pub mod notify;
 pub mod origin;
+pub mod private_fs;
 pub mod release;
 pub mod running;
 pub mod sessions;

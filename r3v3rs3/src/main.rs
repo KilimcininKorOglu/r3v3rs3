@@ -21,7 +21,6 @@ use r3v3rs3::server::upgrade::{Handover, Inherited, ProcessRequest, UPGRADE_IPC_
 use r3v3rs3::server::{Server, ServerChannels};
 use r3v3rs3_api::app::{AppConfig, AppInfo};
 use r3v3rs3_api::auth::MIN_PASSWORD_LENGTH;
-use std::fs;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -384,12 +383,15 @@ async fn prepare(
     ServerChannels,
     AdminServe,
 )> {
+    use r3v3rs3::private_fs::{CONFIG_DIR_MODE, LOG_DIR_MODE};
     let log_dir = get_log_dir(args.log_dir.take())?;
-    fs::create_dir_all(&log_dir)?;
+    r3v3rs3::private_fs::create_dir(&log_dir, LOG_DIR_MODE)?;
     let log_guards = init_logging(&args.logging, &log_dir).await?;
+    // After the logging starts, so a directory that the server may not change is reported.
+    r3v3rs3::private_fs::tighten(&log_dir, LOG_DIR_MODE);
 
     let config_dir = get_config_dir(args.config_dir.take())?;
-    fs::create_dir_all(&config_dir)?;
+    r3v3rs3::private_fs::private_dir(&config_dir, CONFIG_DIR_MODE)?;
 
     let app_info = new_appinfo(&config_dir, &log_dir);
     let (local, (inherited, inherited_webui)) =

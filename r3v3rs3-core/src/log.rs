@@ -135,6 +135,7 @@ fn is_id_character(c: char) -> bool {
 
 /// Opens the log database and creates it when it does not exist.
 pub async fn open_database(path: &Path) -> anyhow::Result<SqlitePool> {
+    crate::private_fs::private_database(path)?;
     let opt = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
@@ -397,6 +398,22 @@ mod tests {
             assert!(layer.span_map.is_empty());
         });
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The audit log names accounts and client addresses, so only its owner may read `log.db`,
+    /// whatever the umask of the process is.
+    #[tokio::test]
+    async fn the_log_database_is_owner_only() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("r3-log-mode-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("log.db");
+        let pool = super::open_database(&path).await?;
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600);
+        Ok(())
     }
 
     /// The requirement: the log page of a proxy names the request of each entry, so the id that a

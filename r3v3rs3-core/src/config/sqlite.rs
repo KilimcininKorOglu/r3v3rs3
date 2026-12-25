@@ -141,7 +141,7 @@ pub struct SqliteStorage {
 
 impl SqliteStorage {
     pub async fn open(dir: &Path) -> anyhow::Result<Self> {
-        fs::create_dir_all(dir).await?;
+        crate::private_fs::private_dir(dir, crate::private_fs::CONFIG_DIR_MODE)?;
         ensure_key_files(dir).await?;
 
         let db_path = dir.join(DATABASE_FILE);
@@ -309,6 +309,7 @@ async fn migrate_legacy_platform_db(dir: &Path, db_path: &Path) -> anyhow::Resul
 }
 
 async fn connect_db(db_path: &Path) -> anyhow::Result<SqlitePool> {
+    crate::private_fs::private_database(db_path)?;
     let options = SqliteConnectOptions::new()
         .filename(db_path)
         .create_if_missing(true)
@@ -1572,6 +1573,54 @@ mod tests {
             .verify_account(password_login("operator", "admin-pass-123"), None)
             .await?;
         assert!(matches!(resp, LoginResponse::Success));
+        Ok(())
+    }
+
+    /// The install guide gives the configuration directory the mode `0700`. The database holds
+    /// password hashes and sealed secrets, so a local user outside the owner must not read it
+    /// or the files that SQLite keeps beside it, also in a directory that an earlier release
+    /// created with the default umask (`0755`).
+    #[tokio::test]
+    async fn the_storage_keeps_its_directory_and_database_owner_only() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_test_dir("modes");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        let storage = SqliteStorage::open(&dir).await?;
+        storage.save_app_config(&AppConfig::default()).await?;
+
+        let mode = |path: &Path| std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777);
+        assert_eq!(mode(&dir)?, 0o700);
+        assert_eq!(mode(&dir.join(DATABASE_FILE))?, 0o600);
+        let wal = dir.join(format!("{DATABASE_FILE}-wal"));
+        assert_eq!(mode(&wal)? & 0o077, 0, "the WAL file is readable by others");
+        drop(storage);
+        let _ = fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    /// An earlier release created the database and its WAL file with the default umask
+    /// (`0644`). The first start of this release must close both for other users.
+    #[tokio::test]
+    async fn a_database_of_an_earlier_release_becomes_owner_only() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_test_dir("old-modes");
+        let storage = SqliteStorage::open(&dir).await?;
+        storage.pool.close().await;
+        drop(storage);
+        let db = dir.join(DATABASE_FILE);
+        let wal = dir.join(format!("{DATABASE_FILE}-wal"));
+        std::fs::write(&wal, b"")?;
+        for file in [&db, &wal] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))?;
+        }
+
+        let storage = SqliteStorage::open(&dir).await?;
+        let mode = |path: &Path| std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777);
+        let modes = (mode(&db)?, mode(&wal)?);
+        drop(storage);
+        let _ = fs::remove_dir_all(&dir).await;
+        assert_eq!(modes, (0o600, 0o600));
         Ok(())
     }
 

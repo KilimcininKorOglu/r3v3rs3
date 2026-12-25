@@ -131,6 +131,8 @@ Open [http://localhost:46492/](http://localhost:46492/) and sign in with the acc
 
 `journalctl -u r3-server` shows the server log. `/etc/r3v3rs3/r3v3rs3.db` holds configuration and operational state, and `r3v3rs3.key` holds the master encryption key, so back up the whole directory and protect the backup.
 
+The server itself also keeps these modes: at every start it takes the other permission bits from the two directories and sets `r3v3rs3.db` and `log.db` to `0600`. It adds no bit, so a stricter mode stays. When it may not change a directory, it writes a warning to the log and starts.
+
 The running server also opens `/etc/r3v3rs3/control.sock` with the mode `0600`. Only root and the service user can connect to it.
 
 ## Release a Blocked Address

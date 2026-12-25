@@ -362,9 +362,9 @@ fn app_info(config_dir: &Path, log_dir: &Path) -> anyhow::Result<AppInfo> {
 /// The directories of a worker. A worker writes no configuration, so only the log directory
 /// holds anything, and only the audit log of its own actions.
 pub fn ensure_dirs(config_dir: &PathBuf, log_dir: &PathBuf) -> anyhow::Result<()> {
-    for dir in [config_dir, log_dir] {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
+    use crate::private_fs::{CONFIG_DIR_MODE, LOG_DIR_MODE, private_dir};
+    for (dir, mode) in [(config_dir, CONFIG_DIR_MODE), (log_dir, LOG_DIR_MODE)] {
+        private_dir(dir, mode).with_context(|| format!("failed to create {}", dir.display()))?;
     }
     Ok(())
 }

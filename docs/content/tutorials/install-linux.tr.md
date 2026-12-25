@@ -131,6 +131,8 @@ $ ssh -L 46492:127.0.0.1:46492 kullanici@sunucunuz
 
 Sunucu log'unu `journalctl -u r3-server` gösterir. `/etc/r3v3rs3/r3v3rs3.db` tüm yapılandırma ve durum verilerini, `r3v3rs3.key` ise ana şifreleme anahtarını tutar; bu yüzden bütün dizini yedekleyin ve yedeği koruyun.
 
+Bu modları sunucu da korur: her açılışta iki dizinden diğer izin bitlerini kaldırır, `r3v3rs3.db` ve `log.db` dosyalarını `0600` yapar. Hiçbir bit eklemez, bu yüzden daha sıkı bir mod aynı kalır. Bir dizini değiştirme yetkisi yoksa log'a bir uyarı yazar ve açılır.
+
 Çalışan sunucu ayrıca `/etc/r3v3rs3/control.sock` dosyasını `0600` moduyla açar. Bu dosyaya yalnız root ve servis kullanıcısı bağlanabilir.
 
 ## Engellenen bir adresi serbest bırakma
