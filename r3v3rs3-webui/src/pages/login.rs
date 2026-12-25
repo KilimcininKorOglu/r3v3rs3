@@ -291,22 +291,13 @@ fn submit_callback(locale: Locale, form: LoginForm) -> Callback<SubmitEvent> {
     })
 }
 
-/// Sends the sign-in request. The connection is insecure outside HTTPS. Every failure carries
-/// its translated message.
+/// Sends the sign-in request. Every failure carries its translated message.
 async fn send_login(
     locale: Locale,
     username: String,
     method: LoginMethod,
 ) -> ApiResult<LoginResponse> {
-    let insecure = web_sys::window()
-        .and_then(|window| window.location().protocol().ok())
-        .unwrap_or_default()
-        != "https:";
-    let body = LoginRequest {
-        username,
-        method,
-        insecure,
-    };
+    let body = LoginRequest { username, method };
     let request = Request::post(&format!("{API_ENDPOINT}/login"));
     match crate::pages::settings::post_json(locale, request, &body).await {
         Ok(response) => ApiResult::Ok(response),

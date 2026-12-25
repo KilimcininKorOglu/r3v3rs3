@@ -715,7 +715,6 @@ pub async fn session_cookie_from(
             method: LoginMethod::Password {
                 password: password.to_string(),
             },
-            insecure: true,
         })
         .send()
         .await?

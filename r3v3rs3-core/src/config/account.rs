@@ -360,7 +360,6 @@ mod tests {
                     client_data_json: URL_SAFE_NO_PAD.encode(client_data),
                     signature: URL_SAFE_NO_PAD.encode(signature.as_ref()),
                 },
-                insecure: false,
             };
             let answer = verify_and_update(&mut self.accounts, request, public_url);
             Ok(answer.map(|(response, _)| response))
@@ -523,7 +522,6 @@ mod tests {
                     client_data_json: client_b64.clone(),
                     signature: sig_b64.clone(),
                 },
-                insecure: false,
             },
             None,
         )?;
@@ -554,7 +552,6 @@ mod tests {
                     client_data_json: client_b64.clone(),
                     signature: sig2_b64,
                 },
-                insecure: false,
             },
             None,
         )?;
@@ -577,7 +574,6 @@ mod tests {
                     client_data_json: client_b64,
                     signature: sig_b64,
                 },
-                insecure: false,
             },
             None,
         );
@@ -605,7 +601,6 @@ mod tests {
             method: LoginMethod::Password {
                 password: "bad-password".into(),
             },
-            insecure: false,
         };
         let mut accounts = HashMap::new();
         assert!(matches!(
@@ -630,7 +625,6 @@ mod tests {
             method: LoginMethod::Totp {
                 token: code.clone(),
             },
-            insecure: false,
         };
 
         let (resp, updated) = verify_and_update(&mut accounts, req1, None)?;
@@ -641,7 +635,6 @@ mod tests {
         let req2 = LoginRequest {
             username: "totpuser".into(),
             method: LoginMethod::Totp { token: code },
-            insecure: false,
         };
         let res = verify_and_update(&mut accounts, req2, None);
         assert!(matches!(res, Err(Error::InvalidLoginCredentials)));

@@ -200,7 +200,6 @@ async fn change_and_sign_in(client: &Client, addr: SocketAddr) -> anyhow::Result
         method: LoginMethod::Password {
             password: "wrong".into(),
         },
-        insecure: true,
     };
     let failed = client
         .post(format!("http://{addr}/api/login"))

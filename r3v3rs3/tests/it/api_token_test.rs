@@ -585,7 +585,6 @@ async fn totp_session(panel: &Panel, code: &str) -> anyhow::Result<String> {
     let request = LoginRequest {
         username: "owner".into(),
         method: LoginMethod::Totp { token: code.into() },
-        insecure: true,
     };
     let response = panel
         .client

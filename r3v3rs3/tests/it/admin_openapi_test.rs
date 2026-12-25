@@ -565,6 +565,16 @@ fn check_error_statuses(document: &Value) {
     assert!(missing.is_empty(), "undocumented: {missing:#?}");
 }
 
+/// The connection decides whether the session cookie is `Secure`, never the request body. A
+/// field that claims to switch it off must not be part of the sign-in request.
+fn check_login_request(document: &Value) {
+    let schema = &document["components"]["schemas"]["LoginRequest"];
+    assert!(schema.is_object(), "no LoginRequest schema");
+    let text = schema.to_string();
+    assert!(text.contains("username"), "{text}");
+    assert!(!text.contains("insecure"), "{text}");
+}
+
 fn check_document(document: &Value) {
     let expected = OPERATIONS
         .iter()
@@ -596,6 +606,7 @@ fn check_document(document: &Value) {
     assert_eq!(session["name"], "r3v3rs3_token");
     check_probes_are_public(document);
     check_error_statuses(document);
+    check_login_request(document);
 
     let mut references = Vec::new();
     collect_references(document, &mut references);

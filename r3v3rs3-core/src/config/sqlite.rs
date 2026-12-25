@@ -1505,7 +1505,6 @@ mod tests {
             method: LoginMethod::Password {
                 password: password.into(),
             },
-            insecure: false,
         }
     }
 

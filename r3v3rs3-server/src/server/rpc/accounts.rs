@@ -184,7 +184,6 @@ async fn verify_method(
     let request = LoginRequest {
         username: username.to_string(),
         method,
-        insecure: false,
     };
     let public_url = state.config().public_url.as_ref();
     match state.storage.verify_account(request, public_url).await {

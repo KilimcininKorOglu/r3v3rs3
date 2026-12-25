@@ -422,7 +422,6 @@ impl SessionService {
         let request = LoginRequest {
             username: username.to_string(),
             method,
-            insecure: false,
         };
         let runtime = tokio::runtime::Handle::current();
         // The sign-in page of a proxy takes no passkey, so no address of the panel is needed.

@@ -362,7 +362,6 @@ mod tests {
             method: LoginMethod::Totp {
                 token: current_totp_code(&account).unwrap_or_default(),
             },
-            insecure: false,
         };
         storage.verify_account(request, None).await
     }

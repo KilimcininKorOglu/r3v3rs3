@@ -29,7 +29,6 @@ async fn login(addr: SocketAddr, username: &str, password: &str) -> anyhow::Resu
             method: LoginMethod::Password {
                 password: password.to_string(),
             },
-            insecure: true,
         })
         .send()
         .await?;
@@ -48,7 +47,6 @@ async fn login_response(
             method: LoginMethod::Password {
                 password: password.to_string(),
             },
-            insecure: true,
         })
         .send()
         .await?;
@@ -115,7 +113,6 @@ async fn login_retry_after(
             method: LoginMethod::Password {
                 password: password.to_string(),
             },
-            insecure: true,
         })
         .send()
         .await?;
@@ -150,7 +147,6 @@ async fn verify_login_rate_limiting(addr: SocketAddr) -> anyhow::Result<()> {
             method: LoginMethod::Password {
                 password: "secret".to_string(),
             },
-            insecure: true,
         })
         .send()
         .await?;
@@ -198,7 +194,6 @@ async fn a_sign_in_that_hangs_up_does_not_lock_the_account() -> anyhow::Result<(
                 method: LoginMethod::Password {
                     password: "wrong".to_string(),
                 },
-                insecure: true,
             });
         accounts.hang_up_during_check(request).await?;
         assert_eq!(login(addr, "admin", "secret").await?, 200);
@@ -220,7 +215,6 @@ fn code_request(addr: SocketAddr, cookie: &str, code: &str) -> reqwest::RequestB
             method: LoginMethod::Totp {
                 token: code.to_string(),
             },
-            insecure: true,
         })
 }
 
@@ -443,7 +437,6 @@ async fn assert_loopback_cookie_not_secure(addr: SocketAddr) -> anyhow::Result<(
             method: LoginMethod::Password {
                 password: "secret".to_string(),
             },
-            insecure: false,
         })
         .send()
         .await?;
@@ -468,7 +461,6 @@ async fn assert_trusted_proxy_cookie_secure(addr: SocketAddr) -> anyhow::Result<
             method: LoginMethod::Password {
                 password: "secret".to_string(),
             },
-            insecure: true,
         })
         .send()
         .await?;
@@ -479,7 +471,7 @@ async fn assert_trusted_proxy_cookie_secure(addr: SocketAddr) -> anyhow::Result<
         .to_str()?;
     assert!(
         cookie.contains("Secure"),
-        "trusted HTTPS proxy must have Secure flag even with insecure=true: {cookie}"
+        "trusted HTTPS proxy must have Secure flag: {cookie}"
     );
     Ok(())
 }
