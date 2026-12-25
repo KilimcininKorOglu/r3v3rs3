@@ -599,12 +599,7 @@ pub async fn create_dr_backup(
         files_count: bundle.files_count,
     };
 
-    if let Err(err) = write_manifest(config_dir, &entry).await {
-        // Without its manifest the bundle is never listed, so it must not stay behind.
-        fs::remove_file(&bundle_path)
-            .with_context(|| format!("cannot remove {}", bundle_path.display()))?;
-        return Err(err.context("cannot write the backup manifest"));
-    }
+    keep_listed(config_dir, &entry, &bundle_path).await?;
 
     Ok(entry)
 }
@@ -697,6 +692,29 @@ pub(super) fn required_passphrase(passphrase: Option<&str>) -> anyhow::Result<&s
         .ok_or_else(|| r3v3rs3_api::error::Error::DisasterRecoveryPassphraseRequired.into())
 }
 
+/// Copies the bundle of a command to the S3 target that the operator asked for. Returns
+/// whether the bundle has a copy.
+async fn copy_to_s3(
+    s3: Option<&r3v3rs3_api::platform::S3Config>,
+    id: &str,
+    bundle: &Path,
+) -> anyhow::Result<bool> {
+    let Some(s3) = s3 else {
+        return Ok(false);
+    };
+    upload_bundle(s3, id, bundle)
+        .await
+        .with_context(|| format!("{} has no S3 copy", bundle.display()))?;
+    Ok(true)
+}
+
+/// The passphrase of a command, without the spaces around it.
+fn cli_passphrase(passphrase: &str) -> anyhow::Result<&str> {
+    let pass = passphrase.trim();
+    anyhow::ensure!(!pass.is_empty(), "passphrase must not be empty");
+    Ok(pass)
+}
+
 /// CLI entry point for creating a disaster recovery backup. The server can run meanwhile.
 pub async fn run_cli_backup(
     config_dir: &Path,
@@ -705,10 +723,7 @@ pub async fn run_cli_backup(
     upload_s3: bool,
     include_backups: bool,
 ) -> anyhow::Result<(DisasterRecoveryBackupEntry, PathBuf)> {
-    let pass = passphrase.trim();
-    if pass.is_empty() {
-        anyhow::bail!("passphrase must not be empty");
-    }
+    let pass = cli_passphrase(passphrase)?;
     // A missing target fails before the work, because the operator asked for the copy.
     let s3 = match upload_s3 {
         true => Some(read_s3_target(config_dir).await?),
@@ -725,11 +740,7 @@ pub async fn run_cli_backup(
         None => dr_dir(config_dir).join(format!("{id}.r3bundle")),
     };
     let bundle = write_bundle(config_dir, &dest_path, pass, include_backups).await?;
-    if let Some(s3) = &s3 {
-        upload_bundle(s3, &id, &dest_path)
-            .await
-            .with_context(|| format!("{} has no S3 copy", dest_path.display()))?;
-    }
+    let s3_replicated = copy_to_s3(s3.as_ref(), &id, &dest_path).await?;
 
     let entry = DisasterRecoveryBackupEntry {
         id,
@@ -737,11 +748,31 @@ pub async fn run_cli_backup(
         size: bundle.size,
         sha256: bundle.sha256,
         encrypted: true,
-        s3_replicated: s3.is_some(),
+        s3_replicated,
         files_count: bundle.files_count,
     };
+    // A bundle in the directory of the server is listed like one that the server made. A bundle
+    // at a path of the operator is theirs to keep.
+    if output.is_none() {
+        keep_listed(config_dir, &entry, &dest_path).await?;
+    }
 
     Ok((entry, dest_path))
+}
+
+/// Writes the manifest of a bundle in the backup directory. Without its manifest the bundle is
+/// never listed, so it must not stay behind.
+async fn keep_listed(
+    config_dir: &Path,
+    entry: &DisasterRecoveryBackupEntry,
+    bundle_path: &Path,
+) -> anyhow::Result<()> {
+    let Err(err) = write_manifest(config_dir, entry).await else {
+        return Ok(());
+    };
+    fs::remove_file(bundle_path)
+        .with_context(|| format!("cannot remove {}", bundle_path.display()))?;
+    Err(err.context("cannot write the backup manifest"))
 }
 
 /// CLI entry point for restoring from a disaster recovery bundle. The server must not run.
@@ -750,10 +781,7 @@ pub async fn run_cli_restore(
     config_dir: &Path,
     passphrase: &str,
 ) -> anyhow::Result<usize> {
-    let pass = passphrase.trim();
-    if pass.is_empty() {
-        anyhow::bail!("passphrase must not be empty");
-    }
+    let pass = cli_passphrase(passphrase)?;
     ensure_database_closed(config_dir).await?;
     let restored = stage_restore(config_dir, file_path, Some(pass))
         .await?
@@ -919,6 +947,33 @@ mod tests {
             assert!(all_files(source.path()) == before);
             assert_eq!(fs::read_dir(source.path()).unwrap().count(), entries);
         }
+    }
+
+    /// `r3-server disaster-recovery backup` without `--output` stores the bundle in the backup
+    /// directory of the server. The panel, the API, MCP and `r3 dr list` must show it, or the
+    /// operator cannot see, download or delete a backup that uses the disk. A bundle at a path
+    /// of the operator is not a backup of the server.
+    #[tokio::test]
+    async fn a_command_line_backup_in_the_server_directory_is_listed() {
+        let source = stopped_state("cli_listed", "bundled").await;
+        let (entry, path) = run_cli_backup(source.path(), None, PASS, false, false)
+            .await
+            .unwrap();
+        assert!(
+            path.starts_with(dr_dir(source.path())),
+            "{}",
+            path.display()
+        );
+        let listed = list_dr_backups(source.path()).await.unwrap();
+        assert_eq!(listed, vec![entry]);
+
+        let elsewhere = Scratch::new("cli_elsewhere");
+        let output = elsewhere.path().join("mine.r3bundle");
+        run_cli_backup(source.path(), Some(&output), PASS, false, false)
+            .await
+            .unwrap();
+        assert!(output.is_file());
+        assert_eq!(list_dr_backups(source.path()).await.unwrap().len(), 1);
     }
 
     fn write_file(dir: &Path, name: &str, content: &str) {
