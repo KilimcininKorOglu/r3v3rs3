@@ -64,7 +64,7 @@ async fn setup_with(mut shop: AppRequest) -> anyhow::Result<Setup> {
     let edge: ShortId = "fzn-txd".parse()?;
     platform
         .store
-        .add_agent_target(edge, "edge", "hash", 1)
+        .add_agent_target(edge, ("edge", None), "hash", 1)
         .await?;
     let agent = TestAgent::connect(&platform.agents, edge);
     agent.runtime.state().host_port = app_server().await?;
@@ -184,7 +184,9 @@ async fn an_offline_agent_keeps_the_route_and_fails_new_deployments() -> anyhow:
 async fn deploy_on_two_targets(setup: &Setup) -> anyhow::Result<(TestAgent, AppRequest)> {
     let west: ShortId = "bcd-fgh".parse()?;
     let store = &setup.platform.store;
-    store.add_agent_target(west, "west", "hash-west", 1).await?;
+    store
+        .add_agent_target(west, ("west", None), "hash-west", 1)
+        .await?;
     let agent = TestAgent::connect(&setup.platform.agents, west);
     agent.runtime.state().host_port = app_server().await?;
     let mut both = AppRequest {

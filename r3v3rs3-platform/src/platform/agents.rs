@@ -90,9 +90,10 @@ impl Platform {
         let token = EnrollmentToken::new(pki.ca_hash());
         let id = self.free_target_id().await?;
         let name = request.name.as_str();
+        let region = clean_region(request.region.as_deref());
         match self
             .store
-            .add_agent_target(id, name, &token.secret_hash(), now)
+            .add_agent_target(id, (name, region.as_deref()), &token.secret_hash(), now)
             .await?
         {
             Write::Done => self.target_token(id, &token).await,
@@ -139,16 +140,8 @@ impl Platform {
         id: ShortId,
         region: Option<String>,
     ) -> anyhow::Result<TargetEntry> {
-        let clean_region = region
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(str::to_lowercase);
-        if !self
-            .store
-            .set_target_region(id, clean_region.as_deref())
-            .await?
-        {
+        let region = clean_region(region.as_deref());
+        if !self.store.set_target_region(id, region.as_deref()).await? {
             return Err(not_found(id));
         }
         self.publish().await;
@@ -374,6 +367,14 @@ impl AgentDirectory for Platform {
     }
 }
 
+/// The one form in which a region is stored: trimmed and in lower case, and a blank one is none.
+fn clean_region(region: Option<&str>) -> Option<String> {
+    region
+        .map(str::trim)
+        .filter(|region| !region.is_empty())
+        .map(str::to_lowercase)
+}
+
 /// Whether an agent runs a release before the one of this server. An agent that is as new or
 /// newer gets no binary, because the push would downgrade it.
 fn is_older(agent: &str, server: &str) -> bool {
@@ -500,6 +501,26 @@ mod tests {
         Ok(())
     }
 
+    /// The request of a new target takes a region, and the region has one form, whichever request
+    /// sets it: without spaces around it and in lower case. A blank region is none.
+    #[tokio::test]
+    async fn a_new_target_keeps_its_region() -> anyhow::Result<()> {
+        let (platform, _dir) = agent_platform().await?;
+        for (name, region, stored) in [
+            ("edge", Some(" EU "), Some("eu")),
+            ("blank", Some("  "), None),
+            ("none", None, None),
+        ] {
+            let mut request = target_request(name);
+            request.region = region.map(str::to_string);
+            let added = platform.add_target(request, 1).await?.target;
+            assert_eq!(added.region.as_deref(), stored, "{name}");
+            let listed = platform.target(added.id).await?;
+            assert_eq!(listed.region.as_deref(), stored, "{name}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn the_local_target_stays() -> anyhow::Result<()> {
         let (platform, _dir) = agent_platform().await?;
@@ -582,7 +603,7 @@ mod tests {
         let edge: ShortId = "fzn-txd".parse()?;
         platform
             .store
-            .add_agent_target(edge, "edge", &token.secret_hash(), 1)
+            .add_agent_target(edge, ("edge", None), &token.secret_hash(), 1)
             .await?;
 
         let (_, csr) = new_agent_key()?;

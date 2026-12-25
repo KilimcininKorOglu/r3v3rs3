@@ -620,16 +620,17 @@ impl PlatformStore {
     pub async fn add_agent_target(
         &self,
         id: ShortId,
-        name: &str,
+        (name, region): (&str, Option<&str>),
         token_hash: &str,
         now: u64,
     ) -> anyhow::Result<Write> {
         let result = sqlx::query(
-            "INSERT INTO targets (id, name, kind, token_hash, created_at)
-            VALUES (?, ?, 'agent', ?, ?)",
+            "INSERT INTO targets (id, name, kind, region, token_hash, created_at)
+            VALUES (?, ?, 'agent', ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(name)
+        .bind(region)
         .bind(token_hash)
         .bind(sql_int(now))
         .execute(&self.pool)
@@ -1795,7 +1796,9 @@ mod tests {
         let (store, path) = store().await?;
         let edge: ShortId = "fzn-txd".parse()?;
         assert_eq!(
-            store.add_agent_target(edge, "edge", "hash-1", 5).await?,
+            store
+                .add_agent_target(edge, ("edge", None), "hash-1", 5)
+                .await?,
             Write::Done
         );
         Ok((store, path, edge))
@@ -1805,7 +1808,9 @@ mod tests {
     async fn an_enrollment_token_enrolls_one_certificate_once() -> anyhow::Result<()> {
         let (store, _path, edge) = edge_store().await?;
         let other: ShortId = "bcd-fgh".parse()?;
-        let taken = store.add_agent_target(other, "edge", "hash-2", 5).await?;
+        let taken = store
+            .add_agent_target(other, ("edge", None), "hash-2", 5)
+            .await?;
         assert_eq!(taken, Write::NameTaken);
         assert_eq!(store.target_by_token("hash-1").await?, Some(edge));
         assert!(store.enroll_target(edge, "hash-1", "cert-1").await?);
