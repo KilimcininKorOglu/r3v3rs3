@@ -107,6 +107,8 @@ LimitNOFILE=1048576
 
 Servis root olarak değil, script'in oluşturduğu `r3v3rs3` sistem kullanıcısıyla çalışır. `CAP_NET_BIND_SERVICE`, r3-server'ın 1024 altındaki bir portu ek ayar olmadan açmasını sağlar.
 
+`r3v3rs3` kullanıcısı bu sunucuda düşük yetkili bir hesap değildir. Kullanıcı `docker` grubunun üyesidir ve Docker socket'ine erişim, sunucuda root yetkisine eşittir. `CAP_DAC_READ_SEARCH` ve `CAP_DAC_OVERRIDE`, sunucunun Docker'ın container log dosyalarının boyutunu okumasını ve bu dosyaları boşaltmasını sağlar; bu dosyalar root'a aittir. Linux bu iki yetkiyi tek bir dizinle sınırlayamaz, bu yüzden yetkiler sunucudaki her dosya için geçerlidir. `r3-server` process'ini ele geçiren biri sunucudaki dosyaları okuyabilir ve değiştirebilir. r3v3rs3'ü, sunucunun ulaşmaması gereken hiçbir şeyin bulunmadığı bir makinede çalıştırın ve paneli internete açmayın.
+
 ## Adım 3: Paneli açın
 
 Varsayılan adres yalnız sunucuda yanıt verir. Portu dışarı açmak yerine SSH ile ulaşın:

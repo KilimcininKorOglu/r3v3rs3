@@ -107,6 +107,8 @@ LimitNOFILE=1048576
 
 The service runs as the system user `r3v3rs3`, which the script creates, not as root. `CAP_NET_BIND_SERVICE` lets r3-server bind a port below 1024 without another setting.
 
+The `r3v3rs3` user is not a low-privilege account on this host. It is a member of the `docker` group, and access to the Docker socket is equal to root on the host. `CAP_DAC_READ_SEARCH` and `CAP_DAC_OVERRIDE` let the server read the size of the container log files of Docker and empty them; these files belong to root. Linux cannot limit the two capabilities to one directory, so they apply to every file of the host. Someone who takes over the `r3-server` process can therefore read and change the files of the host. Run r3v3rs3 on a host that holds nothing that the server must not reach, and keep the panel off the public internet.
+
 ## Step 3: Open the Panel
 
 The default address answers only on the server. Reach it through SSH instead of publishing the port:
