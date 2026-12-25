@@ -2505,7 +2505,7 @@ impl Platform {
             return;
         }
         tracing::error!(database = %app.name, err = format!("{err:#}"), "the scheduled backup check failed");
-        self.record_backup_failure(app.id, slot, now);
+        self.record_backup_failure(app.id, slot, unix_ms() as i64);
     }
 
     async fn check_app_backup(
@@ -2525,7 +2525,7 @@ impl Platform {
             if self.is_backup_due(app.id, slot, now)
                 && !self.skips_stopped(app, &format!("scheduled backup {slot}"))
             {
-                self.execute_scheduled_backup(app, slot, now, config).await;
+                self.execute_scheduled_backup(app, slot, config).await;
             }
         } else if config.restore_test_enabled {
             self.verify_untested_backup(app.id).await;
@@ -2533,13 +2533,7 @@ impl Platform {
         Ok(())
     }
 
-    async fn execute_scheduled_backup(
-        &self,
-        app: &AppEntry,
-        slot: i64,
-        now: i64,
-        config: &BackupConfig,
-    ) {
+    async fn execute_scheduled_backup(&self, app: &AppEntry, slot: i64, config: &BackupConfig) {
         match self.run_backup(app.id).await {
             Ok(_) => {
                 self.record_backup_success(app.id);
@@ -2553,7 +2547,9 @@ impl Platform {
                 }
             }
             Err(err) => {
-                self.record_backup_failure(app.id, slot, now);
+                // The wait starts when the backup fails, not when its round started: a dump
+                // that fails after minutes would otherwise be due again at once.
+                self.record_backup_failure(app.id, slot, unix_ms() as i64);
                 tracing::error!(
                     err = format!("{err:#}"),
                     database = %app.name,
@@ -4183,6 +4179,38 @@ mod tests {
             !platform.is_backup_due(broken.id, slot, slot + 30_000),
             "the failed check is tried again at the next round"
         );
+        Ok(())
+    }
+
+    /// A failed scheduled backup must wait before its next try, however long it took to fail.
+    /// The round here started long before the failure, as the round of a dump that times out
+    /// does, so a wait counted from the start of the round would already be over.
+    #[tokio::test]
+    async fn a_slow_failure_still_waits_before_the_next_try() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let broken = database(&platform, "a-db", 1).await?;
+        let failing = database(&platform, "b-db", 2).await?;
+        let dir = platform.backup_dir(broken.id).await?;
+        tokio::fs::create_dir_all(dir.parent().context("the directory has no parent")?).await?;
+        tokio::fs::write(&dir, b"not a directory").await?;
+        let round_start = 1_000_000_000i64;
+        let config = platform.backup_config().await?;
+
+        platform
+            .check_database_backups(round_start, round_start, &config)
+            .await?;
+        let soon = unix_ms() as i64 + 30_000;
+        assert!(
+            !platform.is_backup_due(failing.id, round_start, soon),
+            "the failed backup is tried again at the next round"
+        );
+        assert!(
+            !platform.is_backup_due(broken.id, round_start, soon),
+            "the failed check is tried again at the next round"
+        );
+        // The backup is tried again later: the wait ends.
+        let later = unix_ms() as i64 + 3_600_000;
+        assert!(platform.is_backup_due(failing.id, round_start, later));
         Ok(())
     }
 
