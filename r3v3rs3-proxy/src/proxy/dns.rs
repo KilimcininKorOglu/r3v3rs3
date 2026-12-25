@@ -52,6 +52,26 @@ impl CachedEntry {
     }
 }
 
+/// The most hostnames that the cache keeps. Hostnames come from proxy settings, discovery and
+/// SRV answers, so their number over the life of the process has no other limit.
+const MAX_DNS_CACHE_ENTRIES: usize = 4096;
+
+/// Makes room for one new hostname in a full cache: the expired entries go first, then the
+/// entry that expires next.
+fn make_room(cache: &mut HashMap<String, CachedEntry>, now: Instant) {
+    if cache.len() < MAX_DNS_CACHE_ENTRIES {
+        return;
+    }
+    cache.retain(|_, entry| entry.expires_at > now);
+    if cache.len() < MAX_DNS_CACHE_ENTRIES {
+        return;
+    }
+    let next = cache.iter().min_by_key(|(_, entry)| entry.expires_at);
+    if let Some(host) = next.map(|(host, _)| host.clone()) {
+        cache.remove(&host);
+    }
+}
+
 struct DnsResolverInner {
     resolver: TokioResolver,
     cache: RwLock<HashMap<String, CachedEntry>>,
@@ -102,6 +122,9 @@ impl DnsResolver {
     /// Inserts a resolved entry into the cache, preserving any existing round-robin counter.
     fn insert_cache(&self, host: &str, state: CacheState, expires_at: Instant) -> CachedEntry {
         let mut cache = self.inner.cache.write().unwrap_or_else(|e| e.into_inner());
+        if !cache.contains_key(host) {
+            make_room(&mut cache, Instant::now());
+        }
         let counter = cache
             .get(host)
             .map(|e| e.counter.clone())
@@ -326,5 +349,38 @@ mod tests {
         assert_eq!(addrs.len(), 2);
         assert_eq!(addrs[0], SocketAddr::from(([10, 1, 1, 1], 0)));
         assert_eq!(addrs[1], SocketAddr::from(([10, 1, 1, 2], 0)));
+    }
+
+    /// Hostnames come from discovery and DNS answers without a limit of their own. A server
+    /// that runs for months must not keep one entry for every name it ever resolved: the
+    /// cache keeps at most `MAX_DNS_CACHE_ENTRIES` names, and the expired ones leave first.
+    #[tokio::test]
+    async fn the_cache_is_bounded_and_drops_expired_hosts_first() {
+        let resolver = DnsResolver::default();
+        let ip = vec![IpAddr::from([10, 0, 0, 1])];
+        let hour = Duration::from_secs(3600);
+        resolver.insert_cached_for_test("live.internal", ip.clone(), hour);
+        for n in 1..MAX_DNS_CACHE_ENTRIES {
+            resolver.insert_cached_for_test(
+                &format!("old-{n}.internal"),
+                ip.clone(),
+                Duration::ZERO,
+            );
+        }
+        assert_eq!(resolver.cached_count(), MAX_DNS_CACHE_ENTRIES);
+
+        // The full cache holds one live name. A new name removes the expired ones.
+        resolver.insert_cached_for_test("new.internal", ip.clone(), hour);
+        assert_eq!(resolver.cached_count(), 2);
+        let live = resolver.resolve_addr("live.internal", 80).await.unwrap();
+        assert_eq!(live, SocketAddr::from(([10, 0, 0, 1], 80)));
+
+        // Without an expired name, the name that expires next leaves.
+        resolver.insert_cached_for_test("soon.internal", ip.clone(), Duration::from_secs(60));
+        for n in 0..MAX_DNS_CACHE_ENTRIES {
+            resolver.insert_cached_for_test(&format!("host-{n}.internal"), ip.clone(), hour);
+        }
+        assert_eq!(resolver.cached_count(), MAX_DNS_CACHE_ENTRIES);
+        assert!(resolver.get_cached("soon.internal").is_none());
     }
 }
