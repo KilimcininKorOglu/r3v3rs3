@@ -35,6 +35,27 @@ impl RpcMethod for SetConfig {
     }
 }
 
+/// Changes some fields of the host firewall settings and keeps every other setting as it is.
+pub struct PatchFirewall {
+    pub patch: super::Patch<r3v3rs3_api::firewall::FirewallConfig>,
+}
+
+impl RpcMethod for PatchFirewall {
+    type Output = ();
+    const MUTATES: bool = true;
+    const PERMISSION: Permission = Permission::Admin;
+
+    async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
+        let mut config = state.config().clone();
+        (self.patch)(&mut config.firewall)?;
+        state.set_config(config).await
+    }
+
+    fn audit(&self) -> Option<AuditRecord> {
+        Some(AuditRecord::new(AuditAction::UpdateConfig))
+    }
+}
+
 /// The notification webhook with its token and the name of the node. The admin API sends a test
 /// notification with them outside the server loop, so a slow webhook does not delay the server.
 pub struct GetNotificationWebhook;

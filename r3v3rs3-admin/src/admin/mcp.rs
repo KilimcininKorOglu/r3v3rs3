@@ -340,22 +340,19 @@ pub struct SetFirewallParams {
     pub extra_ports: Option<Vec<String>>,
 }
 
-/// Applies the given fields of `update_firewall`; an invalid port is refused before anything changes.
-fn apply_firewall_params(
-    firewall: &mut r3v3rs3_api::firewall::FirewallConfig,
-    params: SetFirewallParams,
-) -> Result<(), ErrorData> {
-    if let Some(ports) = params.extra_ports {
-        firewall.extra_ports = ports
-            .iter()
-            .map(|port| port.trim().parse())
-            .collect::<Result<_, _>>()
-            .map_err(|err| ErrorData::invalid_params(format!("{err}"), None))?;
-    }
-    if let Some(enabled) = params.enabled {
-        firewall.enabled = enabled;
-    }
-    Ok(())
+/// Reads the extra ports of `update_firewall`; an invalid port is refused before anything changes.
+fn firewall_ports(
+    ports: Option<Vec<String>>,
+) -> Result<Option<Vec<r3v3rs3_api::firewall::HostPort>>, ErrorData> {
+    ports
+        .map(|ports| {
+            ports
+                .iter()
+                .map(|port| port.trim().parse())
+                .collect::<Result<_, _>>()
+                .map_err(|err| ErrorData::invalid_params(format!("{err}"), None))
+        })
+        .transpose()
 }
 
 /// The argument of `update_ct_config`.
@@ -1790,22 +1787,10 @@ impl McpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let caller = caller_of(&parts)?;
         require_edit(&parts)?;
-        let current = super::quarantine::get_config(
-            axum::extract::State(self.state.clone()),
-            axum::Extension(caller.clone()),
-        )
-        .await
-        .map_err(any_error)?;
-        let mut config = *current.0;
-        apply_quarantine_overrides(&mut config, params)
-            .map_err(|err| ErrorData::invalid_params(err.to_string(), None))?;
-        let _ = super::quarantine::update_config(
-            axum::extract::State(self.state.clone()),
-            axum::Extension(caller),
-            axum::Json(config),
-        )
-        .await
-        .map_err(any_error)?;
+        let patch = crate::server::rpc::quarantine::PatchQuarantineConfig {
+            patch: Box::new(move |config| apply_quarantine_overrides(config, params)),
+        };
+        self.state.call(&caller, patch).await.map_err(tool_error)?;
         json_result(json!({ "status": "updated" }))
     }
 
@@ -1897,21 +1882,20 @@ impl McpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let caller = caller_of(&parts)?;
         require_edit(&parts)?;
-        let current = super::config::get(
-            axum::extract::State(self.state.clone()),
-            axum::Extension(caller.clone()),
-        )
-        .await
-        .map_err(any_error)?;
-        let mut config = *current.0;
-        apply_firewall_params(&mut config.firewall, params)?;
-        let _ = super::config::put(
-            axum::extract::State(self.state.clone()),
-            axum::Extension(caller),
-            axum::Json(config),
-        )
-        .await
-        .map_err(any_error)?;
+        let ports = firewall_ports(params.extra_ports)?;
+        let enabled = params.enabled;
+        let patch = crate::server::rpc::config::PatchFirewall {
+            patch: Box::new(move |firewall| {
+                if let Some(ports) = ports {
+                    firewall.extra_ports = ports;
+                }
+                if let Some(enabled) = enabled {
+                    firewall.enabled = enabled;
+                }
+                Ok(())
+            }),
+        };
+        self.state.call(&caller, patch).await.map_err(tool_error)?;
         json_result(json!({ "status": "updated" }))
     }
 
@@ -3097,31 +3081,22 @@ impl McpServer {
         let caller = caller_of(&parts)?;
         require_edit(&parts)?;
         let id: ShortId = parse_id(&params.id)?;
-        let mut theme = (*self
-            .state
-            .call(
-                &caller,
-                crate::server::rpc::error_page_themes::GetErrorPageTheme { id },
-            )
-            .await
-            .map_err(tool_error)?)
-        .clone();
-        if let Some(name) = params.name {
-            theme.name = name;
-        }
-        if let Some(desc) = params.description {
-            theme.description = desc;
-        }
-        if let Some(pages_val) = params.pages {
-            theme.pages = pages_val;
-        }
-        self.state
-            .call(
-                &caller,
-                crate::server::rpc::error_page_themes::UpdateErrorPageTheme { theme },
-            )
-            .await
-            .map_err(tool_error)?;
+        let patch = crate::server::rpc::error_page_themes::PatchErrorPageTheme {
+            id,
+            patch: Box::new(move |theme| {
+                if let Some(name) = params.name {
+                    theme.name = name;
+                }
+                if let Some(desc) = params.description {
+                    theme.description = desc;
+                }
+                if let Some(pages_val) = params.pages {
+                    theme.pages = pages_val;
+                }
+                Ok(())
+            }),
+        };
+        self.state.call(&caller, patch).await.map_err(tool_error)?;
         json_result(json!({ "id": id.to_string(), "updated": true }))
     }
 
@@ -6652,10 +6627,8 @@ impl McpServer {
             .platform(&caller, Permission::Admin)
             .await
             .map_err(any_error)?;
-        let mut policy = platform.prune_policy().await.map_err(any_error)?;
-        apply_prune_policy_overrides(&mut policy, &params);
-        platform
-            .update_prune_policy(policy.clone())
+        let policy = platform
+            .patch_prune_policy(|policy| apply_prune_policy_overrides(policy, &params))
             .await
             .map_err(any_error)?;
         let record = AuditRecord::new(AuditAction::UpdatePrunePolicy).summary(format!(

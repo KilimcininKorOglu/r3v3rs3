@@ -12,6 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
+/// Held by every writer of the settings of the prune policy, from its read to its write.
+static POLICY_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The time after a disk-pressure prune of a host before the next one of the same host.
 const PRESSURE_COOLDOWN_SECS: u64 = 900;
 
@@ -196,7 +199,22 @@ impl Platform {
     /// Saves the disk hygiene prune policy after it checks the interval and the threshold.
     pub async fn update_prune_policy(&self, policy: PrunePolicy) -> anyhow::Result<()> {
         policy.validate()?;
+        let _writer = POLICY_WRITER.lock().await;
         self.store.save_prune_policy(&policy).await
+    }
+
+    /// Changes some fields of the stored policy and returns the new policy. The read and the
+    /// write run as one step, so two callers that change different fields both keep their change.
+    pub async fn patch_prune_policy(
+        &self,
+        patch: impl FnOnce(&mut PrunePolicy),
+    ) -> anyhow::Result<PrunePolicy> {
+        let _writer = POLICY_WRITER.lock().await;
+        let mut policy = self.store.get_prune_policy().await?;
+        patch(&mut policy);
+        policy.validate()?;
+        self.store.save_prune_policy(&policy).await?;
+        Ok(policy)
     }
 
     /// Executes a disk hygiene prune immediately on the server host and on every agent target,
@@ -210,13 +228,13 @@ impl Platform {
         let mut result = self.local.run_prune(&policy, &keep).await?;
         policy.last_pruned_at = Some(unix_secs());
         policy.last_reclaimed_bytes = Some(result.space_reclaimed_bytes);
-        self.store.save_prune_policy(&policy).await?;
+        self.store.save_prune_stats(&policy).await?;
         let failures = self.prune_agents(&policy, &mut result).await?;
         if !failures.is_empty() {
             anyhow::bail!("the prune failed on {}", failures.join("; "));
         }
         policy.last_reclaimed_bytes = Some(result.space_reclaimed_bytes);
-        self.store.save_prune_policy(&policy).await?;
+        self.store.save_prune_stats(&policy).await?;
         Ok(result)
     }
 
@@ -398,7 +416,7 @@ impl Platform {
         policy.last_pruned_at = Some(now);
         policy.last_pressure_pruned_at = Some(now);
         policy.last_reclaimed_bytes = Some(result.space_reclaimed_bytes);
-        self.store.save_prune_policy(&policy).await?;
+        self.store.save_prune_stats(&policy).await?;
 
         let payload = serde_json::json!({
             "used_percent": used_percent,

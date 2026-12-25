@@ -4985,6 +4985,116 @@ async fn needed_arguments_are_required_in_the_schema() -> anyhow::Result<()> {
     .await
 }
 
+/// The required behavior of a partial update: a field that the call does not name keeps the
+/// value it has when the call is applied, also when another call changed it a moment before.
+/// Each round sends updates of different fields at the same time; a tool that reads the whole
+/// setting, changes its copy and writes the copy back loses the fields of the other calls.
+#[tokio::test]
+async fn partial_updates_sent_together_keep_the_fields_of_each_other() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-partial-updates")?;
+    let mut config = mcp_config();
+    config.platform.enabled = true;
+    with_admin_config(&dir.0, config, |addr| async move {
+        let client = mcp_client(addr, &access_token(&addr).await?).await?;
+        let theme_id = new_theme(&client).await?;
+        for round in 0..8u64 {
+            send_partial_updates(&client, &theme_id, round).await?;
+            assert_partial_updates(&client, &theme_id, round).await?;
+        }
+        client.cancel().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Adds an error page theme and returns its id.
+async fn new_theme(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>,
+) -> anyhow::Result<String> {
+    let theme = json!({ "name": "partial", "description": "start" });
+    let added = mcp_call(client, "create_error_page_theme", theme).await?;
+    let added: Value = serde_json::from_str(&added)?;
+    Ok(added["id"].as_str().context("no theme id")?.to_string())
+}
+
+/// Sends one update of each field of the round at the same time.
+async fn send_partial_updates(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>,
+    theme_id: &str,
+    round: u64,
+) -> anyhow::Result<()> {
+    let calls = [
+        (
+            "update_quarantine_config",
+            json!({ "max_violations": 20 + round }),
+        ),
+        (
+            "update_quarantine_config",
+            json!({ "window_seconds": 100 + round }),
+        ),
+        (
+            "update_firewall",
+            json!({ "extra_ports": [format!("udp/{}", 5000 + round)] }),
+        ),
+        (
+            "update_error_page_theme",
+            json!({ "id": theme_id, "name": format!("name-{round}") }),
+        ),
+        (
+            "update_error_page_theme",
+            json!({ "id": theme_id, "description": format!("text-{round}") }),
+        ),
+        (
+            "update_prune_policy",
+            json!({ "kept_builds_count": 3 + round }),
+        ),
+        (
+            "update_prune_policy",
+            json!({ "log_vacuum_threshold_mb": 10 + round }),
+        ),
+    ];
+    let sent = calls
+        .into_iter()
+        .map(|(tool, args)| mcp_call(client, tool, args));
+    for answer in futures::future::join_all(sent).await {
+        answer?;
+    }
+    Ok(())
+}
+
+/// Every field that the round set holds the value of the round.
+async fn assert_partial_updates(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, TestClient>,
+    theme_id: &str,
+    round: u64,
+) -> anyhow::Result<()> {
+    let read = |tool: &'static str, args: Value| async move {
+        let text = mcp_call(client, tool, args).await?;
+        anyhow::Ok(serde_json::from_str::<Value>(&text)?)
+    };
+    let quarantine = read("get_quarantine_config", json!({})).await?;
+    assert_eq!(quarantine["max_violations"], json!(20 + round), "{round}");
+    assert_eq!(quarantine["window_seconds"], json!(100 + round), "{round}");
+    let config = read("get_config", json!({})).await?;
+    let ports = config["firewall"]["extra_ports"].to_string();
+    assert!(ports.contains(&format!("udp/{}", 5000 + round)), "{ports}");
+    let theme = read("get_error_page_theme", json!({ "id": theme_id })).await?;
+    assert_eq!(theme["name"], json!(format!("name-{round}")), "{theme}");
+    assert_eq!(
+        theme["description"],
+        json!(format!("text-{round}")),
+        "{theme}"
+    );
+    let policy = read("get_prune_policy", json!({})).await?;
+    assert_eq!(policy["kept_builds_count"], json!(3 + round), "{policy}");
+    assert_eq!(
+        policy["log_vacuum_threshold_mb"],
+        json!(10 + round),
+        "{policy}"
+    );
+    Ok(())
+}
+
 /// A prune policy with a threshold of 0 or an unreadable interval is refused and not stored: a
 /// threshold of 0 ran an emergency prune every 15 minutes.
 #[tokio::test]

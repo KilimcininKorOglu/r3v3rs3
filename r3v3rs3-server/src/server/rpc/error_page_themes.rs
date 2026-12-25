@@ -94,6 +94,34 @@ impl RpcMethod for UpdateErrorPageTheme {
     }
 }
 
+/// Changes some fields of one theme and keeps the other fields and the other themes.
+pub struct PatchErrorPageTheme {
+    pub id: ShortId,
+    pub patch: super::Patch<ErrorPageTheme>,
+}
+
+impl RpcMethod for PatchErrorPageTheme {
+    type Output = ();
+    const MUTATES: bool = true;
+
+    async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
+        let mut config = state.config().clone();
+        let current = config
+            .error_page_themes
+            .iter_mut()
+            .find(|theme| theme.id == self.id)
+            .ok_or(Error::ErrorPageThemeNotFound { id: self.id })?;
+        (self.patch)(current)?;
+        current.id = self.id;
+        current.validate()?;
+        state.set_config(config).await
+    }
+
+    fn audit(&self) -> Option<AuditRecord> {
+        Some(AuditRecord::new(AuditAction::UpdateErrorPageTheme).id(self.id))
+    }
+}
+
 pub struct DeleteErrorPageTheme {
     pub id: ShortId,
 }

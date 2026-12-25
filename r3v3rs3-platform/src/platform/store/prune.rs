@@ -104,4 +104,22 @@ impl PlatformStore {
 
         Ok(())
     }
+
+    /// Saves only the results of a prune run. The settings stay as stored, so a change that was
+    /// saved while the prune ran is not replaced by the copy that the run read at its start.
+    pub async fn save_prune_stats(&self, policy: &PrunePolicy) -> anyhow::Result<()> {
+        let updated = sqlx::query(
+            "UPDATE prune_policy SET last_pruned_at = ?, last_pressure_pruned_at = ?, last_reclaimed_bytes = ? WHERE id = 'default'",
+        )
+        .bind(policy.last_pruned_at.map(|t| t as i64))
+        .bind(policy.last_pressure_pruned_at.map(|t| t as i64))
+        .bind(policy.last_reclaimed_bytes.map(|b| b as i64))
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            // No policy was ever saved, so there is no stored setting to keep.
+            self.save_prune_policy(policy).await?;
+        }
+        Ok(())
+    }
 }

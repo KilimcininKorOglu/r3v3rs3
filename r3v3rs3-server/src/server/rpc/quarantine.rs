@@ -103,3 +103,25 @@ impl RpcMethod for UpdateQuarantineConfig {
         Some(AuditRecord::new(AuditAction::UpdateQuarantineConfig))
     }
 }
+
+/// Changes some fields of the auto-quarantine configuration and persists it.
+pub struct PatchQuarantineConfig {
+    pub patch: super::Patch<AutoQuarantineConfig>,
+}
+
+impl RpcMethod for PatchQuarantineConfig {
+    type Output = ();
+    const MUTATES: bool = true;
+    const PERMISSION: Permission = Permission::Edit;
+
+    async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
+        let mut app_config = state.config().clone();
+        (self.patch)(&mut app_config.auto_quarantine)?;
+        app_config.auto_quarantine.validate()?;
+        state.set_config(app_config).await
+    }
+
+    fn audit(&self) -> Option<AuditRecord> {
+        Some(AuditRecord::new(AuditAction::UpdateQuarantineConfig))
+    }
+}

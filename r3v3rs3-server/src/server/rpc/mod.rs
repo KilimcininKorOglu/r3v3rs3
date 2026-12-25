@@ -23,6 +23,11 @@ pub mod proxies;
 pub mod quarantine;
 pub mod workers;
 
+/// A change of some fields of a stored setting. The method that carries it runs it inside the
+/// server loop on the value of that moment, so a change that another caller saved after the
+/// first read of this caller stays.
+pub type Patch<T> = Box<dyn FnOnce(&mut T) -> Result<(), Error> + Send + Sync>;
+
 /// The methods return plain `Send` futures instead of `#[async_trait]` boxes: the
 /// `Self: 'async_trait` bound of a boxed future gave each implementation its own trait
 /// environment, so the compiler proved `ServerState: Send` from scratch for each of them.
