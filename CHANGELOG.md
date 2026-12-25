@@ -4,6 +4,151 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.3] - 2026-12-25
+
+Read "Before you upgrade" first. The first start of this release changes the stored data, so a return to 3.10.2 needs a backup from before the upgrade.
+
+### Before you upgrade
+- **Downgrade**: The first start seals the ACME entries, the TOTP seeds, the OIDC client secrets and the secrets of the server settings with `r3v3rs3.key`. r3v3rs3 3.10.2 cannot read them. Make a disaster recovery backup before the upgrade when you may need to go back.
+- **Panel sessions**: The session cookie of the panel is `r3v3rs3_token` instead of `token`, so every user signs in once again. A script that reads the cookie of `POST /api/login` must use the new name. The command line client and MCP clients are not affected.
+- **SFTP and rsync backups**: A target over SSH needs the new `host_key` setting. Without it, r3v3rs3 sends no backup to that target and writes the reason to the server log. Read the key with `ssh-keyscan` and compare it with the key on the backup server.
+- **Passkeys**: Without a `public_url` setting, a passkey that an older release stored no longer signs in. Add it again. The deletion of a passkey moved from `DELETE` to `POST /api/auth/passkey/{id}/delete` and needs the current password, and the TOTP code when TOTP is on.
+- **API status codes**: A conflict with the current state answers `409` and a failure of the server answers `5xx`. Both answered `400` before, so check the scripts that test for `400`.
+- **Provider addresses**: The addresses of DNS providers and OIDC providers must use HTTPS. Plain HTTP works only for a loopback address. A stored entry with another HTTP address stops working: certificates are not renewed through that DNS provider, and nobody signs in through that OIDC provider. Change the address before the upgrade. Only an admin account may set an ACME or DNS provider address inside the own network, and no account can use the metadata address of a cloud server.
+- **Signed webhooks**: The same signed body is accepted once per hour. A sender that signs its requests must send a different body for each deployment, for example with a build number.
+- **Port stream priority**: The stream priority setting of a port had no effect before. It now applies to every HTTP proxy of the port: a client can have 32 background requests at the same time and gets `429` above that.
+- **Compose apps**: The pre-deploy command of a Compose app runs now. It was skipped without a message before. Upgrade the agents first when such an app runs on an agent target.
+- **Panel behind a load balancer**: The panel takes the client address only from its own **Trusted Proxies** setting and from the known CDN ranges. It no longer follows the trusted proxies of the proxy that serves the panel.
+- **File permissions**: Every start removes the access of other users: the configuration directory gets `0700`, the log directory `0750` and the databases `0600`. A script that reads them as another user loses its access.
+- **Install layout**: `install.sh` installs the server binary in `/opt/r3v3rs3/bin` and leaves links in `/usr/local/bin`, so the service can no longer write to `/usr/local/bin`. The agent service runs as the user `r3v3rs3` instead of root. Run `install.sh`, or `install.sh --agent`, again to move an existing installation.
+- **Monitoring**: `/readyz` answers `503` when the platform is enabled but did not start. Import the Grafana dashboard again, because the old one counts HTTP/3 requests twice.
+- **OIDC ID tokens**: A sign-in fails when the ID token of the provider has no numeric `exp` claim. OpenID Connect requires this claim.
+- **Basic Auth user file**: The path in `user_file` starts at the configuration directory. Before, it started at the working directory of the server. A file outside the configuration directory, also behind a symbolic link, and a file over 8 MiB are ignored, so its users cannot sign in. Move the file and change the path.
+- **MCP clients**: A grant without the `edit` scope has the rights of a viewer. The first start deletes a registered client with more than 10 redirect URIs, a redirect URI over 2048 bytes or a name over 256 bytes, so such a client must register again.
+- **Backups**: Local and remote backups are stored under the id of the app instead of its name. The first start moves the local ones. The remote backups of an older release stay in place and can still be restored by their key.
+
+### Added
+- The panel, the API and the command line client list, download, restore and delete the S3 copies of disaster recovery backups, also on a server that lost its disk. MCP has the same tools without the download. Deleting a local backup keeps its S3 copy.
+- A disaster recovery backup holds the anomaly rules and the Certificate Transparency settings. A new option, off by default, adds the local database and volume backups.
+- A Compose app with `uses_database` gets the connection variables of its database. The Compose file can use them, the traffic service receives them and joins the network of the database. The deployment fails with a clear message when that service sets `network_mode`.
+- The prune policy sets the size and the number of the container log files of new image and Git deployments. The panel, the command line client and MCP have both fields.
+- `/api/metrics` holds `r3v3rs3_admin_requests_total` and `r3v3rs3_admin_request_duration_seconds` for the admin API.
+- The server log, the access log and the log page carry the request id in `request_id`, so the log of a failed request can be found with the id of its error page.
+- A refused panel sign-in answers `429` with `Retry-After`.
+- A key rotation reports `resealed_deployment_env`, `resealed_account_totp` and `resealed_oidc_secrets`.
+
+### Changed
+- A restore of a disaster recovery backup restarts the server by itself. The running requests finish first.
+- An upgrade in the workers mode finishes the running requests and restarts the server with the new version. Before, it reported success and the old version kept running.
+- Disaster recovery backups are created, downloaded and restored in small parts, so their size no longer depends on the memory of the server. The free disk space is the only limit. Backups of older releases still restore, up to 512 MiB.
+- App files of any size can be uploaded and downloaded. The old limits were 16 MiB and 64 MiB.
+- A new password deletes the passkeys of the account. Adding or deleting a passkey and changing the own password need the current password, and the TOTP code when TOTP is on.
+- A pull request preview gets no named volume, no fixed host port, no lifecycle hook, no secret variable, no environment group, no `git_config` file and no database of its app, because it runs the code of the pull request.
+- HTTP/3 ports take no 0-RTT early data, because the HTTP/3 stack cannot tell which requests arrived early.
+- The compression setting `precompressed` is gone, because it had no effect. A stored value is ignored.
+- The command line client limits only the connection time, so a long upgrade, backup or stream no longer ends after 30 seconds.
+- MCP tools answer an error with its code, its status and its name, and hide the text of internal failures.
+- An account with a proxy list gets `403` for the app store and the database engine catalog.
+
+### Security
+- The panel session cookie never reaches a proxied app. The cookies of the apps, also one named `token`, pass unchanged.
+- A session of a sign-in page works only for the proxy, the route and the sign-in method that created it. Before, another proxy on the same host accepted it.
+- A proxy sign-in with TOTP checks the password and the code in one request. Before, the password of one account and the code of another opened a session.
+- The failed sign-ins of an account count over all client addresses, for the panel, the sign-in pages and Basic Auth. An address that signed in before keeps its own limit, so an attacker cannot lock the owner out. Parallel requests can no longer pass the limits, and wrong TOTP codes count for the account.
+- The panel, the sign-in pages and the token endpoint share one list of banned addresses, so `unban_ip` and `r3-server unblock` also lift a ban of a sign-in page.
+- A passkey is accepted only from the exact origin of the panel. Another port of the same host is refused.
+- A sign-in, a sign-out or a WebSocket that a page of another origin sends to a protected route gets `403`.
+- An OIDC sign-in limits the code exchanges per client address, refuses an ID token without a numeric expiry, and its redirect target can no longer add attributes to the state cookie.
+- An editor with a proxy list cannot take the host of a proxy it does not see with a wildcard or a regular expression, nor its UDP port.
+- A request whose `Host` header holds a user name gets `400`. Before, the HTTPS redirect could send a browser to another site.
+- The credentials in upstream, Forward Auth, heartbeat and webhook URLs are hidden in the API, the events, the configuration backup, the logs and the audit log. The traffic log stores no credential from bodies, headers or URLs, and server URL credentials no longer reach the `Host` header.
+- The MaxMind license key no longer appears in GeoIP download errors and is not sent to the storage server of a redirect.
+- Forward Auth, registry tokens, outbound webhooks, Certificate Transparency queries and replayed requests check the resolved address when they connect, so a DNS answer or a redirect cannot lead them to an internal service.
+- A symbolic link in a repository can no longer make the server read or write a file of the host through the `git_config` file, the Compose file, the Dockerfile or `.dockerignore`.
+- The `user_file` of Basic Auth must stay inside the configuration directory.
+- A push body is checked against the branch, tag and `watch_paths` rules under every signature header.
+- A read token cannot change passkeys or API tokens. A metrics token from before the last credential change of its account gets `401`, and a live stream ends soon after its session, token or grant ends.
+- The registration of an MCP client is limited to 32 KiB, 10 redirect URIs and a name of 256 bytes.
+- A compression dictionary is served only after the access checks of its route, and with `Cache-Control: private`.
+- A full list of early data requests refuses new early data with `425` instead of forgetting requests that could be replayed.
+- The maintenance page refuses to be shown in a frame, and every response of the admin server carries `X-Content-Type-Options: nosniff`.
+- A route path holds only the characters of a URL path, so it cannot add attributes to a cookie.
+- The release workflows install their tools only from prebuilt binaries and keep the token away from the packages of PyPI.
+
+### Fixed
+
+#### Server, upgrades and workers
+- A zero-downtime upgrade also hands over the ports that were added after the start, so they no longer refuse connections for a moment. A deleted port closes at once, where a copy of its socket stayed open before. The upgrade from 3.10.2 to this release still runs the old code.
+- A stop, a restart and an upgrade let the running HTTP/1.1 and HTTP/2 requests and the running admin requests finish. A stop and a restart let the running HTTP/3 requests finish too.
+- A port, a proxy or an access list that is saved right after another change no longer fails with `failed_to_save_config`, and the platform starts while another process writes to the database.
+- An upgrade signal that arrives during the start no longer ends the server.
+- The quarantined addresses stay refused after an upgrade and after a restart of a worker.
+- The workers mode applies changed settings, access lists and GeoIP databases, answers the ACME challenges, keeps the master off the ports, restarts a worker that hangs, writes the worker logs to the log page and the log files, and counts the requests of the worker in the metrics.
+- The files of `--log` and `--access-log` get every line. Before, they held only the lines of the start.
+- The GeoIP download, the ACME account creation and the CNAME check no longer hold up the server. An admin request to a server that does not answer fails after 30 seconds.
+- A zero duration that stopped the server or deleted every log entry is refused with `400`.
+- Two changes of accounts at the same time no longer undo each other.
+- A configuration backup is checked completely before the first change.
+- Turning the platform off no longer closes the database of the server.
+- An interrupted key rotation loses no secret. A rotation also seals the environment copies of the deployments again, so an old deployment can still be rolled back to after two rotations.
+- Every session ends at its own time.
+- A firewall table that `nft` refused is applied again by itself.
+- The queues of the audit log and the system log have a limit, and a stop writes the waiting entries first.
+- Two server upgrades cannot run at the same time, and a download that stops moving ends.
+
+#### Proxy
+- HTTP/3: the configured stream limits apply to every connection, an incomplete response resets its stream, the requests of a closed connection end, a reset closes the connections, and removing a port with waiting connections no longer blocks the server.
+- `X-Forwarded-Proto` and the OIDC callback address use `https` for an HTTP/3 request, and the callback address keeps the port of the site.
+- The cache never serves a stale response that forbids it, keeps requests with a body out, follows a changed `Vary` header, removes the HTTP/3 entry after an unsafe request, takes no response of a request that started before a purge, and frees the budget of removed responses.
+- A `GET` body without a length reaches the upstream server.
+- Dictionary compression (`dcb` and `dcz`) sends the response as a stream.
+- IPv6 hosts work in virtual hosts, HTTPS redirects, origin checks and OIDC callbacks.
+- The DNS cache holds at most 4096 host names.
+- `r3v3rs3_http_requests_total` counts every HTTP/3 request once, and its description says so.
+- A replayed request goes to the scheme and the host of the captured request, with its stored body. An invalid replay gets a `400` that names the problem.
+
+#### Apps and deployments
+- A cancelled or failed deployment brings the old containers back and removes the new ones from every target. A server stop no longer removes a container that already serves.
+- A stopped app stays stopped when an automatic job starts at the same time, and its host ports close.
+- An image auto-update keeps the settings that were saved while it ran.
+- A scheduled command that runs longer than 5 minutes is ended inside its container.
+- In a cron expression, day 7 is Sunday and a step such as `*/2` counts from the first value of its field.
+- Deleting an app deletes its previews and cleans every target that it used. The ids in the target list of an app are checked.
+- A removed process limit applies to the running container.
+- The volume jobs of an app answer `409 app_busy` while another job of the app runs.
+- An env file value with quotes and a comment after it is read correctly.
+- The service graph of a Compose app from a repository is no longer empty.
+- A failed read of the container statistics records no sample of zeros, and the app dashboard names the parts that it could not read.
+- An agent never gets an older binary than the one it runs. A new target keeps its region.
+- `r3 platform update-node-alerts --enabled false` turns the alerts off.
+
+#### Backups and restore
+- A disaster recovery restore uses a clean database. Before, the old change log could be applied over the restored data. A wrong passphrase or a damaged file changes nothing and answers `400`.
+- A failed S3 copy of a disaster recovery backup is reported. `r3-server disaster-recovery backup --upload-s3` uploads the backup, and a backup without `--output` appears in the list.
+- A backup of a wrong or empty directory, or of a database without its key, is refused.
+- A database clone and a new database from an S3 backup restore the data before they serve, and a failed restore fails the deployment.
+- The S3 list shows more than 1,000 backups, and the prefix matches only whole path parts.
+- The restore button of the S3 list asks for the target.
+- A failed check of one database does not stop the backups of the others. Failed backups and base backups wait before the next try.
+- A backup stays when an older one cannot be deleted. A schedule or a retention that cannot run is refused.
+- A transfer that would fill the disk answers `507`.
+
+#### Certificates and monitoring
+- A manual order does not start a second ACME order beside a running one.
+- Only one Certificate Transparency check runs at a time, a check of one domain keeps the schedule of the others, and the shortest interval is 300 seconds. Monitored domains must be DNS names.
+- Reading the anomaly page no longer changes the measurement of the monitor. Settings of the monitors that cannot be saved are reported.
+- A webhook delivery that failed inside the server is accepted when it comes again. An outbound webhook whose secret cannot be opened sends no unsigned event.
+
+#### API, panel, command line and MCP
+- MCP tools that change a part of a setting no longer lose a change made at the same time.
+- The OpenAPI document lists every error status, describes an id as a string, names the webhook events as the API takes them and marks the health probes as public.
+- A request body over the limit, a refused maintenance status, an invalid address and a refused command run have their own named errors.
+- The panel shows failed loads and actions instead of empty lists and default forms, marks an invalid setting at its own field, and shows the request id of a server error.
+- The remaining English texts of the panel, the terminal and the error pages follow the chosen language.
+- The panel deletes a passkey whose id holds a slash, and passkeys work at an address such as `panel.localhost`.
+- `r3 account update` keeps the role and the proxy list that the command does not name, and a user name with a special character reaches the right account.
+- The panel and the command line client send large files from the disk instead of reading them into memory first.
+
 ## [3.10.2] - 2026-12-22
 
 ### Fixed
