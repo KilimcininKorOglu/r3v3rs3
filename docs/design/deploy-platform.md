@@ -77,7 +77,7 @@ r3v3rs3/src/
   platform/
     mod.rs          PlatformHandle and Platform: the apps, the sealed environment, the app lock
     store.rs        SQLite schema and queries
-    deploy.rs       the pipeline of section 8, the health probe and the rollback
+    deploy/         the pipeline of section 8, the health probe and the rollback, one file per part
     build.rs        the build step of a Git app, the build limit and the removal of old images
     compose.rs      the checkout, the override file and the port check of a Compose app
     proxy.rs        the proxy of a running app, and the snapshots of the Platform provider
