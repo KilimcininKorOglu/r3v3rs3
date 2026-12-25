@@ -102,13 +102,43 @@ async fn login_is_blocked_after_max_attempts() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The seconds of the `Retry-After` header of a sign-in answer.
+async fn login_retry_after(
+    addr: SocketAddr,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<(u16, Option<u64>)> {
+    let res = reqwest::Client::new()
+        .post(format!("http://{addr}/api/login"))
+        .json(&LoginRequest {
+            username: username.to_string(),
+            method: LoginMethod::Password {
+                password: password.to_string(),
+            },
+            insecure: true,
+        })
+        .send()
+        .await?;
+    let header = res.headers().get(reqwest::header::RETRY_AFTER);
+    let seconds = match header {
+        Some(value) => Some(value.to_str()?.parse()?),
+        None => None,
+    };
+    Ok((res.status().as_u16(), seconds))
+}
+
 async fn verify_login_rate_limiting(addr: SocketAddr) -> anyhow::Result<()> {
     assert_eq!(login(addr, "admin", "wrong").await?, 400);
     assert_eq!(login(addr, "admin", "wrong").await?, 400);
 
-    // The correct password is rejected while the client IP and username are blocked.
+    // The correct password is rejected while the client IP and username are blocked. The answer
+    // names when the client may try again (RFC 6585 section 4): whole seconds, at least one, and
+    // not more than the reset time of 60 seconds after which the block ends.
     tokio::time::sleep(GOVERNOR_REPLENISH).await;
-    assert_eq!(login(addr, "admin", "secret").await?, 429);
+    let (status, retry_after) = login_retry_after(addr, "admin", "secret").await?;
+    assert_eq!(status, 429);
+    let seconds = retry_after.ok_or_else(|| anyhow::anyhow!("the block has no Retry-After"))?;
+    assert!((1..=60).contains(&seconds), "Retry-After: {seconds}");
 
     // Without a trusted proxy, a forged X-Forwarded-For does not name another client.
     tokio::time::sleep(GOVERNOR_REPLENISH).await;

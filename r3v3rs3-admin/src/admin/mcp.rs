@@ -1226,7 +1226,7 @@ impl ToolFailure for AppError {
                 ErrorData::invalid_params(reason, Some(json!({ "status": 400 })))
             }
             AppError::Anyhow(err) => err.into_tool_error(),
-            AppError::R3v3rs3(err) => err.into_tool_error(),
+            AppError::R3v3rs3(err) | AppError::RetryAfter(err, _) => err.into_tool_error(),
         }
     }
 }
@@ -7471,7 +7471,7 @@ impl McpServer {
         let reauthenticated =
             super::auth::reauthenticate_update(&self.state, &caller, &username, &mut update)
                 .await
-                .map_err(any_error)?;
+                .map_err(|refused| any_error(AppError::from(refused)))?;
         let method = UpdateAccount {
             actor: caller.username.clone(),
             username,

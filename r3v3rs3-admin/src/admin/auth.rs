@@ -5,7 +5,9 @@ use crate::audit::AuditRecord;
 use crate::config::account::url_origin;
 use crate::origin::matches_origin_host;
 use crate::proxy::http::client_ip::ProxiedClient;
-use crate::security::login_attempts::{LoginAttemptKey, LoginReservation, TotpReservation};
+use crate::security::login_attempts::{
+    LoginAttemptKey, LoginReservation, Refusal, TotpReservation,
+};
 use crate::server::rpc::accounts::{
     DeletePasskey, Reauthenticate, ReauthenticateOutcome, Reauthenticated, RegisterPasskey,
 };
@@ -56,16 +58,50 @@ fn resolve_login_username(state: &AppState, request: &mut LoginRequest) {
     }
 }
 
+/// A refused sign-in step. The refusal of a limit names the time after which the client may try
+/// again, and the answer carries it as `Retry-After` (RFC 6585 section 4).
+pub(crate) struct Refused {
+    error: Error,
+    retry_after: Option<Duration>,
+}
+
+impl Refused {
+    fn limit(wait: Duration) -> Self {
+        Self {
+            error: Error::TooManyLoginAttempts,
+            retry_after: Some(wait),
+        }
+    }
+}
+
+impl From<Error> for Refused {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
+impl From<Refused> for AppError {
+    fn from(refused: Refused) -> Self {
+        match refused.retry_after {
+            Some(wait) => AppError::RetryAfter(refused.error, wait),
+            None => AppError::R3v3rs3(refused.error),
+        }
+    }
+}
+
 async fn verify_totp_preconditions(
     state: &AppState,
     token: Option<&str>,
     username: &str,
-) -> Result<PreLogin, Error> {
+) -> Result<PreLogin, Refused> {
     let Some(token) = token else {
-        return Err(Error::InvalidLoginCredentials);
+        return Err(Error::InvalidLoginCredentials.into());
     };
     let Some(record) = verify_login_session(state, token, username).await else {
-        return Err(Error::InvalidLoginCredentials);
+        return Err(Error::InvalidLoginCredentials.into());
     };
     // After the check of the sign-in step, so a client without one holds no code of the account.
     let totp = reserve_totp(state, Some(token), username).await?;
@@ -91,13 +127,17 @@ async fn reserve_totp(
     state: &AppState,
     session: Option<&str>,
     username: &str,
-) -> Result<TotpReservation, Error> {
+) -> Result<TotpReservation, Refused> {
     let data = state.data.lock().await;
     let max = data.config.admin.max_login_attempts;
     let reset = data.config.admin.login_attempts_reset;
-    data.login_attempts
-        .reserve_totp(session, username, max, reset, Instant::now())
-        .ok_or(Error::TooManyLoginAttempts)
+    let now = Instant::now();
+    let attempts = &data.login_attempts;
+    let reserved = attempts.reserve_totp(session, username, max, reset, now);
+    reserved.ok_or_else(|| {
+        let block = attempts.totp_block(username, now);
+        Refused::limit(block.unwrap_or_else(|| Refusal::Busy.wait()))
+    })
 }
 
 async fn verify_pre_login_conditions(
@@ -105,7 +145,7 @@ async fn verify_pre_login_conditions(
     jar: &CookieJar,
     request: &LoginRequest,
     attempt_key: &LoginAttemptKey,
-) -> Result<PreLogin, Error> {
+) -> Result<PreLogin, Refused> {
     let token = jar.get(ADMIN_SESSION_COOKIE).map(|c| c.value());
     let mut pre_login = PreLogin::default();
     if let LoginMethod::Totp { .. } = &request.method {
@@ -119,7 +159,7 @@ async fn verify_pre_login_conditions(
             .await
             .is_none()
     {
-        return Err(Error::InvalidLoginCredentials);
+        return Err(Error::InvalidLoginCredentials.into());
     }
     Ok(pre_login)
 }
@@ -295,7 +335,7 @@ pub async fn login(
     let pre_login = match verify_pre_login_conditions(&state, &jar, &request, &attempt_key).await {
         Ok(pre_login) => pre_login,
         Err(err) => {
-            record_refused_login(&state, attempt_key, attempt, None, &err).await;
+            record_refused_login(&state, attempt_key, attempt, None, &err.error).await;
             return Err(err.into());
         }
     };
@@ -357,15 +397,17 @@ pub(crate) async fn session_backend(state: &AppState) -> (Arc<dyn SessionBackend
 async fn reserve_login_attempt(
     state: &AppState,
     key: &LoginAttemptKey,
-) -> Result<LoginReservation, Error> {
+) -> Result<LoginReservation, Refused> {
     let data = state.data.lock().await;
     let now = Instant::now();
     data.ip_bans.check_banned(&key.0, now)?;
     let reset = data.config.admin.login_attempts_reset;
     let max = data.config.admin.max_login_attempts;
-    data.login_attempts
-        .reserve(key, max, reset, now)
-        .ok_or(Error::TooManyLoginAttempts)
+    let attempts = &data.login_attempts;
+    attempts.reserve(key, max, reset, now).ok_or_else(|| {
+        let refusal = attempts.refusal(key, max, reset, now);
+        Refused::limit(refusal.unwrap_or(Refusal::Busy).wait())
+    })
 }
 
 pub(crate) fn sanitize_audit_username(state: &AppState, raw: &str) -> String {
@@ -418,9 +460,9 @@ pub(crate) async fn reauthenticate(
     state: &AppState,
     caller: &Caller,
     confirmation: Reauthentication,
-) -> Result<Reauthenticated, Error> {
+) -> Result<Reauthenticated, Refused> {
     if confirmation.current_password.is_none() {
-        return Err(Error::InvalidLoginCredentials);
+        return Err(Error::InvalidLoginCredentials.into());
     }
     let client = caller.client.ok_or(Error::Unauthorized)?;
     let key = (canonical_client_ip(client), caller.username.clone());
@@ -442,7 +484,7 @@ pub(crate) async fn reauthenticate(
         }
     }
     record_login_failure(state, key, attempt).await;
-    Err(Error::InvalidLoginCredentials)
+    Err(Error::InvalidLoginCredentials.into())
 }
 
 /// The proof that an account update needs. Only a change of the own password needs one.
@@ -451,7 +493,7 @@ pub(crate) async fn reauthenticate_update(
     caller: &Caller,
     username: &str,
     update: &mut AccountUpdate,
-) -> Result<Option<Reauthenticated>, Error> {
+) -> Result<Option<Reauthenticated>, Refused> {
     caller.authorize(Permission::Admin)?;
     if caller.username != username || update.password.is_none() {
         return Ok(None);

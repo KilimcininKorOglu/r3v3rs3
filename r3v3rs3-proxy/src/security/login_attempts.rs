@@ -55,6 +55,17 @@ pub enum Refusal {
     Busy,
 }
 
+impl Refusal {
+    /// The time after which an attempt can start again. The attempts that still run end within
+    /// one password check.
+    pub fn wait(self) -> Duration {
+        match self {
+            Self::Blocked(wait) => wait,
+            Self::Busy => Duration::from_secs(1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LoginAttempt {
     failures: u32,
@@ -239,21 +250,25 @@ struct LoginCounters {
 }
 
 impl LoginCounters {
-    /// True while the key gets no attempt. The limit of the account over all addresses does not
+    /// Why the key gets no attempt now. The limit of the account over all addresses does not
     /// hold for an address that signed in to it before, so guesses from elsewhere cannot lock the
     /// owner of the account out.
-    fn refuses(&self, key: &LoginAttemptKey, max: u32, reset: Duration, now: Instant) -> bool {
-        if self.pairs.refusal(key, max, reset, now).is_some() {
-            return true;
+    fn refusal(
+        &self,
+        key: &LoginAttemptKey,
+        max: u32,
+        reset: Duration,
+        now: Instant,
+    ) -> Option<Refusal> {
+        if let Some(refusal) = self.pairs.refusal(key, max, reset, now) {
+            return Some(refusal);
         }
         let released = self.released.get(&key.0).is_some_and(|until| *until > now);
         if released || self.known.contains(key) {
-            return false;
+            return None;
         }
         let account_max = max.saturating_mul(ACCOUNT_LIMIT_FACTOR);
-        self.accounts
-            .refusal(&key.1, account_max, reset, now)
-            .is_some()
+        self.accounts.refusal(&key.1, account_max, reset, now)
     }
 }
 
@@ -272,7 +287,7 @@ impl SharedLoginAttempts {
         now: Instant,
     ) -> Option<LoginReservation> {
         let mut counters = self.lock();
-        if counters.refuses(key, max_attempts, reset, now) {
+        if counters.refusal(key, max_attempts, reset, now).is_some() {
             return None;
         }
         counters.pairs.begin(key, reset, now);
@@ -284,6 +299,26 @@ impl SharedLoginAttempts {
             reset,
             settled: false,
         })
+    }
+
+    /// Why the key gets no attempt now, so the answer to a refused client can name the wait.
+    pub fn refusal(
+        &self,
+        key: &LoginAttemptKey,
+        max_attempts: u32,
+        reset: Duration,
+        now: Instant,
+    ) -> Option<Refusal> {
+        self.lock().refusal(key, max_attempts, reset, now)
+    }
+
+    /// The rest of the block that the wrong TOTP codes of the account caused.
+    pub fn totp_block(&self, username: &str, now: Instant) -> Option<Duration> {
+        let counters = self.lock();
+        let until = counters.totp.accounts.get(username)?.blocked_until?;
+        until
+            .checked_duration_since(now)
+            .filter(|rest| !rest.is_zero())
     }
 
     /// Ends the blocks of the address, and exempts it from the limit of the accounts for the reset

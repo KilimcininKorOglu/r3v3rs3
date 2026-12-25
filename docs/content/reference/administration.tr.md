@@ -28,7 +28,7 @@ Süreleri `30s`, `15m`, `1h` veya `7days` gibi okunabilir bir biçimde yazın. �
 
 ### Başarısız girişler
 
-Parola denemelerini üç limit durdurur. Engeller Giriş Denemesi Sıfırlama Süresi dolunca kalkar. Bir adresin yasağı en az 5 dakika sürer.
+Parola denemelerini üç limit durdurur. Engeller Giriş Denemesi Sıfırlama Süresi dolunca kalkar. Bir adresin yasağı en az 5 dakika sürer. Panel girişinin `429` yanıtı, limitin veya yasağın bitmesine kalan saniyeyi `Retry-After` header'ında verir.
 
 - Bir istemci IP adresi, bir kullanıcı adı için Maksimum Giriş Denemesi kadar hata yapabilir.
 - Bütün adresler birlikte, bir kullanıcı adı için bu sayının 10 katı kadar hata yapabilir. Varsayılan ayarda bu sayı 100'dür. Ardından hesap yeni adreslere kapanır ve bu adresler doğru parolayla da `429` alır. Hesaba daha önce giriş yapmış bir adres girmeye devam eder. Bu yüzden saldırgan, hesabın sahibini dışarıda bırakamaz. Hesap sahibinin girişi bu sayacı sıfırlamaz.

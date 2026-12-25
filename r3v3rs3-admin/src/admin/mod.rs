@@ -1435,6 +1435,8 @@ pub enum AppError {
     BadRequest(String),
     Anyhow(anyhow::Error),
     R3v3rs3(r3v3rs3_api::error::Error),
+    /// An API error whose answer names, as `Retry-After`, when the client may try again.
+    RetryAfter(r3v3rs3_api::error::Error, std::time::Duration),
 }
 
 impl From<anyhow::Error> for AppError {
@@ -1455,42 +1457,56 @@ impl std::fmt::Display for AppError {
             Self::NotFound => write!(f, "not found"),
             Self::BadRequest(err) => write!(f, "{err}"),
             Self::Anyhow(err) => write!(f, "{err}"),
-            Self::R3v3rs3(err) => write!(f, "{err}"),
+            Self::R3v3rs3(err) | Self::RetryAfter(err, _) => write!(f, "{err}"),
         }
     }
 }
 
+/// The whole seconds that a client waits, never zero: `Retry-After: 0` asks for a request at
+/// once (RFC 9110 section 10.2.3).
+fn retry_after_seconds(wait: std::time::Duration) -> u64 {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    seconds.max(1)
+}
+
+/// The answer of an API error. A ban of the address knows its own end.
+fn api_error_response(err: Error, wait: Option<std::time::Duration>) -> Response {
+    let seconds = match (&err, wait) {
+        (_, Some(wait)) => Some(retry_after_seconds(wait)),
+        (Error::IpBanned { seconds }, None) => Some((*seconds).max(1)),
+        _ => None,
+    };
+    let code = StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = ErrorMessage {
+        message: err.to_string(),
+        error: Some(err),
+        request_id: None,
+    };
+    let mut res = (code, Json(body)).into_response();
+    if let Some(seconds) = seconds {
+        res.headers_mut().insert(RETRY_AFTER, seconds.into());
+    }
+    res
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let code;
-        let message;
-        let mut error = None;
-        match self {
-            AppError::NotFound => {
-                message = "NOT_FOUND".to_string();
-                code = StatusCode::NOT_FOUND;
-            }
-            AppError::BadRequest(err) => {
-                message = err;
-                code = StatusCode::BAD_REQUEST;
-            }
+        let (code, message) = match self {
+            AppError::NotFound => (StatusCode::NOT_FOUND, "NOT_FOUND".to_string()),
+            AppError::BadRequest(err) => (StatusCode::BAD_REQUEST, err),
             AppError::Anyhow(err) => {
                 error!(%err, "internal server error");
-                message = "Internal server error".to_string();
-                code = StatusCode::INTERNAL_SERVER_ERROR;
+                let message = "Internal server error".to_string();
+                (StatusCode::INTERNAL_SERVER_ERROR, message)
             }
-            AppError::R3v3rs3(err) => {
-                message = err.to_string();
-                code = StatusCode::from_u16(err.status_code())
-                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                error = Some(err);
-            }
-        }
+            AppError::R3v3rs3(err) => return api_error_response(err, None),
+            AppError::RetryAfter(err, wait) => return api_error_response(err, Some(wait)),
+        };
         (
             code,
             Json(ErrorMessage {
                 message,
-                error,
+                error: None,
                 request_id: None,
             }),
         )
@@ -1950,6 +1966,24 @@ mod tests {
         let bare_response = rate_limit_error_response(StatusCode::TOO_MANY_REQUESTS, bare_error);
         assert_eq!(bare_response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(bare_response.headers().get(RETRY_AFTER).unwrap(), "15");
+    }
+
+    /// A refusal that ends by itself tells the client when to try again (RFC 6585 section 4):
+    /// `Retry-After` holds whole seconds (RFC 9110 section 10.2.3), rounded up so the client
+    /// does not come back before the limit ends. An error that waiting does not fix has none.
+    #[test]
+    fn a_limit_answer_names_the_seconds_to_wait() {
+        let wait = std::time::Duration::from_millis(41_200);
+        let blocked = AppError::RetryAfter(Error::TooManyLoginAttempts, wait).into_response();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(blocked.headers().get(RETRY_AFTER).unwrap(), "42");
+
+        let banned = AppError::R3v3rs3(Error::IpBanned { seconds: 300 }).into_response();
+        assert_eq!(banned.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(banned.headers().get(RETRY_AFTER).unwrap(), "300");
+
+        let wrong = AppError::R3v3rs3(Error::InvalidLoginCredentials).into_response();
+        assert!(wrong.headers().get(RETRY_AFTER).is_none());
     }
 
     #[test]
