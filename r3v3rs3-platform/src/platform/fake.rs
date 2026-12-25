@@ -75,6 +75,10 @@ pub struct FakeState {
     pub prune_keeps: Vec<crate::runtime::PruneKeep>,
     /// The used share of the disk of the host, in percent.
     pub disk_used_percent: u8,
+    /// How many times the containers of a Compose project were listed.
+    pub project_lists: usize,
+    /// An inspection of a container waits this long before it answers.
+    pub inspect_delay: Option<std::time::Duration>,
 }
 
 /// One build of the fake runtime.
@@ -572,6 +576,10 @@ impl ContainerRuntime for FakeRuntime {
         &self,
         name: &ContainerName,
     ) -> anyhow::Result<Option<ContainerInfo>> {
+        let delay = self.check()?.inspect_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self.check()?.containers.get(name.as_str()).cloned())
     }
 
@@ -608,7 +616,8 @@ impl ContainerRuntime for FakeRuntime {
         &self,
         project: &ProjectName,
     ) -> anyhow::Result<Vec<ContainerSummary>> {
-        let state = self.check()?;
+        let mut state = self.check()?;
+        state.project_lists += 1;
         let summaries = state
             .containers
             .values()

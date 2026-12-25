@@ -1197,14 +1197,26 @@ impl Platform {
         service: Option<&str>,
     ) -> anyhow::Result<AppLog> {
         let app = self.app(id).await?;
-        let Some(deployment) = self.store.running_deployment(id).await? else {
+        let running = self.store.running_deployment(id).await?;
+        self.log_of(&app, running, tail, service).await
+    }
+
+    /// The log of an app that was loaded with its running deployment.
+    async fn log_of(
+        &self,
+        app: &AppEntry,
+        running: Option<ShortId>,
+        tail: u32,
+        service: Option<&str>,
+    ) -> anyhow::Result<AppLog> {
+        let Some(deployment) = running else {
             return Ok(AppLog {
                 log: String::new(),
                 running: false,
             });
         };
         let name = self
-            .resolve_container_name(&app, deployment, service)
+            .resolve_container_name(app, deployment, service)
             .await?;
         let runtime = self.runtime(app.target);
         let log = runtime.logs(&name, tail.clamp(1, MAX_LOG_TAIL)).await?;
@@ -1246,21 +1258,7 @@ impl Platform {
         };
         let runtime = self.runtime(app.target);
         let cnames = self.collect_app_container_names(&app, deployment).await?;
-        let mut containers = Vec::new();
-        let mut total_size_bytes = 0u64;
-
-        for cname in cnames {
-            if let Some(info) = runtime.container_log_info(&cname).await? {
-                total_size_bytes += info.size_bytes;
-                containers.push(info);
-            }
-        }
-
-        Ok(AppLogsOverview {
-            app_id: id.to_string(),
-            total_size_bytes,
-            containers,
-        })
+        log_overview(runtime.as_ref(), id, &cnames).await
     }
 
     /// Vacuums (truncates) container log files for an app.
@@ -1296,20 +1294,18 @@ impl Platform {
         app: &AppEntry,
         deployment: ShortId,
     ) -> anyhow::Result<Vec<ContainerName>> {
-        if app.spec.source.is_compose() {
-            let project = compose::project_name(app.id)?;
-            let runtime = self.runtime(app.target);
-            let list = runtime.list_project_containers(&project).await?;
-            let mut names = Vec::new();
-            for item in list {
-                if let Ok(cname) = item.name.parse::<ContainerName>() {
-                    names.push(cname);
-                }
-            }
-            Ok(names)
-        } else {
-            Ok(vec![proxy::container_name(app.id, deployment)?])
+        let containers = self.project_containers(app).await?;
+        container_names(app, deployment, &containers)
+    }
+
+    /// The containers of the Compose project of an app. Another app has none.
+    async fn project_containers(&self, app: &AppEntry) -> anyhow::Result<Vec<ContainerSummary>> {
+        if !app.spec.source.is_compose() {
+            return Ok(Vec::new());
         }
+        let project = compose::project_name(app.id)?;
+        let runtime = self.runtime(app.target);
+        runtime.list_project_containers(&project).await
     }
 
     async fn resolve_container_name(
@@ -1342,37 +1338,31 @@ impl Platform {
         let Some(_deployment) = self.store.running_deployment(id).await? else {
             return Ok(Vec::new());
         };
-        let project = compose::project_name(id)?;
+        let containers = self.project_containers(&app).await?;
         let runtime = self.runtime(app.target);
-        let containers = runtime.list_project_containers(&project).await?;
-        let mut services = Vec::new();
-        for c in containers {
-            services.push(inspect_service_status(runtime.as_ref(), c).await);
-        }
-        services.sort_by(|a, b| a.service.cmp(&b.service));
-        Ok(services)
+        Ok(service_statuses(runtime.as_ref(), containers).await)
     }
 
-    /// Returns the aggregated dashboard summary of an app. The parts load at the same time, so a
-    /// slow part does not add its time to the others.
+    /// Returns the aggregated dashboard summary of an app. The panel asks for it every few
+    /// seconds, so the app, its running deployment and the containers of its Compose project
+    /// are read once and every part uses them. The parts load at the same time, so a slow part
+    /// does not add its time to the others.
     pub async fn app_dashboard(&self, id: ShortId) -> anyhow::Result<AppDashboardSummary> {
         let app = self.app(id).await?;
-        let deployments = self.deployments(id).await.unwrap_or_default();
+        let deployments = self.store.deployments(id, DEPLOYMENT_LIST_LIMIT).await;
+        let deployments = deployments.unwrap_or_default();
         let latest_deployment = deployments.first().cloned();
         let running_id = self.store.running_deployment(id).await.ok().flatten();
         let running_deployment =
             running_id.and_then(|rid| deployments.iter().find(|d| d.id == rid).cloned());
-        let (services, diagnostics, metrics, (logs_preview, logs_error), log_size) = tokio::join!(
-            self.app_services(id),
-            self.app_resource_diagnostics(id),
-            self.app_metrics(id, 1),
-            self.dashboard_log(id),
-            self.app_log_size(id),
+        let ((services, log_size_bytes), diagnostics, metrics, (logs_preview, logs_error)) = tokio::join!(
+            self.dashboard_containers(&app, running_id),
+            self.resource_diagnostics_of(&app, running_id),
+            self.metrics_points(id, 1),
+            self.dashboard_log(&app, running_id),
         );
-        let services = services.unwrap_or_default();
         let diagnostics = diagnostics.ok();
         let metrics = metrics.unwrap_or_default();
-        let log_size_bytes = log_size.ok().map(|o| o.total_size_bytes);
         let uptime_seconds = running_deployment.as_ref().map(|d| {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1398,8 +1388,13 @@ impl Platform {
     /// The last log lines of the dashboard, with the reason when they could not be read. The
     /// read waits at most `DASHBOARD_LOG_TIMEOUT`, because a Docker Engine can hold a log request
     /// open without an answer.
-    async fn dashboard_log(&self, id: ShortId) -> (String, Option<String>) {
-        match tokio::time::timeout(DASHBOARD_LOG_TIMEOUT, self.app_log(id, 15, None)).await {
+    async fn dashboard_log(
+        &self,
+        app: &AppEntry,
+        running: Option<ShortId>,
+    ) -> (String, Option<String>) {
+        let log = self.log_of(app, running, 15, None);
+        match tokio::time::timeout(DASHBOARD_LOG_TIMEOUT, log).await {
             Ok(Ok(log)) => (log.log, None),
             Ok(Err(err)) => (String::new(), Some(format!("{err:#}"))),
             Err(_) => (
@@ -1410,6 +1405,28 @@ impl Platform {
                 )),
             ),
         }
+    }
+
+    /// The services of the dashboard and the size of the container logs, from one list of the
+    /// containers. A part that could not be read is empty.
+    async fn dashboard_containers(
+        &self,
+        app: &AppEntry,
+        running: Option<ShortId>,
+    ) -> (Vec<ComposeServiceStatus>, Option<u64>) {
+        let Some(deployment) = running else {
+            return (Vec::new(), Some(0));
+        };
+        let Ok(containers) = self.project_containers(app).await else {
+            return (Vec::new(), None);
+        };
+        let runtime = self.runtime(app.target);
+        let names = container_names(app, deployment, &containers).unwrap_or_default();
+        let (services, overview) = tokio::join!(
+            service_statuses(runtime.as_ref(), containers),
+            log_overview(runtime.as_ref(), app.id, &names),
+        );
+        (services, overview.ok().map(|o| o.total_size_bytes))
     }
 
     /// Returns the architecture dependency graph and topology of a Compose app.
@@ -1991,6 +2008,52 @@ fn find_service_container(
         service: service.to_string(),
     }
     .into())
+}
+
+/// The names of the containers of a running app: those of its Compose project, or the one
+/// container of its deployment.
+fn container_names(
+    app: &AppEntry,
+    deployment: ShortId,
+    containers: &[ContainerSummary],
+) -> anyhow::Result<Vec<ContainerName>> {
+    if !app.spec.source.is_compose() {
+        return Ok(vec![proxy::container_name(app.id, deployment)?]);
+    }
+    let names = containers.iter().filter_map(|item| item.name.parse().ok());
+    Ok(names.collect())
+}
+
+/// The state of every service, sorted by its name. The containers are inspected at the same
+/// time.
+async fn service_statuses(
+    runtime: &dyn ContainerRuntime,
+    containers: Vec<ContainerSummary>,
+) -> Vec<ComposeServiceStatus> {
+    let inspections = containers
+        .into_iter()
+        .map(|container| inspect_service_status(runtime, container));
+    let mut services = futures::future::join_all(inspections).await;
+    services.sort_by(|a, b| a.service.cmp(&b.service));
+    services
+}
+
+/// The log files of the containers, read at the same time.
+async fn log_overview(
+    runtime: &dyn ContainerRuntime,
+    app: ShortId,
+    names: &[ContainerName],
+) -> anyhow::Result<AppLogsOverview> {
+    let reads = names.iter().map(|name| runtime.container_log_info(name));
+    let mut containers = Vec::new();
+    for info in futures::future::join_all(reads).await {
+        containers.extend(info?);
+    }
+    Ok(AppLogsOverview {
+        app_id: app.to_string(),
+        total_size_bytes: containers.iter().map(|info| info.size_bytes).sum(),
+        containers,
+    })
 }
 
 async fn inspect_service_status(

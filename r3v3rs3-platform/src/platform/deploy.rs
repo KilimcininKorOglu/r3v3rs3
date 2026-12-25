@@ -3852,6 +3852,35 @@ mod tests {
         Ok(())
     }
 
+    /// The panel asks for the dashboard every 2 to 10 seconds. One answer must read the
+    /// containers of a Compose project from the Docker Engine once, and it must inspect the
+    /// services at the same time, so the cost of a poll does not grow with each part and each
+    /// service.
+    #[tokio::test]
+    async fn the_dashboard_reads_the_containers_of_a_compose_app_once() -> anyhow::Result<()> {
+        let setup = setup_with(compose_request()?).await?;
+        deploy(&setup).await?;
+        {
+            let mut state = setup.runtime.state();
+            let web = state.containers.values().next().cloned().context("web")?;
+            for service in ["cache", "queue", "worker"] {
+                let mut extra = web.clone();
+                extra.name = format!("{}-{service}", web.name);
+                state.containers.insert(extra.name.clone(), extra);
+            }
+            state.project_lists = 0;
+            state.inspect_delay = Some(Duration::from_millis(300));
+        }
+        let started = std::time::Instant::now();
+        let summary = setup.platform.app_dashboard(setup.app.id).await?;
+        let elapsed = started.elapsed();
+        assert_eq!(summary.services.len(), 4, "{:?}", summary.services);
+        assert_eq!(setup.runtime.state().project_lists, 1);
+        // Four inspections of 300 ms each, one after the other, take 1200 ms.
+        assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_log_that_does_not_answer_leaves_the_dashboard_preview_empty() -> anyhow::Result<()> {
         let setup = setup().await?;

@@ -4,6 +4,7 @@
 
 use super::{Platform, proxy};
 use r3v3rs3_api::id::ShortId;
+use r3v3rs3_api::platform::AppEntry;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -116,6 +117,15 @@ impl Platform {
         hours: u32,
     ) -> anyhow::Result<Vec<r3v3rs3_api::platform::AppMetricsPoint>> {
         self.app(id).await?;
+        self.metrics_points(id, hours).await
+    }
+
+    /// The samples of an app that the caller already loaded.
+    pub(super) async fn metrics_points(
+        &self,
+        id: ShortId,
+        hours: u32,
+    ) -> anyhow::Result<Vec<r3v3rs3_api::platform::AppMetricsPoint>> {
         let since = crate::clock::unix_ms().saturating_sub(hours.min(24) as u64 * 3_600_000);
         Ok(self
             .store
@@ -141,7 +151,17 @@ impl Platform {
         id: ShortId,
     ) -> anyhow::Result<r3v3rs3_api::container::AppResourceDiagnostics> {
         let app = self.app(id).await?;
-        let Some(deployment) = self.store.running_deployment(app.id).await? else {
+        let running = self.store.running_deployment(app.id).await?;
+        self.resource_diagnostics_of(&app, running).await
+    }
+
+    /// The diagnostics of an app that was loaded with its running deployment.
+    pub(super) async fn resource_diagnostics_of(
+        &self,
+        app: &AppEntry,
+        running: Option<ShortId>,
+    ) -> anyhow::Result<r3v3rs3_api::container::AppResourceDiagnostics> {
+        let Some(deployment) = running else {
             return Ok(r3v3rs3_api::container::AppResourceDiagnostics {
                 app_id: app.id,
                 app_name: app.name.to_string(),
