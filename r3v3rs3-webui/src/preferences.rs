@@ -19,9 +19,7 @@ pub struct PreferencesStore {
 
 impl Store for PreferencesStore {
     fn new(_cx: &yewdux::Context) -> Self {
-        let cookies = html_document()
-            .map(|document| document.cookie().map_err(report).unwrap_or_default())
-            .unwrap_or_default();
+        let cookies = cookies();
         Self {
             locale: Locale::from_cookie_header(&cookies),
             theme: Theme::from_cookie_header(&cookies),
@@ -31,6 +29,17 @@ impl Store for PreferencesStore {
     fn should_notify(&self, old: &Self) -> bool {
         self != old
     }
+}
+
+fn cookies() -> String {
+    html_document()
+        .map(|document| document.cookie().map_err(report).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+/// Reads the language from its cookie, for code that runs outside a component.
+pub fn stored_locale() -> Locale {
+    Locale::from_cookie_header(&cookies())
 }
 
 /// Stores the language in its cookie and sets the `lang` attribute of the page.

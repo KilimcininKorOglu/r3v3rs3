@@ -201,15 +201,18 @@ pub fn map_error(err: anyhow::Error) -> StatusCode {
     StatusCode::BAD_GATEWAY
 }
 
-/// The `error_page.<code>` key of every status code that [`map_error`] returns.
-const ERROR_PAGE_KEYS: [(u16, &str); 10] = [
+/// The `error_page.<code>` key of every status code that [`map_error`] returns, and of 404 and
+/// 500, which a maintenance page often answers with.
+const ERROR_PAGE_KEYS: [(u16, &str); 12] = [
     (400, "error_page.400"),
     (401, "error_page.401"),
     (403, "error_page.403"),
+    (404, "error_page.404"),
     (408, "error_page.408"),
     (413, "error_page.413"),
     (421, "error_page.421"),
     (429, "error_page.429"),
+    (500, "error_page.500"),
     (502, "error_page.502"),
     (503, "error_page.503"),
     (504, "error_page.504"),
@@ -262,10 +265,14 @@ mod tests {
             assert_eq!(status_text(code, Locale::Tr), Locale::Tr.t(key));
             assert_ne!(status_text(code, Locale::Tr), key);
         }
+        // A maintenance page with `error_page` answers with any status. The documentation says
+        // that the error pages show in the language of the visitor, so 404 and 500 must too.
         for code in [
             StatusCode::BAD_REQUEST,
             StatusCode::FORBIDDEN,
             StatusCode::REQUEST_TIMEOUT,
+            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
         ] {
             assert_ne!(status_text(code, Locale::Tr), status_text(code, Locale::En));
         }

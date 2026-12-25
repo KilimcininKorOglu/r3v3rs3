@@ -253,7 +253,7 @@ Error page templates support dynamic runtime variable substitution. Before retur
 | Variable         | Description                                        | Example           |
 |------------------|----------------------------------------------------|-------------------|
 | `{{status}}`     | HTTP status code                                   | `502`             |
-| `{{message}}`    | Standard status phrase or error description        | `Bad Gateway`     |
+| `{{message}}`    | Status phrase, in the language of the visitor      | `Bad Gateway`     |
 | `{{request_id}}` | Unique tracing identifier for the request          | `184f9a0b123`     |
 | `{{host}}`       | Requested Host header or server name               | `app.example.com` |
 | `{{client_ip}}`  | Client remote IP address (or trusted CDN proxy IP) | `203.0.113.195`   |

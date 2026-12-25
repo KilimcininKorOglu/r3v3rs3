@@ -9,6 +9,7 @@ use hyper::{
     http::{HeaderValue, header::Entry},
 };
 use hyper::{Response, StatusCode, body::Body};
+use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::proxy::CustomErrorPage;
 use sailfish::TemplateOnce;
 use std::{iter, net::IpAddr, sync::Arc, sync::PoisonError};
@@ -335,7 +336,9 @@ impl ResponseRewriter {
                     .iter()
                     .find(|p| p.status == res.status().as_u16())
                 {
-                    let mut res = custom_response_body(custom, res, self.variables.as_ref());
+                    let variables = self.variables.as_ref();
+                    let locale = self.preferences.locale;
+                    let mut res = custom_response_body(custom, res, variables, locale);
                     self.apply_post_headers(res.headers_mut());
                     return Ok(res);
                 }
@@ -410,16 +413,23 @@ fn is_html_body(body: &[u8], body_str: &str) -> bool {
         || body_str.contains("</h1>")
 }
 
+/// The `{{message}}` of a custom error page: the status phrase in the language of the visitor,
+/// and `Error` for a status code that has no phrase.
+fn page_message(code: StatusCode, locale: Locale) -> &'static str {
+    match code.canonical_reason() {
+        Some(_) => status_text(code, locale),
+        None => "Error",
+    }
+}
+
 fn custom_response_body<B>(
     custom: &CustomErrorPage,
     mut res: Response<B>,
     variables: Option<&HeaderVariables>,
+    locale: Locale,
 ) -> Response<BoxBody<Bytes, anyhow::Error>> {
     let status = custom.status;
-    let message = StatusCode::from_u16(status)
-        .ok()
-        .and_then(|c| c.canonical_reason())
-        .unwrap_or("Error");
+    let message = page_message(res.status(), locale);
     let (req_id, host, client_ip) = match variables {
         Some(v) => (
             v.request_id.as_str(),
@@ -465,7 +475,7 @@ fn render_error_body(
 ) -> Result<(Vec<u8>, HeaderValue), anyhow::Error> {
     if let Some(custom) = error_pages.iter().find(|p| p.status == code.as_u16()) {
         let status = custom.status;
-        let message = code.canonical_reason().unwrap_or("Error");
+        let message = page_message(code, preferences.locale);
         let (host, client_ip) = match variables {
             Some(v) => (v.host.as_str(), v.client_ip.to_string()),
             None => ("-", "-".to_string()),
@@ -715,6 +725,53 @@ mod test {
         assert!(body_str.contains("Req: req-abc-xyz"));
         assert!(body_str.contains("Host: test.example.com"));
         assert!(body_str.contains("IP: 203.0.113.19"));
+    }
+
+    /// The documentation says that the error pages show in the language of the visitor. The
+    /// `{{message}}` of a custom page is the status phrase, so a Turkish visitor must not get
+    /// the English phrase.
+    #[tokio::test]
+    async fn a_custom_error_page_names_the_status_in_the_language_of_the_visitor() {
+        use http_body_util::BodyExt;
+        let pages = [message_page(502)];
+        let preferences = PagePreferences {
+            locale: Locale::Tr,
+            ..PagePreferences::default()
+        };
+        let phrase = Locale::Tr.t("error_page.502");
+        assert_ne!(phrase, "Bad Gateway");
+
+        let err = anyhow::Error::new(super::super::error::ProxyError::NoUpstreamServers);
+        let res = error_response(err, preferences, &pages, None, false, "id").unwrap();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, format!("<h1>502 {phrase}</h1>"));
+    }
+
+    fn message_page(status: u16) -> r3v3rs3_api::proxy::CustomErrorPage {
+        r3v3rs3_api::proxy::CustomErrorPage {
+            status,
+            body: "<h1>{{status}} {{message}}</h1>".to_string(),
+        }
+    }
+
+    async fn replaced_body(status: u16, locale: Locale) -> Bytes {
+        use http_body_util::BodyExt;
+        let mut upstream = Response::new(Full::new(Bytes::new()));
+        *upstream.status_mut() = StatusCode::from_u16(status).unwrap();
+        let res = custom_response_body(&message_page(status), upstream, None, locale);
+        res.into_body().collect().await.unwrap().to_bytes()
+    }
+
+    /// The custom page also replaces an error response of the upstream server, and the visitor
+    /// reads that page in the same language. A status code without a phrase keeps `Error`, the
+    /// text that such a page showed before.
+    #[tokio::test]
+    async fn a_replaced_upstream_error_names_the_status_in_the_language_of_the_visitor() {
+        let phrase = Locale::Tr.t("error_page.502");
+        assert_ne!(phrase, "Bad Gateway");
+        let body = replaced_body(502, Locale::Tr).await;
+        assert_eq!(body, format!("<h1>502 {phrase}</h1>"));
+        assert_eq!(replaced_body(599, Locale::Tr).await, "<h1>599 Error</h1>");
     }
 
     #[test]

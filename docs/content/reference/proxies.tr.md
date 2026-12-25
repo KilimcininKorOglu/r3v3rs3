@@ -253,7 +253,7 @@ Hata sayfası şablonları çalışma zamanında dinamik değişken değişimini
 | Değişken         | Açıklama                                           | Örnek             |
 |------------------|----------------------------------------------------|-------------------|
 | `{{status}}`     | HTTP durum kodu                                    | `502`             |
-| `{{message}}`    | Standart durum ifadesi veya hata açıklaması        | `Bad Gateway`     |
+| `{{message}}`    | Durum ifadesi, ziyaretçinin dilinde                | `Hatalı Gateway`  |
 | `{{request_id}}` | İstek için benzersiz izleme (tracing) kimliği      | `184f9a0b123`     |
 | `{{host}}`       | İstenen Host başlığı veya sunucu adı               | `app.example.com` |
 | `{{client_ip}}`  | İstemci IP adresi (veya güvenilen CDN proxy IP'si) | `203.0.113.195`   |

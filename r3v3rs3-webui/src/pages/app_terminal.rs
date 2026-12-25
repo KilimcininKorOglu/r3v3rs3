@@ -300,7 +300,7 @@ fn use_terminal_state(app_id: ShortId, signed_in: bool) -> TerminalState {
     let sessions_ref = use_mut_ref(HashMap::<usize, TerminalSession>::new);
 
     use_app_fetch(locale, app_id, signed_in, &app, &failed, &tabs);
-    use_tab_sessions_lifecycle(app_id, &app, &tabs, &active_tab_id, &sessions_ref);
+    use_tab_sessions_lifecycle(locale, app_id, &app, &tabs, &active_tab_id, &sessions_ref);
     use_cleanup_on_unmount(&sessions_ref);
 
     TerminalState {
@@ -525,6 +525,7 @@ fn apply_db_shell_default(entry: &AppEntry, tabs: &UseStateHandle<Vec<TerminalTa
 
 #[hook]
 fn use_tab_sessions_lifecycle(
+    locale: Locale,
     app_id: ShortId,
     app: &UseStateHandle<Option<AppEntry>>,
     tabs: &UseStateHandle<Vec<TerminalTab>>,
@@ -545,7 +546,8 @@ fn use_tab_sessions_lifecycle(
                 for tab in tabs.iter() {
                     let has_session = sessions_ref.borrow().contains_key(&tab.id);
                     if !has_session
-                        && let Some(session) = start_terminal_for_tab(app_id, tab.id, &tab.shell)
+                        && let Some(session) =
+                            start_terminal_for_tab(app_id, tab.id, &tab.shell, locale)
                     {
                         sessions_ref.borrow_mut().insert(tab.id, session);
                     }
@@ -1488,7 +1490,19 @@ fn build_socket_address(window: &web_sys::Window, id: ShortId, shell: &str) -> O
     ))
 }
 
-fn attach_terminal_io(socket: &web_sys::WebSocket, term: &JsValue) -> TerminalIoListeners {
+/// The line that the terminal shows when its session ends, in the language of the panel.
+fn disconnected_line(locale: Locale) -> String {
+    format!(
+        "\r\n\x1b[33m[{}]\x1b[0m\r\n",
+        locale.t("apps.terminal_disconnected")
+    )
+}
+
+fn attach_terminal_io(
+    socket: &web_sys::WebSocket,
+    term: &JsValue,
+    locale: Locale,
+) -> TerminalIoListeners {
     let writer = term.clone();
     let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::wrap(Box::new(
         move |event: web_sys::MessageEvent| {
@@ -1504,9 +1518,7 @@ fn attach_terminal_io(socket: &web_sys::WebSocket, term: &JsValue) -> TerminalIo
         call(
             &writer_close,
             "writeln",
-            &[JsValue::from_str(
-                "\r\n\x1b[33m[Session disconnected]\x1b[0m\r\n",
-            )],
+            &[JsValue::from_str(&disconnected_line(locale))],
         );
     }));
     socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
@@ -1519,7 +1531,7 @@ fn attach_terminal_io(socket: &web_sys::WebSocket, term: &JsValue) -> TerminalIo
             call(
                 &writer_fallback,
                 "writeln",
-                &[JsValue::from_str("connection lost")],
+                &[JsValue::from_str(locale.t("apps.terminal_connection_lost"))],
             );
         }
     }));
@@ -1556,7 +1568,12 @@ fn attach_resize_listener(
 }
 
 /// Opens the WebSocket and attaches xterm to the tab container element.
-fn start_terminal_for_tab(id: ShortId, tab_id: usize, shell: &str) -> Option<TerminalSession> {
+fn start_terminal_for_tab(
+    id: ShortId,
+    tab_id: usize,
+    shell: &str,
+    locale: Locale,
+) -> Option<TerminalSession> {
     let window = web_sys::window()?;
     let document = window.document()?;
     let element_id = format!("xterm-tab-container-{}", tab_id);
@@ -1573,7 +1590,7 @@ fn start_terminal_for_tab(id: ShortId, tab_id: usize, shell: &str) -> Option<Ter
     let socket = web_sys::WebSocket::new(&address).ok()?;
     socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
 
-    let io = attach_terminal_io(&socket, &term);
+    let io = attach_terminal_io(&socket, &term, locale);
     let resize_cb = attach_resize_listener(&window, &socket, &term, &fit);
 
     Some(TerminalSession {
@@ -1632,6 +1649,22 @@ fn call(target: &JsValue, method: &str, args: &[JsValue]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every text of the panel follows the language cookie, so the terminal of a Turkish panel
+    /// must not report the end of its session in English. The line keeps its colour codes and
+    /// its line breaks, or it runs into the output of the shell.
+    #[test]
+    fn the_terminal_reports_the_end_of_its_session_in_the_language_of_the_panel() {
+        let line = disconnected_line(Locale::Tr);
+        assert!(!line.contains("Session disconnected"), "{line}");
+        let text = Locale::Tr.t("apps.terminal_disconnected");
+        assert_ne!(text, Locale::En.t("apps.terminal_disconnected"));
+        assert_eq!(line, format!("\r\n\x1b[33m[{text}]\x1b[0m\r\n"));
+        assert_ne!(
+            Locale::Tr.t("apps.terminal_connection_lost"),
+            Locale::En.t("apps.terminal_connection_lost")
+        );
+    }
 
     #[test]
     fn test_db_tool_name() {

@@ -337,18 +337,20 @@ async fn oidc_auth_flow_disallows_unauthorized_email() -> anyhow::Result<()> {
             "/.r3v3rs3/auth/oidc/callback?code=mock_code_bad&state={}",
             state_token
         );
+        // The visitor reads the pages of a site in the language of the `r3v3rs3_lang` cookie, so
+        // the page that refuses the account is Turkish for a Turkish visitor.
+        let cookies = format!("r3v3rs3_oidc_state={state_val}; r3v3rs3_lang=tr");
         let resp = client
             .get(port.http_url(&callback_url))
-            .header(COOKIE, format!("r3v3rs3_oidc_state={state_val}"))
+            .header(COOKIE, cookies)
             .send()
             .await?;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert!(clears_state(&resp), "a refused account keeps the cookie");
-        assert!(
-            resp.text()
-                .await?
-                .contains("not authorized to access this service")
-        );
+        let page = resp.text().await?;
+        assert!(page.contains("<html lang=\"tr\">"), "{page}");
+        assert!(page.contains("bu servisi açma yetkisi yok"), "{page}");
+        assert!(!page.contains("not authorized to access"), "{page}");
 
         Ok(())
     })

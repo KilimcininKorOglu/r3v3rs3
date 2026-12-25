@@ -6,6 +6,7 @@ use components::footer::Footer;
 use components::navbar::Navbar;
 use components::sidebar::Sidebar;
 use components::update_banner::UpdateBanner;
+use r3v3rs3_api::i18n::Locale;
 use store::SessionStore;
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -128,15 +129,49 @@ fn render_panic_overlay() {
         "class",
         "fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 text-white",
     );
-    overlay.set_inner_html(
-        r#"<div class="bg-neutral-800 rounded-lg p-6 max-w-md w-full border border-red-500 shadow-xl text-center"><h2 class="text-xl font-bold text-red-400 mb-2">Application Error</h2><p class="text-neutral-300 mb-4">An unexpected error occurred. Please refresh the page to reload the application.</p><button onclick="window.location.reload()" class="px-4 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded-lg font-medium">Reload Page</button></div>"#,
-    );
+    overlay.set_inner_html(&panic_overlay_html(preferences::stored_locale()));
     let _ = body.append_child(&overlay);
+}
+
+/// The content of the overlay that a panic shows, in the language of the panel.
+fn panic_overlay_html(locale: Locale) -> String {
+    let text = |key: &str| r3v3rs3_api::error_page_theme::escape_html(locale.t(key));
+    format!(
+        r#"<div class="bg-neutral-800 rounded-lg p-6 max-w-md w-full border border-red-500 shadow-xl text-center"><h2 class="text-xl font-bold text-red-400 mb-2">{}</h2><p class="text-neutral-300 mb-4">{}</p><button onclick="window.location.reload()" class="px-4 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded-lg font-medium">{}</button></div>"#,
+        text("common.app_error_title"),
+        text("common.app_error_body"),
+        text("common.app_error_reload"),
+    )
 }
 
 fn main() {
     setup_panic_handler();
     yew::Renderer::<App>::new().render();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every text of the panel follows the language cookie, so a Turkish panel must not show the
+    /// English overlay after a panic. The reload button must stay, because it is the only way
+    /// out of the overlay.
+    #[test]
+    fn the_panic_overlay_is_in_the_language_of_the_panel() {
+        let html = panic_overlay_html(Locale::Tr);
+        for english in ["Application Error", "An unexpected error", "Reload Page"] {
+            assert!(!html.contains(english), "{english}");
+        }
+        for key in [
+            "common.app_error_title",
+            "common.app_error_body",
+            "common.app_error_reload",
+        ] {
+            assert_ne!(Locale::Tr.t(key), Locale::En.t(key), "{key}");
+            assert!(html.contains(Locale::Tr.t(key)), "{key}");
+        }
+        assert!(html.contains(r#"onclick="window.location.reload()""#));
+    }
 }
 
 /// Sends a client that the session store says is signed out to the sign-in page. A sign-in

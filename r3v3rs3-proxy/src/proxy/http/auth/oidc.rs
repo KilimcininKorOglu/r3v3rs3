@@ -1,5 +1,6 @@
 use super::super::cookie::{cookie_values, remove_cookie};
 use super::super::origin;
+use super::super::page::PagePreferences;
 use super::session::{ENDPOINT_PREFIX, safe_redirect};
 use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
 use crate::hyper_tls::client::HttpsConnector;
@@ -21,6 +22,7 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use r3v3rs3_api::app::is_loopback_host;
+use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::policy::{OidcAuth, default_oidc_scopes, is_email_allowed, is_safe_oidc_endpoint};
 use r3v3rs3_api::subject_name::SubjectName;
@@ -124,7 +126,9 @@ impl OidcAuthenticator {
             ))));
         };
         if !is_email_allowed(&user, &self.config.allowed_emails) {
-            return Err(AuthRejection::Response(Box::new(forbidden_page(&user))));
+            let locale = PagePreferences::from_headers(req.headers()).locale;
+            let page = forbidden_page(&user, locale);
+            return Err(AuthRejection::Response(Box::new(page)));
         }
         remove_oidc_cookie(req.headers_mut());
         inject_user_headers(req.headers_mut(), &user);
@@ -165,8 +169,9 @@ impl OidcAuthenticator {
                 "Missing or expired authentication state\n",
             );
         };
+        let locale = PagePreferences::from_headers(req.headers()).locale;
         let mut response = if bool::from(state.as_bytes().ct_eq(expected_state.as_bytes())) {
-            self.sign_in_with_code(&code, &target, ctx).await
+            self.sign_in_with_code(&code, &target, ctx, locale).await
         } else {
             text_response(StatusCode::BAD_REQUEST, "Invalid OIDC state\n")
         };
@@ -189,6 +194,7 @@ impl OidcAuthenticator {
         code: &str,
         target: &str,
         ctx: &AuthContext<'_>,
+        locale: Locale,
     ) -> Response<Full<Bytes>> {
         let Some(exchange) = self.sessions.reserve_exchange(ctx.client) else {
             return text_response(StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts\n");
@@ -207,7 +213,7 @@ impl OidcAuthenticator {
         };
         exchange.succeed();
         if !is_email_allowed(&user, &self.config.allowed_emails) {
-            return forbidden_page(&user);
+            return forbidden_page(&user, locale);
         }
         self.create_session_and_redirect(ctx, &user, target).await
     }
@@ -884,18 +890,26 @@ fn sign_in_required<B>(req: &Request<B>, ctx: &AuthContext<'_>) -> Response<Full
     redirect_response(StatusCode::FOUND, &location, None)
 }
 
-fn forbidden_page(user: &str) -> Response<Full<Bytes>> {
-    let escaped_user = r3v3rs3_api::error_page_theme::escape_html(user);
+/// The page of an account that signed in but is not on the list of the route, in the language
+/// of the visitor.
+fn forbidden_page(user: &str, locale: Locale) -> Response<Full<Bytes>> {
+    use r3v3rs3_api::error_page_theme::escape_html;
+    let title = escape_html(locale.t("error_page.oidc_denied_title"));
+    let account = format!("<strong>{}</strong>", escape_html(user));
+    let text = escape_html(locale.t("error_page.oidc_denied_body")).replace("{account}", &account);
+    let sign_out = escape_html(locale.t("error_page.oidc_sign_out"));
     let body = format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Access Denied</title>\
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{title}</title>\
          <style>body{{font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#09090b;color:#f4f4f5;}}\
          .card{{background:#18181b;padding:2rem;border-radius:0.5rem;max-width:28rem;text-align:center;box-shadow:0 10px 15px -3px rgba(0,0,0,0.5);}}\
          h1{{font-size:1.5rem;margin-bottom:0.75rem;color:#ef4444;}}p{{color:#a1a1aa;margin-bottom:1.5rem;}}\
          button{{display:inline-block;padding:0.5rem 1rem;background:#27272a;color:#f4f4f5;border:none;border-radius:0.375rem;cursor:pointer;}}\
-         </style></head><body><div class=\"card\"><h1>Access Denied</h1>\
-         <p>Account <strong>{}</strong> is not authorized to access this service.</p>\
-         <form method=\"POST\" action=\"/{}/{}/oidc/logout\"><button type=\"submit\">Sign out</button></form></div></body></html>",
-        escaped_user, ENDPOINT_PREFIX[0], ENDPOINT_PREFIX[1]
+         </style></head><body><div class=\"card\"><h1>{title}</h1>\
+         <p>{text}</p>\
+         <form method=\"POST\" action=\"/{}/{}/oidc/logout\"><button type=\"submit\">{sign_out}</button></form></div></body></html>",
+        locale.code(),
+        ENDPOINT_PREFIX[0],
+        ENDPOINT_PREFIX[1]
     );
     let mut res = Response::new(Full::new(Bytes::from(body)));
     *res.status_mut() = StatusCode::FORBIDDEN;
@@ -1054,7 +1068,7 @@ mod tests {
     async fn forbidden_page_escapes_user_input() {
         use http_body_util::BodyExt;
         let xss_user = "<script>alert(1)</script>";
-        let res = forbidden_page(xss_user);
+        let res = forbidden_page(xss_user, Locale::En);
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         assert_eq!(
             res.headers()
@@ -1067,6 +1081,25 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains("<script>"));
         assert!(text.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    /// The sign-in page of a route shows in the language of the visitor (the `r3v3rs3_lang`
+    /// cookie), so the page that refuses the account must too: no English text for a Turkish
+    /// visitor, and the `lang` attribute names the language for a screen reader.
+    #[tokio::test]
+    async fn the_forbidden_page_is_in_the_language_of_the_visitor() {
+        use http_body_util::BodyExt;
+        let res = forbidden_page("bob@example.com", Locale::Tr);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("<html lang=\"tr\">"), "{text}");
+        for english in ["Access Denied", "is not authorized", "Sign out"] {
+            assert!(!text.contains(english), "{english}");
+        }
+        assert!(text.contains("<strong>bob@example.com</strong>"), "{text}");
+        for key in ["error_page.oidc_denied_title", "error_page.oidc_sign_out"] {
+            assert!(text.contains(Locale::Tr.t(key)), "{key}");
+        }
     }
 
     /// OIDC Core 3.1.2.1 compares `redirect_uri` as a string, so the default port of the scheme
