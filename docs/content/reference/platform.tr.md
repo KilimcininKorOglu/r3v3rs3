@@ -778,6 +778,8 @@ Alıcılar, istek gövdesinin HMAC-SHA256 özetini yapılandırılan gizli anaht
 
 Webhook imzalama anahtarları, platformun zarf şifrelemesi kullanılarak `r3v3rs3.key` ile disk üzerinde AES-256-GCM ile şifrelenir. Düz metin anahtar asla API'den döndürülmez veya denetim günlüklerine yazılmaz. Platform ana anahtarı döndürüldüğünde (key rotation), yapılandırılmış tüm webhook anahtarları otomatik olarak yeni anahtarla yeniden mühürlenir.
 
+Webhook servisleri kanalın token'ını çoğu zaman URL'nin yoluna veya sorgusuna koyar. Bu yüzden sunucu log'u ve denetim kaydı bir webhook'un URL'sinden yalnız şemayı, host'u ve portu yazar (örneğin `https://hooks.example.com`). URL'nin tamamı yalnız kayıtlı webhook ayarında durur.
+
 ### Gönderim, Yeniden Deneme ve Eşzamanlılık
 
 Giden webhook'lar, yavaş uç noktaların neden olabileceği sıra başı engellemelerini (head-of-line blocking) önlemek için tüm hedeflere eşzamanlı olarak iletilir. Gönderimler otomatik yeniden deneme mantığıyla korunur:

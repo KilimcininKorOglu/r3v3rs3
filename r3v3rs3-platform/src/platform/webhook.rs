@@ -13,7 +13,7 @@ use r3v3rs3_api::error::Error;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::webhook::{
     CreateWebhookRequest, OutboundWebhook, TestWebhookRequest, TestWebhookResponse,
-    UpdateWebhookRequest, WebhookEvent, WebhookPayload,
+    UpdateWebhookRequest, WebhookEvent, WebhookPayload, url_origin,
 };
 use sha2::Sha256;
 use std::sync::Arc;
@@ -170,7 +170,7 @@ async fn execute_delivery_attempt(
         Ok((status, elapsed)) if (200..300).contains(&status) => {
             info!(
                 webhook = %name,
-                url = %url,
+                url = %url_origin(url),
                 status,
                 elapsed_ms = elapsed,
                 event = %payload.event,
@@ -182,7 +182,7 @@ async fn execute_delivery_attempt(
         Ok((status, elapsed)) => {
             warn!(
                 webhook = %name,
-                url = %url,
+                url = %url_origin(url),
                 status,
                 elapsed_ms = elapsed,
                 event = %payload.event,
@@ -198,7 +198,7 @@ async fn execute_delivery_attempt(
         Err(err) => {
             warn!(
                 webhook = %name,
-                url = %url,
+                url = %url_origin(url),
                 %err,
                 event = %payload.event,
                 attempt,
@@ -219,7 +219,7 @@ async fn deliver_target_with_retries(
     if r3v3rs3_api::webhook::validate_webhook_url(url).is_err() {
         warn!(
             webhook = %name,
-            url = %url,
+            url = %url_origin(url),
             "skipping delivery to restricted webhook URL"
         );
         return;
@@ -240,7 +240,7 @@ async fn deliver_target_with_retries(
 
     warn!(
         webhook = %name,
-        url = %url,
+        url = %url_origin(url),
         event = %payload.event,
         "webhook delivery failed after maximum retry attempts"
     );

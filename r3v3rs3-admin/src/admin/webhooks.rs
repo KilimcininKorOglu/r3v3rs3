@@ -10,8 +10,14 @@ use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::webhook::{
     CreateWebhookRequest, OutboundWebhook, TestWebhookRequest, TestWebhookResponse,
-    UpdateWebhookRequest,
+    UpdateWebhookRequest, url_origin,
 };
+
+/// The audit summary of a webhook: its name and where it sends, without the path and the query
+/// of its URL, which can hold a token.
+fn audit_summary(entry: &OutboundWebhook) -> String {
+    format!("{} ({})", entry.name, url_origin(&entry.url))
+}
 
 /// Lists all outbound webhooks.
 #[utoipa::path(
@@ -48,7 +54,7 @@ pub async fn create_webhook(
     let entry = platform.create_outbound_webhook(request).await?;
     let record = AuditRecord::new(AuditAction::CreateOutboundWebhook)
         .id(entry.id)
-        .summary(format!("{} ({})", entry.name, entry.url));
+        .summary(audit_summary(&entry));
     state
         .record_audit(&caller.username, caller.client, record)
         .await;
@@ -94,7 +100,7 @@ pub async fn update_webhook(
     let entry = platform.update_outbound_webhook(id, request).await?;
     let record = AuditRecord::new(AuditAction::UpdateOutboundWebhook)
         .id(entry.id)
-        .summary(format!("{} ({})", entry.name, entry.url));
+        .summary(audit_summary(&entry));
     state
         .record_audit(&caller.username, caller.client, record)
         .await;
@@ -119,7 +125,7 @@ pub async fn delete_webhook(
     let entry = platform.get_outbound_webhook(id).await.ok();
     platform.delete_outbound_webhook(id).await?;
     let summary = entry
-        .map(|e| format!("{} ({})", e.name, e.url))
+        .map(|entry| audit_summary(&entry))
         .unwrap_or_else(|| id.to_string());
     let record = AuditRecord::new(AuditAction::DeleteOutboundWebhook)
         .id(id)
@@ -148,7 +154,7 @@ pub async fn test_webhook(
     let target_summary = request
         .webhook_id
         .map(|id| id.to_string())
-        .or_else(|| request.url.clone())
+        .or_else(|| request.url.as_deref().map(url_origin))
         .unwrap_or_else(|| "unknown".to_string());
     let res = platform.test_outbound_webhook(request).await?;
     let record = AuditRecord::new(AuditAction::TestOutboundWebhook)
@@ -157,4 +163,30 @@ pub async fn test_webhook(
         .record_audit(&caller.username, caller.client, record)
         .await;
     Ok(Json(res))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The audit log never holds a secret, and every account that reads it would get the token
+    /// that a webhook service put into the path or the query of the URL.
+    #[test]
+    fn the_audit_summary_of_a_webhook_holds_no_token() {
+        let entry = OutboundWebhook {
+            id: ShortId::new(),
+            name: "alerts".to_string(),
+            url: "https://hooks.example.com/services/path-token?key=query-token".to_string(),
+            has_secret: false,
+            enabled: true,
+            events: Vec::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let summary = audit_summary(&entry);
+        assert!(summary.contains("alerts"), "{summary}");
+        assert!(summary.contains("hooks.example.com"), "{summary}");
+        assert!(!summary.contains("path-token"), "{summary}");
+        assert!(!summary.contains("query-token"), "{summary}");
+    }
 }

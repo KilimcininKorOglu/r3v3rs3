@@ -778,6 +778,8 @@ A webhook with a signing secret is never sent without the signature. When r3v3rs
 
 Webhook secrets are encrypted at rest with `r3v3rs3.key` (AES-256-GCM) using the platform's envelope encryption. The plaintext secret is never returned by the API or stored in audit logs. Rotating the platform master key automatically re-encrypts all configured webhook secrets.
 
+Webhook services often put the token of a channel into the path or the query of the URL. So the server log and the audit log write only the scheme, the host and the port of a webhook URL (for example `https://hooks.example.com`). The full URL stays only in the saved webhook.
+
 ### Delivery, Retries & Concurrency
 
 Outbound webhooks are dispatched concurrently across endpoints to eliminate head-of-line blocking from slow receivers. Deliveries are protected by automatic retries with backoff:

@@ -517,6 +517,21 @@ pub fn validate_webhook_url(url: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// The scheme, host and port of a webhook URL, for a log line or an audit record. The path and
+/// the query stay out, because webhook services put the token of the channel there.
+pub fn url_origin(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return "invalid URL".to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return "invalid URL".to_string();
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    }
+}
+
 /// Request to test an outbound webhook.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TestWebhookRequest {
@@ -560,6 +575,21 @@ pub struct WebhookPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Webhook services put the token of a channel into the path, and others take it in the
+    /// query or as userinfo. The text for logs and audit records must hold none of them.
+    #[test]
+    fn the_origin_of_a_webhook_url_holds_no_token() {
+        assert_eq!(
+            url_origin("https://hooks.example.com/services/T000/B000/path-token"),
+            "https://hooks.example.com"
+        );
+        let origin = url_origin("https://user:pass-token@example.com:8443/hook?key=query-token#f");
+        assert_eq!(origin, "https://example.com:8443");
+        for url in ["not a url path-token", "mailto:path-token", ""] {
+            assert_eq!(url_origin(url), "invalid URL");
+        }
+    }
 
     #[test]
     fn event_roundtrip_and_categories() {
