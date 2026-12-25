@@ -23,6 +23,7 @@ mod discovery;
 pub mod fdpass;
 mod held;
 pub mod notify;
+mod platform_restart;
 mod port_list;
 mod proxy_list;
 mod quic;
@@ -217,9 +218,13 @@ async fn start_server(
     let mut background_task_interval =
         tokio::time::interval(server.config().background_task_interval);
     background_task_interval.tick().await;
+    let mut opened_platform = server.opened_platform();
 
     loop {
         tokio::select! {
+            () = platform_restart::opened(&mut opened_platform) => {
+                server.finish_platform_restart().await;
+            }
             cmd = command_recv.recv() => {
                 if let Some(cmd) = cmd {
                     server.handle_command(cmd).await;
@@ -267,6 +272,12 @@ async fn start_server(
 
     let stopped_at = std::time::Instant::now();
     server.stop_accepting();
+    if server.restarts_platform() {
+        // The platform that opens now must close with the server.
+        let opened = platform_restart::opened(&mut opened_platform);
+        handle_commands_until(&mut server, &mut command_recv, opened).await;
+        server.finish_platform_restart().await;
+    }
     let drained = server.drained();
     handle_commands_until(&mut server, &mut command_recv, drained).await;
     let delivered = server.notifications_delivered(stopped_at);

@@ -34,6 +34,9 @@ pub trait ErasedRpcMethod: Any + Send + Sync {
 
     fn proxy_scope(&self) -> Option<ShortId>;
 
+    /// Whether the method runs only after a restart of the platform ended.
+    fn waits_for_platform(&self) -> bool;
+
     fn audit(&self) -> Option<AuditRecord>;
 }
 

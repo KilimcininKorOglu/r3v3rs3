@@ -3,6 +3,7 @@ use super::acme_schedule::AcmeSchedule;
 use super::connection::{self, HttpChallenges};
 use super::discovery::{self, DiscoveryRegistry, DiscoveryTasks};
 use super::held::HeldListeners;
+use super::platform_restart::{AfterRestart, Call, Replacement};
 use super::proxy_list::ProxyList;
 use super::quic::QuicListenerPool;
 use super::rpc::proxies::validate_proxy;
@@ -117,6 +118,10 @@ pub struct ServerState {
     log_cleanup_running: Arc<AtomicBool>,
     /// The platform that runs now. A task that outlives a restart of the platform subscribes.
     platform: watch::Sender<PlatformHandle>,
+    /// Set while a task restarts the platform. `platform` keeps the old one until then.
+    platform_restart: Option<AfterRestart>,
+    /// The platform that the restart opened, until the server loop installs it.
+    opened_platform: watch::Sender<Option<PlatformHandle>>,
     /// The listeners of the admin API that still answer a request.
     admin_listeners: RunningWork,
     /// The directory that holds the config files, the platform database and its key.
@@ -453,6 +458,8 @@ impl ServerState {
             notification_attempts: HashMap::new(),
             log_cleanup_running: Arc::new(AtomicBool::new(false)),
             platform: watch::Sender::new(platform),
+            platform_restart: None,
+            opened_platform: watch::Sender::new(None),
             admin_listeners: RunningWork::default(),
             config_dir: config_dir.to_path_buf(),
             worker_status: None,
@@ -559,13 +566,9 @@ impl ServerState {
             ServerCommand::AcmeOrderFinished { target, error } => {
                 self.finish_acme_order(target, error).await;
             }
-            ServerCommand::CallMethod {
-                id,
-                mut arg,
-                caller,
-            } => {
-                let result = self.call_method(&caller, arg.as_mut()).await;
-                let _ = self.callback_sender.send(RpcCallback { id, result }).await;
+            ServerCommand::CallMethod { id, arg, caller } => {
+                let method = arg;
+                self.answer_call(Call { id, method, caller }).await;
             }
             ServerCommand::SetCdnRanges { ranges } => {
                 // Only the master installs the new ranges and stores them.
@@ -1128,6 +1131,32 @@ impl ServerState {
         self.certs.add(cert);
         self.update_certs().await;
         self.reload_proxies().await;
+    }
+
+    /// Runs an RPC method and sends its answer. A method that needs the platform waits while the
+    /// platform restarts, and the call that started the restart gets its answer after it.
+    async fn answer_call(&mut self, mut call: Call) {
+        let restarting = self.platform_restart.is_some();
+        if call.method.waits_for_platform()
+            && let Some(restart) = &mut self.platform_restart
+        {
+            restart.calls.push(call);
+            return;
+        }
+        let result = self.call_method(&call.caller, call.method.as_mut()).await;
+        let answer = RpcCallback {
+            id: call.id,
+            result,
+        };
+        match &mut self.platform_restart {
+            Some(restart) if !restarting => restart.answer = Some(answer),
+            _ => self.send_answer(answer).await,
+        }
+    }
+
+    async fn send_answer(&self, answer: RpcCallback) {
+        // An admin API that is gone needs no answer.
+        let _ = self.callback_sender.send(answer).await;
     }
 
     /// Runs an RPC method when the role of the caller allows it. A method that changes the stored
@@ -2185,8 +2214,10 @@ impl ServerState {
         let limits_changed = self.config.http2 != config.http2 || self.config.http3 != config.http3;
         // A server that stops waits for the jobs of its current platform and opens no new one.
         let platform_changed = self.config.platform != config.platform && !self.draining;
-        let previous_public_url = self.config.public_url.clone();
-        let public_url_changed = previous_public_url != config.public_url;
+        // A new public address installs the webhooks that waited for it, and a changed one
+        // reinstalls every webhook, because the providers send the push events to the old one.
+        let pending_hooks_only = (self.config.public_url != config.public_url)
+            .then_some(self.config.public_url.is_none());
         let upgrade_changed = self.config.upgrade != config.upgrade;
         let geoip_changed = self.config.geoip != config.geoip;
         let themes_changed = self.config.error_page_themes != config.error_page_themes;
@@ -2200,23 +2231,27 @@ impl ServerState {
         if limits_changed {
             self.reload_ports().await;
         }
-        if platform_changed {
-            self.restart_platform().await;
-        }
         self.apply_firewall_config(&previous_firewall);
-        // A new public address installs the webhooks that waited for it, and a changed one
-        // reinstalls every webhook, because the providers send the push events to the old one.
-        if public_url_changed && let PlatformHandle::Ready(platform) = self.platform() {
-            platform.set_public_url(config.public_url.clone());
-            let pending_only = previous_public_url.is_none();
-            tokio::spawn(async move { platform.refresh_hooks(pending_only).await });
+        if platform_changed {
+            self.restart_platform(pending_hooks_only);
+        } else {
+            self.apply_public_url(pending_hooks_only);
         }
         self.sessions.set_config(config.admin.clone());
         self.registries
             .quarantine
             .update_config(config.auto_quarantine.clone());
+        // The admin API opens the database at this event. A new platform must create it first,
+        // because it refuses a database without a key file.
+        if !self.restarts_platform() {
+            self.announce_config();
+        }
+    }
+
+    fn announce_config(&self) {
+        // Without a receiver nobody needs the event.
         let _ = self.br_sender.send(ServerEvent::AppConfigUpdated {
-            config: Box::new(config.masked()),
+            config: Box::new(self.config.masked()),
         });
     }
 
@@ -2311,28 +2346,63 @@ impl ServerState {
         Ok(())
     }
 
+    /// Gives the platform the changed public address of the config. `None` stands for an address
+    /// that did not change.
+    fn apply_public_url(&self, pending_hooks_only: Option<bool>) {
+        if let Some(pending_only) = pending_hooks_only
+            && let PlatformHandle::Ready(platform) = self.platform()
+        {
+            platform.set_public_url(self.config.public_url.clone());
+            tokio::spawn(async move { platform.refresh_hooks(pending_only).await });
+        }
+    }
+
     /// Opens or closes the platform for the config that `apply_config` keeps, so the
-    /// settings page turns the deployment platform on and off while the server runs.
-    async fn restart_platform(&mut self) {
-        self.platform().shutdown(Duration::from_secs(5)).await;
-        self.platform.send_replace(PlatformHandle::Disabled);
-        // The new platform sends its app ports again; a disabled one opens none.
-        if !self.app_host_ports.is_empty() {
-            self.app_host_ports.clear();
-            self.sync_firewall(self.config.firewall.enabled);
-        }
-        if !self.config.platform.enabled {
+    /// settings page turns the deployment platform on and off while the server runs. A task does
+    /// it, and `finish_platform_restart` installs the result.
+    fn restart_platform(&mut self, pending_hooks_only: Option<bool>) {
+        self.platform_restart = Some(AfterRestart {
+            pending_hooks_only,
+            ..Default::default()
+        });
+        let replacement = Replacement {
+            old: self.platform(),
+            config: self.config.clone(),
+            config_dir: self.config_dir.clone(),
+            command: self.command_sender.clone(),
+            audit: self.audit.clone(),
+            pool: self.storage.sqlite_pool(),
+        };
+        replacement.spawn(self.opened_platform.clone());
+    }
+
+    pub fn restarts_platform(&self) -> bool {
+        self.platform_restart.is_some()
+    }
+
+    /// Holds the platform that a restart opened, until `finish_platform_restart` takes it.
+    pub fn opened_platform(&self) -> watch::Receiver<Option<PlatformHandle>> {
+        self.opened_platform.subscribe()
+    }
+
+    /// Installs the platform that the restart opened and answers the calls that waited for it. One
+    /// of them can start the next restart; the calls after it then wait for that one.
+    pub async fn finish_platform_restart(&mut self) {
+        let Some(platform) = self.opened_platform.send_replace(None) else {
             return;
-        }
-        let platform = PlatformHandle::start(
-            &self.config,
-            &self.config_dir,
-            self.command_sender.clone(),
-            self.audit.clone(),
-            self.storage.sqlite_pool(),
-        )
-        .await;
+        };
+        let Some(restart) = self.platform_restart.take() else {
+            return;
+        };
         self.platform.send_replace(platform);
+        self.apply_public_url(restart.pending_hooks_only);
+        self.announce_config();
+        if let Some(answer) = restart.answer {
+            self.send_answer(answer).await;
+        }
+        for call in restart.calls {
+            self.answer_call(call).await;
+        }
     }
 
     /// A new id that no ACME entry, port, proxy or access list uses. The audit log entry of the

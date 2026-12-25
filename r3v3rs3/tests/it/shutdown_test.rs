@@ -5,19 +5,24 @@ use crate::common;
 use anyhow::Context as _;
 use common::process::{PASSWORD, PanelServer, USERNAME, localhost_url, wait_for_panel_stop};
 use common::{TestPort, alloc_tcp_port, port_entry, wait_for_listener, wait_until, with_server};
-use r3v3rs3::command::ServerCommand;
+use r3v3rs3::accounts::Caller;
+use r3v3rs3::command::{ErasedRpcMethod, ServerCommand};
 use r3v3rs3::config::new_appinfo;
 use r3v3rs3::notify::Notification;
+use r3v3rs3::platform::PlatformHandle;
 use r3v3rs3::server::rpc::auth::GetPlatform;
-use r3v3rs3::server::rpc::config::SetConfig;
+use r3v3rs3::server::rpc::config::{GetConfig, SetConfig};
 use r3v3rs3::server::rpc::ports::UpdatePort;
+use r3v3rs3::server::rpc::{RpcMethod, RpcWrapper};
 use r3v3rs3::server::{Server, ServerChannels};
 use r3v3rs3_api::{
     app::{AppConfig, WebhookConfig},
     port::UpstreamServer,
     proxy::{Proxy, ProxyEntry, ProxyKind, TcpProxy},
 };
+use std::any::Any;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Echoes every chunk back until the client closes the connection.
@@ -316,6 +321,176 @@ async fn a_platform_enabled_during_the_drain_does_not_start() -> anyhow::Result<
     server.await??;
     std::fs::remove_dir_all(&dir)?;
     assert!(!opened, "the draining server opened a platform");
+    Ok(())
+}
+
+/// The time that the server may need for an answer or a connection while its platform restarts.
+const ANSWER_LIMIT: Duration = Duration::from_secs(1);
+
+/// Sends an RPC call without waiting for its answer, which carries `id`.
+async fn send_call<M: RpcMethod + 'static>(
+    channels: &ServerChannels,
+    id: usize,
+    method: M,
+) -> anyhow::Result<()> {
+    let arg = Box::new(RpcWrapper::new(method)) as Box<dyn ErasedRpcMethod>;
+    let caller = Caller::system();
+    let call = ServerCommand::CallMethod { id, arg, caller };
+    tokio::time::timeout(COMMAND_TIMEOUT, channels.command.send(call)).await??;
+    Ok(())
+}
+
+/// Waits for the next answer. Returns the id of its call and its value.
+async fn next_answer(
+    channels: &mut ServerChannels,
+    limit: Duration,
+) -> anyhow::Result<(usize, Box<dyn Any + Send + Sync>)> {
+    let answer = tokio::time::timeout(limit, channels.callback.recv())
+        .await
+        .context("the server did not answer in time")?
+        .context("the server stopped")?;
+    Ok((answer.id, answer.result?))
+}
+
+/// The settings that turn the platform on. Another `agent_host` restarts it.
+fn platform_config(agent_host: &str) -> AppConfig {
+    let mut config = AppConfig::default();
+    config.platform.enabled = true;
+    config.platform.agent_host = Some(agent_host.to_string());
+    config
+}
+
+/// A running server whose platform has a job, so a restart of the platform waits for the job.
+struct BusyPlatform {
+    dir: PathBuf,
+    channels: ServerChannels,
+    server: tokio::task::JoinHandle<anyhow::Result<()>>,
+    old: PlatformHandle,
+    job: Option<r3v3rs3::platform::JobGuard>,
+}
+
+impl BusyPlatform {
+    async fn start(storage: common::TestStorage) -> anyhow::Result<Self> {
+        let dir = new_config_dir()?;
+        let (server, mut channels) = Server::new(new_appinfo(&dir, &dir), storage).await;
+        let server = tokio::spawn(server.start());
+        let old = common::call(&mut channels, GetPlatform).await??;
+        let job = Some(old.get()?.track_job());
+        Ok(Self {
+            dir,
+            channels,
+            server,
+            old,
+            job,
+        })
+    }
+
+    /// Stops the server and removes its config directory.
+    async fn stop(self) -> anyhow::Result<()> {
+        self.channels.shutdown();
+        self.server.await??;
+        std::fs::remove_dir_all(&self.dir)?;
+        Ok(())
+    }
+}
+
+/// The requirement: a reverse proxy keeps serving while its settings are saved. A platform that
+/// waits for its jobs holds up neither a new connection nor another command, and the save is
+/// answered once the new platform runs.
+#[tokio::test]
+async fn the_server_works_while_its_platform_restarts() -> anyhow::Result<()> {
+    let (upstream, proxy_port) = (alloc_tcp_port().await?, alloc_tcp_port().await?);
+    spawn_echo_upstream(upstream.socket_addr());
+    let storage = tcp_proxy_storage(platform_config("one.example.com"), &proxy_port, &upstream);
+    let mut busy = BusyPlatform::start(storage).await?;
+
+    let config = platform_config("two.example.com");
+    send_call(&busy.channels, 1, SetConfig { config }).await?;
+    send_call(&busy.channels, 2, GetConfig).await?;
+    let (first, _) = next_answer(&mut busy.channels, ANSWER_LIMIT).await?;
+    let echo = open_echo_connection(proxy_port.socket_addr());
+    let open = tokio::time::timeout(ANSWER_LIMIT, echo).await;
+    drop(open.context("the server took no connection during the restart")?);
+    busy.job = None;
+    let (second, _) = next_answer(&mut busy.channels, COMMAND_TIMEOUT).await?;
+    busy.stop().await?;
+    assert_eq!((first, second), (2, 1));
+    Ok(())
+}
+
+/// The requirement: the requests of the platform and the saves keep their order. A request that
+/// comes during a restart gets the new platform, not the one that closes, and the last of two
+/// saves holds.
+#[tokio::test]
+async fn a_request_during_a_restart_gets_the_new_platform() -> anyhow::Result<()> {
+    let config = platform_config("one.example.com");
+    let storage = common::TestStorage::builder().config(config).build();
+    let mut busy = BusyPlatform::start(storage).await?;
+
+    let config = platform_config("two.example.com");
+    send_call(&busy.channels, 1, SetConfig { config }).await?;
+    send_call(&busy.channels, 2, GetPlatform).await?;
+    let config = AppConfig::default();
+    send_call(&busy.channels, 3, SetConfig { config }).await?;
+    send_call(&busy.channels, 4, GetPlatform).await?;
+    busy.job = None;
+    let (order, platforms) = platform_answers(&mut busy.channels, 4).await?;
+    assert_eq!(order, [1, 2, 3, 4]);
+    let same = Arc::ptr_eq(platforms[0].get()?, busy.old.get()?);
+    assert!(!same, "the request got the platform that closes");
+    assert!(platforms[1].get().is_err(), "the last save did not hold");
+    busy.stop().await
+}
+
+/// Reads `count` answers. Returns the ids of their calls and the platforms among them.
+async fn platform_answers(
+    channels: &mut ServerChannels,
+    count: usize,
+) -> anyhow::Result<(Vec<usize>, Vec<PlatformHandle>)> {
+    let mut order = Vec::new();
+    let mut platforms = Vec::new();
+    for _ in 0..count {
+        let (id, value) = next_answer(channels, COMMAND_TIMEOUT).await?;
+        order.push(id);
+        platforms.extend(value.downcast::<PlatformHandle>().ok().map(|value| *value));
+    }
+    Ok((order, platforms))
+}
+
+/// Saves settings that restart the platform. The answer to the second call proves that the
+/// restart runs when this returns.
+async fn begin_restart(channels: &mut ServerChannels, config: AppConfig) -> anyhow::Result<()> {
+    send_call(channels, 1, SetConfig { config }).await?;
+    send_call(channels, 2, GetConfig).await?;
+    let (first, _) = next_answer(channels, ANSWER_LIMIT).await?;
+    assert_eq!(first, 2);
+    Ok(())
+}
+
+/// The requirement: a server that stops answers the requests that still run and leaves nothing
+/// open. A platform that opens because of a restart that already ran when the stop came is closed
+/// too, with its agent port.
+#[tokio::test]
+async fn a_stop_during_a_restart_closes_the_new_platform() -> anyhow::Result<()> {
+    let (upstream, proxy_port) = (alloc_tcp_port().await?, alloc_tcp_port().await?);
+    let agent_port = alloc_tcp_port().await?;
+    let agent_addr = agent_port.socket_addr();
+    let storage = tcp_proxy_storage(platform_config("one.example.com"), &proxy_port, &upstream);
+    let mut busy = BusyPlatform::start(storage).await?;
+    let mut config = platform_config("two.example.com");
+    config.platform.agent_port = Some(agent_addr.port());
+    begin_restart(&mut busy.channels, config).await?;
+    send_call(&busy.channels, 3, GetPlatform).await?;
+    busy.channels.shutdown();
+    // The stop took effect while the job still holds up the restart.
+    wait_for_refusal(proxy_port.socket_addr()).await?;
+    busy.job = None;
+    // The test keeps the new platform, so only the stop can close its agent port.
+    let (order, _new) = platform_answers(&mut busy.channels, 2).await?;
+    busy.stop().await?;
+    assert_eq!(order, [1, 3]);
+    let late = tokio::net::TcpStream::connect(agent_addr).await;
+    assert!(late.is_err(), "the new platform outlives the server");
     Ok(())
 }
 

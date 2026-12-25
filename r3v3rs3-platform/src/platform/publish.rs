@@ -87,7 +87,7 @@ pub fn local_ports(ports: &TargetPorts) -> Vec<HostPort> {
 
 impl Platform {
     /// Reads the running containers and sends their proxies to the server when they changed.
-    /// Returns false when the server stopped.
+    /// Returns false when the server stopped or the platform closed.
     ///
     /// The server loop must not call it, because it waits for the server loop to take the
     /// snapshot.
@@ -116,8 +116,14 @@ impl Platform {
         }
     }
 
-    /// Sends a command to the server loop, which can hang.
+    /// Sends a command to the server loop, which can hang. A closed platform sends nothing: the
+    /// server already uses the lists of the platform that replaced it.
     async fn deliver(&self, command: ServerCommand) -> Result<(), SendTimeoutError<()>> {
+        // `close` waits for this guard, so no command is on its way when it returns.
+        let closed = self.closed.read().await;
+        if *closed {
+            return Err(SendTimeoutError::Closed(()));
+        }
         let sent = self.command.send_timeout(command, COMMAND_TIMEOUT).await;
         sent.map_err(|err| match err {
             SendTimeoutError::Timeout(_) => SendTimeoutError::Timeout(()),
@@ -176,7 +182,7 @@ impl Platform {
     }
 
     /// Sends the host ports of the local target to the server and those of each agent target to
-    /// its agent, when they changed. Returns false when the server stopped.
+    /// its agent, when they changed. Returns false when the server stopped or the platform closed.
     async fn publish_host_ports(&self) -> bool {
         let deployments = match self.store.running_deployments().await {
             Ok(deployments) => deployments,
@@ -439,6 +445,19 @@ mod tests {
             .flatten()
             .map(|proxy| proxy.source.resource.clone())
             .collect()
+    }
+
+    /// The requirement: after a restart of the platform the server uses the lists of the new one.
+    /// A job of the closed platform that ends late must not send its old lists over them.
+    #[tokio::test]
+    async fn a_closed_platform_sends_no_list() -> anyhow::Result<()> {
+        let mut setup = setup().await?;
+        let shop = deploy(&setup.platform, "shop").await?;
+        setup.runtime.set(&shop, true, &[(80, 49153)]);
+        setup.platform.close().await;
+        assert!(!setup.platform.publish().await);
+        assert!(setup.commands.try_recv().is_err());
+        Ok(())
     }
 
     #[tokio::test]

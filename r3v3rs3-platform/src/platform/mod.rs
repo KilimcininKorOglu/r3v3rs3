@@ -252,6 +252,8 @@ pub struct Platform {
     config: PlatformConfig,
     config_dir: PathBuf,
     command: mpsc::Sender<ServerCommand>,
+    /// True once the platform closed. A sender of a list holds the lock until the server has it.
+    closed: tokio::sync::RwLock<bool>,
     /// The proxies and the issues of the last snapshot that the server got.
     sent: Mutex<Option<publish::Published>>,
     /// The host ports of the local target that the server got last. The server starts with none
@@ -388,6 +390,7 @@ impl Platform {
             config: config.platform.clone(),
             config_dir: config_dir.to_path_buf(),
             command,
+            closed: tokio::sync::RwLock::new(false),
             sent: Mutex::new(None),
             sent_host_ports: Mutex::new(Vec::new()),
             agent_firewalls: Mutex::new(std::collections::BTreeMap::new()),
@@ -422,8 +425,10 @@ impl Platform {
         })
     }
 
-    /// Closes the database when the platform opened it. The server closes a shared one.
+    /// Ends the lists that the platform sends to the server, and closes the database when the
+    /// platform opened it. The server closes a shared one.
     pub async fn close(&self) {
+        *self.closed.write().await = true;
         self.store.close().await;
     }
 

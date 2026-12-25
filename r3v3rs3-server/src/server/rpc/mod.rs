@@ -43,6 +43,9 @@ pub trait RpcMethod: Any + Send + Sync + Sized {
     } else {
         Permission::Read
     };
+    /// Whether the method reads the platform or can restart it. Such a method waits for the end of
+    /// a restart that runs, so it gets the new platform and two restarts never overlap.
+    const WAITS_FOR_PLATFORM: bool = false;
     fn call(
         self,
         _state: &mut ServerState,
@@ -117,6 +120,10 @@ where
 
     fn proxy_scope(&self) -> Option<ShortId> {
         self.inner.as_ref().and_then(RpcMethod::proxy_scope)
+    }
+
+    fn waits_for_platform(&self) -> bool {
+        T::WAITS_FOR_PLATFORM
     }
 
     fn audit(&self) -> Option<AuditRecord> {

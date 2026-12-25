@@ -25,6 +25,7 @@ impl RpcMethod for SetConfig {
     type Output = ();
     const MUTATES: bool = true;
     const PERMISSION: Permission = Permission::Admin;
+    const WAITS_FOR_PLATFORM: bool = true;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
         state.set_config(self.config).await
@@ -44,6 +45,7 @@ impl RpcMethod for PatchFirewall {
     type Output = ();
     const MUTATES: bool = true;
     const PERMISSION: Permission = Permission::Admin;
+    const WAITS_FOR_PLATFORM: bool = true;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
         let mut config = state.config().clone();
@@ -91,6 +93,7 @@ impl RpcMethod for ImportConfigBackup {
     type Output = ();
     const MUTATES: bool = true;
     const PERMISSION: Permission = Permission::Admin;
+    const WAITS_FOR_PLATFORM: bool = true;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
         state.import_config_backup(*self.backup).await

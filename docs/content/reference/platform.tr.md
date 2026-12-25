@@ -36,7 +36,7 @@ agent_host = "master.example.com"
 | `agent_port`  | yok                           | Uzak sunuculardaki agent'ların bağlandığı TCP portu. Sunucu bu portu bütün IPv4 adreslerinde dinler. Bu değer yoksa sunucu hiçbir agent'ı kabul etmez. [Agent hedefleri](#agent-hedefleri) bölümüne bakın. Ayarlar kartı bu değeri korur. |
 | `agent_host`  | yok                           | **Hedefler** sayfasındaki agent komutlarında bu sunucunun host adı veya adresi. Bu değer yoksa sayfa kendi adresindeki host adını kullanır. Ayarlar kartı bu değeri korur.                                                                |
 
-Ayar kartı `enabled`, `docker` ve `proxy_ports` değerlerini değiştirir; değişiklik sunucu yeniden başlatılmadan geçerli olur. `acme`, `agent_port` ve `agent_host` değerleri kartta korunur, ama kart onları düzenlemez.
+Ayar kartı `enabled`, `docker` ve `proxy_ports` değerlerini değiştirir; değişiklik sunucu yeniden başlatılmadan geçerli olur. Bunun için platform yeniden başlar ve süren işlerini en çok 5 saniye bekler. Bu sırada siteler ve panelin diğer sayfaları çalışmaya devam eder. Kaydetme isteği ve platform sayfalarının istekleri, yeni platform açılınca yanıtlanır. `acme`, `agent_port` ve `agent_host` değerleri kartta korunur, ama kart onları düzenlemez.
 
 Platform ilk başlangıçta yapılandırma dizininde iki temel dosya oluşturur:
 

@@ -55,6 +55,7 @@ pub struct GetPlatform;
 impl RpcMethod for GetPlatform {
     type Output = PlatformHandle;
     const PERMISSION: Permission = Permission::Admin;
+    const WAITS_FOR_PLATFORM: bool = true;
 
     async fn call(self, state: &mut ServerState) -> Result<Self::Output, Error> {
         Ok(state.platform())
