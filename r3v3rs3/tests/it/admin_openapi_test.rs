@@ -362,13 +362,33 @@ async fn check_the_admin_routes(addr: SocketAddr) -> anyhow::Result<()> {
     check_routes_still_answer(&client, addr, &cookie).await
 }
 
-/// An address in the path that is no IP address is named as such: the caller did not send a
-/// CIDR block or a quarantine configuration.
+/// The document gives every error answer of the API the `ErrorMessage` schema, so a client
+/// reads the name of the error and the request id from JSON. A body over the limit of its
+/// route (RFC 9110 section 15.5.14, 413) must answer that way too, not with the plain text of
+/// the framework. An address in the path that is no IP address is named as such: the caller
+/// did not send a CIDR block or a quarantine configuration.
 async fn check_error_answers(
     client: &Client,
     addr: SocketAddr,
     cookie: &str,
 ) -> anyhow::Result<()> {
+    // One byte over the 2 MiB that a route without its own limit reads, so the server has no
+    // unread bytes left when it answers and closes the connection.
+    let oversized = format!("\"{}\"", "a".repeat(2 * 1024 * 1024 - 1));
+    let too_large = client
+        .post(format!("http://{addr}/api/proxies"))
+        .header(COOKIE, cookie)
+        .header(CONTENT_TYPE, "application/json")
+        .body(oversized)
+        .send()
+        .await?;
+    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(content_type(&too_large).starts_with("application/json"));
+    let body: Value = too_large.json().await?;
+    assert_eq!(body["error"]["message"], "request_body_too_large", "{body}");
+    let request_id = body["request_id"].as_str().unwrap_or_default();
+    assert!(!request_id.is_empty(), "{body}");
+
     for path in [
         "/api/security/quarantine/not-an-ip",
         "/api/banned-ips/not-an-ip",

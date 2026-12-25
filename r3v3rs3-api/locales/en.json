@@ -642,6 +642,7 @@
   "error.invalid_anomaly_alert_rules": "Invalid anomaly alert rules: {reason}",
   "error.invalid_auto_quarantine_config": "Invalid auto-quarantine configuration: {reason}",
   "error.invalid_ip_address": "Invalid IP address: {ip}",
+  "error.request_body_too_large": "The request body is larger than this operation accepts.",
   "error.quarantine_allowed_ip": "{ip} is on the allowed list of the quarantine and cannot be quarantined.",
   "error.invalid_geo_ip_config": "Invalid GeoIP configuration: {reason}",
   "error.geo_ip_update_failed": "GeoIP database update failed: {reason}",

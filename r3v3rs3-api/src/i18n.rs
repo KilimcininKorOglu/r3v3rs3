@@ -418,6 +418,7 @@ mod tests {
             Error::InvalidAnomalyAlertRules { reason: text() },
             Error::InvalidAutoQuarantineConfig { reason: text() },
             Error::InvalidIpAddress { ip: text() },
+            Error::RequestBodyTooLarge,
             Error::QuarantineAllowedIp { ip: text() },
             Error::InvalidGeoIpConfig { reason: text() },
             Error::GeoIpUpdateFailed { reason: text() },

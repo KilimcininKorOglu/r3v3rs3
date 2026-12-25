@@ -602,6 +602,9 @@ pub enum Error {
     #[error("invalid IP address: {ip}")]
     InvalidIpAddress { ip: String },
 
+    #[error("the request body is larger than this operation accepts")]
+    RequestBodyTooLarge,
+
     #[error("{ip} is on the allowed list of the quarantine")]
     QuarantineAllowedIp { ip: String },
 
@@ -693,7 +696,7 @@ impl Error {
             | Self::CertificateReadOnly { .. }
             | Self::TargetReadOnly { .. } => 403,
             Self::TooManyLoginAttempts | Self::IpBanned { .. } => 429,
-            Self::CertFieldTooLarge { .. } => 413,
+            Self::CertFieldTooLarge { .. } | Self::RequestBodyTooLarge => 413,
             // RFC 4918 section 11.5: the server cannot store what the request needs.
             Self::ServerDiskFull { .. } => 507,
             Self::AccountExists { .. }

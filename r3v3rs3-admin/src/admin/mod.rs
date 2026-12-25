@@ -602,16 +602,21 @@ async fn viewer_read_only(
     next.run(req).await
 }
 
+/// The statuses of the plain text answers that the extractors and the body limits of axum send.
+const REJECTION_STATUSES: [StatusCode; 4] = [
+    StatusCode::BAD_REQUEST,
+    StatusCode::UNPROCESSABLE_ENTITY,
+    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    StatusCode::PAYLOAD_TOO_LARGE,
+];
+
 async fn map_extractor_rejections(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let res = next.run(req).await;
     let status = res.status();
-    if status != StatusCode::BAD_REQUEST
-        && status != StatusCode::UNPROCESSABLE_ENTITY
-        && status != StatusCode::UNSUPPORTED_MEDIA_TYPE
-    {
+    if !REJECTION_STATUSES.contains(&status) {
         return res;
     }
 
@@ -623,6 +628,10 @@ async fn map_extractor_rejections(
 
     if !is_text_plain {
         return res;
+    }
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        // The body limit of a route answers in plain text. The client gets the named error.
+        return AppError::from(Error::RequestBodyTooLarge).into_response();
     }
 
     let (parts, body) = res.into_parts();
