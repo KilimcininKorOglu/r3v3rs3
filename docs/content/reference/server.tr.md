@@ -133,7 +133,8 @@ Akış önceliklendirmesi doğrudan WebUI üzerinden yönetilebilir:
 
 `GET /api/metrics` çalışan sunucunun sayaçlarını Prometheus text formatında (`text/plain; version=0.0.4`) döndürür:
 
-- `r3v3rs3_http_requests_total`, `r3v3rs3_h3_requests_total`: TCP/TLS ve QUIC üzerinde proxy'lenen istekler, proxy ID (`proxy="..."`) ve route (`route="..."`) etiketleriyle.
+- `r3v3rs3_http_requests_total`: proxy'lenen bütün HTTP istekleri (HTTP/1.1, HTTP/2 ve HTTP/3), proxy ID (`proxy="..."`) ve route (`route="..."`) etiketleriyle.
+- `r3v3rs3_h3_requests_total`: bu isteklerin HTTP/3 ile gelen kısmı, etiketsiz. Bu değeri `r3v3rs3_http_requests_total` ile toplamayın, çünkü her HTTP/3 isteği o sayaçta zaten vardır.
 - `r3v3rs3_rx_bytes_total`, `r3v3rs3_tx_bytes_total`: tüm aktarım kodlamalarında istemcilerden alınan ve istemcilere iletilen toplam payload akış baytları.
 - `r3v3rs3_http_responses_by_status_total`: durum sınıfına göre ayrılmış HTTP yanıtları (`2xx`, `3xx`, `4xx`, `5xx`).
 - `r3v3rs3_upstream_errors_total`: başarılı bir upstream yanıtı olmadan yanıtlanan istekler, proxy ID (`proxy="..."`) ve route (`route="..."`) etiketleriyle. İstemciden kaynaklanan hatalar sayılmaz: çok büyük (413), bozuk veya eksik (400) ya da çok yavaş gönderilen (408) bir istek gövdesi.

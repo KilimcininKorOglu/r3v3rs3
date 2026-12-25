@@ -61,7 +61,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum(rate(r3v3rs3_http_requests_total[$__rate_interval])) + sum(rate(r3v3rs3_h3_requests_total[$__rate_interval]))",
+          "expr": "sum(rate(r3v3rs3_http_requests_total[$__rate_interval]))",
           "legendFormat": "Throughput",
           "refId": "A"
         }
@@ -304,7 +304,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum(rate(r3v3rs3_http_requests_total[$__rate_interval]))",
+          "expr": "clamp_min(sum(rate(r3v3rs3_http_requests_total[$__rate_interval])) - sum(rate(r3v3rs3_h3_requests_total[$__rate_interval])), 0)",
           "legendFormat": "HTTP/1.1 & HTTP/2",
           "refId": "A"
         },

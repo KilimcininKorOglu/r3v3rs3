@@ -168,7 +168,7 @@ fn format_http_request_metrics(
     out: &mut String,
     visible: &Option<std::collections::BTreeSet<String>>,
 ) {
-    out.push_str("# HELP r3v3rs3_http_requests_total The proxied HTTP requests on the TCP and TLS ports of this server.\n");
+    out.push_str("# HELP r3v3rs3_http_requests_total The proxied HTTP requests of this server, HTTP/3 included.\n");
     out.push_str("# TYPE r3v3rs3_http_requests_total counter\n");
     let items = visible_rows(stats::snapshot_http_requests(), visible);
     if items.is_empty() {
@@ -502,6 +502,30 @@ mod tests {
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// `r3v3rs3_http_requests_total` holds the HTTP/3 requests too, so a panel that adds
+    /// `r3v3rs3_h3_requests_total` to it counts each of them twice.
+    #[test]
+    fn the_dashboard_counts_an_http3_request_once() {
+        const DASHBOARD: &str = include_str!("../../../r3v3rs3/data/r3v3rs3-grafana.json");
+        let dashboard: serde_json::Value = serde_json::from_str(DASHBOARD).unwrap();
+        let expressions = |title: &str| -> Vec<String> {
+            let panels = dashboard["panels"].as_array().unwrap();
+            let panel = panels.iter().find(|panel| panel["title"] == title).unwrap();
+            let targets = panel["targets"].as_array().unwrap();
+            targets
+                .iter()
+                .map(|target| target["expr"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let http = "sum(rate(r3v3rs3_http_requests_total[$__rate_interval]))";
+        let h3 = "sum(rate(r3v3rs3_h3_requests_total[$__rate_interval]))";
+        assert_eq!(expressions("Total Request Rate"), [http]);
+        assert_eq!(
+            expressions("Requests by Protocol"),
+            [format!("clamp_min({http} - {h3}, 0)"), h3.to_string()]
+        );
     }
 
     #[tokio::test]

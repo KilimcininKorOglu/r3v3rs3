@@ -151,7 +151,7 @@ impl Counters {
     }
 }
 
-/// Counts one served HTTP request on a TCP or TLS port.
+/// Counts one served HTTP request, of any HTTP version.
 pub fn count_http_request(proxy: Option<&str>, route: Option<&str>) {
     COUNTERS.http_requests.fetch_add(1, Ordering::Relaxed);
     let rc = get_or_create_route(proxy, route);
@@ -171,11 +171,10 @@ pub fn snapshot_resources() -> Vec<(String, u64)> {
     all_counters().resources.into_iter().collect()
 }
 
-/// Counts one served HTTP/3 request on a QUIC port.
+/// Counts one served HTTP/3 request on a QUIC port. It is also one of all HTTP requests.
 pub fn count_h3_request(proxy: Option<&str>, route: Option<&str>) {
     COUNTERS.h3_requests.fetch_add(1, Ordering::Relaxed);
-    let rc = get_or_create_route(proxy, route);
-    rc.requests.fetch_add(1, Ordering::Relaxed);
+    count_http_request(proxy, route);
 }
 
 /// Counts an upstream failure of a specific kind.
@@ -582,6 +581,26 @@ mod tests {
         assert!(p50 > 0.0);
         assert!(p95 >= p50);
         assert!(p99 >= p95);
+    }
+
+    /// `r3v3rs3_http_requests_total` counts the requests of every HTTP version, so the total that
+    /// a worker reports and the labeled rows both hold an HTTP/3 request.
+    #[test]
+    fn an_http3_request_is_one_of_all_http_requests() {
+        let total = |name: &str| {
+            snapshot()
+                .into_iter()
+                .find(|(counter, _)| *counter == name)
+                .map_or(0, |(_, count)| count)
+        };
+        let http = total("r3v3rs3_http_requests_total");
+        let h3 = total("r3v3rs3_h3_requests_total");
+        count_h3_request(Some("h3-proxy"), Some("/"));
+        assert!(total("r3v3rs3_http_requests_total") > http);
+        assert!(total("r3v3rs3_h3_requests_total") > h3);
+        let rows = snapshot_http_requests();
+        let row = rows.iter().find(|(proxy, _, _)| proxy == "h3-proxy");
+        assert_eq!(row.map(|(_, _, count)| *count), Some(1));
     }
 
     #[test]
