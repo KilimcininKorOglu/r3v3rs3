@@ -58,8 +58,7 @@ fn matches_vhosts(origin_clean: &str, vhosts: &[VirtualHost]) -> bool {
 }
 
 fn matches_request_host(origin_clean: &str, req_host: &str) -> bool {
-    let req_clean = req_host.split(':').next().unwrap_or(req_host);
-    let req_clean = req_clean.trim_start_matches('[').trim_end_matches(']');
+    let req_clean = super::host_name(req_host);
     if origin_clean.eq_ignore_ascii_case(req_clean) {
         return true;
     }
@@ -356,6 +355,19 @@ mod tests {
         assert!(!is_allowed_origin("null", &vhosts, None));
         assert!(!is_allowed_origin("file:///etc/passwd", &vhosts, None));
         assert!(!is_allowed_origin("", &vhosts, None));
+    }
+
+    /// RFC 6454 section 4 and RFC 3986 section 3.2.2: a page of an IPv6 host has the origin of
+    /// that host, with the address in brackets.
+    #[test]
+    fn a_page_of_an_ipv6_host_calls_its_own_host() {
+        let origin = "http://[2001:db8::1]:8080";
+        assert!(is_allowed_origin(origin, &[], Some("[2001:db8::1]")));
+        assert!(is_allowed_origin(origin, &[], Some("[2001:db8::1]:8080")));
+        assert!(!is_allowed_origin(origin, &[], Some("[2001:db8::2]:8080")));
+        assert!(!is_allowed_origin(origin, &[], Some("[")));
+        let page = "http://example.com";
+        assert!(!is_allowed_origin(page, &[], Some("[example.com]")));
     }
 
     #[test]

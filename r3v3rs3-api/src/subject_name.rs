@@ -19,10 +19,14 @@ impl SubjectName {
                 name.trim_start_matches(|c| c != '.')
                     .trim_start_matches('.'),
             ),
-            Self::IPAddress(addr) => match addr {
-                IpAddr::V4(addr) => name.eq_ignore_ascii_case(&addr.to_string()),
-                IpAddr::V6(addr) => name.eq_ignore_ascii_case(&addr.to_string()),
-            },
+            // A URL and a `Host` header hold an IPv6 address in brackets (RFC 3986 section 3.2.2).
+            // The text is compared, so `VirtualHost::pattern` can accept exactly the same names.
+            Self::IPAddress(IpAddr::V6(addr)) => name
+                .strip_prefix('[')
+                .and_then(|name| name.strip_suffix(']'))
+                .unwrap_or(name)
+                .eq_ignore_ascii_case(&addr.to_string()),
+            Self::IPAddress(IpAddr::V4(addr)) => name == addr.to_string(),
         }
     }
 }
@@ -118,5 +122,20 @@ mod test {
                 .unwrap()
                 .test("127.0.0.1")
         );
+    }
+
+    /// RFC 3986 section 3.2.2: only an IPv6 host is in brackets, and a host is case-insensitive.
+    #[test]
+    fn an_ipv6_name_matches_the_host_of_a_url() {
+        let name = SubjectName::from_str("2001:db8::1").unwrap();
+        assert!(name.test("[2001:db8::1]"));
+        assert!(name.test("2001:db8::1"));
+        assert!(name.test("[2001:DB8::1]"));
+        assert!(!name.test("[2001:db8::2]"));
+        assert!(!name.test("[2001:db8::1"));
+        assert!(!name.test("2001:db8::1]"));
+
+        let name = SubjectName::from_str("127.0.0.1").unwrap();
+        assert!(!name.test("[127.0.0.1]"));
     }
 }

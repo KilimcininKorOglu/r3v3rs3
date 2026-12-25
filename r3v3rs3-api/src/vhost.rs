@@ -29,8 +29,12 @@ impl VirtualHost {
             VirtualHost::SubjectName(SubjectName::DnsName(n)) => {
                 format!("(?i)^{}$", regex::escape(n))
             }
+            VirtualHost::SubjectName(SubjectName::IPAddress(ip)) if ip.is_ipv6() => {
+                let ip = regex::escape(&ip.to_string());
+                format!(r"(?i)^(?:{ip}|\[{ip}\])$")
+            }
             VirtualHost::SubjectName(SubjectName::IPAddress(ip)) => {
-                format!("(?i)^{}$", regex::escape(&ip.to_string()))
+                format!("^{}$", regex::escape(&ip.to_string()))
             }
             VirtualHost::SubjectName(SubjectName::WildcardDnsName(n)) => {
                 format!(r"(?i)^[^.]*(?:\.+|$){}$", regex::escape(n))
@@ -134,11 +138,22 @@ mod test {
             ".example.com",
             "localhost",
             "10.0.0.1",
+            "[10.0.0.1]",
+            "2001:db8::1",
+            "[2001:DB8::1]",
+            "[2001:db8::1",
+            "[2001:db8::2]",
+            "[2001:0db8::1]",
+            "2001:db8:0:0:0:0:0:1",
+            "[::ffff:192.0.2.1]",
+            "::ffff:192x0y2z1",
         ];
         for vhost in [
             "app.example.com",
             "*.example.com",
             "10.0.0.1",
+            "2001:db8::1",
+            "::ffff:192.0.2.1",
             r"^\w+\.example\.com$",
         ] {
             let host = VirtualHost::from_str(vhost).unwrap();

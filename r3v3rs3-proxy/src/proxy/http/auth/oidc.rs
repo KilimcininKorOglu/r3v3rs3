@@ -587,6 +587,10 @@ fn resolve_callback_host(ctx: &AuthContext<'_>) -> (String, Option<u16>) {
     }
     let host = match ctx.vhosts.first() {
         Some(VirtualHost::SubjectName(SubjectName::WildcardDnsName(name))) => name.to_string(),
+        // The host of a URL holds an IPv6 address in brackets (RFC 3986 section 3.2.2).
+        Some(VirtualHost::SubjectName(SubjectName::IPAddress(ip))) if ip.is_ipv6() => {
+            format!("[{ip}]")
+        }
         Some(vhost) => vhost.to_string(),
         None => "localhost".to_string(),
     };
@@ -594,7 +598,7 @@ fn resolve_callback_host(ctx: &AuthContext<'_>) -> (String, Option<u16>) {
 }
 
 fn is_host_allowed(host: &str, vhosts: &[VirtualHost]) -> bool {
-    let host_only = host.split(':').next().unwrap_or(host);
+    let host_only = crate::proxy::http::host_name(host);
     if vhosts.is_empty() {
         return is_loopback_host(host_only);
     }
@@ -1149,6 +1153,42 @@ mod tests {
         assert_eq!(absolute.as_deref(), Some("/"));
         let own = target_of("r3v3rs3_oidc_state=s:%2Fa%3Bb%3Fx%3D1");
         assert_eq!(own.as_deref(), Some("/a;b?x=1"));
+    }
+
+    /// RFC 3986 section 3.2.2: an IPv6 host is in brackets. The provider sends the code to the
+    /// address of the request, and a forged `Host` gets the address of the proxy.
+    #[test]
+    fn the_callback_of_an_ipv6_site_keeps_its_address() -> anyhow::Result<()> {
+        let vhosts: [VirtualHost; 1] = ["2001:db8::1".parse()?];
+        let callback = |host, vhosts| -> anyhow::Result<String> {
+            Ok(callback_uri(&AuthContext {
+                client: "127.0.0.1".parse()?,
+                peer: "127.0.0.1".parse()?,
+                host: Some(host),
+                port: Some(8443),
+                proto: "https",
+                base_path: "",
+                path_segments: &[],
+                preferences: Default::default(),
+                vhosts,
+            }))
+        };
+        let path = "/.r3v3rs3/auth/oidc/callback";
+        assert_eq!(
+            callback("[2001:db8::1]", &vhosts)?,
+            format!("https://[2001:db8::1]:8443{path}")
+        );
+        assert_eq!(callback("[::1]", &[])?, format!("https://[::1]:8443{path}"));
+        assert_eq!(
+            callback("[2001:db8::2]", &vhosts)?,
+            format!("https://[2001:db8::1]{path}")
+        );
+        let vhosts: [VirtualHost; 1] = ["app.example.com".parse()?];
+        assert_eq!(
+            callback("[app.example.com]", &vhosts)?,
+            format!("https://app.example.com{path}")
+        );
+        Ok(())
     }
 
     #[test]

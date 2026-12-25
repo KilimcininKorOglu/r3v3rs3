@@ -1240,8 +1240,8 @@ fn is_local_or_ip(host: &str) -> bool {
         || host.parse::<std::net::IpAddr>().is_ok()
 }
 
-fn get_secure_uri(
-    req: &hyper::Request<Incoming>,
+fn get_secure_uri<B>(
+    req: &hyper::Request<B>,
     router: &Router,
     local: SocketAddr,
 ) -> anyhow::Result<Uri> {
@@ -1257,8 +1257,8 @@ fn get_secure_uri(
     if host_str.contains('@') {
         anyhow::bail!("userinfo in the host of the request");
     }
-    let host_only = host_str.split(':').next().unwrap_or(host_str);
-    let host_clean = host_only.trim_start_matches('[').trim_end_matches(']');
+    let host_only = split_host_port(host_str).unwrap_or_default();
+    let host_clean = host_name(host_str);
     if !is_valid_secure_redirect_host(host_clean, router, local) {
         anyhow::bail!("unrecognized host for secure redirect");
     }
@@ -1308,6 +1308,17 @@ fn split_host_port(host: &str) -> Option<&str> {
     } else {
         host.split(':').next()
     }
+}
+
+/// The host of an authority without its port and without the brackets of an IPv6 address
+/// (RFC 3986 section 3.2.2). Any other name in brackets keeps them, so it is no valid host. An
+/// authority with an open bracket gives an empty name.
+fn host_name(host: &str) -> &str {
+    let host = split_host_port(host).unwrap_or_default();
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .filter(|host| host.parse::<std::net::Ipv6Addr>().is_ok())
+        .unwrap_or(host)
 }
 
 fn header_host<B>(req: &Request<B>) -> Option<&str> {
@@ -2124,8 +2135,7 @@ fn rejected<R>(rejection: AuthRejection) -> ProxiedRequest<R> {
 }
 
 fn is_valid_vhost_target(host_str: &str, vhosts: &[VirtualHost]) -> bool {
-    let host_only = host_str.split(':').next().unwrap_or(host_str);
-    let host_clean = host_only.trim_start_matches('[').trim_end_matches(']');
+    let host_clean = host_name(host_str);
     if host_clean.is_empty() {
         return false;
     }
@@ -2776,6 +2786,42 @@ mod tests {
         assert!(is_valid_secure_redirect_host("localhost", &router, local));
         assert!(is_valid_secure_redirect_host("127.0.0.1", &router, local));
         assert!(!is_valid_secure_redirect_host("evil.com", &router, local));
+    }
+
+    /// RFC 3986 section 3.2.2: an IPv6 host is in brackets, so its colons are not the port. A
+    /// redirect to HTTPS must keep the host and the port that the client asked for.
+    #[test]
+    fn an_ipv6_host_is_redirected_to_https() {
+        let router = Router::default();
+        let local: SocketAddr = "[::1]:8443".parse().unwrap();
+        let secure = |host: &str| {
+            let req = Request::builder()
+                .uri("/a?b=1")
+                .header(HOST, host)
+                .body(())
+                .unwrap();
+            get_secure_uri(&req, &router, local)
+                .ok()
+                .map(|uri| uri.to_string())
+        };
+        assert_eq!(
+            secure("[2001:db8::1]:8443").as_deref(),
+            Some("https://[2001:db8::1]:8443/a?b=1")
+        );
+        assert_eq!(
+            secure("[2001:db8::1]").as_deref(),
+            Some("https://[2001:db8::1]/a?b=1")
+        );
+        assert_eq!(secure("[2001:db8::1"), None);
+        assert_eq!(secure("[10.0.0.1]"), None);
+
+        let names: Vec<VirtualHost> = vec!["example.com".parse().unwrap()];
+        assert!(!is_valid_vhost_target("[example.com]", &names));
+        let vhosts: Vec<VirtualHost> = vec!["2001:db8::1".parse().unwrap()];
+        assert!(is_valid_vhost_target("[2001:db8::1]", &vhosts));
+        assert!(is_valid_vhost_target("[2001:db8::1]:8080", &vhosts));
+        assert!(!is_valid_vhost_target("[2001:db8::2]", &vhosts));
+        assert!(is_valid_vhost_target("[2001:db8::1]", &[]));
     }
 
     /// RFC 9110 section 7.2: `Host = uri-host [ ":" port ]`, so userinfo is never valid. The
