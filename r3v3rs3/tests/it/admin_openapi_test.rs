@@ -465,6 +465,23 @@ async fn check_routes_still_answer(
     Ok(())
 }
 
+/// The health and readiness routes answer without a session, so the document must say so: an
+/// operation without its own `security` takes the requirement of the document, and only an
+/// empty requirement (`{}`) makes it public (OpenAPI 3.1, Operation Object, `security`). A
+/// generated client would else send the session of the user to a probe, or refuse to call it.
+fn check_probes_are_public(document: &Value) {
+    assert!(
+        document["security"]
+            .as_array()
+            .is_some_and(|all| !all.is_empty()),
+        "the document has no default security requirement"
+    );
+    for path in ["/healthz", "/readyz"] {
+        let security = &document["paths"][path]["get"]["security"];
+        assert_eq!(security, &serde_json::json!([{}]), "{path}");
+    }
+}
+
 fn check_document(document: &Value) {
     let expected = OPERATIONS
         .iter()
@@ -494,6 +511,7 @@ fn check_document(document: &Value) {
     assert_eq!(session["in"], "cookie");
     // The name is the panel's own, so the proxy can keep it away from the apps.
     assert_eq!(session["name"], "r3v3rs3_token");
+    check_probes_are_public(document);
 
     let mut references = Vec::new();
     collect_references(document, &mut references);

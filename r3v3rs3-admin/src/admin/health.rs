@@ -22,6 +22,7 @@ pub struct ProbeResponse {
     path = "/healthz",
     tag = "health",
     operation_id = "healthz",
+    security(()),
     responses(
         (status = 200, description = "The server process is alive.", body = ProbeResponse)
     )
@@ -40,6 +41,7 @@ pub async fn healthz() -> Json<ProbeResponse> {
     path = "/readyz",
     tag = "health",
     operation_id = "readyz",
+    security(()),
     responses(
         (status = 200, description = "The server is ready to accept traffic.", body = ProbeResponse),
         (status = 503, description = "The server is not ready.", body = ProbeResponse)
