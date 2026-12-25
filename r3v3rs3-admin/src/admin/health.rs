@@ -1,6 +1,6 @@
 use super::AppState;
 use crate::platform::PlatformHandle;
-use crate::server::rpc::auth::GetSqlitePool;
+use crate::server::rpc::auth::{GetPlatform, GetSqlitePool};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -62,13 +62,17 @@ pub async fn readyz(
     })
 }
 
+/// Checks that the server loop answers, and that the platform it runs now did start.
 async fn check_server_loop(state: &AppState) -> Result<(), String> {
     match tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        state.call_system(crate::server::rpc::ports::GetPortList),
+        state.call_system(GetPlatform),
     )
     .await
     {
+        Ok(Ok(platform)) if matches!(*platform, PlatformHandle::Failed) => {
+            Err("the deployment platform did not start".to_string())
+        }
         Ok(Ok(_)) => Ok(()),
         Ok(Err(err)) => Err(format!("server state error: {err}")),
         Err(_) => Err("server loop timeout".to_string()),
@@ -77,9 +81,6 @@ async fn check_server_loop(state: &AppState) -> Result<(), String> {
 
 /// Checks the database that the server and the platform share, also while the platform is off.
 async fn check_storage(state: &AppState) -> Result<(), String> {
-    if matches!(state.data.lock().await.platform, PlatformHandle::Failed) {
-        return Err("the deployment platform did not start".to_string());
-    }
     let pool = state
         .call_system(GetSqlitePool)
         .await

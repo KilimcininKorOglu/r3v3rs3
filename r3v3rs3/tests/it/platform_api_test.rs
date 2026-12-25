@@ -2,6 +2,8 @@
 
 use r3v3rs3::config::sqlite::SqliteStorage;
 use r3v3rs3::config::storage::Storage;
+use r3v3rs3::platform::Platform;
+use r3v3rs3::server::rpc::auth::GetPlatform;
 use r3v3rs3::server::upgrade::ProcessRequest;
 use r3v3rs3::server::{Server, ServerChannels};
 use r3v3rs3::{admin::start_admin_on, config::new_appinfo, log::DatabaseLayer};
@@ -13,13 +15,19 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::common;
+use common::process::{
+    PASSWORD, SERVER_EXE, ServerDir, ServerProcess, USERNAME, localhost_url, panel_proxy,
+    start_command, wait_for_panel,
+};
 use common::{
-    TestStorage, alloc_tcp_port, login_when_allowed, send, session_cookie, wait_for_listener,
-    wait_until,
+    TestPort, TestStorage, alloc_tcp_port, login_when_allowed, send, session_cookie,
+    wait_for_listener, wait_until,
 };
 
 const APPS: &str = "/api/apps";
@@ -1785,6 +1793,151 @@ async fn a_server_whose_platform_did_not_start_is_not_ready() -> anyhow::Result<
         Ok(())
     })
     .await
+}
+
+/// The requirement: the readiness probe tells what the server can do now. An administrator who
+/// repairs the database and turns the platform off and on needs no restart of the server.
+#[tokio::test]
+async fn a_repaired_platform_makes_the_server_ready_again() -> anyhow::Result<()> {
+    let dir = TempDir::new("readiness-repaired")?;
+    let database = dir.0.join("r3v3rs3.db");
+    std::fs::write(&database, b"this file is no SQLite database")?;
+    let mut config = AppConfig::default();
+    config.platform.enabled = true;
+    let storage = TestStorage::builder()
+        .config(config)
+        .account("admin", "admin-secret", Role::Admin, None)
+        .build();
+    with_admin(&dir.0, storage, |addr| async move {
+        let admin = session_cookie(addr, "admin", "admin-secret").await?;
+        assert_eq!(readiness(addr).await?, 503);
+        save_platform_config(addr, &admin, false, "https://one.example.com").await?;
+        std::fs::remove_file(&database)?;
+        save_platform_config(addr, &admin, true, "https://one.example.com").await?;
+        get(addr, APPS, &admin).await?;
+        assert_eq!(readiness(addr).await?, 200);
+        Ok(())
+    })
+    .await
+}
+
+/// Starts a server with the platform on, and returns a reference that keeps no platform open.
+async fn start_platform_server(
+    dir: &Path,
+) -> anyhow::Result<(
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    ServerChannels,
+    Weak<Platform>,
+)> {
+    let storage = platform_storage(dir).await?;
+    DatabaseLayer::new(&dir.join("log.db"), LevelFilter::INFO).await?;
+    let (server, mut channels) = Server::new(new_appinfo(dir, dir), storage).await;
+    let task = tokio::spawn(server.start());
+    let platform = common::call(&mut channels, GetPlatform).await??;
+    let platform = Arc::downgrade(platform.get()?);
+    Ok((task, channels, platform))
+}
+
+/// The requirement: every part of the server uses the platform that runs. A part that keeps the
+/// stopped one sends its notifications to a closed platform, and keeps that platform in memory.
+#[tokio::test]
+async fn nothing_keeps_a_platform_that_was_turned_off() -> anyhow::Result<()> {
+    let dir = TempDir::new("platform-dropped")?;
+    let (task, channels, stopped) = start_platform_server(&dir.0).await?;
+    let event = channels.event.clone();
+
+    let (addr, _requests) = start_panel(&dir.0, channels).await?;
+    let admin = session_cookie(addr, "admin", "admin-secret").await?;
+    save_platform_config(addr, &admin, false, "https://one.example.com").await?;
+    let dropped = wait_until(
+        || async { Ok(stopped.upgrade().is_none()) },
+        "a part of the server keeps the stopped platform",
+    )
+    .await;
+    event.send(r3v3rs3_api::event::ServerEvent::Shutdown)?;
+    task.await??;
+    dropped
+}
+
+/// The events of the webhook deliveries that a server process logged to `log`.
+fn delivered_events(log: &Path) -> anyhow::Result<BTreeSet<String>> {
+    let lines = std::fs::read_to_string(log)?;
+    let events = lines
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["fields"]["message"] == "webhook delivery attempt failed")
+        .filter_map(|line| line["fields"]["event"].as_str().map(str::to_string));
+    Ok(events.collect())
+}
+
+/// Turns the platform on, then causes a quarantine and a traffic spike that a webhook waits for.
+async fn cause_security_events(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, USERNAME, PASSWORD).await?;
+    save_platform_config(addr, &admin, true, "https://one.example.com").await?;
+    let requests = [
+        (
+            Method::POST,
+            "/api/webhooks",
+            // The name resolves nowhere (RFC 6761), so each delivery fails and is logged.
+            json!({
+                "name": "security",
+                "url": "https://hooks.example.invalid/r3v3rs3",
+                "events": ["security.threat_detected", "system.traffic_spike"],
+            }),
+        ),
+        (
+            Method::PUT,
+            "/api/system/anomalies/rules",
+            json!({"enabled": true, "max_request_rate_rps": 1}),
+        ),
+        (
+            Method::POST,
+            "/api/security/quarantine",
+            json!({"ip": "203.0.113.195", "reason": "probe"}),
+        ),
+    ];
+    for (method, path, body) in requests {
+        let (status, text) = send(addr, method, path, &admin, Some(body)).await?;
+        anyhow::ensure!((200..300).contains(&status), "{path}: {status} {text}");
+    }
+    Ok(())
+}
+
+/// Starts a server process with the platform off and a proxy on `port`. It writes a JSON log.
+async fn start_logging_server(
+    panel: &TestPort,
+    port: &TestPort,
+) -> anyhow::Result<(ServerDir, ServerProcess, PathBuf)> {
+    let dir = ServerDir::new("platform-events", &AppConfig::default()).await?;
+    let proxy = panel_proxy("http", panel.socket_addr());
+    dir.save_http_proxy(port, proxy).await?;
+    let log = dir.0.join("stdout.log");
+    let mut command = start_command(Path::new(SERVER_EXE), &dir.0, panel.socket_addr(), true);
+    command.args(["--log-format", "json"]);
+    let process = ServerProcess(command.stdout(std::fs::File::create(&log)?).spawn()?);
+    wait_for_panel(panel).await?;
+    Ok((dir, process, log))
+}
+
+/// The requirement: a platform that the settings page turns on delivers the notifications of the
+/// server, without a restart. The server runs as its own process, because the anomaly monitor and
+/// its counters exist once per process. The monitor measures every 10 seconds.
+#[tokio::test]
+async fn a_platform_turned_on_later_delivers_the_security_events() -> anyhow::Result<()> {
+    let (panel, port) = (alloc_tcp_port().await?, alloc_tcp_port().await?);
+    let (_dir, _process, log) = start_logging_server(&panel, &port).await?;
+    cause_security_events(panel.socket_addr()).await?;
+
+    let expected = ["security.threat_detected", "system.traffic_spike"];
+    let expected = BTreeSet::from(expected.map(str::to_string));
+    let deadline = Instant::now() + Duration::from_secs(35);
+    while delivered_events(&log)? != expected && Instant::now() < deadline {
+        // The requests through the proxy are the traffic of the spike.
+        reqwest::get(localhost_url(&port, "/healthz")).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(delivered_events(&log)?, expected);
+    Ok(())
 }
 
 #[tokio::test]

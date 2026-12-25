@@ -2,7 +2,6 @@ use crate::accounts::{AccountDirectory, AccountEntry, Caller};
 use crate::audit::{AuditLog, AuditRecord};
 use crate::command::{SERVER_TIMEOUT, ServerCommand};
 use crate::log::logged_request_id;
-use crate::platform::PlatformHandle;
 use crate::proxy::http::is_event_stream;
 use crate::proxy::panel;
 use crate::running::RunningWork;
@@ -276,8 +275,7 @@ async fn init_mcp_auth(data: &mut Data, pool: Option<sqlx::SqlitePool>) {
     if data.mcp.is_persistent() {
         return;
     }
-    let shared_pool = pool.or_else(|| data.platform.pool());
-    if let Some(p) = shared_pool
+    if let Some(p) = pool
         && let Ok(mcp) = oauth2::McpAuthorizations::from_pool(p).await
     {
         data.mcp = mcp;
@@ -327,14 +325,14 @@ async fn load_server_state(app_state: &AppState) -> anyhow::Result<()> {
         .call_system(GetSqlitePool)
         .await
         .ok()
-        .and_then(|b| *b);
+        .and_then(|b| *b)
+        .or_else(|| platform.pool());
     let mut data = app_state.data.lock().await;
     data.config = *config;
     data.sessions = *sessions;
     data.login_attempts = login_attempts;
     data.ip_bans = ip_bans;
     data.audit = Some(*audit);
-    data.platform = *platform;
 
     init_mcp_auth(&mut data, pool).await;
     Ok(())
@@ -1640,6 +1638,20 @@ impl AppState {
         self.call(&Caller::system(), method).await
     }
 
+    /// Sends an event to the outbound webhooks of the platform that runs now. A platform that is
+    /// off has no webhooks.
+    async fn dispatch_webhook_event(
+        &self,
+        event: r3v3rs3_api::webhook::WebhookEvent,
+        summary: String,
+        data: serde_json::Value,
+    ) {
+        match self.call_system(GetPlatform).await {
+            Ok(platform) => platform.dispatch_webhook_event(event, summary, data).await,
+            Err(err) => error!(%event, %err, "no webhook got the event"),
+        }
+    }
+
     /// Records a change that the admin API makes outside the RPC methods, for example a sign-in.
     pub async fn record_audit(&self, username: &str, client: Option<IpAddr>, record: AuditRecord) {
         let audit = self.data.lock().await.audit.clone();
@@ -1665,8 +1677,6 @@ pub struct Data {
     pub log: Arc<LogReader>,
     /// The audit log of the server. The admin API reads it at its start.
     pub audit: Option<Arc<AuditLog>>,
-    /// The deployment platform of the server. The admin API reads it at its start.
-    pub platform: PlatformHandle,
 
     pub rpc_counter: usize,
     pub rpc_callbacks: HashMap<usize, oneshot::Sender<CallbackData>>,
@@ -1686,7 +1696,6 @@ impl Data {
             ip_bans: Default::default(),
             log: Arc::new(LogReader::new(&log).await?),
             audit: None,
-            platform: PlatformHandle::default(),
             rpc_counter: 0,
             rpc_callbacks: HashMap::new(),
             mcp: oauth2::McpAuthorizations::default(),

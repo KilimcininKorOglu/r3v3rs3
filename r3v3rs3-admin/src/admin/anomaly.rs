@@ -354,12 +354,9 @@ async fn dispatch_anomaly_webhook(state: &AppState, alert: &AnomalyAlert) {
 
     info!(kind = alert.kind.as_str(), summary = %alert.summary, "dispatching anomaly alert webhook");
 
-    let platform_handle = state.data.lock().await.platform.clone();
-    if let Ok(platform) = platform_handle.get() {
-        platform
-            .dispatch_webhook_event(event, alert.summary.clone(), payload)
-            .await;
-    }
+    state
+        .dispatch_webhook_event(event, alert.summary.clone(), payload)
+        .await;
 }
 
 /// Retrieves the current system anomaly detection snapshot and live metrics.

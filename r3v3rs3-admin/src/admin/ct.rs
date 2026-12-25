@@ -555,14 +555,6 @@ async fn fetch_entries_for_domain(
 }
 
 async fn dispatch_rogue_notifications(state: &AppState, rogues: &[CtLogEntry]) {
-    if rogues.is_empty() {
-        return;
-    }
-    let platform_handle = state.data.lock().await.platform.clone();
-    let Ok(platform) = platform_handle.get() else {
-        return;
-    };
-
     for rogue in rogues {
         let summary = format!(
             "Rogue or suspicious certificate detected for {}: issuer {}",
@@ -581,22 +573,18 @@ async fn dispatch_rogue_notifications(state: &AppState, rogues: &[CtLogEntry]) {
             "rogue_reason": rogue.rogue_reason,
             "status": "investigating",
         });
-        platform
+        state
             .dispatch_webhook_event(WebhookEvent::CertRogueDetected, summary, payload)
             .await;
     }
 }
 
 async fn dispatch_failure_notification(state: &AppState, reason: &str) {
-    let platform_handle = state.data.lock().await.platform.clone();
-    let Ok(platform) = platform_handle.get() else {
-        return;
-    };
     let summary = format!("Certificate Transparency log check failed: {reason}");
     let payload = serde_json::json!({
         "reason": reason,
     });
-    platform
+    state
         .dispatch_webhook_event(WebhookEvent::CertCtCheckFailed, summary, payload)
         .await;
 }

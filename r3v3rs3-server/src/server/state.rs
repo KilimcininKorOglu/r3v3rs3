@@ -115,7 +115,8 @@ pub struct ServerState {
     notification_attempts: HashMap<String, Instant>,
     /// True while the background SQLite log cleanup task is running.
     log_cleanup_running: Arc<AtomicBool>,
-    platform: PlatformHandle,
+    /// The platform that runs now. A task that outlives a restart of the platform subscribes.
+    platform: watch::Sender<PlatformHandle>,
     /// The listeners of the admin API that still answer a request.
     admin_listeners: RunningWork,
     /// The directory that holds the config files, the platform database and its key.
@@ -451,7 +452,7 @@ impl ServerState {
             sent_notifications,
             notification_attempts: HashMap::new(),
             log_cleanup_running: Arc::new(AtomicBool::new(false)),
-            platform,
+            platform: watch::Sender::new(platform),
             admin_listeners: RunningWork::default(),
             config_dir: config_dir.to_path_buf(),
             worker_status: None,
@@ -501,27 +502,26 @@ impl ServerState {
         self.registries.error_page_themes.store(Arc::new(themes));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<QuarantinedIpEntry>();
         self.registries.quarantine.set_notifier(tx);
-        let platform_handle = self.platform.clone();
+        let running_platform = self.platform.subscribe();
         tokio::spawn(async move {
             while let Some(entry) = rx.recv().await {
-                if let crate::platform::PlatformHandle::Ready(platform) = &platform_handle {
-                    let summary = format!("IP {} auto-quarantined: {}", entry.ip, entry.reason);
-                    let payload = serde_json::json!({
-                        "ip": entry.ip.to_string(),
-                        "reason": entry.reason,
-                        "violations": entry.violations,
-                        "banned_at": entry.banned_at,
-                        "banned_until": entry.banned_until,
-                        "remaining_seconds": entry.remaining_seconds,
-                    });
-                    platform
-                        .dispatch_webhook_event(
-                            r3v3rs3_api::webhook::WebhookEvent::SecurityThreatDetected,
-                            summary,
-                            payload,
-                        )
-                        .await;
-                }
+                let platform = running_platform.borrow().clone();
+                let summary = format!("IP {} auto-quarantined: {}", entry.ip, entry.reason);
+                let payload = serde_json::json!({
+                    "ip": entry.ip.to_string(),
+                    "reason": entry.reason,
+                    "violations": entry.violations,
+                    "banned_at": entry.banned_at,
+                    "banned_until": entry.banned_until,
+                    "remaining_seconds": entry.remaining_seconds,
+                });
+                platform
+                    .dispatch_webhook_event(
+                        r3v3rs3_api::webhook::WebhookEvent::SecurityThreatDetected,
+                        summary,
+                        payload,
+                    )
+                    .await;
             }
         });
         self.adopt_listeners(listeners);
@@ -788,7 +788,7 @@ impl ServerState {
     }
 
     pub fn platform(&self) -> PlatformHandle {
-        self.platform.clone()
+        self.platform.borrow().clone()
     }
 
     pub fn admin_listeners(&self) -> RunningWork {
@@ -1295,9 +1295,8 @@ impl ServerState {
     fn report_unread_settings(&mut self, provider: DiscoveryProvider, err: &Error) {
         error!(%provider, %err, "the app proxies were not updated");
         self.discovery.set_error(provider, err.to_string());
-        if let PlatformHandle::Ready(platform) = &self.platform {
+        if let PlatformHandle::Ready(platform) = self.platform() {
             // A publish holds the lock of the sent list while it waits for this loop.
-            let platform = platform.clone();
             tokio::spawn(async move { platform.resend_proxies().await });
         }
     }
@@ -2167,7 +2166,7 @@ impl ServerState {
         if *previous != self.config.firewall {
             self.sync_firewall(previous.enabled);
         }
-        if let PlatformHandle::Ready(platform) = &self.platform
+        if let PlatformHandle::Ready(platform) = self.platform()
             && let Ok(enabled) = crate::firewall_control::enabled(&self.config.firewall)
         {
             platform.set_firewall_enabled(enabled);
@@ -2207,9 +2206,8 @@ impl ServerState {
         self.apply_firewall_config(&previous_firewall);
         // A new public address installs the webhooks that waited for it, and a changed one
         // reinstalls every webhook, because the providers send the push events to the old one.
-        if public_url_changed && let PlatformHandle::Ready(platform) = &self.platform {
+        if public_url_changed && let PlatformHandle::Ready(platform) = self.platform() {
             platform.set_public_url(config.public_url.clone());
-            let platform = platform.clone();
             let pending_only = previous_public_url.is_none();
             tokio::spawn(async move { platform.refresh_hooks(pending_only).await });
         }
@@ -2316,8 +2314,8 @@ impl ServerState {
     /// Opens or closes the platform for the config that `apply_config` keeps, so the
     /// settings page turns the deployment platform on and off while the server runs.
     async fn restart_platform(&mut self) {
-        self.platform.shutdown(Duration::from_secs(5)).await;
-        self.platform = PlatformHandle::Disabled;
+        self.platform().shutdown(Duration::from_secs(5)).await;
+        self.platform.send_replace(PlatformHandle::Disabled);
         // The new platform sends its app ports again; a disabled one opens none.
         if !self.app_host_ports.is_empty() {
             self.app_host_ports.clear();
@@ -2326,7 +2324,7 @@ impl ServerState {
         if !self.config.platform.enabled {
             return;
         }
-        self.platform = PlatformHandle::start(
+        let platform = PlatformHandle::start(
             &self.config,
             &self.config_dir,
             self.command_sender.clone(),
@@ -2334,6 +2332,7 @@ impl ServerState {
             self.storage.sqlite_pool(),
         )
         .await;
+        self.platform.send_replace(platform);
     }
 
     /// A new id that no ACME entry, port, proxy or access list uses. The audit log entry of the
@@ -2398,7 +2397,7 @@ impl ServerState {
     /// meanwhile, so the future borrows nothing of the state.
     pub fn drained(&self) -> impl Future<Output = ()> + Send + use<> {
         let timeout = self.config.shutdown_graceful_timeout;
-        let platform = self.platform.clone();
+        let platform = self.platform();
         let admin_ended = self.admin_listeners.ended();
         let admin_drain = async move {
             if tokio::time::timeout(timeout, admin_ended).await.is_err() {
