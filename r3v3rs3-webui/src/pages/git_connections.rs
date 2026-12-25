@@ -34,12 +34,14 @@ use yewdux::prelude::*;
 const PATH: &str = "/git/connections";
 
 /// The callback errors that the server sends back in the `error` parameter.
-const CALLBACK_ERRORS: [&str; 5] = [
+const CALLBACK_ERRORS: [&str; 7] = [
     "git_authorization_refused",
     "oauth_state_invalid",
     "git_provider_failed",
     "id_not_found",
     "platform_failed",
+    "unauthorized",
+    "failed_to_load_accounts",
 ];
 
 const PROVIDERS: [(GitProvider, &str); 3] = [
@@ -629,9 +631,21 @@ mod tests {
         assert!(callback_result("").is_none());
         let connected = callback_result("?connected=bcd-fgh");
         assert_eq!(connected.map(|(ok, _)| ok), Some(true));
-        for code in CALLBACK_ERRORS {
+        // Every code that `git_callback` of the server sends (`admin/oauth.rs`). Each one names
+        // its own reason, so none may fall back to the message of an unknown code.
+        let sent = [
+            "git_authorization_refused",
+            "oauth_state_invalid",
+            "git_provider_failed",
+            "id_not_found",
+            "platform_failed",
+            "unauthorized",
+            "failed_to_load_accounts",
+        ];
+        for code in sent {
             let (ok, key) = callback_result(&format!("?error={code}")).unwrap();
             assert!(!ok);
+            assert_eq!(key, format!("git_connections.callback_{code}"));
             assert_ne!(Locale::En.t(&key), key);
             assert_ne!(Locale::Tr.t(&key), key);
         }
