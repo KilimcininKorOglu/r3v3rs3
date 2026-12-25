@@ -350,14 +350,11 @@ async fn check_the_admin_routes(addr: SocketAddr) -> anyhow::Result<()> {
     check_unauthenticated_requests(&client, addr).await?;
 
     let cookie = admin_session_cookie(addr).await?;
-    let raw_client = Client::builder().no_gzip().no_brotli().no_zstd().build()?;
-    for encoding in ["gzip", "br", "zstd"] {
-        check_compressed_document(&raw_client, addr, &cookie, encoding).await?;
-    }
-
+    check_compressed_documents(addr, &cookie).await?;
     check_document(&fetch_document(&client, addr, &cookie).await?);
     check_docs_page(&client, addr, &cookie).await?;
     check_health_routes(&client, addr).await?;
+    check_no_sniffing(addr, &cookie).await?;
     check_error_answers(&client, addr, &cookie).await?;
     check_routes_still_answer(&client, addr, &cookie).await
 }
@@ -443,6 +440,14 @@ async fn check_unauthenticated_requests(client: &Client, addr: SocketAddr) -> an
     Ok(())
 }
 
+async fn check_compressed_documents(addr: SocketAddr, cookie: &str) -> anyhow::Result<()> {
+    let raw_client = Client::builder().no_gzip().no_brotli().no_zstd().build()?;
+    for encoding in ["gzip", "br", "zstd"] {
+        check_compressed_document(&raw_client, addr, cookie, encoding).await?;
+    }
+    Ok(())
+}
+
 /// Checks that the document is sent with the requested content encoding.
 async fn check_compressed_document(
     raw_client: &Client,
@@ -478,6 +483,36 @@ async fn check_docs_page(client: &Client, addr: SocketAddr, cookie: &str) -> any
         header_value(&docs, "content-security-policy"),
         Some("frame-ancestors 'none'")
     );
+    Ok(())
+}
+
+/// Source: the OWASP HTTP Headers Cheat Sheet: every response sends
+/// `X-Content-Type-Options: nosniff`, so a browser never runs a download or an error text as a
+/// page of the panel. The paths cover the API, a refused request, a download, an unknown API
+/// path and the redirect of a signed-out WebUI route.
+async fn check_no_sniffing(addr: SocketAddr, cookie: &str) -> anyhow::Result<()> {
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    for (path, cookie, expected) in [
+        ("/api/ports", cookie, StatusCode::OK),
+        ("/api/ports", "", StatusCode::UNAUTHORIZED),
+        ("/api/config/backup", cookie, StatusCode::OK),
+        ("/api/no-such-route", cookie, StatusCode::NOT_FOUND),
+        ("/ports", "", StatusCode::SEE_OTHER),
+    ] {
+        let response = client
+            .get(format!("http://{addr}{path}"))
+            .header(COOKIE, cookie)
+            .send()
+            .await?;
+        assert_eq!(response.status(), expected, "{path}");
+        assert_eq!(
+            header_value(&response, "x-content-type-options"),
+            Some("nosniff"),
+            "{path}"
+        );
+    }
     Ok(())
 }
 

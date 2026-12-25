@@ -19,7 +19,10 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{
     HeaderName, HeaderValue, Method, StatusCode,
-    header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, RETRY_AFTER},
+    header::{
+        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, RETRY_AFTER,
+        X_CONTENT_TYPE_OPTIONS,
+    },
 };
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, middleware};
@@ -452,7 +455,17 @@ fn admin_router(app_state: AppState) -> anyhow::Result<Router> {
         // layer sits above the fallback, which sets its own Cache-Control for the WebUI files.
         .layer(middleware::map_response(no_store))
         .fallback(static_file::fallback)
+        .layer(middleware::map_response(no_sniff))
         .with_state(app_state))
+}
+
+/// Keeps a browser from reading a response as another type than the server names. A downloaded
+/// file of an app could otherwise run as a page of the panel. The layer sits above the
+/// fallback, so the WebUI files carry the header too.
+async fn no_sniff(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    res
 }
 
 /// A token that is cancelled when the server stops.
