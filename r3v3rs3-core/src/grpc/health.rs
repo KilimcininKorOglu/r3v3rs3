@@ -69,8 +69,8 @@ fn skip_wire_field(payload: &[u8], offset: &mut usize, wire_type: u8) {
             *offset = (*offset + 8).min(payload.len());
         }
         2 => {
-            if let Some(len) = proto::read_varint(payload, offset) {
-                *offset = (*offset + len as usize).min(payload.len());
+            if proto::read_length_delimited(payload, offset).is_none() {
+                *offset = payload.len();
             }
         }
         5 => {
@@ -299,6 +299,23 @@ mod tests {
 
         // Empty payload defaults to UNKNOWN
         assert_eq!(parse_health_check_response(&[]), GrpcServingStatus::Unknown);
+    }
+
+    /// A health answer whose unknown field claims an impossible length is no `SERVING` answer,
+    /// and it must not stop the health check with a panic.
+    #[test]
+    fn a_hostile_length_is_no_serving_status() {
+        for len in [100, i64::MAX as u64, u64::MAX - 2, u64::MAX] {
+            let mut payload = Vec::new();
+            proto::write_tag(&mut payload, 2, 2);
+            proto::write_varint(&mut payload, len);
+            payload.extend_from_slice(&[0x08, 0x01]);
+            assert_eq!(
+                parse_health_check_response(&payload),
+                GrpcServingStatus::Unknown,
+                "length {len}"
+            );
+        }
     }
 
     #[test]

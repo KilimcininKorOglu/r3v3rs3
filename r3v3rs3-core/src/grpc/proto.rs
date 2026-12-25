@@ -34,6 +34,17 @@ pub fn read_varint(data: &[u8], offset: &mut usize) -> Option<u64> {
     None
 }
 
+/// Reads the length and the bytes of a length-delimited value (wire type 2) at `offset`, and
+/// moves `offset` behind them. The length comes from the upstream server and can be any 64-bit
+/// number, so a value that does not fit into the data gives `None`.
+pub fn read_length_delimited<'a>(data: &'a [u8], offset: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(read_varint(data, offset)?).ok()?;
+    let end = offset.checked_add(len)?;
+    let bytes = data.get(*offset..end)?;
+    *offset = end;
+    Some(bytes)
+}
+
 /// Writes a field tag (field number and wire type).
 pub fn write_tag(buf: &mut Vec<u8>, field_number: u32, wire_type: u8) {
     write_varint(
@@ -183,12 +194,7 @@ fn decode_fixed32(data: &[u8], offset: &mut usize) -> Option<Value> {
 }
 
 fn decode_length_delimited_field(data: &[u8], offset: &mut usize, depth: usize) -> Option<Value> {
-    let len = read_varint(data, offset)? as usize;
-    if *offset + len > data.len() {
-        return None;
-    }
-    let bytes = &data[*offset..*offset + len];
-    *offset += len;
+    let bytes = read_length_delimited(data, offset)?;
     Some(decode_length_delimited(bytes, depth + 1))
 }
 
@@ -303,6 +309,24 @@ mod tests {
             let read = read_varint(&buf, &mut offset).unwrap();
             assert_eq!(tc, read);
             assert_eq!(offset, buf.len());
+        }
+    }
+
+    /// The answer of an upstream server is hostile input: a length that does not fit into the
+    /// message ends the decoding and must not overflow. The fields before it stay readable.
+    #[test]
+    fn a_hostile_length_ends_the_decoding() {
+        for len in [4, u32::MAX as u64, i64::MAX as u64, u64::MAX - 2, u64::MAX] {
+            let mut message = Vec::new();
+            write_string_field(&mut message, 1, "ok");
+            write_tag(&mut message, 2, 2);
+            write_varint(&mut message, len);
+            message.extend_from_slice(b"abc");
+            assert_eq!(
+                protobuf_to_json(&message, None),
+                serde_json::json!({ "1": "ok" }),
+                "length {len}"
+            );
         }
     }
 

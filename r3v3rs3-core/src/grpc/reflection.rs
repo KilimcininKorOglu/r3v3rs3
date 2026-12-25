@@ -1,7 +1,8 @@
 //! Client queries and parsers for the standard gRPC Server Reflection protocol.
 
 use super::proto::{
-    decode_framed_grpc_message, encode_framed_grpc_message, read_varint, write_string_field,
+    decode_framed_grpc_message, encode_framed_grpc_message, read_length_delimited, read_varint,
+    write_string_field,
 };
 use bytes::Bytes;
 use r3v3rs3_api::grpc::{GrpcMethodInfo, GrpcServiceInfo};
@@ -26,16 +27,8 @@ pub fn build_file_by_symbol_request(symbol: &str) -> Bytes {
 }
 
 fn read_string_field_at(data: &[u8], offset: &mut usize) -> Option<String> {
-    let len = read_varint(data, offset)? as usize;
-    if *offset + len <= data.len() {
-        let s = std::str::from_utf8(&data[*offset..*offset + len])
-            .ok()?
-            .to_string();
-        *offset += len;
-        Some(s)
-    } else {
-        None
-    }
+    let bytes = read_length_delimited(data, offset)?;
+    Some(std::str::from_utf8(bytes).ok()?.to_string())
 }
 
 fn parse_service_response(data: &[u8]) -> Option<String> {
@@ -65,20 +58,15 @@ fn parse_list_services_response(data: &[u8]) -> Vec<String> {
         let wire_type = (tag & 0x07) as u8;
 
         if field_num == 1 && wire_type == 2 {
-            let Some(len) = read_varint(data, &mut offset) else {
+            let Some(service) = read_length_delimited(data, &mut offset) else {
                 break;
             };
-            let len = len as usize;
-            if offset + len > data.len() {
-                break;
-            }
-            if let Some(svc) = parse_service_response(&data[offset..offset + len])
+            if let Some(svc) = parse_service_response(service)
                 && svc != REFLECTION_V1
                 && svc != REFLECTION_V1ALPHA
             {
                 services.push(svc);
             }
-            offset += len;
         } else if !skip_field_bool(data, &mut offset, wire_type) {
             break;
         }
@@ -101,14 +89,9 @@ pub fn parse_services_from_reflection_response(buf: &[u8]) -> Vec<String> {
         let wire_type = (tag & 0x07) as u8;
 
         if field_num == 5 && wire_type == 2 {
-            let Some(len) = read_varint(payload, &mut offset) else {
-                break;
-            };
-            let len = len as usize;
-            if offset + len <= payload.len() {
-                return parse_list_services_response(&payload[offset..offset + len]);
-            }
-            break;
+            return read_length_delimited(payload, &mut offset)
+                .map(parse_list_services_response)
+                .unwrap_or_default();
         } else if !skip_field_bool(payload, &mut offset, wire_type) {
             break;
         }
@@ -135,13 +118,8 @@ fn skip_field(data: &[u8], offset: &mut usize, wire_type: u8) -> Option<()> {
             }
         }
         2 => {
-            let len = read_varint(data, offset)? as usize;
-            if *offset + len <= data.len() {
-                *offset += len;
-                Some(())
-            } else {
-                None
-            }
+            read_length_delimited(data, offset)?;
+            Some(())
         }
         5 => {
             if *offset + 4 <= data.len() {
@@ -239,14 +217,9 @@ fn handle_service_field(
     match (field_num, wire_type) {
         (1, 2) => *name = read_string_field_at(data, offset)?,
         (2, 2) => {
-            let len = read_varint(data, offset)? as usize;
-            if *offset + len <= data.len() {
-                if let Some(m) =
-                    parse_method_descriptor(&data[*offset..*offset + len], package, name)
-                {
-                    methods.push(m);
-                }
-                *offset += len;
+            let method = read_length_delimited(data, offset)?;
+            if let Some(m) = parse_method_descriptor(method, package, name) {
+                methods.push(m);
             }
         }
         _ => skip_field(data, offset, wire_type)?,
@@ -336,12 +309,9 @@ fn parse_message_descriptor(data: &[u8]) -> Option<ProtoMessageSchema> {
         match (field_num, wire_type) {
             (1, 2) => name = read_string_field_at(data, &mut offset)?,
             (2, 2) => {
-                let len = read_varint(data, &mut offset)? as usize;
-                if offset + len <= data.len() {
-                    if let Some(f) = parse_field_descriptor(&data[offset..offset + len]) {
-                        fields.push(f);
-                    }
-                    offset += len;
+                let field = read_length_delimited(data, &mut offset)?;
+                if let Some(f) = parse_field_descriptor(field) {
+                    fields.push(f);
                 }
             }
             _ => skip_field(data, &mut offset, wire_type)?,
@@ -369,23 +339,15 @@ fn handle_file_proto_item(
             result.package = read_string_field_at(data, offset)?;
         }
         (4, 2) => {
-            let len = read_varint(data, offset)? as usize;
-            if *offset + len <= data.len() {
-                if let Some((msg, flds)) = parse_message_descriptor(&data[*offset..*offset + len]) {
-                    result.message_fields.insert(msg, flds);
-                }
-                *offset += len;
+            let message = read_length_delimited(data, offset)?;
+            if let Some((msg, flds)) = parse_message_descriptor(message) {
+                result.message_fields.insert(msg, flds);
             }
         }
         (6, 2) => {
-            let len = read_varint(data, offset)? as usize;
-            if *offset + len <= data.len() {
-                if let Some(svc) =
-                    parse_service_descriptor(&data[*offset..*offset + len], &result.package)
-                {
-                    result.services.push(svc);
-                }
-                *offset += len;
+            let service = read_length_delimited(data, offset)?;
+            if let Some(svc) = parse_service_descriptor(service, &result.package) {
+                result.services.push(svc);
             }
         }
         _ => skip_field(data, offset, wire_type)?,
@@ -461,7 +423,60 @@ pub fn generate_sample_json(
 
 #[cfg(test)]
 mod tests {
+    use super::super::proto::{write_bytes_field, write_tag, write_varint};
     use super::*;
+
+    /// `prefix`, then field `field` whose length does not fit into the message.
+    fn with_hostile_length(prefix: &[u8], field: u32, len: u64) -> Vec<u8> {
+        let mut message = prefix.to_vec();
+        write_tag(&mut message, field, 2);
+        write_varint(&mut message, len);
+        message.extend_from_slice(b"abc");
+        message
+    }
+
+    /// The reflection answer of an upstream server is hostile input: a length that does not fit
+    /// into the message must end the parsing at every level, and must not overflow.
+    #[test]
+    fn a_hostile_length_ends_the_reflection_parsing() {
+        for len in [4, i64::MAX as u64, u64::MAX - 2, u64::MAX] {
+            let service = with_hostile_length(&[], 1, len);
+            let mut list = Vec::new();
+            write_bytes_field(&mut list, 1, &service);
+            for response in [
+                with_hostile_length(&[], 5, len),
+                with_hostile_length(&[], 9, len),
+                {
+                    let mut response = Vec::new();
+                    write_bytes_field(&mut response, 5, &with_hostile_length(&list, 1, len));
+                    response
+                },
+            ] {
+                let framed = encode_framed_grpc_message(&response);
+                assert!(parse_services_from_reflection_response(&framed).is_empty());
+                assert!(file_descriptors_from_reflection_response(&response).is_empty());
+            }
+        }
+    }
+
+    /// The same for the file descriptor: the part before the hostile length stays readable.
+    #[test]
+    fn a_hostile_length_ends_the_descriptor_parsing() {
+        for len in [4, i64::MAX as u64, u64::MAX - 2, u64::MAX] {
+            let mut package = Vec::new();
+            write_string_field(&mut package, 2, "demo");
+            for field in [4, 6, 9] {
+                let mut nested = package.clone();
+                write_bytes_field(&mut nested, field, &with_hostile_length(&[], 2, len));
+                for file in [with_hostile_length(&package, field, len), nested] {
+                    let parsed = parse_file_descriptor_proto(&file);
+                    assert_eq!(parsed.package, "demo");
+                    assert!(parsed.services.is_empty());
+                    assert!(parsed.message_fields.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_build_list_services_request() {
