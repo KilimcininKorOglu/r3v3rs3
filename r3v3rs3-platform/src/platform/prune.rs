@@ -63,7 +63,8 @@ pub(super) fn spawn_prune_scheduler(platform: &Arc<Platform>) {
             let Some(platform) = weak.upgrade() else {
                 return;
             };
-            if let Err(err) = check_and_run_prune(&platform).await {
+            let round = check_and_run_prune(&platform);
+            if let Some(Err(err)) = cancel.run_until_cancelled(round).await {
                 error!(err = format!("{err:#}"), "automatic prune check failed");
             }
         }

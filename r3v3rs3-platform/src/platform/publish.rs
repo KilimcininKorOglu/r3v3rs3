@@ -363,10 +363,13 @@ pub async fn refresh(platform: Weak<Platform>) {
         let Some(platform) = platform.upgrade() else {
             return;
         };
-        if let Err(err) = platform.keep_stopped_apps_down().await {
-            tracing::error!(error = %format!("{err:#}"), "cannot read the stopped apps");
-        }
-        if !platform.publish().await {
+        let round = async {
+            if let Err(err) = platform.keep_stopped_apps_down().await {
+                tracing::error!(error = %format!("{err:#}"), "cannot read the stopped apps");
+            }
+            platform.publish().await
+        };
+        if cancel.run_until_cancelled(round).await != Some(true) {
             return;
         }
     }

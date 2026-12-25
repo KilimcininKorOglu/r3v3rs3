@@ -96,10 +96,14 @@ impl Platform {
                 let Some(lock) = self.lock_scheduled_command(cmd.id) else {
                     continue;
                 };
+                // The other due commands wait for the next platform.
+                let Ok(job) = self.begin_job() else {
+                    return;
+                };
                 let this = self.clone();
                 let cmd_id = cmd.id;
                 tokio::spawn(async move {
-                    let _lock = lock;
+                    let _held = (lock, job);
                     if let Err(err) = this.execute_scheduled_command_impl(cmd_id).await {
                         tracing::warn!(err = format!("{err:#}"), %cmd_id, "scheduled command failed");
                     }

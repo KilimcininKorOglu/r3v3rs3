@@ -8,7 +8,7 @@ use super::build::GitBuild;
 use super::compose::{ComposeBuild, ComposeJob, SourceRevision, project_name};
 use super::notices::DeploymentRef;
 use super::store::{NewDeployment, StoredEnv};
-use super::{Backend, Platform, is_local, not_found, proxy};
+use super::{Backend, JobGuard, Platform, is_local, not_found, proxy};
 use crate::agent::executor::{HOOK_PREFIX, RESOURCE_PREFIX};
 use crate::build::{GitCredential, Revision, read_text, real_file, remove_dir};
 use crate::clock::unix_ms;
@@ -371,16 +371,15 @@ impl Platform {
             .context("the new deployment was not stored")
     }
 
-    fn spawn_job(self: &Arc<Self>, lock: AppLock, job: Job) {
+    fn spawn_job(self: &Arc<Self>, lock: AppLock, job: Job, guard: JobGuard) {
         let platform = self.clone();
         platform.register_cancellation(job.deployment, job.cancel.clone());
-        let _guard = platform.track_job();
         tokio::spawn(async move {
             platform.run_job(&job).await;
             platform.remove_cancellation(job.deployment);
             drop(lock);
             platform.run_queued_hook(job.app).await;
-            drop(_guard);
+            drop(guard);
         });
     }
 
@@ -570,13 +569,14 @@ impl Platform {
         entry: DeploymentEntry,
         app: AppEntry,
     ) -> anyhow::Result<DeploymentEntry> {
+        let guard = self.begin_job()?;
         let id = entry.id;
         let (spec, env) = self.load_deployment_snapshot(id).await?;
         let job = self.build_approval_job(&entry, &app, spec, env)?;
         if !self.store.approve_deployment(id, unix_ms()).await? {
             return Err(Error::DeploymentNotPendingApproval { id }.into());
         }
-        self.spawn_job(lock, job);
+        self.spawn_job(lock, job, guard);
         self.deployment(id).await
     }
 
@@ -659,7 +659,8 @@ impl Platform {
             env,
             image,
             restore: None,
-            cancel: CancellationToken::new(),
+            // A shutdown that begins before the job is registered must cancel it too.
+            cancel: self.shutdown_token.child_token(),
         })
     }
 
@@ -671,6 +672,7 @@ impl Platform {
         image: JobImage,
         restore: Option<FirstRestore>,
     ) -> anyhow::Result<DeploymentEntry> {
+        let guard = self.begin_job()?;
         let container = proxy::container_name(new.app, new.id)?;
         self.store.insert_deployment(&new).await?;
         let entry = self
@@ -690,9 +692,10 @@ impl Platform {
             env: new.env.to_vec(),
             image,
             restore,
-            cancel: CancellationToken::new(),
+            // A shutdown that begins before the job is registered must cancel it too.
+            cancel: self.shutdown_token.child_token(),
         };
-        self.spawn_job(lock, job);
+        self.spawn_job(lock, job, guard);
         Ok(entry)
     }
 

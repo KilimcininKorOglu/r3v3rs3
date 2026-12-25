@@ -86,6 +86,10 @@ pub struct FakeState {
     pub project_lists: usize,
     /// An inspection of a container waits this long before it answers.
     pub inspect_delay: Option<std::time::Duration>,
+    /// A full prune of the host waits this long before it starts.
+    pub prune_delay: Option<std::time::Duration>,
+    /// How many times a directory of a container was read. Every read fails.
+    pub dir_reads: usize,
 }
 
 /// One build of the fake runtime.
@@ -687,6 +691,10 @@ impl ContainerRuntime for FakeRuntime {
         _: &r3v3rs3_api::platform::PrunePolicy,
         keep: &crate::runtime::PruneKeep,
     ) -> anyhow::Result<r3v3rs3_api::platform::PruneResult> {
+        let delay = self.check()?.prune_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut state = self.check()?;
         state.host_prunes.push(true);
         state.prune_keeps.push(keep.clone());
@@ -726,6 +734,15 @@ impl ContainerRuntime for FakeRuntime {
             tokio::time::sleep(delay).await;
         }
         Ok(format!("the log of {name}\n"))
+    }
+
+    async fn list_dir(
+        &self,
+        name: &ContainerName,
+        path: &str,
+    ) -> anyhow::Result<Vec<r3v3rs3_api::platform::FileEntry>> {
+        self.check()?.dir_reads += 1;
+        bail!("the directory {path} of {name} cannot be read")
     }
 
     async fn exec_capture(

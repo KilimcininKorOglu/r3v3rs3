@@ -11,6 +11,7 @@ use hyper::{
     header::{ACCEPT, AUTHORIZATION, USER_AGENT, WWW_AUTHENTICATE},
 };
 use r3v3rs3_api::container::ImageRef;
+use r3v3rs3_api::error::Error;
 use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{AppEntry, AppSource, DeploymentTrigger, ImageUpdateStatus};
 use serde::Deserialize;
@@ -406,18 +407,52 @@ pub async fn auto_deploy_if_needed(
     if !still_wants(&current, app) || platform.skips_stopped(&current, "image auto-update") {
         return Ok(());
     }
-    if let Some(image) = newer_image(&current, status)
-        && !save_image(platform, current, image).await?
+    // A shutdown waits until the image is deployed or taken back.
+    let _guard = platform.track_job();
+    let newer = newer_image(&current, status);
+    if let Some(image) = &newer
+        && !save_image(platform, current, image.clone()).await?
     {
         info!(app = %app.name, "the app changed during the image check, no auto-deployment");
         return Ok(());
     }
+    deploy_update(platform, app, newer).await
+}
 
-    info!(app = %app.name, "triggering auto-deployment for updated image");
+/// Deploys the update of an app. `newer` is the image that was saved for it: when the shutdown
+/// refuses the deployment, the app gets the image of `checked` back.
+async fn deploy_update(
+    platform: &Arc<Platform>,
+    checked: &AppEntry,
+    newer: Option<ImageRef>,
+) -> anyhow::Result<()> {
+    info!(app = %checked.name, "triggering auto-deployment for updated image");
     let trigger = DeploymentTrigger::Auto;
-    platform
-        .deploy_automatic(app.id, "auto_update", trigger, "image auto-update")
-        .await?;
+    let started = platform
+        .deploy_automatic(checked.id, "auto_update", trigger, "image auto-update")
+        .await;
+    if let Err(err) = &started
+        && matches!(err.downcast_ref(), Some(Error::PlatformDisabled))
+        && let Some(image) = newer
+    {
+        take_image_back(platform, checked, image).await?;
+    }
+    started.map(|_| ())
+}
+
+/// Saves the image of `checked` again, unless the app has another image than `newer` by now.
+async fn take_image_back(
+    platform: &Platform,
+    checked: &AppEntry,
+    newer: ImageRef,
+) -> anyhow::Result<()> {
+    let AppSource::Image { image } = &checked.spec.source else {
+        return Ok(());
+    };
+    let current = platform.app(checked.id).await?;
+    if current.spec.source == (AppSource::Image { image: newer }) {
+        save_image(platform, current, image.clone()).await?;
+    }
     Ok(())
 }
 
@@ -464,7 +499,12 @@ async fn check_all_apps(platform: &Arc<Platform>) {
         if !matches!(app.spec.source, AppSource::Image { .. }) {
             continue;
         }
-        match check_app(platform, app.id).await {
+        // Only the check ends with the shutdown: a started update deploys or takes its image back.
+        let check = check_app(platform, app.id);
+        let Some(checked) = platform.shutdown_token().run_until_cancelled(check).await else {
+            return;
+        };
+        match checked {
             Ok(status) => {
                 if let Err(err) = auto_deploy_if_needed(platform, &app, &status).await {
                     error!(app = %app.name, err = format!("{err:#}"), "auto-deploy failed");

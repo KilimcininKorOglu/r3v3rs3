@@ -2504,6 +2504,9 @@ impl Platform {
         config: &BackupConfig,
     ) -> anyhow::Result<()> {
         for app in self.apps().await? {
+            if self.shutdown_token().is_cancelled() {
+                return Ok(());
+            }
             if app.spec.database.is_none() {
                 continue;
             }
@@ -4197,6 +4200,23 @@ mod tests {
         assert!(
             !platform.is_backup_due(broken.id, slot, slot + 30_000),
             "the failed check is tried again at the next round"
+        );
+        Ok(())
+    }
+
+    /// A shutdown cannot wait for the backups of every database, so the round stops before the
+    /// next one. That database stays due: the next platform takes its backup at once.
+    #[tokio::test]
+    async fn a_shutdown_ends_the_backup_round_before_the_next_database() -> anyhow::Result<()> {
+        let (platform, _dir) = crate::platform::tests::platform().await?;
+        let next = database(&platform, "a-db", 1).await?;
+        let slot = 1_000_000_000i64;
+        let config = platform.backup_config().await?;
+        platform.shutdown_token().cancel();
+        platform.check_database_backups(slot, slot, &config).await?;
+        assert!(
+            platform.is_backup_due(next.id, slot, slot),
+            "the backup was tried during the shutdown"
         );
         Ok(())
     }

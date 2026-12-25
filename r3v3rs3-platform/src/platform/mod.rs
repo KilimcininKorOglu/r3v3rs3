@@ -480,6 +480,16 @@ impl Platform {
         }
     }
 
+    /// [`Self::track_job`] for a job that must not start once the shutdown began. The job is
+    /// counted before the check, so a shutdown that begins in between waits for it.
+    pub(super) fn begin_job(&self) -> Result<JobGuard, Error> {
+        let guard = self.track_job();
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::PlatformDisabled);
+        }
+        Ok(guard)
+    }
+
     pub fn active_job_count(&self) -> usize {
         self.active_jobs.load(Ordering::SeqCst)
     }

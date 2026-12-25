@@ -920,4 +920,181 @@ mod tests {
         setup.platform.lock_app(&app)?;
         Ok(())
     }
+
+    /// Waits until a background loop holds `platform`, which it does only during a round.
+    async fn round_started(platform: &Arc<Platform>) -> anyhow::Result<()> {
+        for _ in 0..500 {
+            if Arc::strong_count(platform) > 1 {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::bail!("the background loop started no round")
+    }
+
+    /// Whether every task let go of `platform` within a second after its shutdown. That is less
+    /// than the limit of any call that a round waits for, so only the shutdown can end it.
+    async fn released_by_shutdown(platform: Arc<Platform>) -> bool {
+        platform.shutdown_token().cancel();
+        let weak = Arc::downgrade(&platform);
+        drop(platform);
+        for _ in 0..100 {
+            if weak.strong_count() == 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// The settings page closes one platform and opens the next one. A metrics round that waits
+    /// for a container must end with its platform, or two platforms work on the same apps.
+    #[tokio::test]
+    async fn a_shutdown_ends_a_metrics_round_that_waits_for_docker() -> anyhow::Result<()> {
+        let Setup {
+            platform,
+            runtime,
+            _dir,
+            ..
+        } = setup().await?;
+        let (_, name) = deployed(&platform, None).await?;
+        runtime.set(&name, true, &[(80, 40001)]);
+        runtime.state().inspect_delay = Some(Duration::from_secs(600));
+        super::super::metrics::spawn_collector(&platform);
+        round_started(&platform).await?;
+        assert!(released_by_shutdown(platform).await, "the round still runs");
+        Ok(())
+    }
+
+    /// The same for a round that sends the proxies while the server takes no command.
+    #[tokio::test]
+    async fn a_shutdown_ends_a_proxy_round_that_waits_for_the_server() -> anyhow::Result<()> {
+        let (command, _commands) = mpsc::channel(1);
+        let name = "taken.example.com".to_string();
+        command.try_send(crate::command::ServerCommand::SrvUpdated { name })?;
+        let (platform, _, _dir) = platform_with(&PlatformConfig::default(), command).await?;
+        let platform = Arc::new(platform);
+        tokio::spawn(super::super::publish::refresh(Arc::downgrade(&platform)));
+        round_started(&platform).await?;
+        assert!(released_by_shutdown(platform).await, "the round still runs");
+        Ok(())
+    }
+
+    /// The same for an automatic prune that waits for the Docker Engine.
+    #[tokio::test]
+    async fn a_shutdown_ends_an_automatic_prune_that_waits_for_docker() -> anyhow::Result<()> {
+        let Setup {
+            platform,
+            runtime,
+            _dir,
+            ..
+        } = setup().await?;
+        let policy = r3v3rs3_api::platform::PrunePolicy {
+            enabled: true,
+            ..Default::default()
+        };
+        platform.update_prune_policy(policy).await?;
+        runtime.state().prune_delay = Some(Duration::from_secs(600));
+        super::super::prune::spawn_prune_scheduler(&platform);
+        round_started(&platform).await?;
+        assert!(released_by_shutdown(platform).await, "the prune still runs");
+        Ok(())
+    }
+
+    /// The same for an image check whose registry takes the connection and never answers.
+    #[tokio::test]
+    async fn a_shutdown_ends_an_image_check_that_waits_for_the_registry() -> anyhow::Result<()> {
+        let registry = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let image = format!("{}/shop:1", registry.local_addr()?).parse()?;
+        let Setup { platform, _dir, .. } = setup().await?;
+        deployed(&platform, Some(AppSource::Image { image })).await?;
+        super::super::image_check::spawn_checker(&platform);
+        // The registry got the connection, so the check waits for its answer.
+        let _connection = tokio::time::timeout(Duration::from_secs(5), registry.accept()).await??;
+        assert!(released_by_shutdown(platform).await, "the check still runs");
+        Ok(())
+    }
+
+    fn refused_by_shutdown<T>(started: anyhow::Result<T>) -> bool {
+        let Err(err) = started else { return false };
+        matches!(err.downcast_ref::<Error>(), Some(Error::PlatformDisabled))
+    }
+
+    /// The app has `count` deployments, no container was created and its lock is free.
+    async fn assert_nothing_started(
+        setup: &Setup,
+        id: ShortId,
+        count: usize,
+    ) -> anyhow::Result<()> {
+        let deployments = setup.platform.store.deployments(id, 10).await?;
+        assert_eq!(deployments.len(), count, "a deployment was added");
+        assert!(setup.runtime.state().specs.is_empty());
+        let app = setup.platform.app(id).await?;
+        setup.platform.lock_app(&app)?;
+        Ok(())
+    }
+
+    /// A shutdown waits for the running jobs and then stops. A deployment that starts after it
+    /// began would be cut in the middle, so it is refused before anything of it is stored.
+    #[tokio::test]
+    async fn no_manual_deployment_starts_after_the_shutdown_began() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let (id, _) = deployed(&setup.platform, None).await?;
+        setup.platform.shutdown_token().cancel();
+        let trigger = DeploymentTrigger::Manual;
+        let started = setup.platform.deploy(id, "alice", trigger).await;
+        assert!(refused_by_shutdown(started), "the deployment started");
+        assert_nothing_started(&setup, id, 1).await
+    }
+
+    /// The same for a deployment that waits for its window: it keeps waiting, and the next
+    /// platform starts it.
+    #[tokio::test]
+    async fn no_window_deployment_starts_after_the_shutdown_began() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let pending = stopped_app_with_pending_deployment(&setup).await?;
+        let waiting = setup.platform.deployment(pending).await?;
+        setup
+            .platform
+            .store
+            .set_app_stopped(waiting.app, false)
+            .await?;
+        setup.platform.shutdown_token().cancel();
+        let started = setup.platform.approve_window_deployment(pending).await;
+        assert!(refused_by_shutdown(started), "the deployment started");
+        let kept = setup.platform.deployment(pending).await?;
+        assert_eq!(kept.status, waiting.status);
+        assert_nothing_started(&setup, waiting.app, 2).await
+    }
+
+    /// An automatic update that the shutdown refused must leave the old image: the settings of
+    /// the app would otherwise name an image that no deployment ever ran.
+    #[tokio::test]
+    async fn an_image_auto_update_that_cannot_deploy_keeps_the_old_image() -> anyhow::Result<()> {
+        let setup = setup().await?;
+        let checked = checked_auto_deploy_app(&setup).await?;
+        setup.platform.shutdown_token().cancel();
+        let update = find_newer_tag(&setup.platform, &checked).await;
+        assert!(refused_by_shutdown(update), "the update was deployed");
+
+        let stored = setup.platform.app(checked.id).await?;
+        assert_eq!(stored.spec.source, checked.spec.source);
+        assert_nothing_started(&setup, checked.id, 1).await
+    }
+
+    /// A due command that starts after the shutdown began would run without anyone to record
+    /// its result. It does not start, and stays due for the next platform.
+    #[tokio::test]
+    async fn no_due_command_starts_after_the_shutdown_began() -> anyhow::Result<()> {
+        let mut setup = setup().await?;
+        let (_, cmd) = app_with_endless_command(&mut setup).await?;
+        setup.platform.shutdown_token().cancel();
+        setup.platform.run_due_commands().await;
+        // A started command is its own task, which reaches the runtime in a moment.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(setup.runtime.state().execs.is_empty(), "the command ran");
+        let stored = setup.platform.store.scheduled_command(cmd).await?;
+        assert!(stored.context("the command is gone")?.last_run_at.is_none());
+        Ok(())
+    }
 }

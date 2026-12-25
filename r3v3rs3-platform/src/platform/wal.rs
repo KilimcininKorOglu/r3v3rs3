@@ -1287,6 +1287,9 @@ impl Platform {
     async fn pull_round(&self) -> anyhow::Result<()> {
         let mut pulled = Vec::new();
         for app in self.apps().await? {
+            if self.shutdown_token().is_cancelled() {
+                return Ok(());
+            }
             if archives(app.spec.database.as_deref(), app.target)
                 && self.database_runs(&app).await
                 && self.pull_one_database(&app).await
@@ -1296,6 +1299,9 @@ impl Platform {
         }
         let now = unix_ms() as i64;
         for app in &pulled {
+            if self.shutdown_token().is_cancelled() {
+                return Ok(());
+            }
             self.ensure_base_backup(app, now).await;
         }
         Ok(())
@@ -1555,6 +1561,31 @@ mod tests {
         db.spec.database = Some("postgres".into());
         platform.store.update_app(&db).await?;
         Ok(db)
+    }
+
+    /// A shutdown cannot wait for the logs of every database, so the round stops before the
+    /// next one. The archive volume keeps those logs for the next platform.
+    #[tokio::test]
+    async fn a_shutdown_ends_the_pull_round_before_the_next_database() -> anyhow::Result<()> {
+        use crate::platform::store::NewDeployment;
+        let (command, _) = tokio::sync::mpsc::channel(1);
+        let config = r3v3rs3_api::platform::PlatformConfig::default();
+        let (platform, runtime, _dir) =
+            crate::platform::tests::platform_with(&config, command).await?;
+        let db = database_without_container(&platform).await?;
+        let trigger = r3v3rs3_api::platform::DeploymentTrigger::Manual;
+        let running = NewDeployment::new(&db, trigger, "alice", &db.spec, &[])?;
+        platform.store.insert_deployment(&running).await?;
+        platform
+            .store
+            .finish_deployment(db.id, running.id, 3)
+            .await?;
+
+        platform.shutdown_token().cancel();
+        platform.pull_round().await?;
+        let reads = runtime.state().dir_reads;
+        assert_eq!(reads, 0, "the database was read during the shutdown");
+        Ok(())
     }
 
     /// A base backup copies the whole database. The puller runs once a minute, so a base

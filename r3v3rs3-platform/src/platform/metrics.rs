@@ -107,7 +107,8 @@ pub(super) fn spawn_collector(platform: &Arc<Platform>) {
             let Some(platform) = weak.upgrade() else {
                 return;
             };
-            if let Err(err) = collect_round(&platform, &previous).await {
+            let round = collect_round(&platform, &previous);
+            if let Some(Err(err)) = cancel.run_until_cancelled(round).await {
                 tracing::error!(err = format!("{err:#}"), "the metrics collector failed");
             }
         }
