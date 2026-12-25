@@ -68,11 +68,12 @@ jobs:
         uses: cargo-bins/cargo-binstall@b874e25ea559687bec77e281e9b271aa1367b624 # v1.23.0
       - name: Install trunk
         # The token lifts the anonymous GitHub API rate limit, so binstall finds the release
-        # binary; --locked keeps a source build on the dependency versions of trunk.
+        # binary. Every binstall step fails without a binary instead of compiling the tool, because
+        # the build scripts of its dependencies would run beside the token.
         if: steps.webui-cache.outputs.cache-hit != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo binstall trunk@0.21.14 --locked --force -y
+        run: cargo binstall trunk@0.21.14 --disable-strategies compile --force -y
       - name: Cache
         # The WebUI builds in r3v3rs3-webui with its own wasm target, so its cache is
         # separate from the server caches of the binary jobs.
@@ -130,7 +131,7 @@ jobs:
         # The token lifts the anonymous GitHub API rate limit of binstall.
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo binstall cargo-zigbuild@0.23.4 --locked --force -y
+        run: cargo binstall cargo-zigbuild@0.23.4 --disable-strategies compile --force -y
       - name: Cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -325,7 +326,7 @@ jobs:
         if: matrix.zigbuild
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo binstall cargo-zigbuild@0.23.4 --locked --force -y
+        run: cargo binstall cargo-zigbuild@0.23.4 --disable-strategies compile --force -y
       - name: Cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:

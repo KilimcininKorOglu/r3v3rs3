@@ -88,10 +88,10 @@ jobs:
         uses: cargo-bins/cargo-binstall@b874e25ea559687bec77e281e9b271aa1367b624 # v1.23.0
       - name: Install trunk
         if: steps.webui-cache.outputs.cache-hit != 'true'
-        # The same token and --locked as the trunk step of release.yml.
+        # The same token and the same ban on source builds as the trunk step of release.yml.
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo binstall trunk@0.21.14 --locked --force -y
+        run: cargo binstall trunk@0.21.14 --disable-strategies compile --force -y
       - name: Build webui
         if: steps.webui-cache.outputs.cache-hit != 'true'
         run: cd r3v3rs3-webui && trunk build --cargo-profile web-release --release
@@ -168,7 +168,7 @@ jobs:
         if: steps.crates.outputs.cache-hit != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo binstall cargo-zigbuild@0.23.4 --locked --force -y
+        run: cargo binstall cargo-zigbuild@0.23.4 --disable-strategies compile --force -y
       - name: Build the server and the command line client for glibc 2.17
         # The cached crates do not embed the WebUI, so the empty dist directory of the
         # repository is enough here; the release embeds the real WebUI in r3v3rs3.
@@ -234,7 +234,7 @@ jobs:
         if: matrix.zigbuild
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo binstall cargo-zigbuild@0.23.4 --locked --force -y
+        run: cargo binstall cargo-zigbuild@0.23.4 --disable-strategies compile --force -y
       - name: Cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
