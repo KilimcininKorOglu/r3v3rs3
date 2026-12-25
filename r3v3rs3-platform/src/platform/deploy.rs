@@ -1330,6 +1330,8 @@ impl Platform {
         // The archive is derived at deploy time, so a database that ran before archiving gets
         // it on its next deployment without a change of its stored spec.
         let archive = super::wal::archives(job.spec.database.as_deref(), job.app_target);
+        // The prune policy holds the log rotation limits of every new container.
+        let log_limits = self.prune_policy().await?;
         Ok(ContainerSpec {
             name: name.clone(),
             image: digest.parse()?,
@@ -1346,8 +1348,8 @@ impl Platform {
             host_port: job.spec.host_port,
             aliases: vec![app_host(job.app)],
             extra_networks: Vec::new(),
-            log_max_size: None,
-            log_max_file: None,
+            log_max_size: log_limits.container_log_max_size,
+            log_max_file: log_limits.container_log_max_file,
             command: database_command(job.spec.database.as_deref(), archive),
         })
     }
@@ -3322,6 +3324,42 @@ mod tests {
         anyhow::ensure!(command.join(" ").contains("psql"), "{command:?}");
         anyhow::ensure!(env == &["PGPASSWORD=s3cret".to_string()], "{env:?}");
         anyhow::ensure!(state.files.is_empty(), "the script stayed in the container");
+        Ok(())
+    }
+
+    /// The prune policy documents its log limits as the limits of new containers, so a saved
+    /// change must reach the container of the next deployment, and a policy without limits
+    /// leaves the choice to the runtime.
+    #[tokio::test]
+    async fn a_new_container_takes_the_log_limits_of_the_prune_policy() -> anyhow::Result<()> {
+        use r3v3rs3_api::platform::PrunePolicy;
+        let setup = setup().await?;
+        let limits = |size: Option<&str>, files: Option<&str>| PrunePolicy {
+            container_log_max_size: size.map(str::to_string),
+            container_log_max_file: files.map(str::to_string),
+            ..PrunePolicy::default()
+        };
+        let created = |setup: &Setup| -> anyhow::Result<(Option<String>, Option<String>)> {
+            let state = setup.runtime.state();
+            let spec = state.specs.last().context("the created container")?;
+            Ok((spec.log_max_size.clone(), spec.log_max_file.clone()))
+        };
+        setup
+            .platform
+            .update_prune_policy(limits(Some("10m"), Some("5")))
+            .await?;
+        deploy(&setup).await?;
+        assert_eq!(
+            created(&setup)?,
+            (Some("10m".to_string()), Some("5".to_string()))
+        );
+
+        setup
+            .platform
+            .update_prune_policy(limits(None, None))
+            .await?;
+        deploy(&setup).await?;
+        assert_eq!(created(&setup)?, (None, None));
         Ok(())
     }
 

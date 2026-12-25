@@ -904,6 +904,7 @@ fn prune_toggles_view(locale: Locale, policy: &UseStateHandle<PrunePolicy>) -> H
             { prune_image_options_view(locale, policy) }
             { prune_cache_options_view(locale, policy) }
             { prune_logs_options_view(locale, policy, log_threshold_val, log_threshold_input) }
+            { log_rotation_view(locale, policy) }
         </div>
     }
 }
@@ -996,6 +997,49 @@ fn prune_logs_options_view(
             <p class={HINT_CLASS}>{locale.t("targets.prune_log_threshold_hint")}</p>
         </div>
     }
+}
+
+/// The log rotation limits of newly deployed containers. An empty field leaves the limit to the
+/// server default.
+fn log_rotation_view(locale: Locale, policy: &UseStateHandle<PrunePolicy>) -> Html {
+    let size = policy.container_log_max_size.clone().unwrap_or_default();
+    let files = policy.container_log_max_file.clone().unwrap_or_default();
+    let size_input = optional_text_input(policy, |p| &mut p.container_log_max_size);
+    let files_input = optional_text_input(policy, |p| &mut p.container_log_max_file);
+    html! {
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+                <label class={LABEL_CLASS}>{locale.t("targets.prune_log_max_size")}</label>
+                <input type="text" autocapitalize="off" autocomplete="off" placeholder="50m" value={size} oninput={size_input} class={INPUT_CLASS} />
+                <p class={HINT_CLASS}>{locale.t("targets.prune_log_max_size_hint")}</p>
+            </div>
+            <div>
+                <label class={LABEL_CLASS}>{locale.t("targets.prune_log_max_file")}</label>
+                <input type="number" min="1" placeholder="3" value={files} oninput={files_input} class={INPUT_CLASS} />
+                <p class={HINT_CLASS}>{locale.t("targets.prune_log_max_file_hint")}</p>
+            </div>
+        </div>
+    }
+}
+
+/// An input of an optional text field of the policy: an empty input clears the field.
+fn optional_text_input(
+    policy: &UseStateHandle<PrunePolicy>,
+    field: fn(&mut PrunePolicy) -> &mut Option<String>,
+) -> Callback<InputEvent> {
+    let policy = policy.clone();
+    Callback::from(move |event: InputEvent| {
+        let input: HtmlInputElement = event.target_unchecked_into();
+        let mut updated = (*policy).clone();
+        *field(&mut updated) = optional_text(&input.value());
+        policy.set(updated);
+    })
+}
+
+/// The value of an optional text field: `None` for an input without text.
+fn optional_text(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 fn kept_builds_input_callback(policy: &UseStateHandle<PrunePolicy>) -> Callback<InputEvent> {

@@ -831,6 +831,7 @@ impl PrunePolicy {
     /// prune every 15 minutes, and an unreadable interval ran a daily prune without notice.
     pub fn validate(&self) -> Result<(), Error> {
         self.interval_secs()?;
+        self.validate_log_rotation()?;
         match self.disk_pressure_threshold {
             Some(threshold) if !PRUNE_PRESSURE_RANGE.contains(&threshold) => {
                 Err(Error::InvalidPrunePolicy {
@@ -844,6 +845,33 @@ impl PrunePolicy {
             _ => Ok(()),
         }
     }
+
+    /// Checks the log rotation limits of new containers. Docker refuses to create a container
+    /// with a limit it cannot read, so a bad value would fail every later deployment.
+    fn validate_log_rotation(&self) -> Result<(), Error> {
+        let size = self.container_log_max_size.as_deref();
+        if size.is_some_and(|size| !is_docker_log_size(size)) {
+            return Err(Error::InvalidPrunePolicy {
+                reason: "the container log size is not a positive number with an optional \
+                         unit k, m or g, such as 50m"
+                    .to_string(),
+            });
+        }
+        let files = self.container_log_max_file.as_deref();
+        if files.is_some_and(|files| !files.parse::<u32>().is_ok_and(|count| count > 0)) {
+            return Err(Error::InvalidPrunePolicy {
+                reason: "the container log file count is not a positive number".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Tells whether Docker reads `text` as the `max-size` of the `json-file` log driver: a positive
+/// whole number and an optional unit `k`, `m` or `g`.
+fn is_docker_log_size(text: &str) -> bool {
+    let digits = text.trim_end_matches(|unit: char| "kmgKMG".contains(unit));
+    text.len() - digits.len() <= 1 && digits.parse::<u64>().is_ok_and(|size| size > 0)
 }
 
 /// Reads an interval such as `24h`, `7d`, `7day` or `7days`; a bare number counts seconds, as
@@ -3165,6 +3193,33 @@ mod tests {
         assert!(with(Some(0), "24h").validate().is_err());
         assert!(with(Some(100), "24h").validate().is_err());
         assert!(with(Some(85), "0h").validate().is_err());
+    }
+
+    /// Docker `json-file` log driver options: `max-size` is a positive whole number with an
+    /// optional unit k, m or g, and `max-file` is a positive whole number. Docker refuses to
+    /// create a container with any other value, so the policy must refuse it first.
+    #[test]
+    fn a_prune_policy_refuses_log_limits_that_docker_cannot_read() {
+        let with = |size: Option<&str>, files: Option<&str>| PrunePolicy {
+            container_log_max_size: size.map(str::to_string),
+            container_log_max_file: files.map(str::to_string),
+            ..PrunePolicy::default()
+        };
+        for size in ["50m", "10M", "1g", "512k", "1048576"] {
+            assert!(with(Some(size), Some("3")).validate().is_ok(), "{size}");
+        }
+        assert!(with(None, None).validate().is_ok());
+        for size in [
+            "50x", "", "m", "0", "0m", "-1m", "1.5m", "50mm", "50 m", "5m; rm",
+        ] {
+            assert!(with(Some(size), Some("3")).validate().is_err(), "{size}");
+        }
+        for files in ["0", "", "abc", "-1", "1.5", "3 "] {
+            assert!(
+                with(Some("50m"), Some(files)).validate().is_err(),
+                "{files}"
+            );
+        }
     }
 
     fn spec(value: serde_json::Value) -> Result<AppSpec, String> {

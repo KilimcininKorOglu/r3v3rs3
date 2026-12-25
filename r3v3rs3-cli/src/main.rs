@@ -1569,6 +1569,12 @@ pub enum PlatformCommand {
         /// Log file size threshold in MB before vacuuming.
         #[arg(long)]
         log_threshold_mb: Option<u64>,
+        /// Largest log file of a newly deployed container, such as 50m.
+        #[arg(long)]
+        log_max_size: Option<String>,
+        /// Number of log files kept for a newly deployed container.
+        #[arg(long)]
+        log_max_file: Option<u32>,
         /// Build cache retention limit in MB.
         #[arg(long)]
         keep_cache_mb: Option<u64>,
@@ -2021,6 +2027,8 @@ async fn run_platform(api: &api_client::ApiClient, cmd: PlatformCommand) -> anyh
             prune_containers,
             prune_logs,
             log_threshold_mb,
+            log_max_size,
+            log_max_file,
             keep_cache_mb,
             kept_builds,
             dangling_layers_only,
@@ -2035,6 +2043,8 @@ async fn run_platform(api: &api_client::ApiClient, cmd: PlatformCommand) -> anyh
                 prune_containers,
                 prune_logs,
                 log_threshold_mb,
+                log_max_size,
+                log_max_file,
                 keep_cache_mb,
                 kept_builds,
                 dangling_layers_only,

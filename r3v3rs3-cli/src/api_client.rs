@@ -36,6 +36,8 @@ pub struct SetPrunePolicyArgs {
     pub prune_containers: Option<bool>,
     pub prune_logs: Option<bool>,
     pub log_threshold_mb: Option<u64>,
+    pub log_max_size: Option<String>,
+    pub log_max_file: Option<u32>,
     pub keep_cache_mb: Option<u64>,
     pub kept_builds: Option<u32>,
     pub dangling_layers_only: Option<bool>,
@@ -157,10 +159,20 @@ fn apply_prune_flags(cur: &mut r3v3rs3_api::platform::PrunePolicy, args: &SetPru
     }
 }
 
+fn apply_log_rotation(cur: &mut r3v3rs3_api::platform::PrunePolicy, args: &SetPrunePolicyArgs) {
+    if let Some(size) = &args.log_max_size {
+        cur.container_log_max_size = Some(size.clone());
+    }
+    if let Some(files) = args.log_max_file {
+        cur.container_log_max_file = Some(files.to_string());
+    }
+}
+
 fn apply_prune_limits(cur: &mut r3v3rs3_api::platform::PrunePolicy, args: &SetPrunePolicyArgs) {
     if let Some(lt) = args.log_threshold_mb {
         cur.log_vacuum_threshold_mb = Some(lt);
     }
+    apply_log_rotation(cur, args);
     if let Some(kc) = args.keep_cache_mb {
         cur.build_cache_keep_storage_mb = Some(kc);
     }

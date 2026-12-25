@@ -1085,6 +1085,10 @@ pub struct UpdatePrunePolicyParams {
     pub prune_logs: Option<bool>,
     /// Delete only the rotated files of the container logs larger than this many MB.
     pub log_vacuum_threshold_mb: Option<u64>,
+    /// The largest log file of a newly deployed container: a number with an optional unit k, m or g, such as `50m`.
+    pub container_log_max_size: Option<String>,
+    /// The number of log files kept for a newly deployed container.
+    pub container_log_max_file: Option<u32>,
     /// The MB of build cache to keep; older cache goes first.
     pub build_cache_keep_storage_mb: Option<u64>,
     /// The number of newest build images kept per app for rollbacks (default 5).
@@ -1107,6 +1111,19 @@ fn apply_prune_policy_overrides(
         policy.disk_pressure_threshold = Some(dp);
     }
     apply_prune_flags(policy, params);
+    apply_log_rotation(policy, params);
+}
+
+fn apply_log_rotation(
+    policy: &mut r3v3rs3_api::platform::PrunePolicy,
+    params: &UpdatePrunePolicyParams,
+) {
+    if let Some(size) = &params.container_log_max_size {
+        policy.container_log_max_size = Some(size.clone());
+    }
+    if let Some(files) = params.container_log_max_file {
+        policy.container_log_max_file = Some(files.to_string());
+    }
 }
 
 fn apply_prune_flags(
