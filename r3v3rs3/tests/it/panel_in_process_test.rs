@@ -115,8 +115,31 @@ async fn slow() -> &'static str {
 #[tokio::test]
 async fn a_slow_panel_answer_outlasts_the_request_timeout() -> anyhow::Result<()> {
     let panel_addr = alloc_tcp_port().await?.socket_addr();
-    let proxy_port = alloc_tcp_port().await?;
     panel::install(panel_addr, Router::new().route("/slow", get(slow)));
+    let result = ask_the_slow_panel(panel_addr).await;
+    panel::clear(panel_addr);
+    result
+}
+
+/// The same requirement for a worker process, which reaches the panel of the master over TCP
+/// (`worker_mode = "workers"`): a download or a restore of a backup from S3 that lasts longer than
+/// the request timeout gets the answer of the panel, not a gateway timeout.
+#[tokio::test]
+async fn a_slow_panel_of_the_master_outlasts_the_request_timeout() -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let panel_addr = listener.local_addr()?;
+    let router = Router::new().route("/slow", get(slow));
+    let master = tokio::spawn(async move { axum::serve(listener, router).await });
+    panel::announce(vec![panel_addr]);
+    let result = ask_the_slow_panel(panel_addr).await;
+    panel::announce(Vec::new());
+    master.abort();
+    result
+}
+
+/// Sends a request to `/slow` of the panel through a proxy with a request timeout of 1 second.
+async fn ask_the_slow_panel(panel_addr: SocketAddr) -> anyhow::Result<()> {
+    let proxy_port = alloc_tcp_port().await?;
     let timeouts = r3v3rs3_api::upstream::UpstreamTimeouts {
         request: Duration::from_secs(1),
         ..Default::default()
@@ -135,15 +158,13 @@ async fn a_slow_panel_answer_outlasts_the_request_timeout() -> anyhow::Result<()
         )])
         .build();
     let port = proxy_port.socket_addr().port();
-    let result = common::with_server(config, |_| async move {
+    common::with_server(config, |_| async move {
         let response = reqwest::get(format!("http://localhost:{port}/slow")).await?;
         assert_eq!(response.status(), 200);
         assert_eq!(response.text().await?, "done");
         Ok(())
     })
-    .await;
-    panel::clear(panel_addr);
-    result
+    .await
 }
 
 /// Checks that the panel gets the `Host` of the client and the connection as the proxy saw it:

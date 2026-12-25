@@ -253,6 +253,7 @@ impl ConnectionPool {
             return panel_send(panel, req).await;
         }
         strip_panel_cookie(&mut req);
+        let request_timeout = panel_timeout(&req).unwrap_or(request_timeout);
         let is_ws = is_websocket_upgrade_request(&req);
         let upgrading_req = if is_ws {
             let mut cloned_req = Request::builder()
@@ -322,13 +323,21 @@ impl ConnectionPool {
 /// Removes the session cookie of the panel from a request to an upstream that is no panel. A
 /// panel that listens on TCP (the panel of the master in the workers mode) keeps it.
 fn strip_panel_cookie<B>(req: &mut Request<B>) {
-    let to_panel = req
-        .uri()
-        .authority()
-        .is_some_and(crate::proxy::panel::listens_at);
-    if !to_panel {
+    if !goes_to_panel(req) {
         super::auth::remove_panel_cookie(req.headers_mut());
     }
+}
+
+/// Whether the request reaches a panel that listens on TCP.
+fn goes_to_panel<B>(req: &Request<B>) -> bool {
+    let authority = req.uri().authority();
+    authority.is_some_and(crate::proxy::panel::listens_at)
+}
+
+/// The request timeout of a request to a panel that listens on TCP: none, for the reason that
+/// [`panel_send`] gives for the panel of this process.
+fn panel_timeout<B>(req: &Request<B>) -> Option<Duration> {
+    goes_to_panel(req).then_some(Duration::ZERO)
 }
 
 /// Hands the request to the router of a panel that this process serves, without a TCP
