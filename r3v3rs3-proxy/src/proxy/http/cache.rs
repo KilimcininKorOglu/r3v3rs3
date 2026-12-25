@@ -184,11 +184,13 @@ impl HttpCache {
         key: &str,
         entry: &CachedResponse,
         headers: &HeaderMap,
+        request: &HeaderMap,
         purge_count: u64,
     ) -> Arc<CachedResponse> {
         let refreshed = Arc::new(merge_304_headers(
             entry,
             headers,
+            request,
             self.config.default_ttl,
             true,
         ));
@@ -580,7 +582,7 @@ impl CacheRequest {
     /// Updates the stored response with the headers of a 304 Not Modified response.
     fn refresh(&self, entry: &CachedResponse, headers: &HeaderMap) -> Arc<CachedResponse> {
         self.cache
-            .refresh_entry(&self.key, entry, headers, self.purge_count)
+            .refresh_entry(&self.key, entry, headers, &self.headers, self.purge_count)
     }
 
     fn revalidate_background(
@@ -742,9 +744,19 @@ struct RevalidationTask {
     purge_count: u64,
 }
 
+/// True when the response varies on every request header (`Vary: *`), so no later request can
+/// match it.
+fn varies_on_everything(headers: &HeaderMap) -> bool {
+    header_items(headers, VARY).any(|name| name == "*")
+}
+
+/// The stored response with the header fields of the 304 answer (RFC 9111 section 3.2). The
+/// `Vary` values are read again from the request that was revalidated, because the 304 answer
+/// can change the `Vary` field.
 fn merge_304_headers(
     entry: &CachedResponse,
     headers: &HeaderMap,
+    request: &HeaderMap,
     default_ttl: Duration,
     filter_cookie: bool,
 ) -> CachedResponse {
@@ -760,6 +772,8 @@ fn merge_304_headers(
     }
     head.initial_age = age(headers);
     head.freshness = freshness(&head.headers, default_ttl);
+    // A `Vary: *` answer is never stored, see `is_storable_304`.
+    head.vary = vary_values(&head.headers, request).unwrap_or_default();
     CachedResponse {
         head,
         body: entry.body.clone(),
@@ -771,6 +785,7 @@ fn is_storable_304(headers: &HeaderMap, authorized: bool) -> bool {
     if has_directive(headers, CACHE_CONTROL, "no-store")
         || has_directive(headers, CACHE_CONTROL, "private")
         || headers.contains_key(SET_COOKIE)
+        || varies_on_everything(headers)
     {
         return false;
     }
@@ -786,7 +801,11 @@ fn handle_304(
         let refreshed = cache.refresh(entry, headers);
         cache.respond(&refreshed)
     } else {
-        let transient = merge_304_headers(entry, headers, cache.cache.config.default_ttl, false);
+        if varies_on_everything(headers) {
+            cache.cache.invalidate_key(&cache.key);
+        }
+        let ttl = cache.cache.config.default_ttl;
+        let transient = merge_304_headers(entry, headers, &cache.headers, ttl, false);
         cache.respond(&transient)
     }
 }
@@ -801,8 +820,11 @@ async fn run_background_revalidation(task: RevalidationTask) {
                 &task.key,
                 &task.stored_entry,
                 res.headers(),
+                &task.req_headers,
                 task.purge_count,
             );
+        } else if varies_on_everything(res.headers()) {
+            task.cache.invalidate_key(&task.key);
         }
         return;
     }
@@ -1746,5 +1768,33 @@ mod tests {
         assert!(cache.entries.get("http example.com /resource").is_none());
         assert!(cache.entries.get("example.com /resource").is_none());
         assert!(cache.entries.get("https example.com /other").is_some());
+    }
+
+    /// A 304 answer updates the stored header fields, also `Vary` (RFC 9111 sections 3.2 and
+    /// 4.3.4). The stored response then answers only the requests whose values of the new
+    /// fields equal the values of the request that was revalidated (section 4.1).
+    #[test]
+    fn a_304_answer_with_a_new_vary_changes_which_requests_match() {
+        let entry = stored_entry();
+        let request = headers(&[("x-lang", "en"), ("accept-language", "tr")]);
+        assert!(entry.matches(&request));
+        let answer = headers(&[("vary", "Accept-Language")]);
+        let ttl = Duration::from_secs(60);
+        let refreshed = merge_304_headers(&entry, &answer, &request, ttl, true);
+
+        assert!(refreshed.matches(&request));
+        let other_language = headers(&[("x-lang", "en"), ("accept-language", "de")]);
+        assert!(!refreshed.matches(&other_language), "the old Vary matched");
+        // The old field no longer selects the response.
+        let other_old_field = headers(&[("x-lang", "fr"), ("accept-language", "tr")]);
+        assert!(refreshed.matches(&other_old_field));
+    }
+
+    /// A response with `Vary: *` never matches a later request (RFC 9111 section 4.1), so a
+    /// 304 answer that carries it must not refresh the stored response.
+    #[test]
+    fn a_304_answer_that_varies_on_everything_is_not_stored() {
+        assert!(is_storable_304(&headers(&[("vary", "Origin")]), false));
+        assert!(!is_storable_304(&headers(&[("vary", "Origin, *")]), false));
     }
 }
