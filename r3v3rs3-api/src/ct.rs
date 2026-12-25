@@ -327,11 +327,8 @@ pub fn parse_ct_timestamp(s: &str) -> Option<i64> {
         return Some(odt.unix_timestamp());
     }
     let mut normalized = clean.replace(' ', "T");
-    let after_date = if normalized.len() > 10 {
-        &normalized[10..]
-    } else {
-        ""
-    };
+    // The text comes from the CT API, so byte 10 can be inside a multi-byte character.
+    let after_date = normalized.get(10..).unwrap_or_default();
     if !after_date.ends_with('Z') && !after_date.contains('+') && !after_date.contains('-') {
         normalized.push('Z');
     }
@@ -435,6 +432,21 @@ mod tests {
             "C=US, O=Untrusted Authority - Fake Let's Encrypt, CN=R3",
             &allowed
         ));
+    }
+
+    /// A CT API is an outside server: a timestamp that is no RFC 3339 time must read as no time,
+    /// also when it holds multi-byte characters, and must not stop the monitor with a panic.
+    #[test]
+    fn a_hostile_ct_timestamp_reads_as_no_time() {
+        for text in [
+            "aéééééé",
+            "2024-01-0é1T00:00:00",
+            "2024-01-01é00:00:00",
+            "😀😀😀",
+            "not a timestamp",
+        ] {
+            assert_eq!(parse_ct_timestamp(text), None, "{text}");
+        }
     }
 
     #[test]
