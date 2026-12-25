@@ -884,7 +884,7 @@ pub struct CreateDrBackupParams {
     pub include_backups: Option<bool>,
 }
 
-/// The arguments of `restore_disaster_recovery_backup`.
+/// The arguments of `restore_disaster_recovery_backup` and `restore_s3_disaster_recovery_backup`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct RestoreDrBackupParams {
     /// Identifier of the disaster recovery backup snapshot to restore.
@@ -893,7 +893,7 @@ pub struct RestoreDrBackupParams {
     pub passphrase: String,
 }
 
-/// The arguments of `delete_disaster_recovery_backup`.
+/// The arguments of `delete_disaster_recovery_backup` and `delete_s3_disaster_recovery_backup`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct DeleteDrBackupParams {
     /// Identifier of the disaster recovery backup snapshot to delete.
@@ -6538,7 +6538,7 @@ impl McpServer {
 
     /// Delete a full system disaster recovery backup snapshot by ID.
     #[tool(
-        description = "Delete one disaster recovery bundle (`backup_id`) from this server. A copy in S3 is not deleted. Needs a token with the edit scope and an admin account."
+        description = "Delete one disaster recovery bundle (`backup_id`) from this server. A copy in S3 stays; `delete_s3_disaster_recovery_backup` deletes it. Needs a token with the edit scope and an admin account."
     )]
     async fn delete_disaster_recovery_backup(
         &self,
@@ -6548,6 +6548,76 @@ impl McpServer {
         let caller = caller_of(&parts)?;
         require_edit(&parts)?;
         let _ = super::disaster_recovery::delete(
+            axum::extract::State(self.state.clone()),
+            axum::Extension(caller),
+            axum::extract::Path(params.backup_id),
+        )
+        .await
+        .map_err(any_error)?;
+        json_result(serde_json::json!({
+            "status": "deleted"
+        }))
+    }
+
+    /// List the S3 copies of the disaster recovery backups.
+    #[tool(
+        description = "List the copies of disaster recovery bundles in the S3 bucket of the backup settings with their id, size and upload time, newest first. The list comes from the bucket alone, so it also names the bundles of a server that lost its disk. Takes no arguments. Without an S3 target the tool returns an error. Read-only; admin accounts only."
+    )]
+    async fn list_s3_disaster_recovery_backups(
+        &self,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = caller_of(&parts)?;
+        let copies = super::disaster_recovery::list_s3(
+            axum::extract::State(self.state.clone()),
+            axum::Extension(caller),
+        )
+        .await
+        .map_err(any_error)?;
+        json_result(copies.0)
+    }
+
+    /// Restore the S3 copy of a disaster recovery backup by ID.
+    #[tool(
+        description = "Overwrite the current server state with the S3 copy of a disaster recovery bundle (`backup_id` from `list_s3_disaster_recovery_backups`), decrypted with its `passphrase`. The server downloads and checks the copy first, and a refused copy changes nothing. Every setting, proxy, account and platform record made after the bundle is lost. The server then restarts itself to load the restored state, so its ports and this endpoint are closed for a short time. Returns the number of restored files. Needs a token with the edit scope and an admin account."
+    )]
+    async fn restore_s3_disaster_recovery_backup(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<RestoreDrBackupParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = caller_of(&parts)?;
+        require_edit(&parts)?;
+        let request = r3v3rs3_api::platform::RestoreDisasterRecoveryRequest {
+            passphrase: Some(params.passphrase),
+        };
+        let restored = super::disaster_recovery::restore_s3(
+            axum::extract::State(self.state.clone()),
+            axum::Extension(caller),
+            axum::extract::Path(params.backup_id),
+            axum::Json(request),
+        )
+        .await
+        .map_err(any_error)?;
+        json_result(serde_json::json!({
+            "status": "restored",
+            "files_restored": restored.0,
+            "message": "Disaster recovery snapshot restored from S3. The server restarts itself to load it."
+        }))
+    }
+
+    /// Delete the S3 copy of a disaster recovery backup by ID.
+    #[tool(
+        description = "Delete the S3 copy of one disaster recovery bundle (`backup_id` from `list_s3_disaster_recovery_backups`). The deletion cannot be undone. A bundle on this server stays. Needs a token with the edit scope and an admin account."
+    )]
+    async fn delete_s3_disaster_recovery_backup(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<DeleteDrBackupParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = caller_of(&parts)?;
+        require_edit(&parts)?;
+        let _ = super::disaster_recovery::delete_s3(
             axum::extract::State(self.state.clone()),
             axum::Extension(caller),
             axum::extract::Path(params.backup_id),

@@ -42,7 +42,7 @@ const PUBLIC: [(&str, &str); 12] = [
 ];
 
 /// The reads without a path parameter that cannot answer 200 here.
-const NOT_READABLE: [&str; 5] = [
+const NOT_READABLE: [&str; 6] = [
     // Need the query of a client or of a Git provider.
     "/oauth/authorize",
     "/oauth/git/callback",
@@ -51,6 +51,7 @@ const NOT_READABLE: [&str; 5] = [
     // Need an S3 target.
     "/api/databases/s3/backups",
     "/api/databases/s3/download",
+    "/api/disaster-recovery/s3/backups",
 ];
 
 /// A resource that the test creates, so the API returns an entry to compare.

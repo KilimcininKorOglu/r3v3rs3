@@ -1049,7 +1049,11 @@ fn platform_routes() -> OpenApiRouter<AppState> {
                 .routes(routes!(disaster_recovery::download))
                 .routes(routes!(disaster_recovery::delete))
                 .routes(routes!(disaster_recovery::restore))
-                .routes(routes!(disaster_recovery::restore_upload)),
+                .routes(routes!(disaster_recovery::restore_upload))
+                .routes(routes!(disaster_recovery::list_s3))
+                .routes(routes!(disaster_recovery::download_s3))
+                .routes(routes!(disaster_recovery::restore_s3))
+                .routes(routes!(disaster_recovery::delete_s3)),
         )
         .nest(
             "/git/connections",

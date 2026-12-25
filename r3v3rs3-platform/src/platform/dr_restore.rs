@@ -30,7 +30,8 @@ use tracing::{info, warn};
 
 const STAGING_DIR: &str = ".disaster-recovery-staging";
 const PENDING_DIR: &str = ".disaster-recovery-pending";
-const UPLOAD_DIR: &str = ".disaster-recovery-upload";
+/// Holds the bundles that arrive from outside: uploads and copies from S3.
+pub(super) const UPLOAD_DIR: &str = ".disaster-recovery-upload";
 
 /// Primary SQLite result codes: https://www.sqlite.org/rescode.html
 const SQLITE_BUSY: i32 = 5;

@@ -80,6 +80,7 @@ Standart JSON yapılandırma yedeklerinden farklı olarak, **Felaket Kurtarma Pa
 - **Şifreli Yedek Oluştur** düğmesine tıklayarak anlık bir `.r3bundle` paketi oluşturun.
 - Tablo üzerinden standart eylem simgeleriyle mevcut yedekleri indirin, geri yükleyin veya silin.
 - **.r3bundle Yükle ve Geri Yükle** seçeneğiyle harici bir yedek dosyasını yükleyip tüm platform durumunu onay iletişim kutusuyla geri yükleyin.
+- **S3'teki Kopyalar** kartı, yedek ayarlarındaki S3 bucket'ında duran paketleri listeler. Bu sunucuda yerel kopyası olmayan paketler de listede görünür. Bir kopyayı buradan indirin, geri yükleyin veya silin. Kart, yedek ayarlarında bir S3 bucket'ı tanımlıysa görünür.
 
 ### Uzaktan Yönetim CLI Komutları
 
@@ -103,7 +104,17 @@ $ r3 dr download <id> -o backup.r3bundle
 
 # Yerel bir paket dosyasından doğrudan geri yükle
 $ r3 dr restore-upload -f backup.r3bundle --passphrase "gizli-parolam"
+
+# S3 bucket'ındaki kopyaları listele
+$ r3 dr list-s3
+
+# S3 bucket'ındaki bir kopyayı indir, geri yükle veya sil
+$ r3 dr download-s3 <id> -o backup.r3bundle
+$ r3 dr restore-s3 <id> --passphrase "gizli-parolam"
+$ r3 dr delete-s3 <id>
 ```
+
+`r3 dr delete` yalnız sunucudaki paketi siler, S3 kopyası kalır. `r3 dr delete-s3` yalnız S3 kopyasını siler. Sunucu eski S3 kopyalarını kendiliğinden silmez.
 
 ### CLI (Yeni Sunucuda Tek Komutla Geri Yükleme)
 
@@ -123,6 +134,8 @@ $ sudo chown -R r3v3rs3:r3v3rs3 /etc/r3v3rs3
 $ sudo systemctl start r3-server
 ```
 
+Elinizde paket dosyası yoksa S3 bucket'ından geri yükleyin: yeni sunucuyu başlatın, deploy platformunu açın ve yedek ayarlarına aynı S3 bucket'ını ve önekini kaydedin. Ardından kopyayı **S3'teki Kopyalar** kartından veya `r3 dr restore-s3` ile geri yükleyin. Paketin parolası gerekir. Sunucu, indirme ve geri yükleme isteklerine ancak kopyanın tamamını S3'ten aldıktan sonra yanıt verir. Paneli bir proxy üzerinden açıyorsanız proxy'nin **İstek Timeout'u (Saniye)** değerini bu süreden uzun tutun veya panelin kendi adresini kullanın. Varsayılan değer 60 saniyedir.
+
 CLI üzerinden anlık felaket kurtarma yedeği alma:
 
 ```bash
@@ -137,9 +150,15 @@ Sunucu bu sırada çalışmaya devam edebilir. `--output` verilmezse paket yapı
 - `GET /api/disaster-recovery/backups`: Boyutları, zaman damgaları ve S3 durumuyla felaket kurtarma yedeklerini listeler.
 - `POST /api/disaster-recovery/backups`: Zorunlu parola ve isteğe bağlı S3 yüklemesiyle yeni bir şifreli yedek oluşturur.
 - `GET /api/disaster-recovery/backups/{id}/download`: `.r3bundle` dosyasını indirir.
-- `DELETE /api/disaster-recovery/backups/{id}`: Bir felaket kurtarma yedeğini siler.
+- `DELETE /api/disaster-recovery/backups/{id}`: Sunucudaki bir felaket kurtarma yedeğini siler. S3 kopyası kalır.
 - `POST /api/disaster-recovery/backups/{id}/restore`: Saklanan bir yedek kimliğinden geri yükleme yapar, ardından sunucu kendini yeniden başlatır.
 - `POST /api/disaster-recovery/restore-upload`: `X-Passphrase` başlığıyla yüklenen bir `.r3bundle` paketinden geri yükleme yapar, ardından sunucu kendini yeniden başlatır.
+- `GET /api/disaster-recovery/s3/backups`: S3 bucket'ındaki kopyaları en yeniden eskiye listeler.
+- `GET /api/disaster-recovery/s3/backups/{id}/download`: S3 bucket'ındaki bir kopyayı indirir.
+- `POST /api/disaster-recovery/s3/backups/{id}/restore`: S3 bucket'ındaki bir kopyadan geri yükleme yapar, ardından sunucu kendini yeniden başlatır.
+- `DELETE /api/disaster-recovery/s3/backups/{id}`: S3 bucket'ındaki bir kopyayı siler. Sunucudaki paket kalır.
+
+S3 yolları için deploy platformunun açık olması ve yedek ayarlarında bir S3 hedefinin kayıtlı olması gerekir.
 
 
 ## Saklanan veriler

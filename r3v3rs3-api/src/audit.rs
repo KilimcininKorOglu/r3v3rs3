@@ -242,6 +242,8 @@ pub enum AuditAction {
     VacuumPlatformLogs,
     UpdateAnomalyRules,
     RestoreDisasterRecoveryUpload,
+    RestoreS3DisasterRecoveryBackup,
+    DeleteS3DisasterRecoveryBackup,
     CompleteGitOauth,
     DeleteManyCerts,
     ResetErrorPageThemes,
@@ -249,7 +251,7 @@ pub enum AuditAction {
 }
 
 impl AuditAction {
-    pub const ALL: [AuditAction; 145] = [
+    pub const ALL: [AuditAction; 147] = [
         Self::Login,
         Self::LoginFailed,
         Self::Logout,
@@ -387,6 +389,8 @@ impl AuditAction {
         Self::VacuumPlatformLogs,
         Self::UpdateAnomalyRules,
         Self::RestoreDisasterRecoveryUpload,
+        Self::RestoreS3DisasterRecoveryBackup,
+        Self::DeleteS3DisasterRecoveryBackup,
         Self::CompleteGitOauth,
         Self::DeleteManyCerts,
         Self::ResetErrorPageThemes,

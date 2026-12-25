@@ -517,6 +517,17 @@ pub struct DisasterRecoveryBackupEntry {
     pub files_count: usize,
 }
 
+/// One copy of a disaster recovery backup in the S3 bucket. The server that made it can be lost,
+/// so the entry holds only what the bucket tells.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct S3DisasterRecoveryBackup {
+    pub id: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// The time of the upload as the bucket names it (RFC 3339).
+    pub last_modified: String,
+}
+
 /// Request to create a new disaster recovery backup.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CreateDisasterRecoveryRequest {

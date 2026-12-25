@@ -6,7 +6,10 @@ use crate::audit::AuditRecord;
 use crate::platform::disaster_recovery::{
     create_dr_backup, delete_dr_backup, list_dr_backups, open_dr_backup,
 };
-use crate::platform::dr_replica::replicate_dr_backup;
+use crate::platform::dr_replica::{
+    delete_s3_dr_backup, list_s3_dr_backups, open_s3_dr_backup, replicate_dr_backup,
+    stage_s3_restore,
+};
 use crate::platform::dr_restore::{StagedRestore, stage_backup_restore, stage_uploaded_restore};
 use crate::server::upgrade::ProcessRequest;
 use axum::body::Body;
@@ -18,6 +21,7 @@ use r3v3rs3_api::audit::AuditAction;
 use r3v3rs3_api::error::Error;
 use r3v3rs3_api::platform::{
     CreateDisasterRecoveryRequest, DisasterRecoveryBackupEntry, RestoreDisasterRecoveryRequest,
+    S3DisasterRecoveryBackup,
 };
 use tokio::sync::mpsc::Permit;
 use tokio::sync::mpsc::error::TrySendError;
@@ -209,6 +213,107 @@ pub async fn restore(
         .id(&id)
         .summary(format!("{} files restored", staged.files()));
     commit_restore(&state, &caller, staged, record).await
+}
+
+/// Lists the copies of disaster recovery backups in the S3 bucket of the backup settings, newest
+/// first, also the copies of backups that this server does not have.
+#[utoipa::path(
+    get,
+    path = "/s3/backups",
+    tag = "platform",
+    operation_id = "list_s3_disaster_recovery_backups",
+    responses((status = 200, description = "The copies in the S3 bucket.", body = Vec<S3DisasterRecoveryBackup>), ErrorResponses)
+)]
+pub async fn list_s3(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Result<Json<Vec<S3DisasterRecoveryBackup>>, AppError> {
+    let platform = state.platform(&caller, Permission::Admin).await?;
+    let copies = list_s3_dr_backups(&platform)
+        .await
+        .map_err(platform_error)?;
+    Ok(Json(copies))
+}
+
+/// Downloads the S3 copy of one disaster recovery backup.
+#[utoipa::path(
+    get,
+    path = "/s3/backups/{id}/download",
+    tag = "platform",
+    operation_id = "download_s3_disaster_recovery_backup",
+    params(("id" = String, Path, description = "Disaster recovery backup id.")),
+    responses((status = 200, description = "The encrypted bundle file.", content_type = "application/octet-stream"), ErrorResponses)
+)]
+pub async fn download_s3(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let platform = state.platform(&caller, Permission::Admin).await?;
+    let config_dir = state.data.lock().await.app_info.config_path.clone();
+    let file = open_s3_dr_backup(&config_dir, &platform, &id)
+        .await
+        .map_err(platform_error)?;
+    let kind = ("application/octet-stream", "backup.r3bundle");
+    Ok(super::backups::file_response(
+        file,
+        kind,
+        &format!("{id}.r3bundle"),
+    ))
+}
+
+/// Restores platform state from the S3 copy of a disaster recovery backup.
+#[utoipa::path(
+    post,
+    path = "/s3/backups/{id}/restore",
+    tag = "platform",
+    operation_id = "restore_s3_disaster_recovery_backup",
+    params(("id" = String, Path, description = "Disaster recovery backup id.")),
+    request_body = RestoreDisasterRecoveryRequest,
+    responses((status = 200, description = "The disaster recovery backup was restored. The server restarts itself to load it."), ErrorResponses)
+)]
+pub async fn restore_s3(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(request): Json<RestoreDisasterRecoveryRequest>,
+) -> Result<Json<usize>, AppError> {
+    let platform = state.platform(&caller, Permission::Admin).await?;
+    let config_dir = state.data.lock().await.app_info.config_path.clone();
+    let passphrase = request.passphrase.as_deref();
+    let staged = stage_s3_restore(&config_dir, &platform, &id, passphrase)
+        .await
+        .map_err(platform_error)?;
+    let record = AuditRecord::new(AuditAction::RestoreS3DisasterRecoveryBackup)
+        .id(&id)
+        .summary(format!("{} files restored from S3", staged.files()));
+    commit_restore(&state, &caller, staged, record).await
+}
+
+/// Deletes the S3 copy of one disaster recovery backup. The backup on the server stays.
+#[utoipa::path(
+    delete,
+    path = "/s3/backups/{id}",
+    tag = "platform",
+    operation_id = "delete_s3_disaster_recovery_backup",
+    params(("id" = String, Path, description = "Disaster recovery backup id.")),
+    responses((status = 200, description = "The copy is deleted."), ErrorResponses)
+)]
+pub async fn delete_s3(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Result<Json<()>, AppError> {
+    let platform = state.platform(&caller, Permission::Admin).await?;
+    let config_dir = state.data.lock().await.app_info.config_path.clone();
+    delete_s3_dr_backup(&config_dir, &platform, &id)
+        .await
+        .map_err(platform_error)?;
+    let record = AuditRecord::new(AuditAction::DeleteS3DisasterRecoveryBackup).id(&id);
+    state
+        .record_audit(&caller.username, caller.client, record)
+        .await;
+    Ok(Json(()))
 }
 
 /// Restores platform state from an uploaded `.r3bundle` payload.

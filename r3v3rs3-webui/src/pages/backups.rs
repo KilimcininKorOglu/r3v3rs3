@@ -23,7 +23,7 @@ use r3v3rs3_api::id::ShortId;
 use r3v3rs3_api::platform::{
     AppEntry, BackupConfig, BackupEntry, BackupsOverview, CreateDisasterRecoveryRequest,
     DisasterRecoveryBackupEntry, RestoreDisasterRecoveryRequest, RunBackupRequest,
-    S3BackupSnapshot, S3Config,
+    S3BackupSnapshot, S3Config, S3DisasterRecoveryBackup,
 };
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
@@ -105,6 +105,21 @@ const DR_COLUMNS: [Column; 5] = [
     Column {
         label: "backups.status",
         class: "",
+    },
+];
+
+const DR_COPY_COLUMNS: [Column; 3] = [
+    Column {
+        label: "backups.backup_id",
+        class: "font-mono text-xs",
+    },
+    Column {
+        label: "backups.time",
+        class: "text-xs whitespace-nowrap",
+    },
+    Column {
+        label: "backups.size",
+        class: "font-mono text-xs whitespace-nowrap",
     },
 ];
 
@@ -361,7 +376,7 @@ pub fn backups() -> Html {
                     </>
                 },
                 BackupTab::DisasterRecovery => html! {
-                    <DisasterRecoveryTab can_edit={can_edit} />
+                    <DisasterRecoveryTab can_edit={can_edit} has_s3={config.s3.is_some()} />
                 },
                 BackupTab::Configuration => html! {
                     <ConfigurationBackupTab can_edit={can_edit} />
@@ -1205,28 +1220,38 @@ struct SubTabProps {
     can_edit: bool,
 }
 
+#[derive(Properties, PartialEq, Clone)]
+struct DisasterRecoveryTabProps {
+    can_edit: bool,
+    /// The backup settings name an S3 bucket.
+    has_s3: bool,
+}
+
 #[function_component(DisasterRecoveryTab)]
-fn disaster_recovery_tab(props: &SubTabProps) -> Html {
+fn disaster_recovery_tab(props: &DisasterRecoveryTabProps) -> Html {
     let locale = use_locale();
-    let backups = use_state(|| None::<DrBackups>);
+    let backups = use_state(Option::<DrBackups>::default);
+    let copies = use_state(Option::<DrCopies>::default);
     let passphrase = use_state(String::new);
     let upload_s3 = use_state(|| true);
     let include_backups = use_state(|| false);
     let is_creating = use_state(|| false);
     let is_restoring = use_state(|| false);
-    let can_edit = props.can_edit;
+    let DisasterRecoveryTabProps { can_edit, has_s3 } = *props;
 
     let load_backups = {
         let backups = backups.clone();
+        let copies = copies.clone();
         Callback::from(move |()| {
-            let backups = backups.clone();
-            spawn_local(fetch_dr_backups(locale, backups));
+            // A new backup or a deleted copy changes both lists.
+            spawn_local(fetch_dr_backups(locale, backups.clone()));
+            spawn_local(fetch_dr_copies(locale, copies.clone(), has_s3));
         })
     };
 
     {
         let load_backups = load_backups.clone();
-        use_effect_with((), move |_| {
+        use_effect_with(has_s3, move |_| {
             load_backups.emit(());
             || ()
         });
@@ -1302,6 +1327,19 @@ fn disaster_recovery_tab(props: &SubTabProps) -> Html {
                 }
                 { render_dr_table(locale, &backups, &passphrase, can_edit, &load_backups) }
             </div>
+            if has_s3 {
+                <div class={classes!(CARD, "p-5", "space-y-4")}>
+                    <div>
+                        <h2 class="text-base font-semibold text-neutral-900 dark:text-neutral-200">
+                            {locale.t("settings.dr_s3_title")}
+                        </h2>
+                        <p class="mt-1 text-sm text-neutral-500 dark:text-neutral-400">
+                            {locale.t("settings.dr_s3_hint")}
+                        </p>
+                    </div>
+                    { render_dr_copies(locale, &copies, &passphrase, can_edit, &load_backups) }
+                </div>
+            }
         </div>
     }
 }
@@ -1312,6 +1350,17 @@ type DrBackups = Result<Vec<DisasterRecoveryBackupEntry>, String>;
 async fn fetch_dr_backups(locale: Locale, backups: UseStateHandle<Option<DrBackups>>) {
     let path = format!("{API_ENDPOINT}/disaster-recovery/backups");
     backups.set(Some(fetch_json(locale, Request::get(&path)).await));
+}
+
+/// The copies in the S3 bucket, or the error of their load.
+type DrCopies = Result<Vec<S3DisasterRecoveryBackup>, String>;
+
+async fn fetch_dr_copies(locale: Locale, copies: UseStateHandle<Option<DrCopies>>, has_s3: bool) {
+    if !has_s3 {
+        return;
+    }
+    let path = format!("{API_ENDPOINT}/disaster-recovery/s3/backups");
+    copies.set(Some(fetch_json(locale, Request::get(&path)).await));
 }
 
 async fn execute_dr_create(
@@ -1459,6 +1508,118 @@ fn render_dr_table(
     }
 }
 
+/// Asks for a confirmation, then restores the bundle behind the API path `path`.
+fn restore_dr_on_click(
+    locale: Locale,
+    path: String,
+    passphrase: &UseStateHandle<String>,
+) -> Callback<MouseEvent> {
+    let pass = (**passphrase).clone();
+    Callback::from(move |_: MouseEvent| {
+        let path = path.clone();
+        let pass = pass.clone();
+        let question = locale.t("settings.dr_restore_confirm").to_string();
+        dialog::confirm_then(locale, question, async move {
+            let body = RestoreDisasterRecoveryRequest {
+                passphrase: if pass.is_empty() { None } else { Some(pass) },
+            };
+            let builder = Request::post(&format!("{API_ENDPOINT}{path}"));
+            match send_json(locale, builder, &body).await {
+                // The server restarts, so the list is not loaded again.
+                Ok(()) => {
+                    dialog::message(
+                        locale,
+                        locale.t("settings.dr_restore_success"),
+                        Icon::Success,
+                    )
+                    .await;
+                }
+                Err(err) => dialog::message(locale, &err, Icon::Error).await,
+            }
+        });
+    })
+}
+
+fn render_dr_copies(
+    locale: Locale,
+    copies: &Option<DrCopies>,
+    passphrase: &UseStateHandle<String>,
+    can_edit: bool,
+    reload: &Callback<()>,
+) -> Html {
+    let entries = match copies {
+        Some(Err(err)) => return failure_box(err),
+        Some(Ok(entries)) => entries.as_slice(),
+        None => &[],
+    };
+    let rows = entries
+        .iter()
+        .map(|copy| render_dr_copy_row(locale, copy, passphrase, can_edit, reload))
+        .collect::<Vec<_>>();
+    let content = ListContent {
+        loaded: copies.is_some(),
+        empty: "settings.dr_s3_empty",
+        columns: &DR_COPY_COLUMNS,
+        rows: &rows,
+    };
+    let options = ListOptions {
+        embedded: true,
+        ..Default::default()
+    };
+    html! {
+        <div class="rounded-md border border-neutral-300 dark:border-neutral-700">
+            { list_view(locale, content, None, &options) }
+        </div>
+    }
+}
+
+fn render_dr_copy_row(
+    locale: Locale,
+    copy: &S3DisasterRecoveryBackup,
+    passphrase: &UseStateHandle<String>,
+    can_edit: bool,
+    reload: &Callback<()>,
+) -> Row {
+    let path = format!("/disaster-recovery/s3/backups/{}", copy.id);
+    let on_restore = restore_dr_on_click(locale, format!("{path}/restore"), passphrase);
+    let on_delete = delete_on_click(
+        locale,
+        locale.tf("settings.dr_s3_delete_question", &[("name", &copy.id)]),
+        path.clone(),
+        reload.clone(),
+    );
+    Row {
+        key: copy.id.clone(),
+        cells: vec![
+            html! { {&copy.id} },
+            html! { {format_rfc3339(&copy.last_modified)} },
+            html! { {format_bytes(copy.size)} },
+        ],
+        actions: html! {
+            <>
+                <ActionIconButton
+                    variant={ActionVariant::Download}
+                    title={locale.t("backups.download").to_string()}
+                    href={format!("{API_ENDPOINT}{path}/download")}
+                    download={format!("{}.r3bundle", copy.id)}
+                />
+                if can_edit {
+                    <ActionIconButton
+                        variant={ActionVariant::Restore}
+                        title={locale.t("backups.restore").to_string()}
+                        onclick={on_restore}
+                    />
+                    <ActionIconButton
+                        variant={ActionVariant::Delete}
+                        title={locale.t("common.delete").to_string()}
+                        onclick={on_delete}
+                    />
+                }
+            </>
+        },
+    }
+}
+
 fn render_dr_row(
     locale: Locale,
     entry: &DisasterRecoveryBackupEntry,
@@ -1472,35 +1633,11 @@ fn render_dr_row(
         entry.id
     );
 
-    let on_restore = {
-        let id = entry.id.clone();
-        let pass = (**passphrase).clone();
-        Callback::from(move |_: MouseEvent| {
-            let id = id.clone();
-            let pass = pass.clone();
-            let question = locale.t("settings.dr_restore_confirm").to_string();
-            dialog::confirm_then(locale, question, async move {
-                let body = RestoreDisasterRecoveryRequest {
-                    passphrase: if pass.is_empty() { None } else { Some(pass) },
-                };
-                let builder = Request::post(&format!(
-                    "{API_ENDPOINT}/disaster-recovery/backups/{id}/restore"
-                ));
-                match send_json(locale, builder, &body).await {
-                    // The server restarts, so the list is not loaded again.
-                    Ok(()) => {
-                        dialog::message(
-                            locale,
-                            locale.t("settings.dr_restore_success"),
-                            Icon::Success,
-                        )
-                        .await;
-                    }
-                    Err(err) => dialog::message(locale, &err, Icon::Error).await,
-                }
-            });
-        })
-    };
+    let on_restore = restore_dr_on_click(
+        locale,
+        format!("/disaster-recovery/backups/{}/restore", entry.id),
+        passphrase,
+    );
 
     let on_delete = delete_on_click(
         locale,

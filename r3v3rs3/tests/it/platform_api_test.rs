@@ -1209,12 +1209,13 @@ async fn dr_backup_with_s3(addr: SocketAddr, admin: &str) -> anyhow::Result<(u16
     Ok((status, serde_json::from_str(&text)?))
 }
 
-async fn save_s3_target(addr: SocketAddr, admin: &str, endpoint: &str) -> anyhow::Result<()> {
+/// Saves the bucket `target`, an endpoint with a key prefix.
+async fn save_s3_target(addr: SocketAddr, admin: &str, target: (&str, &str)) -> anyhow::Result<()> {
     let mut config = get(addr, "/api/backup-config", admin).await?;
     config["s3"] = json!({
-        "endpoint": endpoint,
+        "endpoint": target.0,
         "region": "us-east-1",
-        "prefix": "",
+        "prefix": target.1,
         "access_key": "AKID",
         "secret_key": "secret",
     });
@@ -1246,7 +1247,8 @@ async fn refuse_the_s3_copy(addr: SocketAddr) -> anyhow::Result<()> {
         .with_status(403)
         .create_async()
         .await;
-    save_s3_target(addr, &admin, &format!("{}/bucket", bucket.url())).await?;
+    let endpoint = format!("{}/bucket", bucket.url());
+    save_s3_target(addr, &admin, (&endpoint, "")).await?;
     let (status, error) = dr_backup_with_s3(addr, &admin).await?;
     refused.assert_async().await;
     assert!(status >= 500, "{status} {error}");
@@ -1271,6 +1273,351 @@ async fn restore_with(
     let request = json!({"passphrase": passphrase});
     let (status, _) = send(addr, Method::POST, path, cookie, Some(request)).await?;
     Ok(status)
+}
+
+const DR_COPIES: &str = "/api/disaster-recovery/s3/backups";
+/// The key prefix of the fake bucket. A real bucket can hold the data of other servers beside it.
+const S3_PREFIX: &str = "team";
+
+fn copy_key(id: &str) -> String {
+    format!("{S3_PREFIX}/disaster-recovery/{id}.r3bundle")
+}
+
+/// The answer of the S3 operation ListObjectsV2 with one object for each `(key, size, time)`.
+fn bucket_list(objects: &[(&str, usize, &str)]) -> String {
+    let contents: String = objects
+        .iter()
+        .map(|(key, size, time)| {
+            format!("<Contents><Key>{key}</Key><LastModified>{time}</LastModified><Size>{size}</Size></Contents>")
+        })
+        .collect();
+    format!("<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>")
+}
+
+/// Serves `objects` as the content of the bucket.
+async fn serve_list(
+    bucket: &mut mockito::ServerGuard,
+    objects: &[(&str, usize, &str)],
+) -> mockito::Mock {
+    bucket
+        .mock("GET", mockito::Matcher::Regex("^/bucket/?$".to_string()))
+        .match_query(mockito::Matcher::UrlEncoded(
+            "list-type".to_string(),
+            "2".to_string(),
+        ))
+        .with_body(bucket_list(objects))
+        .create_async()
+        .await
+}
+
+/// Any request with `method` to the bucket or to one of its objects is an error.
+async fn refuse_requests(bucket: &mut mockito::ServerGuard, method: &str) -> mockito::Mock {
+    bucket
+        .mock(method, mockito::Matcher::Regex("^/bucket".to_string()))
+        .with_status(500)
+        .expect(0)
+        .create_async()
+        .await
+}
+
+async fn use_bucket(
+    addr: SocketAddr,
+    admin: &str,
+    bucket: &mockito::ServerGuard,
+) -> anyhow::Result<()> {
+    let endpoint = format!("{}/bucket", bucket.url());
+    save_s3_target(addr, admin, (&endpoint, S3_PREFIX)).await
+}
+
+/// The id and the bytes of a bundle whose server and disk are gone.
+async fn bundle_of_a_lost_server() -> anyhow::Result<(String, Vec<u8>)> {
+    let dir = TempDir::new("platform-dr-lost")?;
+    let storage = platform_storage(&dir.0).await?;
+    with_admin(&dir.0, storage, async |addr| {
+        let admin = session_cookie(addr, "admin", "admin-secret").await?;
+        dr_backup(addr, &admin).await.map(drop)
+    })
+    .await?;
+    for entry in std::fs::read_dir(dir.0.join("disaster-recovery"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|kind| kind == "r3bundle") {
+            let id = path.file_stem().expect("a file name").to_string_lossy();
+            return Ok((id.into_owned(), std::fs::read(&path)?));
+        }
+    }
+    anyhow::bail!("the server made no bundle")
+}
+
+/// The requirement: the S3 copy exists for the loss of the server. A new server with an empty disk
+/// and the same bucket lists the copy, downloads it unchanged and restores it.
+#[tokio::test]
+async fn a_new_server_restores_the_s3_copy_of_a_lost_one() -> anyhow::Result<()> {
+    let (id, bundle) = bundle_of_a_lost_server().await?;
+    let mut bucket = mockito::Server::new_async().await;
+    let key = copy_key(&id);
+    let _list = serve_list(
+        &mut bucket,
+        &[(&key, bundle.len(), "2026-12-01T10:00:00.000Z")],
+    )
+    .await;
+    let object = bucket
+        .mock("GET", format!("/bucket/{key}").as_str())
+        .with_body(&bundle)
+        .expect(2)
+        .create_async()
+        .await;
+
+    let dir = TempDir::new("platform-dr-new")?;
+    let storage = platform_storage(&dir.0).await?;
+    let requests = with_admin_requests(&dir.0, storage, async |addr| {
+        let admin = session_cookie(addr, "admin", "admin-secret").await?;
+        use_bucket(addr, &admin, &bucket).await?;
+        read_the_copy(addr, &admin, (&id, &bundle)).await?;
+        let path = format!("{DR_COPIES}/{id}/restore");
+        assert_eq!(restore_with(addr, &admin, &path, DR_PASSPHRASE).await?, 200);
+        Ok(())
+    })
+    .await?;
+    object.assert_async().await;
+    assert_eq!(requests, [ProcessRequest::Restart]);
+    assert!(dir.0.join(".disaster-recovery-pending").exists());
+    Ok(())
+}
+
+/// A server without a local backup lists the copy and downloads it unchanged.
+async fn read_the_copy(
+    addr: SocketAddr,
+    admin: &str,
+    (id, bundle): (&str, &[u8]),
+) -> anyhow::Result<()> {
+    assert_eq!(get(addr, DR_BACKUPS, admin).await?, json!([]));
+    let listed = get(addr, DR_COPIES, admin).await?;
+    assert_eq!(listed[0]["id"], id, "{listed}");
+    assert_eq!(listed[0]["size"], bundle.len(), "{listed}");
+    let download = reqwest::Client::new()
+        .get(format!("http://{addr}{DR_COPIES}/{id}/download"))
+        .header("cookie", admin)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(download.bytes().await? == bundle, "the bundle changed");
+    Ok(())
+}
+
+/// The attack: the bucket is outside input, and S3 compares a prefix as plain text. Only the keys
+/// that this server writes are its copies, newest first.
+#[tokio::test]
+async fn only_disaster_recovery_copies_are_listed() -> anyhow::Result<()> {
+    let mut bucket = mockito::Server::new_async().await;
+    let time = "2026-12-01T10:00:00.000Z";
+    let (old, new) = (copy_key("dr-1-old"), copy_key("dr-2-new"));
+    let _list = serve_list(
+        &mut bucket,
+        &[
+            (&old, 10, time),
+            (&new, 20, "2026-12-02T10:00:00.000Z"),
+            ("team/disaster-recovery-old/dr-3-a.r3bundle", 1, time),
+            ("team/disaster-recovery/nested/dr-4-a.r3bundle", 1, time),
+            ("team/disaster-recovery/../dr-5-a.r3bundle", 1, time),
+            ("team/disaster-recovery/...r3bundle", 1, time),
+            ("team/disaster-recovery/a b.r3bundle", 1, time),
+            ("team/disaster-recovery/dr-6-a.sql.gz", 1, time),
+            ("disaster-recovery/dr-7-a.r3bundle", 1, time),
+            ("other/disaster-recovery/dr-8-a.r3bundle", 1, time),
+            ("team/shop/dump.sql.gz", 1, time),
+        ],
+    )
+    .await;
+    let dir = TempDir::new("platform-dr-list")?;
+    let storage = platform_storage(&dir.0).await?;
+    with_admin(&dir.0, storage, async |addr| {
+        let admin = session_cookie(addr, "admin", "admin-secret").await?;
+        use_bucket(addr, &admin, &bucket).await?;
+        let listed = get(addr, DR_COPIES, &admin).await?;
+        let ids: Vec<_> = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|copy| copy["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["dr-2-new", "dr-1-old"], "{listed}");
+        Ok(())
+    })
+    .await
+}
+
+/// The attackers are an account without the admin permission and an id that leaves the directory
+/// of the copies; the mistakes are a missing passphrase and a missing S3 target. None of them may
+/// send a request to the bucket or change the server.
+#[tokio::test]
+async fn refused_s3_copy_requests_never_reach_the_bucket() -> anyhow::Result<()> {
+    let mut bucket = mockito::Server::new_async().await;
+    let read = refuse_requests(&mut bucket, "GET").await;
+    let delete = refuse_requests(&mut bucket, "DELETE").await;
+    let dir = TempDir::new("platform-dr-s3-refused")?;
+    let storage = platform_storage(&dir.0).await?;
+    storage
+        .add_account("editor", "editor-secret", false, Role::Editor)
+        .await?;
+    let requests = with_admin_requests(&dir.0, storage, async |addr| {
+        let admin = session_cookie(addr, "admin", "admin-secret").await?;
+        let (_, text) = send(addr, Method::GET, DR_COPIES, &admin, None).await?;
+        assert!(text.contains("s3_not_configured"), "{text}");
+        use_bucket(addr, &admin, &bucket).await?;
+        refuse_copy_requests(addr, &admin).await
+    })
+    .await?;
+    read.assert_async().await;
+    delete.assert_async().await;
+    assert_eq!(requests, []);
+    assert!(!dir.0.join(".disaster-recovery-pending").exists());
+    Ok(())
+}
+
+async fn refuse_copy_requests(addr: SocketAddr, admin: &str) -> anyhow::Result<()> {
+    let editor = session_cookie(addr, "editor", "editor-secret").await?;
+    let copy = format!("{DR_COPIES}/dr-1-a");
+    let bad = format!("{DR_COPIES}/..%2Fdr-1-a");
+    let pass = Some(json!({"passphrase": DR_PASSPHRASE}));
+    let calls = [
+        (Method::GET, DR_COPIES.to_string(), &*editor, None, 403),
+        (Method::GET, format!("{copy}/download"), &editor, None, 403),
+        (
+            Method::POST,
+            format!("{copy}/restore"),
+            &editor,
+            pass.clone(),
+            403,
+        ),
+        (Method::DELETE, copy.clone(), &editor, None, 403),
+        (Method::GET, format!("{bad}/download"), admin, None, 400),
+        (Method::POST, format!("{bad}/restore"), admin, pass, 400),
+        (Method::DELETE, bad.clone(), admin, None, 400),
+        (
+            Method::POST,
+            format!("{copy}/restore"),
+            admin,
+            Some(json!({})),
+            400,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (method, path, cookie, body, expected) in calls {
+        let (status, text) = send(addr, method.clone(), &path, cookie, body).await?;
+        if status != expected {
+            wrong.push(format!("{method} {path}: {status}, not {expected}: {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// The requirement: a copy that the bucket does not have is not found, although S3 answers the
+/// deletion of a missing object with a success. A wrong passphrase changes nothing.
+#[tokio::test]
+async fn a_missing_or_locked_s3_copy_changes_nothing() -> anyhow::Result<()> {
+    let (id, bundle) = bundle_of_a_lost_server().await?;
+    let mut bucket = mockito::Server::new_async().await;
+    let key = copy_key(&id);
+    let _list = serve_list(
+        &mut bucket,
+        &[(&key, bundle.len(), "2026-12-01T10:00:00.000Z")],
+    )
+    .await;
+    let _object = bucket
+        .mock("GET", format!("/bucket/{key}").as_str())
+        .with_body(&bundle)
+        .create_async()
+        .await;
+    let delete = refuse_requests(&mut bucket, "DELETE").await;
+    let dir = TempDir::new("platform-dr-s3-missing")?;
+    let storage = platform_storage(&dir.0).await?;
+    let requests = with_admin_requests(&dir.0, storage, async |addr| {
+        let admin = session_cookie(addr, "admin", "admin-secret").await?;
+        use_bucket(addr, &admin, &bucket).await?;
+        let missing = format!("{DR_COPIES}/dr-9-gone");
+        let (status, text) = send(addr, Method::DELETE, &missing, &admin, None).await?;
+        assert_eq!(status, 404, "{text}");
+        let restore = format!("{missing}/restore");
+        assert_eq!(
+            restore_with(addr, &admin, &restore, DR_PASSPHRASE).await?,
+            404
+        );
+        let restore = format!("{DR_COPIES}/{id}/restore");
+        assert_eq!(restore_with(addr, &admin, &restore, "wrong").await?, 400);
+        Ok(())
+    })
+    .await?;
+    delete.assert_async().await;
+    assert_eq!(requests, []);
+    assert!(!dir.0.join(".disaster-recovery-pending").exists());
+    Ok(())
+}
+
+/// The state `s3_replicated` of each local backup.
+async fn replicated(addr: SocketAddr, admin: &str) -> anyhow::Result<Vec<Value>> {
+    let listed = get(addr, DR_BACKUPS, admin).await?;
+    Ok(listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| entry["s3_replicated"].clone())
+        .collect())
+}
+
+/// The decision of the operator: the local backup and its S3 copy are deleted one by one, so a
+/// mistake never removes both. A backup without its copy says so.
+#[tokio::test]
+async fn a_backup_and_its_s3_copy_are_deleted_one_by_one() -> anyhow::Result<()> {
+    let dir = TempDir::new("platform-dr-s3-delete")?;
+    let storage = platform_storage(&dir.0).await?;
+    with_admin(&dir.0, storage, delete_one_by_one).await
+}
+
+async fn delete_one_by_one(addr: SocketAddr) -> anyhow::Result<()> {
+    let admin = session_cookie(addr, "admin", "admin-secret").await?;
+    let mut bucket = mockito::Server::new_async().await;
+    let _put = bucket
+        .mock("PUT", mockito::Matcher::Any)
+        .create_async()
+        .await;
+    use_bucket(addr, &admin, &bucket).await?;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (status, entry) = dr_backup_with_s3(addr, &admin).await?;
+        assert_eq!(status, 200, "{entry}");
+        ids.push(entry["id"].as_str().expect("an id").to_string());
+    }
+    let keys: Vec<_> = ids.iter().map(|id| copy_key(id)).collect();
+    let time = "2026-12-01T10:00:00.000Z";
+    let _list = serve_list(&mut bucket, &[(&keys[0], 1, time), (&keys[1], 1, time)]).await;
+    let kept = bucket
+        .mock("DELETE", format!("/bucket/{}", keys[0]).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let deleted = bucket
+        .mock("DELETE", format!("/bucket/{}", keys[1]).as_str())
+        .with_status(204)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let local = format!("{DR_BACKUPS}/{}", ids[0]);
+    let (status, text) = send(addr, Method::DELETE, &local, &admin, None).await?;
+    assert_eq!(status, 200, "{text}");
+    kept.assert_async().await;
+    assert_eq!(replicated(addr, &admin).await?, [json!(true)]);
+
+    let copy = format!("{DR_COPIES}/{}", ids[1]);
+    let (status, text) = send(addr, Method::DELETE, &copy, &admin, None).await?;
+    assert_eq!(status, 200, "{text}");
+    deleted.assert_async().await;
+    assert_eq!(replicated(addr, &admin).await?, [json!(false)]);
+    let path = "/api/audit?action=delete_s3_disaster_recovery_backup";
+    let audit = get(addr, path, &admin).await?;
+    assert!(audit.to_string().contains(&ids[1]), "{audit}");
+    Ok(())
 }
 
 /// The requirement: a refused restore leaves the running server as it was. The attacker is an

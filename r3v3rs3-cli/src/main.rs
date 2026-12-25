@@ -881,6 +881,24 @@ pub enum DrCommand {
         #[arg(long)]
         passphrase: String,
     },
+    /// Lists the copies of disaster recovery snapshots in the S3 bucket.
+    ListS3,
+    /// Downloads the S3 copy of a disaster recovery snapshot (.r3bundle) to disk.
+    DownloadS3 {
+        backup_id: String,
+        /// Path to save the downloaded bundle file.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Restores the S3 copy of a disaster recovery snapshot by backup ID.
+    RestoreS3 {
+        backup_id: String,
+        /// Passphrase that decrypts the disaster recovery bundle.
+        #[arg(long)]
+        passphrase: String,
+    },
+    /// Deletes the S3 copy of a disaster recovery snapshot; the snapshot on the server stays.
+    DeleteS3 { backup_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2574,6 +2592,16 @@ async fn run_dr(api: &api_client::ApiClient, cmd: DrCommand) -> anyhow::Result<(
         DrCommand::RestoreUpload { file, passphrase } => {
             api.restore_dr_file(&file, Some(&passphrase)).await
         }
+        DrCommand::ListS3 => api.list_s3_dr_backups().await,
+        DrCommand::DownloadS3 { backup_id, output } => {
+            api.download_s3_dr_backup(&backup_id, output.as_deref())
+                .await
+        }
+        DrCommand::RestoreS3 {
+            backup_id,
+            passphrase,
+        } => api.restore_s3_dr_backup(&backup_id, &passphrase).await,
+        DrCommand::DeleteS3 { backup_id } => api.delete_s3_dr_backup(&backup_id).await,
     }
 }
 
@@ -3368,9 +3396,10 @@ mod tests {
     /// instead of sending a request the server must reject.
     #[test]
     fn dr_commands_require_a_passphrase() {
-        let commands: [&[&str]; 3] = [
+        let commands: [&[&str]; 4] = [
             &["dr", "create"],
             &["dr", "restore", "abc"],
+            &["dr", "restore-s3", "abc"],
             &["dr", "restore-upload", "--file", "b.r3bundle"],
         ];
         for command in commands {

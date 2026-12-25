@@ -301,6 +301,18 @@ pub(crate) async fn download_to_file(
     write_body(response.into_body(), dest, room).await
 }
 
+/// Deletes the object with the full key `key`, prefix included. S3 also answers a success when
+/// there is no such object.
+pub(crate) async fn delete_object(
+    client: &HttpClient,
+    config: &S3Config,
+    key: &str,
+) -> anyhow::Result<()> {
+    let object = ObjectUrl::new(config, key)?;
+    let request = object.signed(config, (Method::DELETE, ""), Bytes::new())?;
+    send(client, request).await.map(|_| ())
+}
+
 /// Refuses an object whose announced length does not fit the room of the disk, before any of
 /// it is written. The room is counted again while the body arrives.
 fn check_length(
@@ -450,7 +462,7 @@ fn list_query_prefix(config: &S3Config, filter: &str) -> String {
 }
 
 /// The full key of the object that r3v3rs3 stores as `name` under the configured prefix.
-fn object_key(config: &S3Config, name: &str) -> String {
+pub(super) fn object_key(config: &S3Config, name: &str) -> String {
     match config.prefix.trim_matches('/') {
         "" => name.to_string(),
         prefix => format!("{prefix}/{name}"),

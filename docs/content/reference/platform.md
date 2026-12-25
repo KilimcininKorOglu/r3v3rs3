@@ -1137,6 +1137,7 @@ The **Backups** page (`/backups`) provides a centralized management console for 
 #### 2. Platform Disaster Recovery (.r3bundle)
 - **Encrypted Platform Snapshots**: Create single-bundle encrypted snapshots (`.r3bundle`) containing `r3v3rs3.db`, the master encryption keys (`r3v3rs3.key`, and the previous key and the key of an unfinished rotation when they exist), cluster sealing keys, TLS certificates, accounts, and application manifests with AES-256-GCM.
 - **Remote S3 Replication**: Automatically upload disaster recovery snapshots to remote S3 cloud storage configured in backup settings.
+- **Copies in S3**: List, download, restore, or delete the bundles in the S3 bucket, also after the loss of the server that made them. Deleting a local snapshot keeps its S3 copy.
 - **Local Backups on Request**: The bundle leaves out the database and volume backups on the server, so they are lost with its disk. Check **Include the database and volume backups on this server** to add them, or configure a remote backup target. See [Configuration and Storage](@/reference/storage.md).
 - **Snapshot Management Table**: View snapshot ID, timestamp, size, included file count, S3 replication status badge, and execute download, in-place restore, or deletion using standard action icons.
 - **Upload & Restore**: Restore a complete platform state by uploading an `.r3bundle` archive with its required decryption passphrase. After every restore the server restarts itself to load the restored state.

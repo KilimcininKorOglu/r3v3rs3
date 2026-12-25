@@ -80,6 +80,7 @@ Open the **Backups** page (`/backups`) and select the **Platform Disaster Recove
 - Click **Create Encrypted Snapshot** to create a point-in-time `.r3bundle`.
 - Download, restore, or delete existing snapshots from the table using action icon buttons.
 - Click **Upload & Restore .r3bundle** to upload an existing bundle file and restore the entire server state with confirmation.
+- The **Copies in S3** card lists the bundles in the S3 bucket of the backup settings, also when this server has no local copy of them. Download, restore, or delete a copy there. The card appears when the backup settings name an S3 bucket.
 
 ### Remote Administration CLI
 
@@ -103,7 +104,17 @@ $ r3 dr download <id> -o backup.r3bundle
 
 # Restore directly from a local bundle file
 $ r3 dr restore-upload -f backup.r3bundle --passphrase "my-secret-passphrase"
+
+# List the copies in the S3 bucket
+$ r3 dr list-s3
+
+# Download, restore or delete a copy in the S3 bucket
+$ r3 dr download-s3 <id> -o backup.r3bundle
+$ r3 dr restore-s3 <id> --passphrase "my-secret-passphrase"
+$ r3 dr delete-s3 <id>
 ```
+
+`r3 dr delete` deletes only the bundle on the server and keeps its S3 copy. `r3 dr delete-s3` deletes only the S3 copy. The server never deletes old S3 copies on its own.
 
 ### CLI (Single-Command Restoration on a New Server)
 
@@ -123,6 +134,8 @@ $ sudo chown -R r3v3rs3:r3v3rs3 /etc/r3v3rs3
 $ sudo systemctl start r3-server
 ```
 
+Without a bundle file, restore from the S3 bucket instead: start the new server, turn on the deployment platform, save the same S3 bucket and prefix in the backup settings, then restore the copy from the **Copies in S3** card or with `r3 dr restore-s3`. You need the passphrase of the bundle. The server answers a download or a restore only after it has the whole copy from S3. When a proxy serves the panel, set its **Request Timeout (Seconds)** higher than this takes, or use the address of the panel directly; the default is 60 seconds.
+
 To create a disaster recovery backup via CLI:
 
 ```bash
@@ -137,9 +150,15 @@ The server can keep running. Without `--output` the bundle goes to the `disaster
 - `GET /api/disaster-recovery/backups`: Lists all disaster recovery snapshots with sizes, timestamps, and S3 status.
 - `POST /api/disaster-recovery/backups`: Creates a new encrypted snapshot with the required passphrase and optional S3 replication.
 - `GET /api/disaster-recovery/backups/{id}/download`: Downloads the `.r3bundle` file.
-- `DELETE /api/disaster-recovery/backups/{id}`: Deletes a disaster recovery backup.
+- `DELETE /api/disaster-recovery/backups/{id}`: Deletes a disaster recovery backup on the server. Its S3 copy stays.
 - `POST /api/disaster-recovery/backups/{id}/restore`: Restores from a stored snapshot ID, then the server restarts itself.
 - `POST /api/disaster-recovery/restore-upload`: Restores from an uploaded `.r3bundle` payload with `X-Passphrase` header, then the server restarts itself.
+- `GET /api/disaster-recovery/s3/backups`: Lists the copies in the S3 bucket, newest first.
+- `GET /api/disaster-recovery/s3/backups/{id}/download`: Downloads a copy from the S3 bucket.
+- `POST /api/disaster-recovery/s3/backups/{id}/restore`: Restores from a copy in the S3 bucket, then the server restarts itself.
+- `DELETE /api/disaster-recovery/s3/backups/{id}`: Deletes a copy in the S3 bucket. The bundle on the server stays.
+
+The S3 routes need the deployment platform and an S3 target in the backup settings.
 
 
 ## Stored data

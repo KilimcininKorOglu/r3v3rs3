@@ -2037,12 +2037,21 @@ async fn assert_mcp_databases(
             .map(|e| e.to_string());
         assert_not_found(name, &err.unwrap_or_default());
     }
-    // Without S3 settings both S3 calls are refused (`S3NotConfigured`).
+    // Without S3 settings every S3 call is refused (`S3NotConfigured`).
     let s3_calls = [
         ("list_s3_database_backups", json!({})),
         (
             "restore_s3_database_backup",
             json!({ "request": { "key": "x.sql.gz" } }),
+        ),
+        ("list_s3_disaster_recovery_backups", json!({})),
+        (
+            "restore_s3_disaster_recovery_backup",
+            json!({ "backup_id": "dr-1-a", "passphrase": "p" }),
+        ),
+        (
+            "delete_s3_disaster_recovery_backup",
+            json!({ "backup_id": "dr-1-a" }),
         ),
     ];
     for (name, args) in s3_calls {
@@ -2077,9 +2086,13 @@ async fn assert_cli_databases(binary: &Path, addr: &SocketAddr, token: &str) -> 
         let out = run_client(binary, addr, token, args).await?;
         assert_not_found(&args.join(" "), &String::from_utf8_lossy(&out.stderr));
     }
-    let s3_calls: [&[&str]; 2] = [
+    let s3_calls: [&[&str]; 6] = [
         &["backup", "list-s3"],
         &["backup", "restore-s3", "x.sql.gz"],
+        &["dr", "list-s3"],
+        &["dr", "download-s3", "dr-1-a"],
+        &["dr", "restore-s3", "dr-1-a", "--passphrase", "p"],
+        &["dr", "delete-s3", "dr-1-a"],
     ];
     for args in s3_calls {
         let out = run_client(binary, addr, token, args).await?;
@@ -2110,6 +2123,34 @@ async fn assert_engine_refresh_needs_edit(
     Ok(())
 }
 
+/// A token with only the read scope must not replace the server state or delete a remote copy,
+/// although its account is an admin.
+async fn assert_s3_copy_changes_need_edit(
+    addr: &SocketAddr,
+    read_token: &str,
+) -> anyhow::Result<()> {
+    let client = mcp_client(*addr, read_token).await?;
+    let calls = [
+        (
+            "restore_s3_disaster_recovery_backup",
+            json!({ "backup_id": "dr-1-a", "passphrase": "p" }),
+        ),
+        (
+            "delete_s3_disaster_recovery_backup",
+            json!({ "backup_id": "dr-1-a" }),
+        ),
+    ];
+    for (name, args) in calls {
+        let err = mcp_call(&client, name, args).await.err();
+        let err = err.map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            err.contains("scope") && !err.contains("tool not found"),
+            "{name}: {err}"
+        );
+    }
+    Ok(())
+}
+
 /// Database and backup operations are reachable from MCP and the CLI.
 #[tokio::test]
 async fn the_database_operations_are_reachable_from_mcp_and_the_cli() -> anyhow::Result<()> {
@@ -2123,6 +2164,7 @@ async fn the_database_operations_are_reachable_from_mcp_and_the_cli() -> anyhow:
         let binary = client_binary()?;
         assert_cli_databases(&binary, &addr, &token).await?;
         let read_token = access_token_with_scope(&addr, "read").await?;
+        assert_s3_copy_changes_need_edit(&addr, &read_token).await?;
         assert_engine_refresh_needs_edit(&binary, &addr, &read_token).await
     })
     .await
@@ -4716,6 +4758,7 @@ const OPERATIONS_WITHOUT_TOOL: &[&str] = &[
     "download_database_backup",
     "download_disaster_recovery_backup",
     "download_s3_database_backup",
+    "download_s3_disaster_recovery_backup",
     "download_volume_backup",
     "export_volume_archive",
     "get_oauth_authorization_server_metadata",
@@ -4959,6 +5002,7 @@ async fn needed_arguments_are_required_in_the_schema() -> anyhow::Result<()> {
         let expected = [
             ("create_disaster_recovery_backup", "passphrase"),
             ("restore_disaster_recovery_backup", "passphrase"),
+            ("restore_s3_disaster_recovery_backup", "passphrase"),
             ("create_git_connection", "client_secret"),
             ("create_registry", "password"),
         ];
