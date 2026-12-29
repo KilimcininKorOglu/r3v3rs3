@@ -38,6 +38,11 @@ use oidc::OidcAuthenticator;
 use session::SessionAuthenticator;
 pub use session::SessionService;
 
+/// The `WWW-Authenticate` challenge of a sign-in with a form and a cookie. Every 401 answer needs a
+/// challenge (RFC 9110 section 11.6.1), but no registered scheme names this sign-in. `Basic` would
+/// open the password dialog of the browser.
+const COOKIE_CHALLENGE: HeaderValue = HeaderValue::from_static("Cookie realm=\"r3v3rs3\"");
+
 /// Strips internal proxy authentication cookies so upstream servers never receive them.
 pub(crate) fn remove_auth_cookies(headers: &mut HeaderMap) {
     oidc::remove_oidc_cookie(headers);

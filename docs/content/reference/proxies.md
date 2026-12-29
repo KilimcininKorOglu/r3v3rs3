@@ -767,7 +767,7 @@ routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:9000/" }] }]
 Clients sign in with an r3v3rs3 panel account, the same account that you use for the admin panel. Use it to protect a web application that has no authentication of its own.
 
 - A `GET` or `HEAD` request without a session receives `302 Found` to the sign-in page. After the sign-in, r3v3rs3 redirects the browser back to the requested path.
-- Other requests without a session receive `401 Unauthorized`.
+- Other requests without a session receive `401 Unauthorized` with `WWW-Authenticate: Cookie realm="r3v3rs3"`. The header tells a client that the sign-in uses a cookie, and a browser opens no login dialog for it. A failed sign-in and an OIDC route give the same header.
 
 Each route with this authentication serves these endpoints below its path. For the route `/`, the sign-in page is `/.r3v3rs3/auth/login`. For the route `/admin`, it is `/admin/.r3v3rs3/auth/login`.
 

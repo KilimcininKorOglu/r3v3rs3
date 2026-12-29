@@ -2,7 +2,7 @@ use super::super::cookie::{cookie_values, remove_cookie};
 use super::super::origin;
 use super::super::page::PagePreferences;
 use super::session::{ENDPOINT_PREFIX, safe_redirect};
-use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
+use super::{AuthContext, AuthRejection, COOKIE_CHALLENGE, cross_origin_rejected, verify_origin};
 use crate::hyper_tls::client::HttpsConnector;
 use crate::security::login_attempts::retry_after_seconds;
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
@@ -15,7 +15,7 @@ use hyper::{
     body::Body,
     header::{
         ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, HeaderValue,
-        LOCATION, PRAGMA, RETRY_AFTER, SET_COOKIE,
+        LOCATION, PRAGMA, RETRY_AFTER, SET_COOKIE, WWW_AUTHENTICATE,
     },
 };
 use hyper_util::{
@@ -894,7 +894,9 @@ fn query_redirect<B>(req: &Request<B>) -> String {
 
 fn sign_in_required<B>(req: &Request<B>, ctx: &AuthContext<'_>) -> Response<Full<Bytes>> {
     if ![Method::GET, Method::HEAD].contains(req.method()) {
-        return text_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
+        let mut res = text_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
+        res.headers_mut().insert(WWW_AUTHENTICATE, COOKIE_CHALLENGE);
+        return res;
     }
     let target = req.uri().path_and_query().map_or("/", |t| t.as_str());
     let redirect: String = form_urlencoded::byte_serialize(target.as_bytes()).collect();

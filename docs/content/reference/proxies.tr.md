@@ -767,7 +767,7 @@ routes = [{ path = "/", servers = [{ url = "http://127.0.0.1:9000/" }] }]
 İstemciler, yönetim panelinde kullandığınız r3v3rs3 hesaplarıyla giriş yapar. Kendi kimlik doğrulaması olmayan bir web uygulamasını korumak için bu yöntemi kullanabilirsiniz.
 
 - Oturumu olmayan `GET` ve `HEAD` istekleri `302 Found` ile giriş sayfasına yönlendirilir. Giriş yapıldıktan sonra r3v3rs3 tarayıcıyı ilk istenen yola geri gönderir.
-- Oturumu olmayan diğer istekler `401 Unauthorized` alır.
+- Oturumu olmayan diğer istekler `WWW-Authenticate: Cookie realm="r3v3rs3"` ile birlikte `401 Unauthorized` alır. Bu header, girişin cookie ile yapıldığını bildirir ve tarayıcıda giriş penceresi açmaz. Başarısız bir giriş denemesi ve OIDC ile korunan bir route da aynı header'ı döner.
 
 Bu kimlik doğrulamayı kullanan her route, kendi yolunun altında şu endpoint'leri sunar. `/` route'unun giriş sayfası `/.r3v3rs3/auth/login` adresindedir. `/admin` route'unda bu adres `/admin/.r3v3rs3/auth/login` olur.
 

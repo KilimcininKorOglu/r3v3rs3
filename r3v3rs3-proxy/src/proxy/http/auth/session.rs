@@ -1,6 +1,6 @@
 use super::super::cookie::{cookie_values, remove_cookie};
 use super::super::page::PagePreferences;
-use super::{AuthContext, AuthRejection, cross_origin_rejected, verify_origin};
+use super::{AuthContext, AuthRejection, COOKIE_CHALLENGE, cross_origin_rejected, verify_origin};
 use crate::accounts::AccountDirectory;
 use crate::config::storage::Storage;
 use crate::security::ban::{SharedIpBans, ban_wait};
@@ -16,7 +16,7 @@ use hyper::{
     body::Body,
     header::{
         ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderMap, HeaderName,
-        HeaderValue, LOCATION, PRAGMA, REFERRER_POLICY, RETRY_AFTER, SET_COOKIE,
+        HeaderValue, LOCATION, PRAGMA, REFERRER_POLICY, RETRY_AFTER, SET_COOKIE, WWW_AUTHENTICATE,
     },
 };
 use r3v3rs3_api::{
@@ -876,6 +876,9 @@ fn response(status: StatusCode, body: Bytes, content_type: &'static str) -> Resp
     let headers = res.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if status == StatusCode::UNAUTHORIZED {
+        headers.insert(WWW_AUTHENTICATE, COOKIE_CHALLENGE);
+    }
     res
 }
 

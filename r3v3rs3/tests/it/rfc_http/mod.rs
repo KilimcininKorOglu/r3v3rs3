@@ -19,6 +19,7 @@ use tokio::{
 };
 
 mod cached_error;
+mod challenge;
 mod error_page_body;
 mod head;
 mod host_header;
