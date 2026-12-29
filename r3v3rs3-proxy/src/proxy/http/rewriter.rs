@@ -252,6 +252,16 @@ const CONNECTION_HEADERS: [HeaderName; 6] = [
     UPGRADE,
 ];
 
+/// True for header fields that an HTTP/3 message must not have: a field of one connection, or a
+/// `TE` with another value than `trailers` (RFC 9114 section 4.2).
+pub fn has_connection_headers(headers: &HeaderMap) -> bool {
+    let mut te = headers.get_all(TE).iter();
+    te.any(|value| !value.as_bytes().eq_ignore_ascii_case(b"trailers"))
+        || headers
+            .keys()
+            .any(|name| *name != TE && CONNECTION_HEADERS.contains(name))
+}
+
 /// Removes the header fields that belong to the connection of the upstream server. An answer that
 /// switches the protocol keeps them, because the upgraded connection goes on to the client.
 fn remove_connection_headers<B>(res: &mut Response<B>) {

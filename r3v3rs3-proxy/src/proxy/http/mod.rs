@@ -2227,7 +2227,14 @@ where
     <T as BidiStream<Bytes>>::RecvStream: Send + Sync,
     <T as BidiStream<Bytes>>::SendStream: Send + 'static,
 {
-    let (mut send, recv) = stream.split();
+    let (mut send, mut recv) = stream.split();
+    if rewriter::has_connection_headers(req.headers()) {
+        // A malformed request is a stream error, and the connection goes on (RFC 9114 section
+        // 4.1.2).
+        send.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+        recv.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+        return Ok(());
+    }
     let sent = send_answer::<T>(req, recv, &mut send, shared_cache, ctx).await;
     if sent.is_err() {
         // The code of an abandoned response (RFC 9114 section 4.1.1).
