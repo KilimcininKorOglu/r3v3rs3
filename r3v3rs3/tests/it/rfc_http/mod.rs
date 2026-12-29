@@ -19,6 +19,7 @@ mod error_page_body;
 mod host_header;
 mod response_headers;
 mod target;
+mod vary;
 
 /// The longest time that one answer may take.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);

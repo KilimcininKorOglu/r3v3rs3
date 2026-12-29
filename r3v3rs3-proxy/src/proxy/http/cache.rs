@@ -344,7 +344,7 @@ impl CachedResponse {
         self.head
             .vary
             .iter()
-            .all(|(name, value)| request.get(name) == value.as_ref())
+            .all(|(name, value)| field_value(request, name) == *value)
     }
 
     /// The response in the form that the store keeps. `None` when a header value is not text.
@@ -1133,10 +1133,22 @@ fn vary_values(
                 return None;
             }
             let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-            let value = request.get(&name).cloned();
+            let value = field_value(request, &name);
             Some((name, value))
         })
         .collect()
+}
+
+/// The value of a header field: its lines joined with a comma (RFC 9110 section 5.3), or `None`
+/// without a line.
+fn field_value(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
+    let lines = headers.get_all(name).iter().map(HeaderValue::as_bytes);
+    let lines = lines.collect::<Vec<_>>();
+    if lines.is_empty() {
+        return None;
+    }
+    // The lines are valid header values, so the joined value is valid too.
+    HeaderValue::from_bytes(&lines.join(&b", "[..])).ok()
 }
 
 fn is_not_modified(request: &HeaderMap, stored: &HeaderMap) -> bool {
