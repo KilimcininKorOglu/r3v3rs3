@@ -2,7 +2,7 @@
 //! request target had.
 
 use hyper::{
-    Request, Version,
+    HeaderMap, Request, Version,
     header::{HOST, HeaderValue},
     http::uri::Authority,
 };
@@ -11,15 +11,21 @@ use hyper::{
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidHost;
 
-/// Writes the authority of the request target into the `Host` header, so every reader of the
-/// header sees the host that the client asks for. The authority wins over the header (RFC 9112
-/// section 3.2.2), and an HTTP/2 request with two different hosts is malformed (RFC 9113 section
-/// 8.3.1). An error leaves the request unchanged.
+/// Checks the host of the request (RFC 9112 section 3.2) and writes the authority of the request
+/// target into the `Host` header, so every reader of the header sees the host that the client
+/// asks for. The authority wins over the header (RFC 9112 section 3.2.2), and an HTTP/2 request
+/// with two different hosts is malformed (RFC 9113 section 8.3.1). An error leaves the request
+/// unchanged.
 pub fn normalize_host<B>(req: &mut Request<B>) -> Result<(), InvalidHost> {
+    let header = host_header(req.headers())?;
+    if header.is_none() && !may_omit_host(req) {
+        return Err(InvalidHost);
+    }
     let Some(authority) = req.uri().authority() else {
         return Ok(());
     };
-    if req.version() == Version::HTTP_2 && names_another_host(req, authority) {
+    let differs = header.is_some_and(|header| names_another_host(req, authority, &header));
+    if !is_host_and_port(authority) || (req.version() == Version::HTTP_2 && differs) {
         return Err(InvalidHost);
     }
     let host = HeaderValue::from_str(authority.as_str()).map_err(|_| InvalidHost)?;
@@ -27,16 +33,47 @@ pub fn normalize_host<B>(req: &mut Request<B>) -> Result<(), InvalidHost> {
     Ok(())
 }
 
-fn names_another_host<B>(req: &Request<B>, authority: &Authority) -> bool {
+/// HTTP/1.1 requires the header in every request, and HTTP/1.0 does not know it. A later version
+/// may name the host in the request target alone.
+fn may_omit_host<B>(req: &Request<B>) -> bool {
+    match req.version() {
+        Version::HTTP_11 => false,
+        version => version < Version::HTTP_11 || req.uri().authority().is_some(),
+    }
+}
+
+/// The value of the only `Host` line, or `None` without one.
+fn host_header(headers: &HeaderMap) -> Result<Option<Authority>, InvalidHost> {
+    let mut lines = headers.get_all(HOST).iter();
+    let Some(line) = lines.next() else {
+        return Ok(None);
+    };
+    let host = Authority::try_from(line.as_bytes()).map_err(|_| InvalidHost)?;
+    if lines.next().is_some() || !is_host_and_port(&host) {
+        return Err(InvalidHost);
+    }
+    Ok(Some(host))
+}
+
+/// True for `uri-host [ ":" port ]` (RFC 9110 section 7.2), where the port may be empty (RFC 3986
+/// section 3.2.3). A client reads the part after `@` as the host, so a redirect built from
+/// `example.com@evil.example` would leave the proxy.
+fn is_host_and_port(authority: &Authority) -> bool {
+    let host = authority.host();
+    let Some(port) = authority.as_str().strip_prefix(host) else {
+        return false;
+    };
+    let digits = port.strip_prefix(':').unwrap_or(port);
+    let is_port = digits.bytes().all(|byte| byte.is_ascii_digit());
+    !host.is_empty() && is_port && (port.is_empty() || port.starts_with(':'))
+}
+
+fn names_another_host<B>(req: &Request<B>, authority: &Authority, header: &Authority) -> bool {
     let default_port = match req.uri().scheme_str() {
         Some("https") => 443,
         _ => 80,
     };
-    let expected = host_and_port(authority, default_port);
-    req.headers().get_all(HOST).iter().any(|host| {
-        let host = Authority::try_from(host.as_bytes());
-        !host.is_ok_and(|host| host_and_port(&host, default_port) == expected)
-    })
+    host_and_port(authority, default_port) != host_and_port(header, default_port)
 }
 
 /// The parts that name the server, without the differences that mean nothing (RFC 9110 section
@@ -46,4 +83,36 @@ fn host_and_port(authority: &Authority, default_port: u16) -> (String, u16) {
         authority.host().to_ascii_lowercase(),
         authority.port_u16().unwrap_or(default_port),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 9110 section 7.2: `Host = uri-host [ ":" port ]`, so userinfo is never valid. The
+    /// forged values are the ones that passed the host check of a redirect: the name before
+    /// `@` is a virtual host or an IP address, and the client goes to the name after it.
+    #[test]
+    fn a_host_with_userinfo_is_invalid() {
+        let with_host = |host: &str| {
+            let mut req = Request::builder().header(HOST, host).body(()).unwrap();
+            normalize_host(&mut req)
+        };
+        assert_eq!(with_host("example.com@evil.example"), Err(InvalidHost));
+        assert_eq!(with_host("127.0.0.1:443@evil.example"), Err(InvalidHost));
+        assert_eq!(with_host("user:secret@example.com"), Err(InvalidHost));
+        assert_eq!(with_host("example.com"), Ok(()));
+        assert_eq!(with_host("example.com:8443"), Ok(()));
+        assert_eq!(with_host("[::1]:8443"), Ok(()));
+        // The authority of an HTTP/2 request or of an absolute request target.
+        let with_uri = |uri: &str| {
+            let request = Request::builder().version(Version::HTTP_2).uri(uri);
+            normalize_host(&mut request.body(()).unwrap())
+        };
+        assert_eq!(
+            with_uri("https://example.com@evil.example/"),
+            Err(InvalidHost)
+        );
+        assert_eq!(with_uri("https://example.com:8443/a@b"), Ok(()));
+    }
 }

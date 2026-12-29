@@ -86,7 +86,7 @@ curl -X POST http://localhost:8080/api/proxies/dry-run \
 
 r3v3rs3 routes a request by the host of its target. An HTTP/2 or HTTP/3 request names it in `:authority`, and an HTTP/1.1 request can carry a complete URL. This host wins over the `Host` header, and the header gets its value. A request without a host in its target is routed by the `Host` header. An HTTP/2 request whose `Host` header names another host than `:authority` gets `400 Bad Request`.
 
-A request whose `Host` header holds a user name or a password, for example `Host: example.com@other.example`, gets `400 Bad Request` on every HTTP port and reaches no route and no redirect. The header is a host name and an optional port only, and a browser would read the part after `@` as the host of a redirect.
+A request without one valid host gets `400 Bad Request` on every HTTP port and reaches no route and no redirect. This covers an HTTP/1.1 request without a `Host` header, a request with more than one `Host` header, and a value that is not a host name with an optional port. The value also holds no user name and no password, for example `Host: example.com@other.example`, because a browser would read the part after `@` as the host of a redirect.
 
 ## Main Domain
 

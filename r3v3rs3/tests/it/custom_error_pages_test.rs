@@ -118,10 +118,10 @@ async fn test_custom_error_page_escapes_host_xss() -> anyhow::Result<()> {
             .header("Host", xss_host)
             .send()
             .await?;
-        assert_eq!(res.status(), 404);
+        // RFC 9112 section 3.2: a server answers an invalid `Host` with 400.
+        assert_eq!(res.status(), 400);
         let text = res.text().await?;
         assert!(!text.contains("<script>"));
-        assert!(text.contains("&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;"));
         Ok(())
     })
     .await

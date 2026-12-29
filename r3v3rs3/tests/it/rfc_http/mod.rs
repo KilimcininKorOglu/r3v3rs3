@@ -15,6 +15,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+mod host_header;
 mod target;
 
 /// The longest time that one answer may take.
