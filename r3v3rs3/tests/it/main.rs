@@ -40,6 +40,7 @@ mod concurrency_limit_test;
 mod config_backup_test;
 mod config_test;
 mod control_socket_test;
+mod cookie_test;
 mod ct_monitor_test;
 mod custom_error_pages_test;
 mod discovery_docker_test;

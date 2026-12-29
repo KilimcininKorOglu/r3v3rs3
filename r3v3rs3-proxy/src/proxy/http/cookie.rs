@@ -51,6 +51,21 @@ pub fn cookie_values<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator
         .filter_map(|(_, value)| std::str::from_utf8(value).ok())
 }
 
+/// Joins the `Cookie` headers into one header in their order. An HTTP/2 or HTTP/3 client may split
+/// its cookies into several headers, and a server that reads HTTP/1.1 expects one (RFC 9113 section
+/// 8.2.3, RFC 9114 section 4.2.1).
+pub fn join_cookie_headers(headers: &mut HeaderMap) {
+    let lines = headers.get_all(COOKIE).iter().map(HeaderValue::as_bytes);
+    let lines = lines.collect::<Vec<_>>();
+    if lines.len() < 2 {
+        return;
+    }
+    // The parts are valid header values, so the joined value is valid too.
+    if let Ok(joined) = HeaderValue::from_bytes(&join_cookie_parts(&lines)) {
+        headers.insert(COOKIE, joined);
+    }
+}
+
 /// Removes the cookie from the `Cookie` headers, so the upstream server does not receive it.
 pub fn remove_cookie(headers: &mut HeaderMap, name: &str) {
     let values = headers
@@ -75,23 +90,22 @@ fn join_cookie_parts(parts: &[&[u8]]) -> Vec<u8> {
     joined
 }
 
-/// Returns the `Cookie` header value without the cookie, or `None` when no cookie is left. A
-/// header with non-ASCII bytes in other cookies keeps those cookies intact.
+/// Returns the `Cookie` header value without the cookie, or `None` when no cookie is left. A value
+/// that does not hold the cookie stays unchanged. A header with non-ASCII bytes in other cookies
+/// keeps those cookies intact.
 fn without_cookie(value: &HeaderValue, name: &str) -> Option<HeaderValue> {
-    let name_bytes = name.as_bytes();
-    let mut remaining: Vec<&[u8]> = Vec::new();
-    for part in value.as_bytes().split(|&b| b == b';') {
-        let trimmed = trim_ascii(part);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((k, _)) = split_cookie_pair(trimmed)
-            && k == name_bytes
-        {
-            continue;
-        }
-        remaining.push(trimmed);
+    let is_named = |part: &&[u8]| {
+        split_cookie_pair(part).is_some_and(|(pair_name, _)| pair_name == name.as_bytes())
+    };
+    let parts = || value.as_bytes().split(|&b| b == b';');
+    if !parts().any(|part| is_named(&part)) {
+        return Some(value.clone());
     }
+    let remaining = parts()
+        .filter(|part| !is_named(part))
+        .map(trim_ascii)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
     if remaining.is_empty() {
         return None;
     }

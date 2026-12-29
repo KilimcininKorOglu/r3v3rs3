@@ -1486,6 +1486,7 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     normalize_request_path(&mut req);
+    cookie::join_cookie_headers(req.headers_mut());
     if let Some(early_resp) = refuse_early(&mut req, info) {
         return (
             ProxiedRequest::Respond(early_resp),
