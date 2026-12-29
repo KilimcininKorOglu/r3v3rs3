@@ -32,8 +32,8 @@ use hyper::{
     Method, Request, Response, StatusCode, Uri, Version,
     body::{Body, Frame, Incoming},
     header::{
-        AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG, HOST, HeaderName,
-        LOCATION,
+        AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, DATE, ETAG, HOST,
+        HeaderName, LOCATION,
     },
     http::{
         HeaderValue,
@@ -2316,13 +2316,24 @@ where
     );
     let (parts, body) = drain::end_event_stream(is_get, mapped?, &ctx.draining).into_parts();
     let body = counted_body(body, line);
-    let res = Response::from_parts(parts, ());
+    let mut res = Response::from_parts(parts, ());
+    add_date(res.headers_mut())?;
     let mut res_stream = BodyStream::new(body);
 
     send.send_response(res).await?;
 
     while let Some(frame) = res_stream.next().await {
         send_frame(send, frame?).await?;
+    }
+    Ok(())
+}
+
+/// Adds `Date` to a response that has none (RFC 9110 section 6.6.1). hyper does it for HTTP/1.1 and
+/// HTTP/2.
+fn add_date(headers: &mut hyper::HeaderMap) -> anyhow::Result<()> {
+    if !headers.contains_key(DATE) {
+        let now = httpdate::fmt_http_date(SystemTime::now());
+        headers.insert(DATE, HeaderValue::from_str(&now)?);
     }
     Ok(())
 }

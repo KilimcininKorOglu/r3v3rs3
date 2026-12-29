@@ -5,10 +5,13 @@
 
 use crate::common;
 use common::{
-    TestPort, TestStorage, alloc_tcp_port, http_port_entry, http_proxy_entry, http_route,
+    TestPort, TestStorage, alloc_tcp_port, alloc_udp_port, http_port_entry, http_proxy_entry,
+    http_route,
+    pki::{Pki, tls_port},
+    quic::{H3Client, quic_endpoint, wait_for_quic},
     with_server,
 };
-use r3v3rs3_api::{cache::CacheConfig, proxy::HttpProxy};
+use r3v3rs3_api::{cache::CacheConfig, proxy::HttpProxy, tls::ClientAuthMode};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -19,6 +22,7 @@ mod cached_error;
 mod error_page_body;
 mod head;
 mod host_header;
+mod http3_date;
 mod max_forwards;
 mod response_delay;
 mod response_headers;
@@ -122,6 +126,34 @@ where
         )
         .build();
     with_server(config, |_| test(port)).await
+}
+
+/// Runs the test with an HTTP/3 connection to a proxy for `localhost`.
+async fn with_http3<F, O>(upstream: &str, test: F) -> anyhow::Result<()>
+where
+    F: FnOnce(H3Client, String) -> O + Send + 'static,
+    O: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let pki = Pki::new();
+    let port = alloc_udp_port().await?;
+    let listen = port.multiaddr_quic_https();
+    let config = TestStorage::builder()
+        .ports(vec![tls_port("h3", listen, ClientAuthMode::Off, vec![])])
+        .proxies(vec![http_proxy_entry(
+            "p",
+            "h3",
+            proxy("localhost", upstream),
+        )])
+        .certs(pki.certs())
+        .build();
+    with_server(config, |_| async move {
+        let endpoint = quic_endpoint(&pki.root, None)?;
+        let addr = port.socket_addr();
+        wait_for_quic(&endpoint, addr, "localhost").await?;
+        let client = H3Client::connect(&endpoint, addr, "localhost").await?;
+        test(client, port.https_url("/").to_string()).await
+    })
+    .await
 }
 
 /// Sends the bytes and reads the answer until the server closes the connection.
