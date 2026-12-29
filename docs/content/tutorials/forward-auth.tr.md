@@ -131,7 +131,7 @@ Doğrulama servisi kapalıyken her istek 502 döner. Servisi r3v3rs3'ün yanınd
   "x-forwarded-for": "203.0.113.7",
   "x-forwarded-proto": "http",
   "x-forwarded-host": "app.example.com",
-  "via": "r3v3rs3"
+  "via": "1.1 r3v3rs3"
 }
 ```
 
@@ -162,11 +162,11 @@ Route, proxy'nin kimlik doğrulamasının yerine geçer. Bu kural tersine de ça
 
 ## Sorun giderme
 
-| Belirti                                                    | Sebebi                                                                                                                    |
-|------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------|
-| Her istek 502 dönüyor                                      | Doğrulama servisi yanıt vermiyor veya URL yanlış.                                                                         |
-| Tarayıcı uygulama ile giriş sayfası arasında dönüp duruyor | `/oauth2` route'u yok veya kimlik doğrulaması **Yok** değil.                                                              |
-| Upstream sunucu kullanıcı header'ını almıyor               | Header, **Kopyalanacak Yanıt Header'ları** listesinde yok veya oauth2-proxy `--set-xauthrequest` olmadan çalışıyor.       |
+| Belirti                                                    | Sebebi                                                                                                                        |
+|------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------|
+| Her istek 502 dönüyor                                      | Doğrulama servisi yanıt vermiyor veya URL yanlış.                                                                             |
+| Tarayıcı uygulama ile giriş sayfası arasında dönüp duruyor | `/oauth2` route'u yok veya kimlik doğrulaması **Yok** değil.                                                                  |
+| Upstream sunucu kullanıcı header'ını almıyor               | Header, **Kopyalanacak Yanıt Header'ları** listesinde yok veya oauth2-proxy `--set-xauthrequest` olmadan çalışıyor.           |
 | Doğrulama servisi istemci olarak `127.0.0.1` görüyor       | [İstemci IP adresi](@/reference/proxies.tr.md#istemci-ip-adresi) ayarlarında CDN'iniz veya güvenilen proxy'niz tanımlı değil. |
 
 ## Referans

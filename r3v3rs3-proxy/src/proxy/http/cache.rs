@@ -1166,7 +1166,7 @@ fn vary_values(
 
 /// The value of a header field: its lines joined with a comma (RFC 9110 section 5.3), or `None`
 /// without a line.
-fn field_value(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
+pub(super) fn field_value(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
     let lines = headers.get_all(name).iter().map(HeaderValue::as_bytes);
     let lines = lines.collect::<Vec<_>>();
     if lines.is_empty() {

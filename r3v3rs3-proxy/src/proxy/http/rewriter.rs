@@ -9,13 +9,14 @@ use hyper::{
     header::{FORWARDED, VIA},
     http::{HeaderValue, header::Entry},
 };
-use hyper::{Response, StatusCode, body::Body};
+use hyper::{Response, StatusCode, Version, body::Body};
 use r3v3rs3_api::i18n::Locale;
 use r3v3rs3_api::proxy::CustomErrorPage;
 use sailfish::TemplateOnce;
 use std::{iter, net::IpAddr, sync::Arc, sync::PoisonError};
 
 use super::affinity::CookieSlot;
+use super::cache::field_value;
 use super::client_ip::{CLIENT_IP_HEADERS, ClientAddr};
 use super::compression::ResponseCompression;
 use super::error::{ErrorTemplate, error_headers, map_error, status_text};
@@ -124,10 +125,33 @@ impl RequestRewriter {
         }
     }
 
-    pub fn post_process(&self, headers: &mut HeaderMap) {
-        if let Some(via) = &self.set_via {
-            headers.insert(VIA, via.clone());
+    /// Adds this server to `Via` behind the hops before it, with the protocol version of the
+    /// request that the client sent (RFC 9110 section 7.6.3).
+    pub fn post_process(&self, headers: &mut HeaderMap, version: Version) {
+        let Some(name) = &self.set_via else {
+            return;
+        };
+        let mut via = Vec::new();
+        if let Some(earlier) = field_value(headers, &VIA) {
+            via.extend_from_slice(earlier.as_bytes());
+            via.extend_from_slice(b", ");
         }
+        via.extend_from_slice(version_number(version));
+        via.push(b' ');
+        via.extend_from_slice(name.as_bytes());
+        // The parts are valid header values, so the joined value is valid too.
+        if let Ok(via) = HeaderValue::from_bytes(&via) {
+            headers.insert(VIA, via);
+        }
+    }
+}
+
+fn version_number(version: Version) -> &'static [u8] {
+    match version {
+        Version::HTTP_10 => b"1.0",
+        Version::HTTP_2 => b"2.0",
+        Version::HTTP_3 => b"3.0",
+        _ => b"1.1",
     }
 }
 
@@ -896,8 +920,11 @@ mod test {
         let rewriter = RequestRewriter::builder()
             .set_via("r3v3rs3".parse().unwrap())
             .build();
-        rewriter.post_process(&mut headers);
-        assert_eq!(headers.get("via").unwrap(), "r3v3rs3");
+        // Source: RFC 9110 section 7.6.3, `received-protocol RWS received-by` for each hop.
+        rewriter.post_process(&mut headers, Version::HTTP_3);
+        assert_eq!(headers.get("via").unwrap(), "3.0 r3v3rs3");
+        rewriter.post_process(&mut headers, Version::HTTP_11);
+        assert_eq!(headers.get("via").unwrap(), "3.0 r3v3rs3, 1.1 r3v3rs3");
     }
 
     #[test]

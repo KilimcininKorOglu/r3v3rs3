@@ -24,29 +24,29 @@ Aşağıdaki tablolardaki her maddenin r3v3rs3 karşılığı vardır. Tabloda o
 
 ## Adım 2: nginx direktiflerini çevirin
 
-| nginx                                       | r3v3rs3                                                                                                                                                                                         |
-|---------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `listen 443 ssl;`                           | **HTTPS** protokollü bir port ve onun **Sunucu Adları** alanı                                                                                                                                   |
-| `listen 443 quic;`                          | **QUIC üzerinden HTTP (HTTP/3)** protokollü bir port                                                                                                                                            |
-| `server_name app.example.com;`              | Proxy'nin **Virtual Host'lar** alanı                                                                                                                                                            |
-| `location /api { }`                         | Yolu `/api` olan bir route                                                                                                                                                                      |
-| `proxy_pass http://api:8080/v1/;`           | Route'ta `http://api:8080/v1/` sunucusu                                                                                                                                                         |
-| `upstream app { server a; server b; }`      | Bir route'ta iki sunucu                                                                                                                                                                         |
-| `server a weight=3;`                        | **Hedef** alanında `http://a/ 3`: ağırlık URL'den sonra gelir                                                                                                                                   |
-| `return 301 https://$host$request_uri;`     | **HTTP'yi Otomatik Olarak HTTPS'e Yönlendir**                                                                                                                                                   |
-| `rewrite ^/items/([0-9]+)$ /item/$1 break;` | Route'ta **Yol Regex'i** ve **Yerine Yazılacak Değer**                                                                                                                                          |
-| `add_header X-Frame-Options DENY;`          | Yanıt header'ı kuralı: `set X-Frame-Options: DENY`                                                                                                                                              |
-| `auth_basic` ve `auth_basic_user_file`      | Proxy'de kullanıcılarıyla **Basic Auth**                                                                                                                                                        |
-| `auth_request /auth;`                       | **Doğrulama URL'i** ile **Forward Auth**                                                                                                                                                        |
-| `allow` ve `deny`                           | **İzin Verilen IP Adresleri** ve **Engellenen IP Adresleri**                                                                                                                                    |
-| `limit_req_zone` ve `limit_req`             | İstek sayısı, süre ve burst ile **Rate Limit**                                                                                                                                                  |
-| `proxy_cache_path` ve `proxy_cache`         | Bellek limiti ve varsayılan TTL ile **Cache**                                                                                                                                                   |
-| `gzip on;`                                  | Algoritmalar ve minimum boyut ile **Sıkıştırma**                                                                                                                                                |
-| `return 404;`                               | **Sabit durum kodu** route türü                                                                                                                                                                 |
+| nginx                                       | r3v3rs3                                                                                                                                                                                             |
+|---------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `listen 443 ssl;`                           | **HTTPS** protokollü bir port ve onun **Sunucu Adları** alanı                                                                                                                                       |
+| `listen 443 quic;`                          | **QUIC üzerinden HTTP (HTTP/3)** protokollü bir port                                                                                                                                                |
+| `server_name app.example.com;`              | Proxy'nin **Virtual Host'lar** alanı                                                                                                                                                                |
+| `location /api { }`                         | Yolu `/api` olan bir route                                                                                                                                                                          |
+| `proxy_pass http://api:8080/v1/;`           | Route'ta `http://api:8080/v1/` sunucusu                                                                                                                                                             |
+| `upstream app { server a; server b; }`      | Bir route'ta iki sunucu                                                                                                                                                                             |
+| `server a weight=3;`                        | **Hedef** alanında `http://a/ 3`: ağırlık URL'den sonra gelir                                                                                                                                       |
+| `return 301 https://$host$request_uri;`     | **HTTP'yi Otomatik Olarak HTTPS'e Yönlendir**                                                                                                                                                       |
+| `rewrite ^/items/([0-9]+)$ /item/$1 break;` | Route'ta **Yol Regex'i** ve **Yerine Yazılacak Değer**                                                                                                                                              |
+| `add_header X-Frame-Options DENY;`          | Yanıt header'ı kuralı: `set X-Frame-Options: DENY`                                                                                                                                                  |
+| `auth_basic` ve `auth_basic_user_file`      | Proxy'de kullanıcılarıyla **Basic Auth**                                                                                                                                                            |
+| `auth_request /auth;`                       | **Doğrulama URL'i** ile **Forward Auth**                                                                                                                                                            |
+| `allow` ve `deny`                           | **İzin Verilen IP Adresleri** ve **Engellenen IP Adresleri**                                                                                                                                        |
+| `limit_req_zone` ve `limit_req`             | İstek sayısı, süre ve burst ile **Rate Limit**                                                                                                                                                      |
+| `proxy_cache_path` ve `proxy_cache`         | Bellek limiti ve varsayılan TTL ile **Cache**                                                                                                                                                       |
+| `gzip on;`                                  | Algoritmalar ve minimum boyut ile **Sıkıştırma**                                                                                                                                                    |
+| `return 404;`                               | **Sabit durum kodu** route türü                                                                                                                                                                     |
 | `proxy_set_header X-Real-IP $remote_addr;`  | Yalnız güvenilen bir proxy veya CDN için yazılır. Diğer durumda `set X-Real-IP: {client_ip}` istek header'ı kuralı. [İstemci IP adresi](@/reference/proxies.tr.md#istemci-ip-adresi) bölümüne bakın |
-| `client_max_body_size 10m;`                 | **İstek Gövdesi Limiti**                                                                                                                                                                        |
-| `proxy_read_timeout 60s;`                   | Proxy'nin veya route'un **İstek Timeout'u (Saniye)** alanı                                                                                                                                      |
-| `stream { server { proxy_pass db:5432; } }` | TCP proxy                                                                                                                                                                                       |
+| `client_max_body_size 10m;`                 | **İstek Gövdesi Limiti**                                                                                                                                                                            |
+| `proxy_read_timeout 60s;`                   | Proxy'nin veya route'un **İstek Timeout'u (Saniye)** alanı                                                                                                                                          |
+| `stream { server { proxy_pass db:5432; } }` | TCP proxy                                                                                                                                                                                           |
 
 Zaman kaybettiren iki fark:
 
@@ -119,7 +119,7 @@ $ curl -sI https://app.example.com/ > old.txt
 $ diff old.txt new.txt
 ```
 
-Cache header'larına, `Set-Cookie` özniteliklerine, CORS header'larına ve yönlendirmelere bakın. r3v3rs3 upstream isteğine `via: r3v3rs3` ile `forwarded` ve `x-forwarded-*` header'larını ekler:
+Cache header'larına, `Set-Cookie` özniteliklerine, CORS header'larına ve yönlendirmelere bakın. r3v3rs3 upstream isteğine `forwarded` ve `x-forwarded-*` header'larını ekler. `via` header'ına da istemci isteğinin HTTP sürümüyle birlikte kendi adını yazar:
 
 ```json
 {
@@ -127,7 +127,7 @@ Cache header'larına, `Set-Cookie` özniteliklerine, CORS header'larına ve yön
   "x-forwarded-for": "203.0.113.7",
   "x-forwarded-proto": "https",
   "x-forwarded-host": "app.example.com",
-  "via": "r3v3rs3"
+  "via": "2.0 r3v3rs3"
 }
 ```
 

@@ -131,7 +131,7 @@ The headers in **Copy Response Headers** are copied from the auth response to th
   "x-forwarded-for": "203.0.113.7",
   "x-forwarded-proto": "http",
   "x-forwarded-host": "app.example.com",
-  "via": "r3v3rs3"
+  "via": "1.1 r3v3rs3"
 }
 ```
 
@@ -167,7 +167,7 @@ A route replaces the authentication of the proxy, so this also works the other w
 | Every request answers 502                                    | The auth service does not answer, or the URL is wrong.                                             |
 | The browser loops between the application and the login page | The `/oauth2` route is missing or it is not set to **None**.                                       |
 | The upstream server receives no user header                  | The header is not in **Copy Response Headers**, or oauth2-proxy runs without `--set-xauthrequest`. |
-| The auth service sees `127.0.0.1` as the client              | The [Client IP](@/reference/proxies.md#client-ip) settings do not name your CDN or trusted proxy.      |
+| The auth service sees `127.0.0.1` as the client              | The [Client IP](@/reference/proxies.md#client-ip) settings do not name your CDN or trusted proxy.  |
 
 ## Reference
 

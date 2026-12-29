@@ -18,7 +18,7 @@ async fn http_proxy() -> anyhow::Result<()> {
 
     let mock_get = server
         .mock("GET", "/hello?world=1")
-        .match_header("via", "r3v3rs3")
+        .match_header("via", "1.1 r3v3rs3")
         .match_header("x-real-ip", mockito::Matcher::Missing)
         .match_header("x-forwarded-proto", "http")
         .match_header("accept-encoding", "gzip,br")
@@ -29,7 +29,7 @@ async fn http_proxy() -> anyhow::Result<()> {
 
     let mock_get_host = server
         .mock("GET", "/hello?world=1")
-        .match_header("via", "r3v3rs3")
+        .match_header("via", "1.1 r3v3rs3")
         .match_header("x-real-ip", mockito::Matcher::Missing)
         .match_header("x-forwarded-proto", "http")
         .match_header("x-forwarded-host", "sphinx.of.black.quartz.judge.my.vow")
@@ -41,7 +41,7 @@ async fn http_proxy() -> anyhow::Result<()> {
 
     let mock_get_with_path = server
         .mock("GET", "/bye/Hello?world=1")
-        .match_header("via", "r3v3rs3")
+        .match_header("via", "1.1 r3v3rs3")
         .match_header("x-real-ip", mockito::Matcher::Missing)
         .match_header("x-forwarded-proto", "http")
         .match_header("accept-encoding", "gzip,br")
@@ -52,7 +52,7 @@ async fn http_proxy() -> anyhow::Result<()> {
 
     let mock_get_trailing_slash = server
         .mock("GET", "/hello/?world=1")
-        .match_header("via", "r3v3rs3")
+        .match_header("via", "1.1 r3v3rs3")
         .match_header("x-real-ip", mockito::Matcher::Missing)
         .match_header("x-forwarded-proto", "http")
         .match_header("accept-encoding", "gzip,br")
@@ -63,7 +63,7 @@ async fn http_proxy() -> anyhow::Result<()> {
 
     let mock_post = server
         .mock("POST", "/hello?world=1")
-        .match_header("via", "r3v3rs3")
+        .match_header("via", "1.1 r3v3rs3")
         .match_header("x-real-ip", mockito::Matcher::Missing)
         .match_header("x-forwarded-proto", "http")
         .match_header("accept-encoding", "gzip,br")
@@ -77,7 +77,7 @@ async fn http_proxy() -> anyhow::Result<()> {
     let chunks = vec!["hello"; 1024];
     let mock_stream = server
         .mock("POST", "/hello?world=1")
-        .match_header("via", "r3v3rs3")
+        .match_header("via", "1.1 r3v3rs3")
         .match_header("x-real-ip", mockito::Matcher::Missing)
         .match_header("x-forwarded-proto", "http")
         .match_header("accept-encoding", "gzip,br")

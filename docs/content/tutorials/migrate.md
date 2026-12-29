@@ -24,29 +24,29 @@ Everything in the tables below has an r3v3rs3 equivalent. Anything that is not t
 
 ## Step 2: Translate the nginx Directives
 
-| nginx                                       | r3v3rs3                                                                                                                                            |
-|---------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
-| `listen 443 ssl;`                           | A port with the protocol **HTTPS** and its **Server Names**                                                                                        |
-| `listen 443 quic;`                          | A port with the protocol **HTTP over QUIC (HTTP/3)**                                                                                               |
-| `server_name app.example.com;`              | **Virtual Hosts** of the proxy                                                                                                                     |
-| `location /api { }`                         | A route with the path `/api`                                                                                                                       |
-| `proxy_pass http://api:8080/v1/;`           | A server `http://api:8080/v1/` on the route                                                                                                        |
-| `upstream app { server a; server b; }`      | Two servers on one route                                                                                                                           |
-| `server a weight=3;`                        | `http://a/ 3` in **Target**: the weight follows the URL                                                                                            |
-| `return 301 https://$host$request_uri;`     | **Automatically Redirect HTTP to HTTPS**                                                                                                           |
-| `rewrite ^/items/([0-9]+)$ /item/$1 break;` | **Path Regex** and **Replacement** on the route                                                                                                    |
-| `add_header X-Frame-Options DENY;`          | A response header rule: `set X-Frame-Options: DENY`                                                                                                |
-| `auth_basic` and `auth_basic_user_file`     | **Basic Auth** with users on the proxy                                                                                                             |
-| `auth_request /auth;`                       | **Forward Auth** with the auth URL                                                                                                                 |
-| `allow` and `deny`                          | **Allowed IP Addresses** and **Denied IP Addresses**                                                                                               |
-| `limit_req_zone` and `limit_req`            | **Rate Limit** with requests, period and burst                                                                                                     |
-| `proxy_cache_path` and `proxy_cache`        | **Cache** with a memory limit and a default TTL                                                                                                    |
-| `gzip on;`                                  | **Compression** with the algorithms and a minimum size                                                                                             |
-| `return 404;`                               | A route with the fixed response **Fixed status**                                                                                                   |
+| nginx                                       | r3v3rs3                                                                                                                                                |
+|---------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `listen 443 ssl;`                           | A port with the protocol **HTTPS** and its **Server Names**                                                                                            |
+| `listen 443 quic;`                          | A port with the protocol **HTTP over QUIC (HTTP/3)**                                                                                                   |
+| `server_name app.example.com;`              | **Virtual Hosts** of the proxy                                                                                                                         |
+| `location /api { }`                         | A route with the path `/api`                                                                                                                           |
+| `proxy_pass http://api:8080/v1/;`           | A server `http://api:8080/v1/` on the route                                                                                                            |
+| `upstream app { server a; server b; }`      | Two servers on one route                                                                                                                               |
+| `server a weight=3;`                        | `http://a/ 3` in **Target**: the weight follows the URL                                                                                                |
+| `return 301 https://$host$request_uri;`     | **Automatically Redirect HTTP to HTTPS**                                                                                                               |
+| `rewrite ^/items/([0-9]+)$ /item/$1 break;` | **Path Regex** and **Replacement** on the route                                                                                                        |
+| `add_header X-Frame-Options DENY;`          | A response header rule: `set X-Frame-Options: DENY`                                                                                                    |
+| `auth_basic` and `auth_basic_user_file`     | **Basic Auth** with users on the proxy                                                                                                                 |
+| `auth_request /auth;`                       | **Forward Auth** with the auth URL                                                                                                                     |
+| `allow` and `deny`                          | **Allowed IP Addresses** and **Denied IP Addresses**                                                                                                   |
+| `limit_req_zone` and `limit_req`            | **Rate Limit** with requests, period and burst                                                                                                         |
+| `proxy_cache_path` and `proxy_cache`        | **Cache** with a memory limit and a default TTL                                                                                                        |
+| `gzip on;`                                  | **Compression** with the algorithms and a minimum size                                                                                                 |
+| `return 404;`                               | A route with the fixed response **Fixed status**                                                                                                       |
 | `proxy_set_header X-Real-IP $remote_addr;`  | Set only for a trusted proxy or CDN. Otherwise the request header rule `set X-Real-IP: {client_ip}`. See [Client IP](@/reference/proxies.md#client-ip) |
-| `client_max_body_size 10m;`                 | **Request Body Limit**                                                                                                                             |
-| `proxy_read_timeout 60s;`                   | **Request Timeout (Seconds)** of the proxy or the route                                                                                            |
-| `stream { server { proxy_pass db:5432; } }` | A TCP proxy                                                                                                                                        |
+| `client_max_body_size 10m;`                 | **Request Body Limit**                                                                                                                                 |
+| `proxy_read_timeout 60s;`                   | **Request Timeout (Seconds)** of the proxy or the route                                                                                                |
+| `stream { server { proxy_pass db:5432; } }` | A TCP proxy                                                                                                                                            |
 
 Two differences that cost people time:
 
@@ -119,7 +119,7 @@ $ curl -sI https://app.example.com/ > old.txt
 $ diff old.txt new.txt
 ```
 
-Look at the cache headers, the `Set-Cookie` attributes, the CORS headers and the redirects. r3v3rs3 adds `via: r3v3rs3` and the `forwarded` and `x-forwarded-*` headers to the upstream request:
+Look at the cache headers, the `Set-Cookie` attributes, the CORS headers and the redirects. r3v3rs3 adds the `forwarded` and `x-forwarded-*` headers to the upstream request. It also adds itself to `via` with the HTTP version of the client request:
 
 ```json
 {
@@ -127,7 +127,7 @@ Look at the cache headers, the `Set-Cookie` attributes, the CORS headers and the
   "x-forwarded-for": "203.0.113.7",
   "x-forwarded-proto": "https",
   "x-forwarded-host": "app.example.com",
-  "via": "r3v3rs3"
+  "via": "2.0 r3v3rs3"
 }
 ```
 

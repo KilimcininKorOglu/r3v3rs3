@@ -23,6 +23,7 @@ mod response_headers;
 mod revalidation_age;
 mod target;
 mod vary;
+mod via;
 
 /// The longest time that one answer may take.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);

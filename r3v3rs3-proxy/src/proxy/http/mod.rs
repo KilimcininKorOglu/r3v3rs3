@@ -1957,7 +1957,10 @@ where
         request_host.clone(),
         request_scheme(info.proto),
     );
-    shared.header_rewriter.post_process(req.headers_mut());
+    let version = req.version();
+    shared
+        .header_rewriter
+        .post_process(req.headers_mut(), version);
     let response_rewriter = apply_header_rules(
         route,
         req.headers_mut(),
