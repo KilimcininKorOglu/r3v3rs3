@@ -192,14 +192,16 @@ fn check_ping_and_status(
 }
 
 /// Starts an upstream that answers every connection with `marker`, so a reply shows which
-/// upstream served it.
-fn spawn_marker_upstream(addr: SocketAddr, marker: &'static [u8]) {
+/// upstream served it. The upstream listens when this returns: the blocking calls of the tests hold
+/// the runtime up, so a bind in the task could come after the first connection of the proxy.
+async fn spawn_marker_upstream(addr: SocketAddr, marker: &'static [u8]) -> anyhow::Result<()> {
+    let upstream = tokio::net::TcpListener::bind(addr).await?;
     tokio::spawn(async move {
-        let upstream = tokio::net::TcpListener::bind(addr).await.unwrap();
         while let Ok((mut socket, _)) = upstream.accept().await {
             tokio::spawn(async move { socket.write_all(marker).await });
         }
     });
+    Ok(())
 }
 
 /// Checks that a new configuration moves the proxy of the worker to a new upstream.
@@ -210,7 +212,7 @@ async fn check_new_config(
 ) -> anyhow::Result<()> {
     // A new configuration replaces the state of the worker.
     let second_port = alloc_tcp_port().await?;
-    spawn_marker_upstream(second_port.socket_addr(), b"second");
+    spawn_marker_upstream(second_port.socket_addr(), b"second").await?;
     let mut new_config = config.clone();
     new_config.proxies[0].proxy = tcp_proxy_to(&second_port.socket_addr());
     send_config(master, new_config)?;
@@ -481,7 +483,7 @@ async fn the_supervisor_serves_the_ports_through_a_worker() -> anyhow::Result<()
 /// A proxy that sends the connections of the port to a new upstream, which answers "second".
 async fn second_proxy(port_id: r3v3rs3_api::id::ShortId) -> anyhow::Result<Proxy> {
     let upstream_port = alloc_tcp_port().await?;
-    spawn_marker_upstream(upstream_port.socket_addr(), b"second");
+    spawn_marker_upstream(upstream_port.socket_addr(), b"second").await?;
     Ok(Proxy {
         ports: vec![port_id],
         ..tcp_proxy_to(&upstream_port.socket_addr())
