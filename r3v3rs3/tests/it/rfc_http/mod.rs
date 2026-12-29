@@ -19,6 +19,7 @@ mod cached_error;
 mod error_page_body;
 mod head;
 mod host_header;
+mod max_forwards;
 mod response_delay;
 mod response_headers;
 mod revalidation_age;

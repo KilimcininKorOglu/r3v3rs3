@@ -82,6 +82,7 @@ pub mod filter;
 mod fixed;
 pub(crate) mod grpc_web;
 pub mod header_rules;
+mod max_forwards;
 mod mirror;
 pub mod page;
 pub mod pool;
@@ -1607,7 +1608,7 @@ where
         preferences,
         vhosts: &route.filter.vhosts,
     };
-    let req = match authenticate_request(route, req, &auth_ctx, info, &client, &action).await {
+    let mut req = match authenticate_request(route, req, &auth_ctx, info, &client, &action).await {
         Ok(req) => req,
         Err(proxied) => {
             return (
@@ -1619,9 +1620,14 @@ where
             );
         }
     };
-    if let Some(response) =
-        check_post_auth_early_response(route, &req, request_host.as_deref(), info, &client, &action)
-    {
+    if let Some(response) = check_post_auth_early_response(
+        route,
+        &mut req,
+        request_host.as_deref(),
+        info,
+        &client,
+        &action,
+    ) {
         return (
             ProxiedRequest::Respond(response),
             response_rewriter,
@@ -2599,7 +2605,7 @@ fn build_purge_response(status: StatusCode, msg: String) -> Response<Full<Bytes>
 
 fn check_post_auth_early_response<B>(
     route: &FilteredRoute,
-    req: &Request<B>,
+    req: &mut Request<B>,
     request_host: Option<&str>,
     info: &RequestInfo<'_>,
     client: &client_ip::ClientAddr,
@@ -2617,7 +2623,7 @@ fn check_post_auth_early_response<B>(
             request_host,
         ));
     }
-    handle_purge_or_fixed(route, req, info, client, action)
+    handle_purge_or_fixed(route, req, info, client, action).or_else(|| max_forwards::count_hop(req))
 }
 
 fn handle_purge_or_fixed<B>(
