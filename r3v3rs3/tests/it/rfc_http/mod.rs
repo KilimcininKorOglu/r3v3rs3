@@ -22,6 +22,7 @@ mod cached_error;
 mod error_page_body;
 mod head;
 mod host_header;
+mod http10_upgrade;
 mod http3_date;
 mod max_forwards;
 mod response_delay;

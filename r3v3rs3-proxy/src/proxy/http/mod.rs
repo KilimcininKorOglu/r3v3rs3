@@ -612,6 +612,7 @@ async fn start(
         async move {
             let request_id = trace::resolve_request_id(req.headers());
             let valid_host = target::normalize_host(&mut req).is_ok();
+            ignore_http10_upgrade(&mut req);
             let info = RequestInfo {
                 valid_host,
                 remote,
@@ -636,6 +637,13 @@ async fn start(
     serve_http(stream, service, server_http2, http2, last_request).await;
 
     Ok(Some(pipe))
+}
+
+/// A server ignores `Upgrade` in an HTTP/1.0 request (RFC 9110 section 7.8).
+fn ignore_http10_upgrade<B>(req: &mut Request<B>) {
+    if req.version() < Version::HTTP_11 {
+        req.headers_mut().remove(hyper::header::UPGRADE);
+    }
 }
 
 /// Serves the connection with the HTTP service. `http2_only` skips the protocol detection, because
