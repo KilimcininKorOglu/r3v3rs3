@@ -844,12 +844,13 @@ async fn run_background_revalidation(task: RevalidationTask) {
         return;
     }
     let freshness = freshness(&parts.headers, task.cache.config.default_ttl);
+    let initial_age = age(&parts.headers);
     if let Some(vary) = vary_values(&parts.headers, &task.req_headers) {
         let head = StoredHead {
             status: parts.status,
             headers: parts.headers,
             vary,
-            initial_age: Duration::ZERO,
+            initial_age,
             freshness,
         };
         let entry = CachedResponse {
