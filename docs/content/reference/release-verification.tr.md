@@ -33,5 +33,5 @@ iyiyse arşivi checksum'larla karşılaştırın:
 
 ```sh
 $ sha256sum --check --ignore-missing SHA256SUMS
-r3v3rs3-x86_64-unknown-linux-gnu.tar.xz: OK
+r3-server-x86_64-unknown-linux-gnu.tar.xz: OK
 ```
