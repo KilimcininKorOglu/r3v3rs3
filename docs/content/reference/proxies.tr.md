@@ -1048,7 +1048,7 @@ r3v3rs3 bir yanıtı yalnız şu koşulların hepsi sağlanırsa saklar:
 - Yanıtın geçerlilik süresi veya validator'ı vardır ve gövdesi `max_entry_size` değerini aşmaz.
 - Gövde eksiksiz gelir: gövde ya `Content-Length` kadar bayttır ya da chunked gövdenin son parçasıyla biter. Upstream sunucunun yarıda kestiği bir gövde saklanmaz.
 
-Geçerlilik süresi için sırasıyla `s-maxage`, `max-age`, `Expires` ve `default_ttl` değerlerine bakılır. `Cache-Control: no-cache` bu süreyi sıfır yapar. Saklanan yanıtın yaşına upstream yanıtındaki `Age` header'ının değeri de eklenir.
+Geçerlilik süresi için sırasıyla `s-maxage`, `max-age`, `Expires` ve `default_ttl` değerlerine bakılır. `Cache-Control: no-cache` bu süreyi sıfır yapar. Saklanan yanıtın yaşına upstream yanıtındaki `Age` header'ının değeri ve upstream sunucunun yanıt süresi de eklenir.
 
 Saklanan yanıtın süresi dolmuşsa ve `stale_while_revalidate` (veya upstream `stale-while-revalidate` header direktifi) süresi henüz aşılmamışsa, r3v3rs3 istemciye hemen bayat yanıtı sunar (`X-Cache: STALE`) ve arka planda cache'i tazelemek üzere bloklamayan asenkron bir yeniden doğrulama başlatır. Birden fazla eşzamanlı isteğin aynı anda upstream'e yüklenmesini (dogpiling) engellemek için arka plan doğrulamaları her cache key başına kilitlenir. `Cache-Control` içinde `no-cache`, `must-revalidate` veya `proxy-revalidate` bulunan bir yanıt hiçbir zaman bayat sunulmaz. `s-maxage` içeren bir yanıtta `stale_while_revalidate` ayarı uygulanmaz, yanıtın kendi `stale-while-revalidate` direktifi ise geçerli kalır.
 

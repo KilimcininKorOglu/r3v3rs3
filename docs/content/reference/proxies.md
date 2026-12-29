@@ -1048,7 +1048,7 @@ r3v3rs3 stores a response only when all of these conditions are true:
 - The response has a lifetime or a validator, and the body is not larger than `max_entry_size`.
 - The body arrives complete: it holds the `Content-Length` bytes, or a chunked body ends with its last chunk. A body that the upstream server cuts is not stored.
 
-The lifetime comes from `s-maxage`, then `max-age`, then `Expires`, then `default_ttl`. `Cache-Control: no-cache` sets the lifetime to zero. The age of a stored response includes the `Age` header of the upstream response.
+The lifetime comes from `s-maxage`, then `max-age`, then `Expires`, then `default_ttl`. `Cache-Control: no-cache` sets the lifetime to zero. The age of a stored response includes the `Age` header of the upstream response and the time that the upstream server took to answer.
 
 When a stored response is stale and `stale_while_revalidate` (or upstream `stale-while-revalidate` header directive) has not elapsed, r3v3rs3 immediately responds with the stale cached content and sets `X-Cache: STALE`, while spawning a non-blocking background revalidation to refresh the cache. In-flight background revalidations are locked per cache key to prevent dogpiling. A response with `no-cache`, `must-revalidate` or `proxy-revalidate` in `Cache-Control` is never sent stale. `s-maxage` turns off the `stale_while_revalidate` setting for a response, but not the `stale-while-revalidate` directive of the response itself.
 

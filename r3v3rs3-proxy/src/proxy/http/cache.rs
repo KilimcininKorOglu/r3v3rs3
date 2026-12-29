@@ -187,15 +187,15 @@ impl HttpCache {
         entry: &CachedResponse,
         headers: &HeaderMap,
         request: &HeaderMap,
+        requested_at: Instant,
         purge_count: u64,
     ) -> Arc<CachedResponse> {
-        let refreshed = Arc::new(merge_304_headers(
-            entry,
-            headers,
-            request,
-            self.config.default_ttl,
-            true,
-        ));
+        let ttl = self.config.default_ttl;
+        let refreshed = CachedResponse {
+            requested_at,
+            ..merge_304_headers(entry, headers, request, ttl, true)
+        };
+        let refreshed = Arc::new(refreshed);
         self.insert(key, refreshed.clone(), purge_count);
         refreshed
     }
@@ -309,7 +309,9 @@ struct StoredHead {
 struct CachedResponse {
     head: StoredHead,
     body: Bytes,
-    stored_at: Instant,
+    /// The time of the request to the upstream server. The age counts from it, so it includes the
+    /// time that the server took for its answer (RFC 9111 section 4.2.3).
+    requested_at: Instant,
 }
 
 impl CachedResponse {
@@ -324,7 +326,7 @@ impl CachedResponse {
     }
 
     fn age(&self) -> Duration {
-        self.head.initial_age + self.stored_at.elapsed()
+        self.head.initial_age + self.requested_at.elapsed()
     }
 
     fn is_fresh(&self) -> bool {
@@ -368,7 +370,7 @@ impl CachedResponse {
             status: self.head.status.as_u16(),
             headers,
             vary,
-            initial_age: self.head.initial_age.as_secs(),
+            initial_age: self.age().as_secs(),
             freshness: self.head.freshness.as_secs(),
             stored_at,
             body: SharedResponse::encode_body(&self.body),
@@ -402,7 +404,7 @@ impl CachedResponse {
                 freshness: Duration::from_secs(shared.freshness),
             },
             body: Bytes::from(shared.decode_body()?),
-            stored_at: Instant::now(),
+            requested_at: Instant::now(),
         })
     }
 }
@@ -584,9 +586,20 @@ impl CacheRequest {
     }
 
     /// Updates the stored response with the headers of a 304 Not Modified response.
-    fn refresh(&self, entry: &CachedResponse, headers: &HeaderMap) -> Arc<CachedResponse> {
-        self.cache
-            .refresh_entry(&self.key, entry, headers, &self.headers, self.purge_count)
+    fn refresh(
+        &self,
+        entry: &CachedResponse,
+        headers: &HeaderMap,
+        requested_at: Instant,
+    ) -> Arc<CachedResponse> {
+        self.cache.refresh_entry(
+            &self.key,
+            entry,
+            headers,
+            &self.headers,
+            requested_at,
+            self.purge_count,
+        )
     }
 
     fn revalidate_background(
@@ -604,7 +617,7 @@ impl CacheRequest {
         let stored_entry = Arc::new(CachedResponse {
             head: entry.head.clone(),
             body: entry.body.clone(),
-            stored_at: entry.stored_at,
+            requested_at: entry.requested_at,
         });
         let mut reval_req = Request::new(BoxBody::new(Full::new(Bytes::new()).map_err(Into::into)));
         *reval_req.method_mut() = original_req.method().clone();
@@ -640,6 +653,7 @@ impl CacheRequest {
     fn store(
         &self,
         mut res: Response<ProxyBody>,
+        requested_at: Instant,
         mut guard: Option<FlightGuard>,
     ) -> Response<ProxyBody> {
         let head = self.storable_head(&res);
@@ -654,6 +668,7 @@ impl CacheRequest {
         };
         let recorder = Recorder {
             head: Some(head),
+            requested_at,
             buffer: BytesMut::new(),
             expected: content_length(res.headers()),
             max_size: self.cache.config.max_entry_size,
@@ -781,7 +796,7 @@ fn merge_304_headers(
     CachedResponse {
         head,
         body: entry.body.clone(),
-        stored_at: Instant::now(),
+        requested_at: Instant::now(),
     }
 }
 
@@ -800,21 +815,26 @@ fn handle_304(
     cache: &CacheRequest,
     entry: &CachedResponse,
     headers: &HeaderMap,
+    requested_at: Instant,
 ) -> Response<ProxyBody> {
     if is_storable_304(headers, cache.authorized) {
-        let refreshed = cache.refresh(entry, headers);
+        let refreshed = cache.refresh(entry, headers, requested_at);
         cache.respond(&refreshed)
     } else {
         if varies_on_everything(headers) {
             cache.cache.invalidate_key(&cache.key);
         }
         let ttl = cache.cache.config.default_ttl;
-        let transient = merge_304_headers(entry, headers, &cache.headers, ttl, false);
+        let transient = CachedResponse {
+            requested_at,
+            ..merge_304_headers(entry, headers, &cache.headers, ttl, false)
+        };
         cache.respond(&transient)
     }
 }
 
 async fn run_background_revalidation(task: RevalidationTask) {
+    let requested_at = Instant::now();
     let Ok(res) = task.upstream.request(task.reval_req).await else {
         return;
     };
@@ -825,6 +845,7 @@ async fn run_background_revalidation(task: RevalidationTask) {
                 &task.stored_entry,
                 res.headers(),
                 &task.req_headers,
+                requested_at,
                 task.purge_count,
             );
         } else if varies_on_everything(res.headers()) {
@@ -856,7 +877,7 @@ async fn run_background_revalidation(task: RevalidationTask) {
         let entry = CachedResponse {
             head,
             body: bytes,
-            stored_at: Instant::now(),
+            requested_at,
         };
         task.cache
             .insert(&task.key, Arc::new(entry), task.purge_count);
@@ -908,15 +929,16 @@ async fn fetch_upstream(
     if let Some(entry) = &stored {
         set_validators(req.headers_mut(), &entry.head.headers);
     }
+    let requested_at = Instant::now();
     let res = upstream.request(req).await?;
     match stored {
         Some(entry) if res.status() == StatusCode::NOT_MODIFIED => {
             if let Some(guard) = guard.take() {
                 guard.finish();
             }
-            Ok(handle_304(cache, &entry, res.headers()))
+            Ok(handle_304(cache, &entry, res.headers(), requested_at))
         }
-        _ => Ok(cache.store(res, guard)),
+        _ => Ok(cache.store(res, requested_at, guard)),
     }
 }
 
@@ -1188,6 +1210,7 @@ fn weak_tag(tag: &[u8]) -> &[u8] {
 struct Recorder {
     /// `None` when the response cannot be stored.
     head: Option<StoredHead>,
+    requested_at: Instant,
     buffer: BytesMut,
     expected: Option<u64>,
     max_size: u64,
@@ -1244,7 +1267,7 @@ impl Recorder {
         let entry = Arc::new(CachedResponse {
             head,
             body: std::mem::take(&mut self.buffer).freeze(),
-            stored_at: Instant::now(),
+            requested_at: self.requested_at,
         });
         let stored = self
             .cache
@@ -1260,7 +1283,7 @@ impl Recorder {
 
 /// Queues a stored response for the other nodes of a cluster.
 fn share_response(share: &CacheShare, key: &str, entry: &CachedResponse) {
-    let remaining = entry.head.freshness.saturating_sub(entry.head.initial_age);
+    let remaining = entry.head.freshness.saturating_sub(entry.age());
     if !share.accepts(remaining, entry.body.len()) {
         return;
     }
@@ -1461,7 +1484,7 @@ mod tests {
                 freshness: Duration::from_secs(90),
             },
             body: Bytes::from_static(b"body"),
-            stored_at: Instant::now(),
+            requested_at: Instant::now(),
         }
     }
 
@@ -1575,7 +1598,7 @@ mod tests {
                     freshness: Duration::from_secs(90),
                 },
                 body: Bytes::from_static(b"body"),
-                stored_at: Instant::now(),
+                requested_at: Instant::now(),
             };
             cache.entries.insert("stampede-key".into(), Arc::new(entry));
             guard.finish();
@@ -1639,7 +1662,7 @@ mod tests {
                 freshness: Duration::from_secs(60),
             },
             body: Bytes::from_static(b"hello world"),
-            stored_at: Instant::now(),
+            requested_at: Instant::now(),
         };
         let res = req.respond(&stored);
         assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
@@ -1693,6 +1716,7 @@ mod tests {
                 initial_age: Duration::ZERO,
                 freshness: Duration::from_secs(60),
             }),
+            requested_at: Instant::now(),
             buffer: BytesMut::from(&b"partial data"[..]),
             expected: None,
             max_size: 10,
@@ -1717,6 +1741,7 @@ mod tests {
                 initial_age: Duration::ZERO,
                 freshness: Duration::from_secs(60),
             }),
+            requested_at: Instant::now(),
             buffer: BytesMut::new(),
             expected: None,
             max_size: 100,
