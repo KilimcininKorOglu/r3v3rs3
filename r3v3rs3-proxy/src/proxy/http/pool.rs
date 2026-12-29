@@ -11,7 +11,7 @@ use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::Body,
     header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderValue, TRANSFER_ENCODING, UPGRADE},
-    http::uri::{Authority, Scheme},
+    http::uri::{Authority, PathAndQuery, Scheme},
 };
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
@@ -39,6 +39,7 @@ use super::client_ip::ProxiedClient;
 use super::mirror::Mirror;
 use super::redact::redact_uri;
 use super::rewrite::Rewrite;
+use super::target::is_whole_server;
 
 type ProxyBody = BoxBody<Bytes, anyhow::Error>;
 type ProxyClient = Client<HttpsConnector<HttpConnector<DnsResolver>>, ProxyBody>;
@@ -576,7 +577,21 @@ struct UpstreamTarget {
     candidates: Vec<usize>,
     path_segments: Vec<String>,
     query: Option<String>,
+    /// The request asks for the options of the whole server, so it has no path.
+    whole_server: bool,
     sticky: Option<StickyTarget>,
+}
+
+impl UpstreamTarget {
+    /// The URI of the request to a server.
+    fn uri(&self, server: &Url) -> Result<Uri, ProxyError> {
+        if !self.whole_server {
+            return upstream_uri(server, &self.path_segments, self.query.as_deref());
+        }
+        let mut parts = upstream_uri(server, &[], None)?.into_parts();
+        parts.path_and_query = Some(PathAndQuery::from_static("*"));
+        Uri::from_parts(parts).map_err(|_| ProxyError::UpstreamUriInvalid)
+    }
 }
 
 /// The sticky session of a request.
@@ -615,6 +630,7 @@ impl Upstream {
             candidates,
             path_segments: self.rewrite.apply(path_segments),
             query: req.uri().query().map(str::to_string),
+            whole_server: is_whole_server(req),
             sticky,
         };
         if let Some(&first) = target.candidates.first() {
@@ -675,11 +691,7 @@ impl Upstream {
             .servers
             .get(index)
             .ok_or(ProxyError::NoUpstreamServers)?;
-        let uri = upstream_uri(
-            &server.url.0,
-            &target.path_segments,
-            target.query.as_deref(),
-        )?;
+        let uri = target.uri(&server.url.0)?;
         let client_host = self.preserve_host.then(|| client_host(req)).flatten();
         if client_host.is_some() {
             req.extensions_mut().insert(KeptHost);
@@ -732,14 +744,7 @@ impl Upstream {
         let uris = mirror
             .servers
             .iter()
-            .filter_map(|server| {
-                upstream_uri(
-                    &server.url.0,
-                    &target.path_segments,
-                    target.query.as_deref(),
-                )
-                .ok()
-            })
+            .filter_map(|server| target.uri(&server.url.0).ok())
             .collect();
         mirror.tee(req, uris, permit)
     }

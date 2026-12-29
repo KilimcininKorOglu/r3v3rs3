@@ -2,9 +2,9 @@
 //! request target had.
 
 use hyper::{
-    HeaderMap, Request, Version,
+    HeaderMap, Method, Request, Uri, Version,
     header::{HOST, HeaderValue},
-    http::uri::Authority,
+    http::uri::{Authority, PathAndQuery},
 };
 
 /// The request does not name one valid host, so its answer is `400`.
@@ -83,6 +83,21 @@ fn host_and_port(authority: &Authority, default_port: u16) -> (String, u16) {
         authority.host().to_ascii_lowercase(),
         authority.port_u16().unwrap_or(default_port),
     )
+}
+
+/// True for an `OPTIONS` request with the asterisk form `*`, which asks for the options of the whole
+/// server (RFC 9112 section 3.2.4).
+pub fn is_whole_server<B>(req: &Request<B>) -> bool {
+    *req.method() == Method::OPTIONS && req.uri().path() == "*"
+}
+
+/// The path and the query of the request for a `Location` on another origin. The asterisk form has
+/// no path, so it gives `/`.
+pub fn location_path(uri: &Uri) -> PathAndQuery {
+    uri.path_and_query()
+        .filter(|path| path.as_str().starts_with('/'))
+        .cloned()
+        .unwrap_or_else(|| PathAndQuery::from_static("/"))
 }
 
 #[cfg(test)]

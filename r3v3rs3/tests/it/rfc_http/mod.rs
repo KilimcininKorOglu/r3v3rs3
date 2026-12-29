@@ -26,6 +26,7 @@ mod http10_upgrade;
 mod http3_date;
 mod http3_malformed;
 mod max_forwards;
+mod options_asterisk;
 mod response_delay;
 mod response_headers;
 mod revalidation_age;

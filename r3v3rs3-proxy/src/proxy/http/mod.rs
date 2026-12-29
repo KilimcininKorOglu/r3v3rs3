@@ -1303,6 +1303,7 @@ fn get_secure_uri<B>(
     };
     parts.authority = Some(authority.parse()?);
     parts.scheme = Some(Scheme::HTTPS);
+    parts.path_and_query = Some(target::location_path(req.uri()));
     Ok(Uri::from_parts(parts)?)
 }
 
@@ -1472,6 +1473,9 @@ fn no_route_fallback<B>(
 }
 
 fn normalize_request_path<B>(req: &mut Request<B>) {
+    if target::is_whole_server(req) {
+        return;
+    }
     let uri = req.uri();
     let path = uri.path();
     let normalized = filter::normalize_path(path);
@@ -2205,7 +2209,7 @@ fn upgrade_redirect<B>(
     if let Some(authority) = parts.authority {
         parts.authority = format!("{}:{}", authority.host(), port).parse().ok();
     }
-    parts.path_and_query = req.uri().path_and_query().cloned();
+    parts.path_and_query = Some(target::location_path(req.uri()));
     let uri = Uri::from_parts(parts).ok()?;
     Response::builder()
         .status(301)
