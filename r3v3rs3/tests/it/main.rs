@@ -62,6 +62,7 @@ mod http3_test;
 mod http_drain_test;
 mod http_test;
 mod https_test;
+mod install_script_test;
 mod ip_filter_test;
 mod log_file_test;
 mod maintenance_test;

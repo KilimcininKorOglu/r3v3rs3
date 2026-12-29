@@ -166,8 +166,23 @@ asset_digest() {
 		awk -F'"' -v f="$file" '$2 == "name" { hit = ($4 == f); next } $2 == "digest" && hit { sub(/^sha256:/, "", $4); print $4; exit }'
 }
 
+# Extracts the first of the named members that the archive holds into the directory and prints its
+# name. tar looks for the member itself: with pipefail, a listing piped into `grep -q` fails as soon
+# as grep ends before tar wrote the name of the next member.
+unpack_first() {
+	local archive=$1 dir=$2 member
+	shift 2
+	for member in "$@"; do
+		if tar -tf "$archive" "$member" >/dev/null 2>&1; then
+			tar -xf "$archive" -C "$dir" "$member" && echo "$member"
+			return
+		fi
+	done
+	return 1
+}
+
 install_binary() {
-	local target=$1 json tag file digest tmp
+	local target=$1 json tag file digest tmp member
 	json=$(fetch_release_json)
 	tag=$(printf '%s' "$json" | grep -oE '"tag_name": *"[^"]*"' | awk -F'"' '{ print $4; exit }')
 	[ -n "$tag" ] || die "the release information has no tag"
@@ -187,13 +202,8 @@ install_binary() {
 	echo "$digest  $tmp/$file" | sha256sum -c --quiet - || die "the sha256 digest of $file does not match"
 	# Both modes are explicit: the service user must enter the directories under any umask.
 	install -d -m 0755 "$(dirname "$INSTALL_DIR")" "$INSTALL_DIR"
-	if tar -tf "$tmp/$file" | grep -q "r3-server"; then
-		tar -xJf "$tmp/$file" -C "$tmp" r3-server
-		install -m 0755 "$tmp/r3-server" "$BIN.new"
-	else
-		tar -xJf "$tmp/$file" -C "$tmp" r3v3rs3
-		install -m 0755 "$tmp/r3v3rs3" "$BIN.new"
-	fi
+	member=$(unpack_first "$tmp/$file" "$tmp" r3-server r3v3rs3) || die "$file holds no server binary"
+	install -m 0755 "$tmp/$member" "$BIN.new"
 
 	# Replace the file with a rename, because the running service holds the old binary open.
 	mv -f "$BIN.new" "$BIN"
@@ -222,12 +232,8 @@ install_binary() {
 			info "Downloading r3 $tag for $target"
 			if curl -fsSL -o "$tmp/$cli_file" "https://github.com/$REPO/releases/download/$tag/$cli_file" 2>/dev/null; then
 				if echo "$cli_digest  $tmp/$cli_file" | sha256sum -c --quiet - 2>/dev/null; then
-					if tar -tf "$tmp/$cli_file" 2>/dev/null | grep -q "r3$"; then
-						tar -xzf "$tmp/$cli_file" -C "$tmp" r3 2>/dev/null || true
-						[ -f "$tmp/r3" ] && install -m 0755 "$tmp/r3" "$CLI_BIN"
-					else
-						tar -xzf "$tmp/$cli_file" -C "$tmp" r3v3rs3-cli 2>/dev/null || true
-						[ -f "$tmp/r3v3rs3-cli" ] && install -m 0755 "$tmp/r3v3rs3-cli" "$CLI_BIN"
+					if member=$(unpack_first "$tmp/$cli_file" "$tmp" r3 r3v3rs3-cli); then
+						install -m 0755 "$tmp/$member" "$CLI_BIN"
 					fi
 					ln -sf "$CLI_BIN" "/usr/local/bin/r3v3rs3-cli"
 				fi
@@ -383,11 +389,11 @@ open_iptables() {
 	local cmd=$1 conf=$2 port=$3 rules
 	command -v "$cmd" >/dev/null 2>&1 || return 0
 	rules=$("$cmd" -S INPUT 2>/dev/null) || return 0
-	if printf '%s\n' "$rules" | grep -q -- "--dport $port "; then
+	if printf '%s\n' "$rules" | grep -- "--dport $port " >/dev/null; then
 		return 0
 	fi
 	# A policy other than ACCEPT, or a REJECT or DROP rule, needs an explicit accept.
-	if printf '%s\n' "$rules" | grep -Eq -- '^(-P INPUT (DROP|REJECT)|-A INPUT .*(-j|--jump) (REJECT|DROP))'; then
+	if printf '%s\n' "$rules" | grep -E -- '^(-P INPUT (DROP|REJECT)|-A INPUT .*(-j|--jump) (REJECT|DROP))' >/dev/null; then
 		if "$cmd" -I INPUT -p tcp -m state --state NEW -m tcp --dport "$port" -j ACCEPT; then
 			info "Opened port $port/tcp in $cmd"
 		else
@@ -422,7 +428,7 @@ open_firewall() {
 		else
 			warn "firewalld did not open port $port; open it by hand"
 		fi
-	elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+	elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep "Status: active" >/dev/null; then
 		if ufw allow "$port/tcp" >/dev/null; then
 			info "Opened port $port/tcp in ufw"
 		else
