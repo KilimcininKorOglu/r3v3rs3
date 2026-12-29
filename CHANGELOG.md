@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.11.2] - 2026-12-30
+
+### Changed
+- An HTTP/1.1 request without a `Host` header, with more than one, or with an invalid one gets `400`, as RFC 9112 requires. Before, the proxy routed it by the first value.
+- An HTTP/2 connection can serve every host that its certificate covers, so a browser can share one connection between sites. A host outside the certificate gets `421`.
+- The proxy answers an `OPTIONS` or `TRACE` request with `Max-Forwards: 0` itself, `TRACE` with `501`. A higher value goes to the upstream lowered by one.
+- The `Via` header names the protocol version and the proxy, and keeps the entries of earlier proxies.
+- An HTTP/3 request with connection-specific headers is refused as malformed. The connection stays open.
+- The `Upgrade` header of an HTTP/1.0 request is ignored.
+
+### Fixed
+- The proxy selects the site by the request target before the `Host` header, and refuses an HTTP/2 request whose `Host` differs from its `:authority`. Before, a forged `Host` could select another proxy.
+- `Connection`, `Keep-Alive` and the headers that `Connection` names no longer reach the client. A custom error page that replaces a chunked answer no longer breaks the connection.
+- An error page or a fixed response to a `HEAD` request has no body. Before, an HTTP/2 or HTTP/3 client saw a malformed response.
+- The cache compares every line of a header that `Vary` names. Before, a client could get the response for another value.
+- The cache answers `304` only for a stored successful response. Before, a stored error with a matching `ETag` hid the error.
+- The cache counts the response time of the upstream and its `Age` header in the age of a response, also after a background revalidation. Before, it served some responses longer than they were fresh.
+- An HTTP/3 response always has a `Date` header.
+- `OPTIONS *` reaches the upstream unchanged. Before, it arrived as a request for the path `/*`.
+- Every `401` answer of the session and OIDC sign-in has a `WWW-Authenticate` header with the scheme `Cookie`.
+- A request that keeps its `TE` header also names it in `Connection`. To an HTTPS upstream that speaks HTTP/2, only gRPC requests keep it.
+- In `workers` mode the panel answers until the worker finished its open connections, within `shutdown_graceful_timeout`. Before, the last panel requests could get `502` while the server stopped.
+- `install.sh` finds the server binary in an archive that also holds the license texts. Before, the installation of 3.11.1 could stop with an error.
+
 ## [3.11.1] - 2026-12-29
 
 ### Added
