@@ -14,12 +14,14 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use hyper::Uri;
 use r3v3rs3::proxy::{http::client_ip::ProxiedClient, panel};
+use r3v3rs3_api::app::AppConfig;
 use r3v3rs3_api::proxy::HttpProxy;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::common;
+use common::process::{ServerDir, ServerProcess, panel_proxy};
 use common::{TestStorage, alloc_tcp_port, http_port_entry, http_proxy_entry, http_route};
 
 /// Answers with the peer address, the `Host`, and the connection that the proxy saw: the panel
@@ -165,6 +167,40 @@ async fn ask_the_slow_panel(panel_addr: SocketAddr) -> anyhow::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// Connects as soon as the starting server listens, sends one request and returns the status line.
+async fn first_answer(port: &common::TestPort) -> anyhow::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut client = loop {
+        match tokio::net::TcpStream::connect(port.socket_addr()).await {
+            Ok(client) => break client,
+            Err(err) if tokio::time::Instant::now() > deadline => return Err(err.into()),
+            Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+        }
+    };
+    client
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).await?;
+    Ok(answer.lines().next().unwrap_or_default().to_string())
+}
+
+/// The requirement: a server that accepts a connection answers its request. After an upgrade the
+/// new process accepts the connections of the inherited port at once, so a request for the panel
+/// that comes before the admin API is ready must wait for it, not get a 502.
+#[tokio::test]
+async fn the_first_request_of_a_starting_server_reaches_the_panel() -> anyhow::Result<()> {
+    let panel = alloc_tcp_port().await?.socket_addr();
+    let port = alloc_tcp_port().await?;
+    let dir = ServerDir::new("panel-start", &AppConfig::default()).await?;
+    dir.save_http_proxy(&port, panel_proxy("http", panel))
+        .await?;
+    let _process = ServerProcess::start(&dir.0, panel, false)?;
+    assert_eq!(first_answer(&port).await?, "HTTP/1.1 200 OK");
+    Ok(())
 }
 
 /// Checks that the panel gets the `Host` of the client and the connection as the proxy saw it:

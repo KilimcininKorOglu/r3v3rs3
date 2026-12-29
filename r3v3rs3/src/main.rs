@@ -522,11 +522,16 @@ impl AdminServe {
     }
 }
 
-/// Tells the proxies the address of the panel listener, so a request that a proxy sends there
-/// keeps the session cookie of the panel. The workers get the address with their configuration.
+/// Tells the proxies the address of the panel before the ports open. With a listener, a request
+/// that a proxy sends there keeps the session cookie of the panel, and the workers get the address
+/// with their configuration. Without one, a request waits until the admin API is ready.
 fn announce_panel(serve: &AdminServe) -> anyhow::Result<()> {
-    if let Some(listener) = serve.listener() {
-        r3v3rs3::proxy::panel::announce(vec![listener.local_addr()?]);
+    match serve {
+        AdminServe::Listener(listener) => {
+            r3v3rs3::proxy::panel::announce(vec![listener.local_addr()?]);
+        }
+        AdminServe::InProcess(addr) => r3v3rs3::proxy::panel::expect(*addr),
+        AdminServe::Off => {}
     }
     Ok(())
 }

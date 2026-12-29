@@ -249,7 +249,7 @@ impl ConnectionPool {
         mut req: Request<ProxyBody>,
         request_timeout: Duration,
     ) -> Result<Response<ProxyBody>, SendError> {
-        if let Some(panel) = req.uri().authority().and_then(crate::proxy::panel::matches) {
+        if let Some(panel) = panel_router(req.uri()).await {
             return panel_send(panel, req).await;
         }
         strip_panel_cookie(&mut req);
@@ -318,6 +318,14 @@ impl ConnectionPool {
             _ => Ok(res),
         }
     }
+}
+
+/// The router of the panel at `uri`, if this process serves it. A panel that still starts makes
+/// the request wait.
+async fn panel_router(uri: &Uri) -> Option<axum::Router> {
+    crate::proxy::panel::matches(uri.authority()?)?
+        .router()
+        .await
 }
 
 /// Removes the session cookie of the panel from a request to an upstream that is no panel. A

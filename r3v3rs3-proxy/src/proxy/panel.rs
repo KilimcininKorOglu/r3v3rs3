@@ -7,19 +7,41 @@ use dashmap::DashMap;
 use http::uri::Authority;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// How long a request waits for the router of an expected panel. The admin API ends the process
+/// when it does not start, so a request reaches this limit only when the start hangs.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct PanelHandle {
     addr: SocketAddr,
-    router: Router,
+    /// `None` until the admin API installs the router.
+    router: watch::Sender<Option<Router>>,
 }
 
 /// The panels of this process by port. The tests start several panels in one process, each on
 /// its own port.
 static PANELS: LazyLock<DashMap<u16, PanelHandle>> = LazyLock::new(DashMap::new);
 
-/// Registers the router of the panel that listens on `addr`.
-pub fn install(addr: SocketAddr, router: Router) {
+/// Announces the panel at `addr`, which has no TCP listener, before its router exists. The ports
+/// open before the admin API is ready, and a request for the panel waits for its router then.
+pub fn expect(addr: SocketAddr) {
+    let router = watch::Sender::new(None);
     PANELS.insert(addr.port(), PanelHandle { addr, router });
+}
+
+/// Registers the router of the panel at `addr` and hands it to the requests that wait for it.
+pub fn install(addr: SocketAddr, router: Router) {
+    let new = PanelHandle {
+        addr,
+        router: watch::Sender::new(Some(router.clone())),
+    };
+    if let Some(old) = PANELS.insert(addr.port(), new)
+        && old.addr == addr
+    {
+        old.router.send_replace(Some(router));
+    }
 }
 
 /// Removes the panel that listens on `addr`.
@@ -54,11 +76,26 @@ pub fn listens_at(authority: &Authority) -> bool {
         .any(|addr| port == Some(addr.port()) && addr_matches(addr, authority.host()))
 }
 
-/// The router of the panel at the upstream `authority`, if this process serves it.
-pub fn matches(authority: &Authority) -> Option<Router> {
+/// A panel that this process serves, or will serve when its admin API is ready.
+pub struct Panel(watch::Receiver<Option<Router>>);
+
+impl Panel {
+    /// The router, as soon as the admin API installed it. `None` when it does not come.
+    pub async fn router(mut self) -> Option<Router> {
+        let ready = self.0.wait_for(Option::is_some);
+        let router = tokio::time::timeout(START_TIMEOUT, ready)
+            .await
+            .ok()?
+            .ok()?;
+        router.clone()
+    }
+}
+
+/// The panel at the upstream `authority`, if this process serves it.
+pub fn matches(authority: &Authority) -> Option<Panel> {
     let port = authority.port_u16()?;
     let panel = PANELS.get(&port)?;
-    addr_matches(panel.addr, authority.host()).then(|| panel.router.clone())
+    addr_matches(panel.addr, authority.host()).then(|| Panel(panel.router.subscribe()))
 }
 
 /// Whether `host` names the panel bound to `bound`, that is whether a TCP connection to `host`
