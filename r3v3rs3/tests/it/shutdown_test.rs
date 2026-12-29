@@ -3,7 +3,9 @@
 
 use crate::common;
 use anyhow::Context as _;
-use common::process::{PASSWORD, PanelServer, USERNAME, localhost_url, wait_for_panel_stop};
+use common::process::{
+    PASSWORD, PanelServer, USERNAME, localhost_url, wait_for_panel, wait_for_panel_stop,
+};
 use common::{TestPort, alloc_tcp_port, port_entry, wait_for_listener, wait_until, with_server};
 use r3v3rs3::accounts::Caller;
 use r3v3rs3::command::{ErasedRpcMethod, ServerCommand};
@@ -559,6 +561,80 @@ async fn a_stop_answers_the_running_request_of_the_panel() -> anyhow::Result<()>
 async fn a_stop_answers_the_running_request_of_a_proxied_panel() -> anyhow::Result<()> {
     let server = PanelServer::start_proxied("stop-proxied", &AppConfig::default()).await?;
     stop_during_sign_in(server).await
+}
+
+/// The graceful timeout of the tests that expect a stop without a wait for it.
+const UNUSED_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The time that a slow client holds back the body of its request after the stop.
+const HELD_BODY: Duration = Duration::from_millis(500);
+
+fn prompt_stop_config() -> AppConfig {
+    AppConfig {
+        shutdown_graceful_timeout: UNUSED_TIMEOUT,
+        ..Default::default()
+    }
+}
+
+/// Stops the server while the proxy still reads the small body of a sign-in, so the request
+/// reaches the panel only after the stop began.
+async fn stop_before_the_panel_gets_the_request(mut server: PanelServer) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = serde_json::json!({
+        "username": USERNAME,
+        "method": "password",
+        "password": PASSWORD,
+        "insecure": true,
+    })
+    .to_string();
+    let head = format!(
+        "POST /api/login HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let mut client = tokio::net::TcpStream::connect(server.port.socket_addr()).await?;
+    client.write_all(head.as_bytes()).await?;
+    // The server accepts in order, so an answer to a later client means that it has this one.
+    wait_for_panel(&server.port).await?;
+
+    let stopped = std::time::Instant::now();
+    server.terminate();
+    wait_for_panel_stop(&server.port).await?;
+    // A slow client: every part of the server that ends with the stop alone has ended by then.
+    tokio::time::sleep(HELD_BODY).await;
+    client.write_all(body.as_bytes()).await?;
+    let mut answer = String::new();
+    let read = client.read_to_string(&mut answer);
+    tokio::time::timeout(Duration::from_secs(10), read).await??;
+    assert_eq!(answer.lines().next(), Some("HTTP/1.1 200 OK"));
+    drop(client);
+
+    server.wait_for_success().await?;
+    let took = stopped.elapsed();
+    assert!(
+        took < UNUSED_TIMEOUT,
+        "the stop waited for its timeout: {took:?}"
+    );
+    Ok(())
+}
+
+/// The requirement: a graceful stop and an upgrade answer every request of an accepted
+/// connection. The panel must serve until the last client connection of the proxy ends, or such
+/// a request gets a 502.
+#[tokio::test]
+async fn a_stopping_proxy_still_reaches_its_panel() -> anyhow::Result<()> {
+    let server = PanelServer::start_proxied("stop-late", &prompt_stop_config()).await?;
+    stop_before_the_panel_gets_the_request(server).await
+}
+
+/// The same requirement for a panel that also has a listener of its own.
+#[tokio::test]
+async fn a_stopping_proxy_still_reaches_its_listening_panel() -> anyhow::Result<()> {
+    let server = PanelServer::start_proxied_listening("stop-late-l", &prompt_stop_config()).await?;
+    stop_before_the_panel_gets_the_request(server).await
 }
 
 /// Stops the server while a client reads the server events, and expects a complete response.

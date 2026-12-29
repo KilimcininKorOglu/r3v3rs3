@@ -133,9 +133,9 @@ pub async fn start_admin(
 }
 
 /// The admin API on a listener that the caller bound, for example one that an upgrade
-/// inherited. When the server stops, it closes the listener and returns after the last running
-/// request got its answer. The server waits for this end, so the caller must not drop the future
-/// at a stop.
+/// inherited. When the server stops, it closes the listener and answers the running requests,
+/// and the server waits for those. The proxy reaches the panel until the server ended, and only
+/// then this returns, so the caller must not drop the future at a stop.
 pub async fn start_admin_on(
     app_info: AppInfo,
     listener: tokio::net::TcpListener,
@@ -146,12 +146,13 @@ pub async fn start_admin_on(
     process: mpsc::Sender<ProcessRequest>,
 ) -> anyhow::Result<()> {
     let event_recv = event.subscribe();
+    let server = command.clone();
     let (app, listeners) =
         build_admin(app_info, command, callback, event, accounts, process).await?;
     let addr = listener.local_addr()?;
     panel::install(addr, app.clone());
     let _registered = PanelGuard(addr);
-    let _running = listeners.start();
+    let running = listeners.start();
 
     axum::serve(
         listener,
@@ -159,12 +160,15 @@ pub async fn start_admin_on(
     )
     .with_graceful_shutdown(shutdown(event_recv))
     .await?;
+    // The server waits for the requests of this listener before it ends.
+    drop(running);
+    server_end(&server).await;
     Ok(())
 }
 
 /// The admin API without a TCP listener: only the proxy of this process serves it, in process,
-/// for the routes that point at `addr`. Returns when the server shuts down. The running requests
-/// belong to the client connections of the proxy, and the server waits for those.
+/// for the routes that point at `addr`. Returns when the server ended, because the client
+/// connections of the proxy still bring requests while the server waits for their end.
 pub async fn start_admin_in_process(
     app_info: AppInfo,
     addr: SocketAddr,
@@ -174,12 +178,18 @@ pub async fn start_admin_in_process(
     accounts: watch::Receiver<Arc<AccountDirectory>>,
     process: mpsc::Sender<ProcessRequest>,
 ) -> anyhow::Result<()> {
-    let event_recv = event.subscribe();
+    let server = command.clone();
     let (app, _) = build_admin(app_info, command, callback, event, accounts, process).await?;
     panel::install(addr, app);
     let _registered = PanelGuard(addr);
-    shutdown(event_recv).await;
+    server_end(&server).await;
     Ok(())
+}
+
+/// Waits until the server takes no more commands: it answers them until its last client
+/// connection ended.
+async fn server_end(command: &mpsc::Sender<ServerCommand>) {
+    command.closed().await;
 }
 
 /// Waits for the shutdown of the server.

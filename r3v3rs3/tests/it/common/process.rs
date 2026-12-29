@@ -175,12 +175,25 @@ impl PanelServer {
 
     /// Only a proxy of the server serves the panel.
     pub async fn start_proxied(name: &str, config: &AppConfig) -> anyhow::Result<Self> {
+        Self::start_behind_proxy(name, config, false).await
+    }
+
+    /// A proxy of the server serves the panel, which also has a listener of its own.
+    pub async fn start_proxied_listening(name: &str, config: &AppConfig) -> anyhow::Result<Self> {
+        Self::start_behind_proxy(name, config, true).await
+    }
+
+    async fn start_behind_proxy(
+        name: &str,
+        config: &AppConfig,
+        listen: bool,
+    ) -> anyhow::Result<Self> {
         let panel = alloc_tcp_port().await?.socket_addr();
         let port = alloc_tcp_port().await?;
         let dir = ServerDir::new(name, config).await?;
         dir.save_http_proxy(&port, panel_proxy("http", panel))
             .await?;
-        let process = ServerProcess::start(&dir.0, panel, false)?;
+        let process = ServerProcess::start(&dir.0, panel, listen)?;
         wait_for_panel(&port).await?;
         Ok(Self {
             process,
