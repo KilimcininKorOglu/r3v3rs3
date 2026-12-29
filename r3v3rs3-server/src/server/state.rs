@@ -2478,7 +2478,7 @@ impl ServerState {
             if tokio::time::timeout(timeout, admin_ended).await.is_err() {
                 warn!(
                     ?timeout,
-                    "graceful drain timed out with running requests of the admin API"
+                    "graceful drain timed out before the admin API or the worker ended"
                 );
             }
         };
