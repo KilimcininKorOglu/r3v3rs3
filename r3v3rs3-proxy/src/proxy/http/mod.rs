@@ -718,6 +718,7 @@ async fn proxied_response(
     fronting: bool,
 ) -> Result<Response<BoxBody<Bytes, anyhow::Error>>, anyhow::Error> {
     let start = std::time::Instant::now();
+    let is_head = req.method() == Method::HEAD;
     let method = req.method().to_string();
     let uri = req.uri().to_string();
     let host = req
@@ -757,7 +758,8 @@ async fn proxied_response(
     let mapped = response_rewriter
         .request_id(info.request_id.clone())
         .build()
-        .map_response(res);
+        .map_response(res)
+        .map(|res| without_head_content(is_head, res));
     let duration = start.elapsed();
     crate::stats::record_request_duration(duration, proxy_id.as_deref(), route_path.as_deref());
 
@@ -783,6 +785,25 @@ async fn proxied_response(
     );
 
     mapped.map(|res| res.map(|body| BoxBody::new(counted_body(body, line))))
+}
+
+/// Removes the content from the answer to a `HEAD` request (RFC 9110 section 9.3.2). A page that
+/// r3v3rs3 wrote keeps its length in `Content-Length`. An empty body tells nothing about the length
+/// of the `GET` response, so it adds no header.
+fn without_head_content(
+    is_head: bool,
+    mut res: Response<BoxBody<Bytes, anyhow::Error>>,
+) -> Response<BoxBody<Bytes, anyhow::Error>> {
+    if !is_head {
+        return res;
+    }
+    let length = res.body().size_hint().exact().filter(|length| *length > 0);
+    if let Some(length) = length {
+        res.headers_mut()
+            .entry(CONTENT_LENGTH)
+            .or_insert(HeaderValue::from(length));
+    }
+    res.map(|_| BoxBody::new(Full::new(Bytes::new()).map_err(Into::into)))
 }
 
 /// The headers as the traffic log shows them. Headers such as `Referer` and `Location` hold a URI,
@@ -2231,6 +2252,7 @@ where
     };
     let start = std::time::Instant::now();
     let is_get = req.method() == Method::GET;
+    let is_head = req.method() == Method::HEAD;
     let method = req.method().to_string();
     let uri = req.uri().to_string();
     let host = req
@@ -2262,7 +2284,8 @@ where
     let mapped = response_rewriter
         .request_id(info.request_id.clone())
         .build()
-        .map_response(res);
+        .map_response(res)
+        .map(|res| without_head_content(is_head, res));
     let duration = start.elapsed();
     crate::stats::record_request_duration(duration, proxy_id.as_deref(), route_path.as_deref());
     let country = shared.geoip.lookup_country(client_ip);
