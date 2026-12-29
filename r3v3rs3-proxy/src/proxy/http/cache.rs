@@ -538,9 +538,11 @@ impl CacheRequest {
             .then_some(entry)
     }
 
-    /// Sends a stored response. A client with a matching validator receives 304 Not Modified.
+    /// Sends a stored response. A client with a matching validator receives 304 Not Modified, but
+    /// never instead of an error or a redirect (RFC 9110 section 13.2.1).
     fn respond(&self, entry: &CachedResponse) -> Response<ProxyBody> {
-        let not_modified = is_not_modified(&self.headers, &entry.head.headers);
+        let not_modified =
+            entry.head.status.is_success() && is_not_modified(&self.headers, &entry.head.headers);
         let body = if self.head || not_modified {
             Bytes::new()
         } else {
