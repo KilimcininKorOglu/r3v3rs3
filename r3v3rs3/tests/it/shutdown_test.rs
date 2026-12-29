@@ -637,6 +637,18 @@ async fn a_stopping_proxy_still_reaches_its_listening_panel() -> anyhow::Result<
     stop_before_the_panel_gets_the_request(server).await
 }
 
+/// The same requirement when a worker process serves the ports: it reaches the panel only through
+/// the listener of the master.
+#[tokio::test]
+async fn a_stopping_worker_still_reaches_the_panel() -> anyhow::Result<()> {
+    let config = AppConfig {
+        worker_mode: r3v3rs3_api::app::WorkerMode::Workers,
+        ..prompt_stop_config()
+    };
+    let server = PanelServer::start_proxied_listening("stop-late-w", &config).await?;
+    stop_before_the_panel_gets_the_request(server).await
+}
+
 /// Stops the server while a client reads the server events, and expects a complete response.
 async fn stop_during_event_stream(mut server: PanelServer) -> anyhow::Result<()> {
     let cookie = server.session_cookie().await?;

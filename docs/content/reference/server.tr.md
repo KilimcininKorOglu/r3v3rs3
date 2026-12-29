@@ -24,7 +24,7 @@ Master, güncel yapılandırmayı ve dinleme socket'lerinin descriptor'larını 
 - WebSocket bağlantısı kapanmayı geciktirmez. Sunucu sona erdiğinde kapanır.
 - TCP bağlantısı, kendisi bitene veya süre dolana kadar açık kalır.
 
-WebUI, admin API ve MCP endpoint'i, hem kendi adreslerinde hem de bir proxy arkasında aynı kurallara uyar. Örneğin bir uygulamaya süren dosya yüklemesi, sunucu sona ermeden tamamlanır. `worker_mode = "workers"` ile worker da bu kurallara uyar ve master, worker'dan sonra sona erer. Master, `shutdown_graceful_timeout` süresinden yaklaşık iki saniye sonra hâlâ sona ermeyen worker'ı zorla sonlandırır.
+WebUI, admin API ve MCP endpoint'i, hem kendi adreslerinde hem de bir proxy arkasında aynı kurallara uyar. Örneğin bir uygulamaya süren dosya yüklemesi, sunucu sona ermeden tamamlanır. `worker_mode = "workers"` ile worker da bu kurallara uyar ve master, worker'dan sonra sona erer. WebUI'ın adresi worker sona erene kadar açık kalır. Böylece bir proxy üzerinden panele ulaşan istek yine yanıt alır. Master, `shutdown_graceful_timeout` süresinden yaklaşık iki saniye sonra hâlâ sona ermeyen worker'ı zorla sonlandırır.
 
 Süren işlerden sonra sunucu, veritabanına yazılmayı bekleyen denetim kayıtlarını ve log satırlarını yazar. Bu normalde çok kısa sürer. Veritabanı meşgulse sunucu ikisinin her biri için en fazla 10 saniye bekler, ardından kalan kayıtları yazmadan sona erer.
 

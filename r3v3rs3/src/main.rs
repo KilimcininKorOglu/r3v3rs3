@@ -16,6 +16,7 @@ use r3v3rs3::config::storage::Storage;
 use r3v3rs3::fdmanifest::ListenerFd;
 use r3v3rs3::log::DatabaseLayer;
 use r3v3rs3::platform::dr_restore::{apply_pending_restore, discard_uploads, has_pending_restore};
+use r3v3rs3::running::RunningWork;
 use r3v3rs3::runtime::docker::DockerCli;
 use r3v3rs3::security::AutoQuarantineTracker;
 use r3v3rs3::server::supervisor::WorkerProgram;
@@ -322,7 +323,8 @@ async fn serve(
         channels.command.clone(),
         server.update_check_interval(),
     );
-    let supervisor = spawn_supervisor(&app_info, args.logging, &local, &channels)?;
+    let worker = RunningWork::default();
+    let supervisor = spawn_supervisor(&app_info, args.logging, &local, &channels, &worker)?;
     // The workers serve the ports, so the worker master hands no ports to a new process, and an
     // upgrade restarts it. The listener of the WebUI travels with the ports of a master upgrade,
     // so the new process serves the panel without a bind that the old one holds. A process that
@@ -343,7 +345,8 @@ async fn serve(
 
     let config_dir = app_info.config_path.clone();
     let stop = wait_for_stop(requests, &mut stop_signals, exe_args, handover, &config_dir);
-    let stop = serve_admin(app_info, channels, webui_listener, request_sender, stop).await?;
+    let api = admin_api(app_info, channels, webui_listener, request_sender, &worker);
+    let stop = serve_admin(api, stop).await?;
 
     // A failed send means that the server ended, and its task gives the reason.
     if let Stop::HandedOver = stop {
@@ -603,12 +606,13 @@ async fn inherit(webui: SocketAddr) -> anyhow::Result<InheritedState> {
 }
 
 /// Runs the worker supervisor in the background when the worker mode is on. Its task ends after the
-/// worker finished its requests at the stop.
+/// worker finished its requests at the stop, and it counts in `worker` until then.
 fn spawn_supervisor(
     app_info: &AppInfo,
     logging: LogArgs,
     local: &r3v3rs3_api::app::AppConfig,
     channels: &ServerChannels,
+    worker: &RunningWork,
 ) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
     if local.worker_mode != r3v3rs3_api::app::WorkerMode::Workers {
         return Ok(None);
@@ -620,7 +624,9 @@ fn spawn_supervisor(
     };
     let supervisor =
         r3v3rs3::server::supervisor::run(channels.event.clone(), channels.command.clone(), program);
+    let running = worker.start();
     Ok(Some(tokio::spawn(async move {
+        let _running = running;
         if let Err(err) = supervisor.await {
             error!(%err, "the worker supervisor stopped");
         }
@@ -696,23 +702,15 @@ fn restore_waits(config_dir: &Path) -> bool {
     })
 }
 
-/// Runs the admin API as `start` chose, until it fails or `stop` ends. Without the admin API it
-/// waits for `stop` only. The admin API keeps running after a stop: it answers its running
-/// requests when the server stops, and the server waits for them.
+/// Runs the admin API until it fails or `stop` ends. Without the admin API it waits for `stop`
+/// only. The admin API keeps running after a stop: it answers its running requests when the
+/// server stops, and the server waits for them.
 async fn serve_admin(
-    app_info: AppInfo,
-    channels: ServerChannels,
-    admin: AdminServe,
-    request_sender: tokio::sync::mpsc::Sender<ProcessRequest>,
+    api: Option<(Option<SocketAddr>, AdminApi)>,
     stop: impl Future<Output = Stop>,
 ) -> anyhow::Result<Stop> {
     tokio::pin!(stop);
-    let addr = match &admin {
-        AdminServe::Listener(listener) => listener.local_addr().ok(),
-        AdminServe::InProcess(addr) => Some(*addr),
-        AdminServe::Off => None,
-    };
-    let Some(api) = admin_api(app_info, channels, admin, request_sender) else {
+    let Some((addr, api)) = api else {
         return Ok(stop.await);
     };
     tokio::select! {
@@ -733,13 +731,16 @@ async fn serve_admin(
 
 type AdminApi = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>;
 
-/// The admin API that `serve_admin` runs, or `None` when the admin API is off.
+/// The admin API that `serve_admin` runs with its address, or `None` when the admin API is off. The
+/// `worker` reaches the panel only through the listener, so the listener stays open until the
+/// worker ended.
 fn admin_api(
     app_info: AppInfo,
     channels: ServerChannels,
     admin: AdminServe,
     request_sender: tokio::sync::mpsc::Sender<ProcessRequest>,
-) -> Option<AdminApi> {
+    worker: &RunningWork,
+) -> Option<(Option<SocketAddr>, AdminApi)> {
     let ServerChannels {
         command,
         callback,
@@ -748,24 +749,31 @@ fn admin_api(
         ..
     } = channels;
     match admin {
-        AdminServe::Listener(listener) => Some(Box::pin(r3v3rs3::admin::start_admin_on(
-            app_info,
-            listener,
-            command,
-            callback,
-            event,
-            accounts,
-            request_sender,
-        ))),
-        AdminServe::InProcess(addr) => Some(Box::pin(r3v3rs3::admin::start_admin_in_process(
-            app_info,
-            addr,
-            command,
-            callback,
-            event,
-            accounts,
-            request_sender,
-        ))),
+        AdminServe::Listener(listener) => {
+            let addr = listener.local_addr().ok();
+            let api = r3v3rs3::admin::start_admin_on(
+                app_info,
+                r3v3rs3::admin::AdminListener::new(listener, worker.ended()),
+                command,
+                callback,
+                event,
+                accounts,
+                request_sender,
+            );
+            Some((addr, Box::pin(api)))
+        }
+        AdminServe::InProcess(addr) => {
+            let api = r3v3rs3::admin::start_admin_in_process(
+                app_info,
+                addr,
+                command,
+                callback,
+                event,
+                accounts,
+                request_sender,
+            );
+            Some((Some(addr), Box::pin(api)))
+        }
         AdminServe::Off => None,
     }
 }

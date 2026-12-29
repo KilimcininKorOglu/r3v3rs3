@@ -132,34 +132,61 @@ pub async fn start_admin(
     .await
 }
 
+/// The TCP listener of the admin API.
+pub struct AdminListener {
+    tcp: tokio::net::TcpListener,
+    /// The listener stays open after the stop of the server until this ends.
+    unused: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl AdminListener {
+    pub fn new(
+        tcp: tokio::net::TcpListener,
+        unused: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        Self {
+            tcp,
+            unused: Box::pin(unused),
+        }
+    }
+}
+
+/// A listener that closes at the stop of the server.
+impl From<tokio::net::TcpListener> for AdminListener {
+    fn from(tcp: tokio::net::TcpListener) -> Self {
+        Self::new(tcp, std::future::ready(()))
+    }
+}
+
 /// The admin API on a listener that the caller bound, for example one that an upgrade
-/// inherited. When the server stops, it closes the listener and answers the running requests,
-/// and the server waits for those. The proxy reaches the panel until the server ended, and only
+/// inherited. When the server stops, it closes the listener as soon as nothing needs it and
+/// answers the running requests, and the server waits for those. The proxy reaches the panel until the server ended, and only
 /// then this returns, so the caller must not drop the future at a stop.
 pub async fn start_admin_on(
     app_info: AppInfo,
-    listener: tokio::net::TcpListener,
+    listener: impl Into<AdminListener>,
     command: mpsc::Sender<ServerCommand>,
     callback: mpsc::Receiver<RpcCallback>,
     event: broadcast::Sender<ServerEvent>,
     accounts: watch::Receiver<Arc<AccountDirectory>>,
     process: mpsc::Sender<ProcessRequest>,
 ) -> anyhow::Result<()> {
+    let AdminListener { tcp, unused } = listener.into();
     let event_recv = event.subscribe();
     let server = command.clone();
     let (app, listeners) =
         build_admin(app_info, command, callback, event, accounts, process).await?;
-    let addr = listener.local_addr()?;
+    let addr = tcp.local_addr()?;
     panel::install(addr, app.clone());
     let _registered = PanelGuard(addr);
     let running = listeners.start();
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown(event_recv))
-    .await?;
+    axum::serve(tcp, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            shutdown(event_recv).await;
+            unused.await;
+        })
+        .await?;
     // The server waits for the requests of this listener before it ends.
     drop(running);
     server_end(&server).await;

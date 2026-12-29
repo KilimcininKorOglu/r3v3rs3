@@ -24,7 +24,7 @@ The master sends the current configuration and the descriptors of the listening 
 - A WebSocket does not delay the stop. It closes when the server ends.
 - A TCP connection stays open until it ends or the time is over.
 
-The WebUI, the admin API and the MCP endpoint follow the same rules, on their own address and behind a proxy. For example, a file upload to an app finishes before the server ends. With `worker_mode = "workers"` the worker follows these rules too, and the master ends after it. The master kills a worker that does not end about two seconds after `shutdown_graceful_timeout`.
+The WebUI, the admin API and the MCP endpoint follow the same rules, on their own address and behind a proxy. For example, a file upload to an app finishes before the server ends. With `worker_mode = "workers"` the worker follows these rules too, and the master ends after it. Until the worker ends, the address of the WebUI stays open, so a request that reaches the panel through a proxy still gets its answer. The master kills a worker that does not end about two seconds after `shutdown_graceful_timeout`.
 
 After the running work, the server writes the audit entries and the log rows that still wait for their databases. This normally takes a moment. When a database is busy, the server waits up to 10 seconds for each of the two and then ends without the remaining entries.
 
