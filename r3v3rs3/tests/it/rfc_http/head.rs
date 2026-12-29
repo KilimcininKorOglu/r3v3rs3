@@ -1,8 +1,9 @@
 //! RFC 9110 section 9.3.2: a server must not send content in the response to `HEAD`. Section 8.6:
 //! a `Content-Length` in it equals the length of the response to the same `GET`.
 
-use super::{ok, proxy, upstream, with_proxies};
-use crate::common::closed_tcp_port;
+use super::{ok, proxy, upstream, with_http3, with_proxies};
+use crate::common::{closed_tcp_port, quic::read_answer};
+use hyper::http::Method;
 use r3v3rs3_api::{
     fixed_response::{FixedResponse, FixedStatus},
     proxy::{CustomErrorPage, HttpProxy, Route},
@@ -66,6 +67,26 @@ async fn a_page_of_r3v3rs3_has_no_content_for_head() -> anyhow::Result<()> {
                 check_head(&client, host, expected, addr.port()).await?;
             }
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_http3_error_page_has_no_content_for_head() -> anyhow::Result<()> {
+    let dead = closed_tcp_port().http_url("/").to_string();
+    with_http3(&dead, |mut client, url| async move {
+        let mut stream = client.get(&url, &[]).await?;
+        let (status, page) = read_answer(&mut stream).await?;
+        assert_eq!(status, 502);
+        assert!(!page.is_empty());
+
+        let mut stream = client.request(Method::HEAD, &url, &[]).await?;
+        let response = stream.recv_response().await?;
+        assert_eq!(response.status(), 502);
+        let length = response.headers().get(CONTENT_LENGTH).cloned();
+        assert_eq!(length, Some(page.len().into()));
+        assert!(stream.recv_data().await?.is_none());
         Ok(())
     })
     .await

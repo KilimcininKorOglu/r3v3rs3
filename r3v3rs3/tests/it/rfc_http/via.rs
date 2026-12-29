@@ -1,7 +1,23 @@
 //! RFC 9110 section 7.6.3: a gateway sends `Via` with the protocol version that it received, and
 //! appends its own member to the members of the message.
 
-use super::{echo, get, http2_client, proxy, raw, split, upstream, values, with_proxies};
+use super::{
+    echo, get, http2_client, proxy, raw, split, upstream, values, with_http3, with_proxies,
+};
+use crate::common::quic::read_answer;
+
+/// RFC 9110 section 2.5: a major version without minor versions implies the minor version 0.
+#[tokio::test]
+async fn via_names_http3() -> anyhow::Result<()> {
+    let upstream = upstream(echo).await?;
+    with_http3(&upstream, |mut client, url| async move {
+        let mut stream = client.get(&url, &[("via", "1.1 edge")]).await?;
+        let (_, received) = read_answer(&mut stream).await?;
+        assert_eq!(values(&received, "via").join(", "), "1.1 edge, 3.0 r3v3rs3");
+        Ok(())
+    })
+    .await
+}
 
 #[tokio::test]
 async fn via_names_the_received_protocol_and_keeps_the_earlier_hops() -> anyhow::Result<()> {

@@ -119,6 +119,21 @@ mod tests {
         assert_eq!(with_host("example.com"), Ok(()));
         assert_eq!(with_host("example.com:8443"), Ok(()));
         assert_eq!(with_host("[::1]:8443"), Ok(()));
+        // RFC 3986 section 3.2.2 allows each of these names, and section 3.2.3 an empty port.
+        for host in [
+            "EXAMPLE.com",
+            "example.com.",
+            "my_app.example.com",
+            "xn--bcher-kva.example",
+            "192.0.2.1:80",
+            "[2001:db8::1]",
+            "example.com:",
+        ] {
+            assert_eq!(with_host(host), Ok(()), "{host}");
+        }
+        for host in ["", ":80", "example.com:80a", "example.com:80:81", "[::1]x"] {
+            assert_eq!(with_host(host), Err(InvalidHost), "{host}");
+        }
         // The authority of an HTTP/2 request or of an absolute request target.
         let with_uri = |uri: &str| {
             let request = Request::builder().version(Version::HTTP_2).uri(uri);

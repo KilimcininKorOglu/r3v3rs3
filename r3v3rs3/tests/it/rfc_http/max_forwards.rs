@@ -1,7 +1,8 @@
 //! RFC 9110 section 7.6.2: an intermediary answers an `OPTIONS` or `TRACE` request with
 //! `Max-Forwards: 0` itself, and forwards any other value less one.
 
-use super::{echo, proxy, raw, split, status, upstream, values, with_proxies};
+use super::{echo, http2_client, proxy, raw, split, status, upstream, values, with_proxies};
+use hyper::http::Method;
 
 fn request(method: &str, value: &str) -> String {
     format!(
@@ -36,6 +37,19 @@ async fn max_forwards_limits_the_hops_of_a_request() -> anyhow::Result<()> {
         let answer = raw(addr, &request("GET", "0")).await?;
         let (_, received) = split(&answer);
         assert_eq!(values(received, "max-forwards"), ["0"], "{answer}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn max_forwards_limits_the_hops_of_an_http2_request() -> anyhow::Result<()> {
+    let upstream = upstream(echo).await?;
+    with_proxies(vec![proxy("localhost", &upstream)], |port| async move {
+        let options = http2_client()?.request(Method::OPTIONS, port.http_url("/"));
+        let answer = options.header("max-forwards", "0").send().await?;
+        assert_eq!(answer.status(), 200);
+        assert_eq!(answer.text().await?, "");
         Ok(())
     })
     .await

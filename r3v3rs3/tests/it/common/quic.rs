@@ -5,7 +5,7 @@
 
 use bytes::{Buf, Bytes};
 use h3_quinn::quinn::{self, crypto::rustls::QuicClientConfig};
-use hyper::http::{Request, StatusCode};
+use hyper::http::{Method, Request, StatusCode};
 use r3v3rs3::certs::Cert;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{sync::Notify, task::JoinHandle};
@@ -86,7 +86,17 @@ impl H3Client {
 
     /// Sends a GET request. The caller reads the response from the stream.
     pub async fn get(&mut self, url: &str, headers: &[(&str, &str)]) -> anyhow::Result<H3Stream> {
-        let mut builder = Request::get(url);
+        self.request(Method::GET, url, headers).await
+    }
+
+    /// Sends a request without a body. The caller reads the response from the stream.
+    pub async fn request(
+        &mut self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> anyhow::Result<H3Stream> {
+        let mut builder = Request::builder().method(method).uri(url);
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
