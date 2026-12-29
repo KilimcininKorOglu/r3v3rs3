@@ -93,14 +93,46 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The license texts of the third-party code, for every archive and beside them. The job fails
+  # when a component has no license text, so no release ships without it.
+  licenses:
+    name: Third-party licenses
+    if: always() && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        # The notices of the Rust standard library come with the toolchain.
+        run: rustup toolchain install
+      - name: Collect the license texts
+        run: make licenses
+      - name: Share the license texts with the archive jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licenses
+          path: target/THIRD_PARTY_LICENSES.txt
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload the license texts
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" --clobber target/THIRD_PARTY_LICENSES.txt
+
   # One build per architecture serves every Linux: cargo zigbuild targets glibc 2.17, so the
   # glibc binary also runs on the older distributions, for example Rocky 8 or Debian 10, that
   # the glibc 2.35 build of the native runners could not serve. Zig also supplies the C
   # compiler, through which aws-lc-rs compiles its C code.
   binary:
     name: Upload Release Assets (${{ matrix.target }})
-    if: always() && needs.webui.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
-    needs: [release, webui]
+    if: always() && needs.webui.result == 'success' && needs.licenses.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    needs: [release, webui, licenses]
     strategy:
       fail-fast: false
       matrix:
@@ -170,13 +202,18 @@ jobs:
           path: r3v3rs3/dist/webui
       - name: Build the server and the command line client for glibc 2.17
         run: cargo zigbuild --release --locked -p r3v3rs3 -p r3v3rs3-cli --target ${{ matrix.target }}.2.17
+      - name: Download the license texts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: licenses
       - name: Make archives
         env:
           # xz compresses on one core unless told otherwise; -T0 uses every core of the runner.
           XZ_OPT: -T0
         run: |
-          tar -C "target/${{ matrix.target }}/release" -Jcvf r3-server-${{ matrix.target }}.tar.xz r3-server
-          tar -C "target/${{ matrix.target }}/release" -zcvf r3-${{ matrix.target }}.tar.gz r3
+          bin="$PWD/target/${{ matrix.target }}/release"
+          tar -Jcvf r3-server-${{ matrix.target }}.tar.xz -C "$bin" r3-server -C "$PWD" THIRD_PARTY_LICENSES.txt
+          tar -zcvf r3-${{ matrix.target }}.tar.gz -C "$bin" r3 -C "$PWD" THIRD_PARTY_LICENSES.txt
       - name: Upload archives
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -283,8 +320,8 @@ jobs:
   # a Mac and uploads them to the draft, and the sign job waits for them.
   binary-cli:
     name: Upload Release Assets (r3v3rs3-cli, ${{ matrix.target }})
-    if: always() && (needs.release.result == 'success' || needs.release.result == 'skipped')
-    needs: release
+    if: always() && needs.licenses.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    needs: [release, licenses]
     strategy:
       fail-fast: false
       matrix:
@@ -337,13 +374,19 @@ jobs:
       - name: Build the command line client (zigbuild)
         if: matrix.zigbuild
         run: cargo zigbuild --release --locked -p r3v3rs3-cli --target ${{ matrix.target }}
+      - name: Download the license texts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: licenses
       - name: Make archive
         if: matrix.archive == 'tar.gz'
-        run: tar -C "target/${{ matrix.target }}/release" -zcvf r3-${{ matrix.target }}.tar.gz r3
+        run: >-
+          tar -zcvf r3-${{ matrix.target }}.tar.gz
+          -C "$PWD/target/${{ matrix.target }}/release" r3 -C "$PWD" THIRD_PARTY_LICENSES.txt
       - name: Make archive
         if: matrix.archive == 'zip'
         shell: pwsh
-        run: Compress-Archive -Path "target/${{ matrix.target }}/release/r3.exe" -DestinationPath "r3-${{ matrix.target }}.zip"
+        run: Compress-Archive -Path "target/${{ matrix.target }}/release/r3.exe", "THIRD_PARTY_LICENSES.txt" -DestinationPath "r3-${{ matrix.target }}.zip"
       - name: Upload the archive
         if: startsWith(github.ref, 'refs/tags/v') && matrix.archive == 'tar.gz'
         env:

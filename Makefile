@@ -1,4 +1,4 @@
-.PHONY: all build release release-macos webui webui-release test test-api test-server test-webui test-acme-pebble test-discovery-e2e test-runtime-docker test-tproxy lint lint-webui lint-workflows fmt fmt-check complexity check check-fast deny run clean cdn-snapshot
+.PHONY: all build release release-macos licenses webui webui-release test test-api test-server test-webui test-acme-pebble test-discovery-e2e test-runtime-docker test-tproxy lint lint-webui lint-workflows fmt fmt-check complexity check check-fast deny run clean cdn-snapshot
 
 CARGO ?= cargo
 # The targets that compile run through cargo-gc when it is installed, so target/ does not grow
@@ -29,6 +29,11 @@ release: webui-release
 MODE ?= all
 release-macos:
 	.github/scripts/release-macos.sh $(MODE)
+
+# Writes the license texts of the third-party code in the releases. It fails when a component has
+# no license text.
+licenses:
+	python3 .github/scripts/third-party-licenses.py target/THIRD_PARTY_LICENSES.txt
 
 webui:
 	cd $(WEBUI_DIR) && $(TRUNK) build

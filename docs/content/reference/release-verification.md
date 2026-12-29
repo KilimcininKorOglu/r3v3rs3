@@ -8,6 +8,9 @@ Every release ships a `SHA256SUMS` file and its minisign signature,
 `SHA256SUMS.minisig`. The public key lives in the repository at
 `dist/minisign.pub`.
 
+`THIRD_PARTY_LICENSES.txt` holds the license texts of the third-party code in
+the release. It is on the release page and inside every archive.
+
 ## Verify a download
 
 Install `minisign` (for example `apt install minisign` or

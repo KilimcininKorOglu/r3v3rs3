@@ -17,6 +17,8 @@ cd "$(git rev-parse --show-toplevel)"
 # Intel (LC_VERSION_MIN_MACOSX) and 11.0, the first release for Apple Silicon.
 TARGETS="x86_64-apple-darwin:10.12 aarch64-apple-darwin:11.0"
 OUT=target/release-macos
+# `make licenses` writes it into target/.
+LICENSES=THIRD_PARTY_LICENSES.txt
 DRAFT_TIMEOUT=${DRAFT_TIMEOUT:-1200}
 # Compiles through cargo-gc when it is installed, like the targets of the Makefile.
 COMPILE=(cargo)
@@ -61,8 +63,8 @@ build_target() {
     check_binary "$bin" "$minos"
     archive=$OUT/r3-$target.tar.gz
     # COPYFILE_DISABLE keeps the AppleDouble ._r3 file out of the archive.
-    COPYFILE_DISABLE=1 tar -C "target/$target/release" -zcf "$archive" r3
-    [ "$(tar -tzf "$archive")" = r3 ] || fail "$archive holds more than r3"
+    COPYFILE_DISABLE=1 tar -zcf "$archive" -C "$PWD/target/$target/release" r3 -C "$PWD/target" "$LICENSES"
+    [ "$(tar -tzf "$archive")" = "$(printf 'r3\n%s' "$LICENSES")" ] || fail "$archive holds more than r3 and $LICENSES"
     echo "built $archive"
 }
 
@@ -70,6 +72,7 @@ build() {
     local tag=$1 entry
     check_tree "$tag"
     mkdir -p "$OUT"
+    make licenses
     for entry in $TARGETS; do
         build_target "${entry%%:*}" "${entry##*:}"
     done

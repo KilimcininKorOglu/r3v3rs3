@@ -8,6 +8,9 @@ Her release bir `SHA256SUMS` dosyası ve onun minisign imzası olan
 `SHA256SUMS.minisig` ile çıkar. Public key, repoda `dist/minisign.pub`
 yolunda durur.
 
+`THIRD_PARTY_LICENSES.txt`, release içindeki üçüncü taraf kodların lisans
+metinlerini içerir. Dosya hem release sayfasında hem de her arşivin içindedir.
+
 ## İndirdiğiniz dosyayı doğrulayın
 
 `minisign` kurun (örneğin `apt install minisign` veya
