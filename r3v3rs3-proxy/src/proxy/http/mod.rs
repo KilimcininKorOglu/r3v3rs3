@@ -13,7 +13,7 @@ use super::{
     proxy_protocol::{self, Client},
     spawn_connection,
     tls::{
-        ClientCertInfo, Handshake, PortTls, TlsTermination, port_acceptor, port_tls,
+        CertResolver, ClientCertInfo, Handshake, PortTls, TlsTermination, port_acceptor, port_tls,
         server_cert_resolver,
     },
 };
@@ -217,6 +217,7 @@ impl HttpPortContext {
                 header_rewriter: Default::default(),
                 geoip: Arc::new(crate::proxy::geoip::GeoIpResolver::empty()),
                 quarantine: Arc::new(crate::security::AutoQuarantineTracker::default()),
+                certs: Default::default(),
             })),
             stop_notifier: Arc::new(Notify::new()),
             draining: CancellationToken::new(),
@@ -315,6 +316,7 @@ impl HttpPortContext {
                 .build(),
             geoip: registries.geoip.clone(),
             quarantine: registries.quarantine.clone(),
+            certs: server_cert_resolver(certs, vec![]),
         }));
 
         if let Some(tls) = &mut self.tls_termination {
@@ -625,7 +627,7 @@ async fn start(
                 log_id: logged_request_id(&request_id),
                 request_id,
             };
-            let fronting = is_domain_fronting(&req, &info);
+            let fronting = is_domain_fronting(&req, &info, &shared.certs);
             let is_get = req.method() == Method::GET;
             let response = proxied_response(&shared, req, &info, fronting).await;
             answered.inspect(|answered| answered.notify_one());
@@ -1226,6 +1228,8 @@ struct SharedContext {
     pub header_rewriter: RequestRewriter,
     pub geoip: Arc<crate::proxy::geoip::GeoIpResolver>,
     pub quarantine: Arc<crate::security::AutoQuarantineTracker>,
+    /// Selects the same certificate as the TLS handshake of the port.
+    pub certs: Arc<CertResolver>,
 }
 
 pub trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -1376,17 +1380,15 @@ fn refuse_early<B>(req: &mut Request<B>, info: &RequestInfo<'_>) -> Option<Respo
     validate_early_data(req, info)
 }
 
-/// True when an HTTP/1 request asks for another host than the TLS handshake. A browser may reuse an
-/// HTTP/2 connection for every host of the certificate (RFC 9113 section 9.1.1). An invalid host
-/// gets its own answer.
-fn is_domain_fronting<B>(req: &Request<B>, info: &RequestInfo<'_>) -> bool {
-    if req.version() == Version::HTTP_2 || !info.valid_host {
+/// True when a request asks for another host than the TLS handshake. A browser may reuse an HTTP/2
+/// connection for every host of its certificate (RFC 9113 section 9.1.1), so only a host outside
+/// the certificate counts there. An invalid host gets its own answer.
+fn is_domain_fronting<B>(req: &Request<B>, info: &RequestInfo<'_>, certs: &CertResolver) -> bool {
+    let (Some(sni), Some(host)) = (info.sni, header_host(req)) else {
         return false;
-    }
-    match (info.sni, header_host(req)) {
-        (Some(sni), Some(header)) => !sni.eq_ignore_ascii_case(header),
-        _ => false,
-    }
+    };
+    let may_reuse = || req.version() == Version::HTTP_2 && certs.covers(sni, host);
+    info.valid_host && !sni.eq_ignore_ascii_case(host) && !may_reuse()
 }
 
 fn validate_early_data<B>(

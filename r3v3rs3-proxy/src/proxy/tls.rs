@@ -113,7 +113,7 @@ impl TlsTermination {
 pub fn server_cert_resolver(
     certs: &CertList,
     default_names: Vec<SubjectName>,
-) -> Arc<dyn ResolvesServerCert> {
+) -> Arc<CertResolver> {
     Arc::new(CertResolver::new(
         certs
             .iter()
@@ -292,6 +292,21 @@ impl CertResolver {
         }
     }
 
+    /// Whether the certificate that a client with the server name `sni` receives is valid for
+    /// `host` too, so the client may reuse its connection for that host (RFC 9113 section 9.1.1).
+    pub fn covers(&self, sni: &str, host: &str) -> bool {
+        self.select(&[SubjectName::DnsName(sni.into())])
+            .is_some_and(|(cert, _)| cert.san.iter().any(|name| name.test(host)))
+    }
+
+    /// The first valid certificate with a working key that has every name.
+    fn select(&self, names: &[SubjectName]) -> Option<(&Cert, Arc<CertifiedKey>)> {
+        self.certs
+            .iter()
+            .filter(|cert| cert.is_valid() && names.iter().all(|name| cert.has_subject_name(name)))
+            .find_map(|cert| Some((cert.as_ref(), self.get_or_load_certified_key(cert)?)))
+    }
+
     fn get_or_load_certified_key(&self, cert: &Cert) -> Option<Arc<CertifiedKey>> {
         if let Some(certified) = self.cache.get(&cert.id()) {
             return Some(certified.clone());
@@ -325,16 +340,7 @@ impl ResolvesServerCert for CertResolver {
             &sni
         };
 
-        for cert in self
-            .certs
-            .iter()
-            .filter(|cert| cert.is_valid() && names.iter().all(|name| cert.has_subject_name(name)))
-        {
-            if let Some(certified) = self.get_or_load_certified_key(cert) {
-                return Some(certified);
-            }
-        }
-        None
+        self.select(names).map(|(_, certified)| certified)
     }
 }
 
