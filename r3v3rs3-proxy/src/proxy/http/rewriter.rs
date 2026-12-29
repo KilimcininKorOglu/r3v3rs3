@@ -1,7 +1,8 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::header::{
-    ALT_SVC, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, SET_COOKIE, X_FRAME_OPTIONS,
+    ALT_SVC, CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, SET_COOKIE, TE,
+    TRANSFER_ENCODING, UPGRADE, X_FRAME_OPTIONS,
 };
 use hyper::{
     HeaderMap,
@@ -216,6 +217,30 @@ pub fn remove_hop_by_hop_headers(headers: &mut HeaderMap, method: &hyper::Method
     }
 }
 
+/// The header fields of one connection, next to the ones that `Connection` names (RFC 9110 section
+/// 7.6.1).
+const CONNECTION_HEADERS: [HeaderName; 6] = [
+    CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    TE,
+    TRANSFER_ENCODING,
+    UPGRADE,
+];
+
+/// Removes the header fields that belong to the connection of the upstream server. An answer that
+/// switches the protocol keeps them, because the upgraded connection goes on to the client.
+fn remove_connection_headers<B>(res: &mut Response<B>) {
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return;
+    }
+    let headers = res.headers_mut();
+    remove_connection_named_headers(headers);
+    for name in CONNECTION_HEADERS {
+        headers.remove(name);
+    }
+}
+
 #[derive(Default)]
 pub struct RequestRewriterBuilder {
     inner: RequestRewriter,
@@ -330,7 +355,8 @@ impl ResponseRewriter {
         B: Body<Data = Bytes, Error = anyhow::Error> + Send + Sync + 'static,
     {
         match res {
-            Ok(res) => {
+            Ok(mut res) => {
+                remove_connection_headers(&mut res);
                 if let Some(custom) = self
                     .error_pages
                     .iter()
@@ -342,7 +368,6 @@ impl ResponseRewriter {
                     self.apply_post_headers(res.headers_mut());
                     return Ok(res);
                 }
-                let mut res = res;
                 res.headers_mut().remove(ALT_SVC);
                 if let Some(alt_svc) = self.alt_svc() {
                     res.headers_mut()

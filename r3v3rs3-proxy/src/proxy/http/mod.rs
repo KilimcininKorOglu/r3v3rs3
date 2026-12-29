@@ -2284,8 +2284,7 @@ where
     );
     let (parts, body) = drain::end_event_stream(is_get, mapped?, &ctx.draining).into_parts();
     let body = counted_body(body, line);
-    let mut res = Response::from_parts(parts, ());
-    res.headers_mut().remove("transfer-encoding");
+    let res = Response::from_parts(parts, ());
     let mut res_stream = BodyStream::new(body);
 
     send.send_response(res).await?;

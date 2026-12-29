@@ -8,14 +8,16 @@ use common::{
     TestPort, TestStorage, alloc_tcp_port, http_port_entry, http_proxy_entry, http_route,
     with_server,
 };
-use r3v3rs3_api::proxy::HttpProxy;
+use r3v3rs3_api::{cache::CacheConfig, proxy::HttpProxy};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
+mod error_page_body;
 mod host_header;
+mod response_headers;
 mod target;
 
 /// The longest time that one answer may take.
@@ -86,6 +88,16 @@ fn proxy(host: &str, upstream: &str) -> HttpProxy {
     }
 }
 
+fn cached_proxy(host: &str, upstream: &str) -> HttpProxy {
+    HttpProxy {
+        cache: CacheConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..proxy(host, upstream)
+    }
+}
+
 /// Runs the test against a server with the proxies on one plain HTTP port.
 async fn with_proxies<F, O>(proxies: Vec<HttpProxy>, test: F) -> anyhow::Result<()>
 where
@@ -112,6 +124,11 @@ async fn raw(addr: SocketAddr, request: &str) -> anyhow::Result<String> {
     let mut answer = Vec::new();
     tokio::time::timeout(ANSWER_TIMEOUT, stream.read_to_end(&mut answer)).await??;
     Ok(String::from_utf8(answer)?)
+}
+
+/// An HTTP/1.1 `GET` that closes the connection, with further header lines.
+fn get(host: &str, headers: &str) -> String {
+    format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n")
 }
 
 /// The status code of a raw answer.
