@@ -522,16 +522,6 @@ async fn https_proxy_domain_fronting() -> anyhow::Result<()> {
     let ca = reqwest::Certificate::from_pem(&root.pem_chain)?;
     with_server(config, |_| async move {
         let client = reqwest::Client::builder()
-            .add_root_certificate(ca.clone())
-            .build()?;
-        let resp = client
-            .get(proxy_port.https_url("/hello"))
-            .header("Host", "example.com")
-            .send()
-            .await?;
-        assert_eq!(resp.status(), 421);
-
-        let client = reqwest::Client::builder()
             .http1_only()
             .add_root_certificate(ca.clone())
             .build()?;
@@ -542,6 +532,8 @@ async fn https_proxy_domain_fronting() -> anyhow::Result<()> {
             .await?;
         assert_eq!(resp.status(), 421);
 
+        // RFC 9113 section 8.3.1: an HTTP/2 request whose `Host` differs from `:authority` is
+        // malformed.
         let client = reqwest::Client::builder()
             .http2_prior_knowledge()
             .add_root_certificate(ca)
@@ -551,7 +543,7 @@ async fn https_proxy_domain_fronting() -> anyhow::Result<()> {
             .header("Host", "example.com")
             .send()
             .await?;
-        assert_eq!(resp.status(), 421);
+        assert_eq!(resp.status(), 400);
 
         Ok(())
     })

@@ -84,6 +84,8 @@ curl -X POST http://localhost:8080/api/proxies/dry-run \
 
 "Automatically Redirect HTTP to HTTPS" (`upgrade_insecure`, default `true`) answers a plain HTTP request with `301` to the same host and path on the HTTPS port of the proxy. A proxy without an HTTPS port does not redirect.
 
+r3v3rs3 routes a request by the host of its target. An HTTP/2 or HTTP/3 request names it in `:authority`, and an HTTP/1.1 request can carry a complete URL. This host wins over the `Host` header, and the header gets its value. A request without a host in its target is routed by the `Host` header. An HTTP/2 request whose `Host` header names another host than `:authority` gets `400 Bad Request`.
+
 A request whose `Host` header holds a user name or a password, for example `Host: example.com@other.example`, gets `400 Bad Request` on every HTTP port and reaches no route and no redirect. The header is a host name and an optional port only, and a browser would read the part after `@` as the host of a redirect.
 
 ## Main Domain

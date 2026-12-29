@@ -29,7 +29,7 @@ use h3::{
 };
 use http_body_util::{BodyExt, BodyStream, Full, StreamBody, combinators::BoxBody};
 use hyper::{
-    Method, Request, Response, StatusCode, Uri,
+    Method, Request, Response, StatusCode, Uri, Version,
     body::{Body, Frame, Incoming},
     header::{
         AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG, HOST, HeaderName,
@@ -91,6 +91,7 @@ pub mod redirect;
 pub mod rewrite;
 mod rewriter;
 mod route;
+mod target;
 pub(crate) mod trace;
 
 pub use auth::SessionService;
@@ -595,7 +596,7 @@ async fn start(
     let answered = early_data.then(|| Arc::new(Notify::new()));
     let answered_cloned = answered.clone();
     let last_request = drain::last_request(answered, draining.clone());
-    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+    let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         let mut shared_cache = shared_cache.clone();
         let span = span.clone();
         let enter = span.clone();
@@ -609,7 +610,9 @@ async fn start(
 
         async move {
             let request_id = trace::resolve_request_id(req.headers());
+            let valid_host = target::normalize_host(&mut req).is_ok();
             let info = RequestInfo {
+                valid_host,
                 remote,
                 peer,
                 local: local.to_string(),
@@ -620,7 +623,7 @@ async fn start(
                 log_id: logged_request_id(&request_id),
                 request_id,
             };
-            let fronting = is_domain_fronting(&req, sni.as_deref());
+            let fronting = is_domain_fronting(&req, &info);
             let is_get = req.method() == Method::GET;
             let response = proxied_response(&shared, req, &info, fronting).await;
             answered.inspect(|answered| answered.notify_one());
@@ -1207,11 +1210,12 @@ pub struct Connection {
 }
 
 async fn redirect(
-    req: hyper::Request<Incoming>,
+    mut req: hyper::Request<Incoming>,
     router: &Router,
     local: SocketAddr,
 ) -> Result<Response<String>, hyper::http::Error> {
-    if let Ok(uri) = get_secure_uri(&req, router, local) {
+    let valid_host = target::normalize_host(&mut req).is_ok();
+    if valid_host && let Ok(uri) = get_secure_uri(&req, router, local) {
         Response::builder()
             .header("Location", uri.to_string())
             .status(StatusCode::PERMANENT_REDIRECT)
@@ -1282,6 +1286,8 @@ struct QuickContext {
 
 /// Connection details that the TCP and QUIC paths pass to [`route_request`].
 struct RequestInfo<'a> {
+    /// The result of [`target::normalize_host`].
+    valid_host: bool,
     /// The client address from the PROXY protocol header, or the peer address.
     remote: SocketAddr,
     /// The address of the connected peer.
@@ -1342,7 +1348,7 @@ fn host_has_userinfo<B>(req: &Request<B>) -> bool {
 /// The answer to a request that must not reach a route: `400` for an invalid `Host` header
 /// (RFC 9112 section 3.2), or the refusal of its early data.
 fn refuse_early<B>(req: &mut Request<B>, info: &RequestInfo<'_>) -> Option<Response<Full<Bytes>>> {
-    if host_has_userinfo(req) {
+    if !info.valid_host || host_has_userinfo(req) {
         let mut response = Response::new(Full::new(Bytes::from("Bad Request\n")));
         *response.status_mut() = StatusCode::BAD_REQUEST;
         return Some(response);
@@ -1350,8 +1356,14 @@ fn refuse_early<B>(req: &mut Request<B>, info: &RequestInfo<'_>) -> Option<Respo
     validate_early_data(req, info)
 }
 
-fn is_domain_fronting<B>(req: &Request<B>, sni: Option<&str>) -> bool {
-    match (sni, header_host(req)) {
+/// True when an HTTP/1 request asks for another host than the TLS handshake. A browser may reuse an
+/// HTTP/2 connection for every host of the certificate (RFC 9113 section 9.1.1). An invalid host
+/// gets its own answer.
+fn is_domain_fronting<B>(req: &Request<B>, info: &RequestInfo<'_>) -> bool {
+    if req.version() == Version::HTTP_2 || !info.valid_host {
+        return false;
+    }
+    match (info.sni, header_host(req)) {
         (Some(sni), Some(header)) => !sni.eq_ignore_ascii_case(header),
         _ => false,
     }
@@ -2200,7 +2212,7 @@ where
 
 /// Routes a request and sends the response, except for the end of the stream.
 async fn send_answer<T>(
-    req: Request<()>,
+    mut req: Request<()>,
     recv: RequestStream<T::RecvStream, Bytes>,
     send: &mut RequestStream<T::SendStream, Bytes>,
     mut shared_cache: Cache<Arc<ArcSwap<SharedContext>>, Arc<SharedContext>>,
@@ -2214,6 +2226,7 @@ where
     let shared = shared_cache.load();
     let request_id = trace::resolve_request_id(req.headers());
     let info = RequestInfo {
+        valid_host: target::normalize_host(&mut req).is_ok(),
         remote: ctx.remote,
         peer: ctx.remote,
         local: ctx.local.map(|ip| ip.to_string()).unwrap_or_default(),
@@ -2634,6 +2647,7 @@ mod tests {
     fn an_early_data_header_of_the_client_is_kept() {
         let remote: SocketAddr = "198.51.100.4:40000".parse().unwrap();
         let info = RequestInfo {
+            valid_host: true,
             remote,
             peer: remote,
             local: String::new(),

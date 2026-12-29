@@ -31,12 +31,8 @@ fn limited_port(
 }
 
 fn proxy(upstream: &str) -> HttpProxy {
-    proxy_on("h2.localhost", upstream)
-}
-
-fn proxy_on(vhost: &str, upstream: &str) -> HttpProxy {
     HttpProxy {
-        vhosts: vec![vhost.parse().unwrap()],
+        vhosts: vec!["localhost".parse().unwrap()],
         routes: vec![http_route("/", upstream, None)],
         ..Default::default()
     }
@@ -60,16 +56,10 @@ async fn serve_version_upstream(upstream_port: &TestPort) -> anyhow::Result<()> 
     wait_for_listener(upstream_port.socket_addr()).await
 }
 
-/// Sends a prior-knowledge HTTP/2 GET with the `host` header and an optional `x-flood` header,
-/// and returns the response status.
-async fn h2_status(
-    url: &hyper::Uri,
-    host: &str,
-    flood: Option<&str>,
-) -> anyhow::Result<hyper::StatusCode> {
-    let mut builder = HyperRequest::builder()
-        .uri(url.clone())
-        .header("host", host);
+/// Sends a prior-knowledge HTTP/2 GET with an optional `x-flood` header, and returns the response
+/// status.
+async fn h2_status(url: &hyper::Uri, flood: Option<&str>) -> anyhow::Result<hyper::StatusCode> {
+    let mut builder = HyperRequest::builder().uri(url.clone());
     if let Some(flood) = flood {
         builder = builder.header("x-flood", flood);
     }
@@ -81,12 +71,11 @@ async fn h2_status(
 
 /// Sends a prior-knowledge HTTP/2 GET with the `x-flood` header and returns true when the
 /// request fails or its status is not a success.
-async fn flood_is_refused(url: &hyper::Uri, host: &str, big: &str) -> bool {
+async fn flood_is_refused(url: &hyper::Uri, big: &str) -> bool {
     let result = h2_client()
         .request(
             HyperRequest::builder()
                 .uri(url.clone())
-                .header("host", host)
                 .header("x-flood", big)
                 .body(Full::new(Bytes::new()))
                 .expect("the flood request itself is valid"),
@@ -122,17 +111,17 @@ async fn check_flood_reset(proxy_port: TestPort) -> anyhow::Result<()> {
     let url: hyper::Uri = proxy_port.http_url("/version").as_str().parse()?;
 
     // The hardened builder still serves a normal HTTP/2 request.
-    assert_eq!(h2_status(&url, "h2.localhost", None).await?, 200);
+    assert_eq!(h2_status(&url, None).await?, 200);
 
     // A header list above the server limit gets the stream reset instead of served.
     let big = "a".repeat(100_000);
     assert!(
-        flood_is_refused(&url, "h2.localhost", &big).await,
+        flood_is_refused(&url, &big).await,
         "the oversized header list must not be served"
     );
 
     // The port serves a new connection after the flood attempt.
-    assert_eq!(h2_status(&url, "h2.localhost", None).await?, 200);
+    assert_eq!(h2_status(&url, None).await?, 200);
     Ok(())
 }
 
@@ -166,16 +155,8 @@ async fn the_global_limits_apply_and_a_port_override_wins() -> anyhow::Result<()
             ),
         ])
         .proxies(vec![
-            http_proxy_entry(
-                "g",
-                "global",
-                proxy_on("g.localhost", upstream_url.as_str()),
-            ),
-            http_proxy_entry(
-                "l",
-                "limited",
-                proxy_on("l.localhost", upstream_url.as_str()),
-            ),
+            http_proxy_entry("g", "global", proxy(upstream_url.as_str())),
+            http_proxy_entry("l", "limited", proxy(upstream_url.as_str())),
         ])
         .build();
 
@@ -195,17 +176,17 @@ async fn check_global_and_override(
     wait_for_listener(override_port.socket_addr()).await?;
     // A request under the reduced global limit is served.
     let url: hyper::Uri = global_port.http_url("/version").as_str().parse()?;
-    assert_eq!(h2_status(&url, "g.localhost", None).await?, 200);
+    assert_eq!(h2_status(&url, None).await?, 200);
 
     // A header list above the reduced global limit gets the stream reset.
     let big = "a".repeat(10_000);
     assert!(
-        flood_is_refused(&url, "g.localhost", &big).await,
+        flood_is_refused(&url, &big).await,
         "the global limit must reject the oversized header list"
     );
 
     // The port override serves the same header list.
     let url: hyper::Uri = override_port.http_url("/version").as_str().parse()?;
-    assert_eq!(h2_status(&url, "l.localhost", Some(&big)).await?, 200);
+    assert_eq!(h2_status(&url, Some(&big)).await?, 200);
     Ok(())
 }

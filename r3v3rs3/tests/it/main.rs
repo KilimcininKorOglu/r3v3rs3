@@ -83,6 +83,7 @@ mod proxy_secrets_test;
 mod quarantine_test;
 mod rate_limit_test;
 mod restart_test;
+mod rfc_http;
 mod role_matrix_test;
 mod roles_test;
 mod routing_test;
