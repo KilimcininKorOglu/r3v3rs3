@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.11.1] - 2026-12-29
+
+### Added
+- `THIRD_PARTY_LICENSES.txt` holds the license texts of the third-party code. It is inside every archive and on the release page.
+
+### Fixed
+- An application behind the proxy receives all cookies of an HTTP/2 or HTTP/3 request in one `Cookie` line. Before, a browser that sends each cookie in its own line reached an HTTP/1.1 application with several lines, and an application that reads only one of them, for example PHP behind Apache, lost cookies and could not keep a sign-in.
+- The panel stays available through a proxy while an upgrade or a stop finishes the open connections. Before, the outgoing process removed the panel first, and a panel request that it still held got `502`. An upgrade from 3.11.0 can show this one last time, because the outgoing process is still 3.11.0.
+- A panel request that arrives while the server starts waits until the panel is ready, for at most 30 seconds. Before, it got `502`. Requests to other sites do not wait.
+
 ## [3.11.0] - 2026-12-25
 
 ### Changed
