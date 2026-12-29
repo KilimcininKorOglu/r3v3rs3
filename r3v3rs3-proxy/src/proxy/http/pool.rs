@@ -10,7 +10,9 @@ use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::Body,
-    header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderValue, TRANSFER_ENCODING, UPGRADE},
+    header::{
+        CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderValue, TE, TRANSFER_ENCODING, UPGRADE,
+    },
     http::uri::{Authority, PathAndQuery, Scheme},
 };
 use hyper_util::{
@@ -270,6 +272,8 @@ impl ConnectionPool {
             None
         };
 
+        prepare_te(&mut req, upgrading_req.is_some());
+
         // The connection decides the protocol. An HTTP/1 connection rejects an HTTP/2 request
         // version, and an HTTP/2 connection ignores the request version.
         *req.version_mut() = hyper::Version::HTTP_11;
@@ -319,6 +323,30 @@ impl ConnectionPool {
             _ => Ok(res),
         }
     }
+}
+
+/// Names `TE` in the `Connection` header of an HTTP/1.1 request (RFC 9110 section 10.1.4). The TLS
+/// handshake selects the protocol of an HTTPS server later, and HTTP/2 drops each header that
+/// `Connection` names. Such a request keeps `TE` only for gRPC, which needs it and HTTP/2. An upgrade
+/// has no use for `TE`.
+fn prepare_te<B>(req: &mut Request<B>, upgrading: bool) {
+    if !req.headers().contains_key(TE) {
+        return;
+    }
+    let plain = req.uri().scheme() == Some(&Scheme::HTTP);
+    let h2c = req.extensions().get::<UpstreamH2c>().is_some();
+    if upgrading || (!plain && !is_grpc(req)) {
+        req.headers_mut().remove(TE);
+    } else if plain && !h2c {
+        req.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("TE"));
+    }
+}
+
+fn is_grpc<B>(req: &Request<B>) -> bool {
+    req.headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"))
 }
 
 /// The router of the panel at `uri`, if this process serves it. A panel that still starts makes
