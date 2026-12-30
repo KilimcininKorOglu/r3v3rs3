@@ -75,6 +75,12 @@ __MACOSX/
 state/
 config/
 /bin/
-target/
+target
+r3v3rs3/dist/webui/
+docs/public/
 r3v3rs3-apps/
+reverse-proxy-deployment-test/
+plan.md
+minisign.key
+.r3v3rs3-minisign-password
 !.env.example
