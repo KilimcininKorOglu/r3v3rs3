@@ -263,12 +263,28 @@ pub fn has_connection_headers(headers: &HeaderMap) -> bool {
 }
 
 /// Removes the header fields that belong to the connection of the upstream server. An answer that
-/// switches the protocol keeps them, because the upgraded connection goes on to the client.
+/// switches the protocol keeps them, because the upgraded connection goes on to the client. A `426`
+/// keeps the protocols that it must name in `Upgrade` (RFC 9110 section 15.5.22).
 fn remove_connection_headers<B>(res: &mut Response<B>) {
     if res.status() == StatusCode::SWITCHING_PROTOCOLS {
         return;
     }
+    let protocols: Vec<HeaderValue> = if res.status() == StatusCode::UPGRADE_REQUIRED {
+        res.headers().get_all(UPGRADE).iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
     let headers = res.headers_mut();
+    drop_connection_headers(headers);
+    if !protocols.is_empty() {
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.extend(protocols.into_iter().map(|protocol| (UPGRADE, protocol)));
+    }
+}
+
+/// Removes every header field of a connection. HTTP/3 allows none of them in a message (RFC 9114
+/// section 4.2).
+pub fn drop_connection_headers(headers: &mut HeaderMap) {
     remove_connection_named_headers(headers);
     for name in CONNECTION_HEADERS {
         headers.remove(name);

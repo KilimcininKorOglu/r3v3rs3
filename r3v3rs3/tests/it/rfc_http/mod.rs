@@ -34,6 +34,7 @@ mod response_headers;
 mod revalidation_age;
 mod target;
 mod te;
+mod upgrade;
 mod vary;
 mod via;
 

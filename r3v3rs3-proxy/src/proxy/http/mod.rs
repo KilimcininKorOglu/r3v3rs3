@@ -2338,6 +2338,7 @@ where
     let (parts, body) = drain::end_event_stream(is_get, mapped?, &ctx.draining).into_parts();
     let body = counted_body(body, line);
     let mut res = Response::from_parts(parts, ());
+    rewriter::drop_connection_headers(res.headers_mut());
     add_date(res.headers_mut())?;
     let mut res_stream = BodyStream::new(body);
 
