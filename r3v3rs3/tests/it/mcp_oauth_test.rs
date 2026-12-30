@@ -5,6 +5,7 @@
 /// OpenAPI document.
 #[path = "../../../r3v3rs3-cli/src/operations.rs"]
 mod cli_operations;
+mod rfc_rules;
 
 use anyhow::Context as _;
 use base64::Engine;
@@ -4761,6 +4762,7 @@ const OPERATIONS_WITHOUT_TOOL: &[&str] = &[
     "download_s3_disaster_recovery_backup",
     "download_volume_backup",
     "export_volume_archive",
+    "get_mcp_protected_resource_metadata",
     "get_oauth_authorization_server_metadata",
     "get_oauth_protected_resource_metadata",
     "get_passkey_challenge",

@@ -11,9 +11,10 @@ use crate::common;
 use common::{TestStorage, admin_session_cookie, alloc_tcp_port, wait_for_listener, with_server};
 
 /// Every route of the admin API. The OpenAPI document must list exactly these operations.
-pub(crate) const OPERATIONS: [(&str, &str); 290] = [
+pub(crate) const OPERATIONS: [(&str, &str); 291] = [
     ("get", "/.well-known/oauth-authorization-server"),
     ("get", "/.well-known/oauth-protected-resource"),
+    ("get", "/.well-known/oauth-protected-resource/api/mcp"),
     ("get", "/healthz"),
     ("get", "/readyz"),
     ("post", "/api/login"),

@@ -476,6 +476,7 @@ fn admin_router(app_state: AppState) -> anyhow::Result<Router> {
             OpenApiRouter::new()
                 .routes(routes!(oauth2::authorization_server_metadata))
                 .routes(routes!(oauth2::protected_resource_metadata))
+                .routes(routes!(oauth2::mcp_resource_metadata))
                 .nest("/oauth", mcp_oauth),
         )
         .merge(metrics_routes(&app_state))

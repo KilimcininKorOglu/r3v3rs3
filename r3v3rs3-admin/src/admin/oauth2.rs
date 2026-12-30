@@ -1054,13 +1054,27 @@ pub async fn authorization_server_metadata(
         "registration_endpoint": format!("{origin}/oauth/register"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": SCOPES,
     }))
     .into_response()
 }
 
-/// The metadata of the protected MCP resource, per RFC 9728.
+/// The metadata of the MCP endpoint at the address that RFC 9728 section 3.1 derives from its URL.
+#[utoipa::path(
+    get,
+    path = "/.well-known/oauth-protected-resource/api/mcp",
+    tag = "mcp",
+    operation_id = "get_mcp_protected_resource_metadata",
+    security(()),
+    responses((status = 200, description = "The protected resource metadata."))
+)]
+pub async fn mcp_resource_metadata(state: State<AppState>, headers: HeaderMap) -> Response {
+    protected_resource_metadata(state, headers).await
+}
+
+/// The metadata of the protected MCP resource, per RFC 9728, for a client that asks at the root.
 #[utoipa::path(
     get,
     path = "/.well-known/oauth-protected-resource",
@@ -1078,7 +1092,7 @@ pub async fn protected_resource_metadata(
         "resource": format!("{origin}/api/mcp"),
         "authorization_servers": [origin],
         "scopes_supported": SCOPES,
-        "bearer_methods_supported": ["GET", "POST"],
+        "bearer_methods_supported": ["header"],
     }))
     .into_response()
 }

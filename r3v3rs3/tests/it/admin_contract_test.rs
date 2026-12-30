@@ -20,10 +20,11 @@ use common::{TestStorage, admin_session_cookie, alloc_tcp_port, wait_for_listene
 
 /// The operations that need no session. Every other operation must refuse a caller without one
 /// (OWASP A01, Broken Access Control: deny by default, except for public resources).
-const PUBLIC: [(&str, &str); 12] = [
+const PUBLIC: [(&str, &str); 13] = [
     // The metadata of the authorization server (RFC 8414 section 3, RFC 9728 section 3).
     ("get", "/.well-known/oauth-authorization-server"),
     ("get", "/.well-known/oauth-protected-resource"),
+    ("get", "/.well-known/oauth-protected-resource/api/mcp"),
     // A client registers and gets its token before it has one (RFC 7591, RFC 6749 section 3.2).
     ("post", "/oauth/register"),
     ("post", "/oauth/token"),
