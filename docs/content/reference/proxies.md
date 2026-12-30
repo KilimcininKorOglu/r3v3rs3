@@ -816,6 +816,7 @@ Protect applications directly using OpenID Connect and OAuth 2.0 identity provid
 
 - An unauthenticated client accessing a protected path is automatically redirected to the provider's sign-in page via `/.r3v3rs3/auth/oidc/login`.
 - After signing in, the provider redirects back to `/.r3v3rs3/auth/oidc/callback`. r3v3rs3 exchanges the authorization code for tokens, verifies identity, validates the email allowlist, sets an encrypted session cookie (`r3v3rs3_oidc`), and redirects the user back to the original request URL.
+- r3v3rs3 binds each sign-in to the browser that started it with PKCE (`S256`) and a `nonce`, so a stolen code opens no session in another browser. A provider that returns an ID token must repeat the `nonce` in it, as OpenID Connect requires. With another `nonce`, or without one, the sign-in fails.
 - Register the full callback address at the provider, for example `https://app.example.com/.r3v3rs3/auth/oidc/callback`. When visitors open the site on a port other than 443 (HTTPS) or 80 (HTTP), the address holds that port: `https://app.example.com:8443/.r3v3rs3/auth/oidc/callback`. Register one address for each port that visitors use.
 - On authorized upstream requests, r3v3rs3 removes the session cookie and injects `X-Forwarded-User` and `X-Forwarded-Email` headers containing the verified identity.
 - Users can sign out at any time by sending a `POST` request to `/.r3v3rs3/auth/oidc/logout` (protected against cross-site requests).

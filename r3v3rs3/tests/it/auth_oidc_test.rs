@@ -33,6 +33,47 @@ fn make_test_jwt(claims_json: &str, secret: &str) -> String {
     format!("{message}.{sig}")
 }
 
+/// The S256 challenge of a PKCE verifier (RFC 7636 section 4.2).
+fn challenge_of(verifier: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// The value of a parameter in a URL query or a form body.
+fn parameter(query: &str, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+/// The token answers of a provider, with an ID token of `claims`. A provider repeats the `nonce`
+/// of the login (OpenID Connect Core 1.0 section 2). This one does not see the login, and
+/// r3v3rs3 uses the PKCE challenge as the nonce, so it takes the value from the verifier. A
+/// `nonce` in `claims` stays as it is.
+fn token_answer(
+    claims: &str,
+    secret: &str,
+) -> impl Fn(&mockito::Request) -> Vec<u8> + Send + Sync + 'static {
+    let claims: serde_json::Value = serde_json::from_str(claims).unwrap();
+    let secret = secret.to_string();
+    move |request| {
+        let form = request.utf8_lossy_body().unwrap();
+        let mut claims = claims.clone();
+        if claims.get("nonce").is_none() {
+            let verifier = parameter(&form, "code_verifier").unwrap_or_default();
+            claims["nonce"] = challenge_of(&verifier).into();
+        }
+        let id_token = make_test_jwt(&claims.to_string(), &secret);
+        let answer = serde_json::json!({
+            "access_token": "mock_access_token",
+            "id_token": id_token,
+            "token_type": "Bearer"
+        });
+        answer.to_string().into_bytes()
+    }
+}
+
 fn oidc_proxy(
     upstream: &str,
     auth_url: String,
@@ -130,22 +171,16 @@ async fn oidc_auth_flow_success_and_logout() -> anyhow::Result<()> {
     let auth_endpoint = format!("{}/oauth/authorize", oidc_server.url());
     let token_endpoint = format!("{}/oauth/token", oidc_server.url());
 
-    let id_token = make_test_jwt(
+    let token_body = token_answer(
         r#"{"email":"alice@example.com","sub":"sub123","aud":"test-client-id","exp":9999999999}"#,
         "test-client-secret",
     );
-    let token_body = serde_json::json!({
-        "access_token": "mock_access_token",
-        "id_token": id_token,
-        "token_type": "Bearer"
-    })
-    .to_string();
 
     let _mock_token = oidc_server
         .mock("POST", "/oauth/token")
         .with_status(200)
         .with_header("content-type", "application/json")
-        .with_body(token_body)
+        .with_body_from_request(token_body)
         .expect(1)
         .create_async()
         .await;
@@ -267,22 +302,16 @@ async fn oidc_auth_flow_disallows_unauthorized_email() -> anyhow::Result<()> {
     let auth_endpoint = format!("{}/oauth/authorize", oidc_server.url());
     let token_endpoint = format!("{}/oauth/token", oidc_server.url());
 
-    let id_token = make_test_jwt(
+    let token_body = token_answer(
         r#"{"email":"stranger@other.com","sub":"sub456","aud":"test-client-id","exp":9999999999}"#,
         "test-client-secret",
     );
-    let token_body = serde_json::json!({
-        "access_token": "mock_access_token_2",
-        "id_token": id_token,
-        "token_type": "Bearer"
-    })
-    .to_string();
 
     let _mock_token = oidc_server
         .mock("POST", "/oauth/token")
         .with_status(200)
         .with_header("content-type", "application/json")
-        .with_body(token_body)
+        .with_body_from_request(token_body)
         .expect(1)
         .create_async()
         .await;
@@ -366,17 +395,11 @@ async fn token_server(
     expected: usize,
 ) -> (mockito::ServerGuard, mockito::Mock, String, String) {
     let mut server = mockito::Server::new_async().await;
-    let body = serde_json::json!({
-        "access_token": "mock_access_token",
-        "id_token": make_test_jwt(claims, secret),
-        "token_type": "Bearer"
-    })
-    .to_string();
     let mock = server
         .mock("POST", "/oauth/token")
         .with_status(200)
         .with_header("content-type", "application/json")
-        .with_body(body)
+        .with_body_from_request(token_answer(claims, secret))
         .expect(expected)
         .create_async()
         .await;
@@ -475,6 +498,82 @@ async fn oidc_auth_flow_rejects_a_token_for_another_client() -> anyhow::Result<(
         r#"{"email":"alice@example.com","sub":"sub123","aud":"other-client","exp":9999999999}"#,
         "test-client-secret",
     )
+    .await
+}
+
+/// OpenID Connect Core 1.0 section 3.1.3.7 item 11 and RFC 9700 section 2.1.1: an ID token of
+/// another login, or one that names no login, opens no session. The attack: a stolen code is
+/// injected into the login of the attacker at a provider without PKCE support.
+#[tokio::test]
+async fn an_id_token_of_another_login_is_refused() -> anyhow::Result<()> {
+    for nonce in [r#""another-login""#, "null", "7"] {
+        let claims = format!(
+            r#"{{"email":"alice@example.com","sub":"s","aud":"test-client-id","exp":9999999999,"nonce":{nonce}}}"#
+        );
+        assert_token_refused(&claims, "test-client-secret").await?;
+    }
+    Ok(())
+}
+
+/// RFC 9700 section 2.1.1: a client must prevent the injection of a stolen authorization code. The
+/// login sends a PKCE challenge (RFC 7636 section 4.3) and a `nonce`, both new for each login, and
+/// the token request sends the verifier of the challenge.
+#[tokio::test]
+async fn an_oidc_login_is_bound_to_its_browser() -> anyhow::Result<()> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let port = alloc_tcp_port().await?;
+    let mut server = mockito::Server::new_async().await;
+    let (sender, received) = std::sync::mpsc::channel();
+    let mock = server
+        .mock("POST", "/oauth/token")
+        .with_status(400)
+        .with_body_from_request(move |request| {
+            let body = request.utf8_lossy_body().map(|body| body.into_owned());
+            sender.send(body.unwrap_or_default()).unwrap();
+            b"{}".to_vec()
+        })
+        .expect(1)
+        .create_async()
+        .await;
+    let auth = format!("{}/oauth/authorize", server.url());
+    let token = format!("{}/oauth/token", server.url());
+    with_server(oidc_storage(&port, auth, token), |_| async move {
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()?;
+        let base = port.http_url("");
+        let mut logins = Vec::new();
+        for _ in 0..2 {
+            let url = format!("{base}/.r3v3rs3/auth/oidc/login");
+            let login = client.get(url).send().await?;
+            let location = url::Url::parse(login.headers()[LOCATION].to_str()?)?;
+            let query = location.query().unwrap_or_default().to_string();
+            let cookie = extract_set_cookie(&login, "r3v3rs3_oidc_state=");
+            let cookie = cookie.split(';').next().unwrap_or_default().to_string();
+            logins.push((query, cookie));
+        }
+        for name in ["code_challenge", "nonce"] {
+            let values: Vec<_> = logins.iter().map(|(q, _)| parameter(q, name)).collect();
+            assert!(values[0].is_some(), "no {name} in {}", logins[0].0);
+            assert_ne!(values[0], values[1], "{name} repeats");
+        }
+        let (query, cookie) = &logins[0];
+        let method = parameter(query, "code_challenge_method");
+        assert_eq!(method.as_deref(), Some("S256"));
+        let state = parameter(query, "state").unwrap_or_default();
+        let callback = format!("{base}/.r3v3rs3/auth/oidc/callback?code=c&state={state}");
+        client.get(callback).header(COOKIE, cookie).send().await?;
+        mock.assert_async().await;
+        let form = received.recv()?;
+        let verifier = parameter(&form, "code_verifier").unwrap_or_default();
+        assert!((43..=128).contains(&verifier.len()), "{form}");
+        let digest = Sha256::digest(verifier.as_bytes());
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+        assert_eq!(parameter(query, "code_challenge"), Some(challenge));
+        Ok(())
+    })
     .await
 }
 
@@ -675,22 +774,16 @@ async fn oidc_cookie_scoped_to_base_path_and_stripped_on_unprotected_route() -> 
     let auth_endpoint = format!("{}/oauth/authorize", oidc_server.url());
     let token_endpoint = format!("{}/oauth/token", oidc_server.url());
 
-    let id_token = make_test_jwt(
+    let token_body = token_answer(
         r#"{"email":"bob@example.com","sub":"sub456","aud":"test-client-id","exp":9999999999}"#,
         "test-client-secret",
     );
-    let token_body = serde_json::json!({
-        "access_token": "mock_access_token",
-        "id_token": id_token,
-        "token_type": "Bearer"
-    })
-    .to_string();
 
     let _mock_token = oidc_server
         .mock("POST", "/oauth/token")
         .with_status(200)
         .with_header("content-type", "application/json")
-        .with_body(token_body)
+        .with_body_from_request(token_body)
         .expect(1)
         .create_async()
         .await;
@@ -1148,15 +1241,14 @@ async fn a_second_oidc_cookie_does_not_cause_a_login_loop() -> anyhow::Result<()
 async fn the_redirect_target_adds_no_attribute_to_the_state_cookie() -> anyhow::Result<()> {
     let port = alloc_tcp_port().await?;
     let mut oidc_server = mockito::Server::new_async().await;
-    let id_token = make_test_jwt(
+    let token_body = token_answer(
         r#"{"email":"alice@example.com","sub":"s1","aud":"test-client-id","exp":9999999999}"#,
         "test-client-secret",
     );
-    let token_body = serde_json::json!({ "access_token": "t", "id_token": id_token }).to_string();
     let _token = oidc_server
         .mock("POST", "/oauth/token")
         .with_header("content-type", "application/json")
-        .with_body(token_body)
+        .with_body_from_request(token_body)
         .create_async()
         .await;
     let proxy = oidc_proxy(
@@ -1219,7 +1311,7 @@ async fn forged_callback(
     let callback = format!("/.r3v3rs3/auth/oidc/callback?code=guess{code}&state=forged");
     client
         .get(port.http_url(&callback))
-        .header(COOKIE, "r3v3rs3_oidc_state=forged:%2F")
+        .header(COOKIE, "r3v3rs3_oidc_state=forged:verifier:%2F")
         .send()
         .await
 }
@@ -1251,7 +1343,7 @@ async fn refused_oidc_exchanges_of_an_address_have_a_limit() -> anyhow::Result<(
             .build()?;
         let wrong_state = client
             .get(port.http_url("/.r3v3rs3/auth/oidc/callback?code=c&state=other"))
-            .header(COOKIE, "r3v3rs3_oidc_state=forged:%2F")
+            .header(COOKIE, "r3v3rs3_oidc_state=forged:verifier:%2F")
             .send()
             .await?;
         assert_eq!(wrong_state.status(), StatusCode::BAD_REQUEST);

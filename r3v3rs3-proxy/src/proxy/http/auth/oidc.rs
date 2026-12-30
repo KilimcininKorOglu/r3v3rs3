@@ -41,6 +41,8 @@ use super::session::SessionService;
 
 const COOKIE_NAME: &str = "r3v3rs3_oidc";
 const STATE_COOKIE_NAME: &str = "r3v3rs3_oidc_state";
+/// The length of a PKCE verifier, within the 43 to 128 characters of RFC 7636 section 4.1.
+const VERIFIER_LENGTH: usize = 64;
 const MAX_BODY_SIZE: usize = 1024 * 1024;
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -139,10 +141,11 @@ impl OidcAuthenticator {
     fn handle_login<B>(&self, req: &Request<B>, ctx: &AuthContext<'_>) -> Response<Full<Bytes>> {
         let target = query_redirect(req);
         let state = new_random_string(16);
-        let auth_url = self.build_authorization_url(ctx, &state);
+        let verifier = new_random_string(VERIFIER_LENGTH);
+        let auth_url = self.build_authorization_url(ctx, &state, &challenge_of(&verifier));
         // The target is client input: encoded, it cannot end the cookie value or add an attribute.
         let target: String = form_urlencoded::byte_serialize(target.as_bytes()).collect();
-        let state_val = format!("{state}:{target}");
+        let state_val = format!("{state}:{verifier}:{target}");
         let secure = secure_attr(ctx);
         let path = cookie_path(ctx);
         let cookie = format!(
@@ -164,15 +167,15 @@ impl OidcAuthenticator {
         let Some((code, state)) = parse_callback_params(query) else {
             return text_response(StatusCode::BAD_REQUEST, "Missing code or state parameter\n");
         };
-        let Some((expected_state, target)) = read_state_cookie(req.headers()) else {
+        let Some(pending) = read_state_cookie(req.headers()) else {
             return text_response(
                 StatusCode::BAD_REQUEST,
                 "Missing or expired authentication state\n",
             );
         };
         let locale = PagePreferences::from_headers(req.headers()).locale;
-        let mut response = if bool::from(state.as_bytes().ct_eq(expected_state.as_bytes())) {
-            self.sign_in_with_code(&code, &target, ctx, locale).await
+        let mut response = if bool::from(state.as_bytes().ct_eq(pending.state.as_bytes())) {
+            self.sign_in_with_code(&code, &pending, ctx, locale).await
         } else {
             text_response(StatusCode::BAD_REQUEST, "Invalid OIDC state\n")
         };
@@ -193,7 +196,7 @@ impl OidcAuthenticator {
     async fn sign_in_with_code(
         &self,
         code: &str,
-        target: &str,
+        pending: &PendingLogin,
         ctx: &AuthContext<'_>,
         locale: Locale,
     ) -> Response<Full<Bytes>> {
@@ -207,7 +210,10 @@ impl OidcAuthenticator {
                 return res;
             }
         };
-        let user = match self.exchange_code_for_user(code, ctx).await {
+        let user = match self
+            .exchange_code_for_user(code, &pending.verifier, ctx)
+            .await
+        {
             Ok(user) => user,
             Err(err) => {
                 error!(err = %err.message, "OIDC token exchange failed");
@@ -223,7 +229,8 @@ impl OidcAuthenticator {
         if !is_email_allowed(&user, &self.config.allowed_emails) {
             return forbidden_page(&user, locale);
         }
-        self.create_session_and_redirect(ctx, &user, target).await
+        self.create_session_and_redirect(ctx, &user, &pending.target)
+            .await
     }
 
     async fn handle_logout(
@@ -262,7 +269,15 @@ impl OidcAuthenticator {
         redirect_response(StatusCode::FOUND, target, Some(&cookie))
     }
 
-    fn build_authorization_url(&self, ctx: &AuthContext<'_>, state: &str) -> String {
+    /// The address of the sign-in page of the provider. The PKCE challenge is also the `nonce`, so
+    /// a provider without PKCE support binds the ID token to the same login (RFC 9700 section
+    /// 2.1.1).
+    fn build_authorization_url(
+        &self,
+        ctx: &AuthContext<'_>,
+        state: &str,
+        challenge: &str,
+    ) -> String {
         let auth_endpoint = resolve_auth_endpoint(&self.config);
         let redirect_uri = callback_uri(ctx);
         let scopes = if self.config.scopes.is_empty() {
@@ -278,6 +293,9 @@ impl OidcAuthenticator {
         pairs.append_pair("redirect_uri", &redirect_uri);
         pairs.append_pair("scope", &scope_str);
         pairs.append_pair("state", state);
+        pairs.append_pair("nonce", challenge);
+        pairs.append_pair("code_challenge", challenge);
+        pairs.append_pair("code_challenge_method", "S256");
         let query = pairs.finish();
 
         if auth_endpoint.contains('?') {
@@ -290,6 +308,7 @@ impl OidcAuthenticator {
     async fn exchange_code_for_user(
         &self,
         code: &str,
+        verifier: &str,
         ctx: &AuthContext<'_>,
     ) -> Result<String, ProviderError> {
         let token_endpoint = resolve_token_endpoint(&self.config);
@@ -300,6 +319,7 @@ impl OidcAuthenticator {
             .append_pair("redirect_uri", &redirect_uri)
             .append_pair("client_id", &self.config.client_id)
             .append_pair("client_secret", &self.config.client_secret)
+            .append_pair("code_verifier", verifier)
             .finish();
 
         let req = Request::builder()
@@ -312,7 +332,8 @@ impl OidcAuthenticator {
 
         let token_json = request_json(&self.client, req).await?;
         if let Some(id_token) = token_json.get("id_token").and_then(|v| v.as_str()) {
-            return Ok(self.verify_and_decode_id_token(id_token).await?);
+            let nonce = challenge_of(verifier);
+            return Ok(self.verify_and_decode_id_token(id_token, &nonce).await?);
         }
         if let Some(access_token) = token_json.get("access_token").and_then(|v| v.as_str()) {
             return Ok(self.fetch_userinfo(access_token).await?);
@@ -448,7 +469,7 @@ impl OidcAuthenticator {
         }
     }
 
-    async fn verify_and_decode_id_token(&self, jwt: &str) -> Result<String, String> {
+    async fn verify_and_decode_id_token(&self, jwt: &str, nonce: &str) -> Result<String, String> {
         let (header_b64, payload_b64, sig_b64) = parse_jwt_parts(jwt)?;
         let header = parse_jwt_header(header_b64)?;
         let alg = header
@@ -465,13 +486,11 @@ impl OidcAuthenticator {
             .await?;
 
         let payload = parse_jwt_payload(payload_b64)?;
+        validate_nonce(&payload, nonce)?;
         validate_jwt_claims(&payload, &self.config)
     }
 }
 
-/// Sends a request to the provider and returns its JSON answer. A request carries the client
-/// secret, a token or the trust in the signing keys, so it leaves only for an address that
-/// `is_safe_oidc_endpoint` allows; a proxy of an older release can still hold another one.
 /// Why a request to the provider gave no result.
 #[derive(Debug)]
 struct ProviderError {
@@ -490,6 +509,9 @@ impl From<String> for ProviderError {
     }
 }
 
+/// Sends a request to the provider and returns its JSON answer. A request carries the client
+/// secret, a token or the trust in the signing keys, so it leaves only for an address that
+/// `is_safe_oidc_endpoint` allows; a proxy of an older release can still hold another one.
 async fn request_json(
     client: &Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     req: Request<Full<Bytes>>,
@@ -687,13 +709,31 @@ fn parse_callback_params(query: &str) -> Option<(String, String)> {
     Some((code?, state?))
 }
 
-fn read_state_cookie(headers: &HeaderMap) -> Option<(String, String)> {
+/// A login that waits for the callback of the provider, from the state cookie of its browser.
+struct PendingLogin {
+    state: String,
+    /// The PKCE verifier. Only this browser knows it, so the code of another login is refused.
+    verifier: String,
+    target: String,
+}
+
+fn read_state_cookie(headers: &HeaderMap) -> Option<PendingLogin> {
     let val = cookie_values(headers, STATE_COOKIE_NAME).next()?;
-    let (state, target) = val.split_once(':')?;
+    let (state, rest) = val.split_once(':')?;
+    let (verifier, target) = rest.split_once(':')?;
     // The encoded target holds no `=` and no `&`, so it parses as one name. The cookie is client
     // input, so the decoded target passes the redirect check again.
     let (target, _) = form_urlencoded::parse(target.as_bytes()).next()?;
-    Some((state.to_string(), safe_redirect(&target).to_string()))
+    Some(PendingLogin {
+        state: state.to_string(),
+        verifier: verifier.to_string(),
+        target: safe_redirect(&target).to_string(),
+    })
+}
+
+/// The S256 challenge of a PKCE verifier (RFC 7636 section 4.2).
+fn challenge_of(verifier: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
 fn resolve_jwks_endpoint(config: &OidcAuth) -> String {
@@ -740,6 +780,15 @@ fn validate_jwt_claims(payload: &serde_json::Value, config: &OidcAuth) -> Result
     validate_iss(payload, config)?;
     validate_aud(payload, config)?;
     extract_user_from_json(payload).ok_or_else(|| "no user identity in ID token".to_string())
+}
+
+/// The token must carry the `nonce` of the login that asked for it (OpenID Connect Core 1.0
+/// section 3.1.3.7).
+fn validate_nonce(payload: &serde_json::Value, expected: &str) -> Result<(), String> {
+    match payload.get("nonce").and_then(|v| v.as_str()) {
+        Some(nonce) if bool::from(nonce.as_bytes().ct_eq(expected.as_bytes())) => Ok(()),
+        _ => Err("the nonce of the ID token does not match the login".to_string()),
+    }
 }
 
 /// OpenID Connect Core requires the `exp` claim. RFC 7519 defines it as a JSON number that can
@@ -1155,13 +1204,13 @@ mod tests {
         let target_of = |cookie: &'static str| {
             let mut headers = HeaderMap::new();
             headers.insert(hyper::header::COOKIE, HeaderValue::from_static(cookie));
-            read_state_cookie(&headers).map(|(_, target)| target)
+            read_state_cookie(&headers).map(|login| login.target)
         };
-        let forged = target_of("r3v3rs3_oidc_state=s:%2F%2Fevil.example%2F");
+        let forged = target_of("r3v3rs3_oidc_state=s:v:%2F%2Fevil.example%2F");
         assert_eq!(forged.as_deref(), Some("/"));
-        let absolute = target_of("r3v3rs3_oidc_state=s:https%3A%2F%2Fevil.example");
+        let absolute = target_of("r3v3rs3_oidc_state=s:v:https%3A%2F%2Fevil.example");
         assert_eq!(absolute.as_deref(), Some("/"));
-        let own = target_of("r3v3rs3_oidc_state=s:%2Fa%3Bb%3Fx%3D1");
+        let own = target_of("r3v3rs3_oidc_state=s:v:%2Fa%3Bb%3Fx%3D1");
         assert_eq!(own.as_deref(), Some("/a;b?x=1"));
     }
 
