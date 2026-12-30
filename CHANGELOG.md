@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.11.3] - 2026-12-30
+
+### Changed
+- `install.sh` hands the ports over to the new version at an upgrade, so the sites stay up. It restarts the service only when the service file changed, when the service does not run, or when the handover does not end within 90 seconds.
+- `r3 login` works only with the address that the server names as its own, which is its public URL when one is set. For another address, for example an IP address, the message names the address to use. A session that was opened with another address needs one new sign-in. API tokens are not affected.
+- The OIDC sign-in of a protected site uses PKCE and a nonce, so a stolen code does not work in another browser. The provider must return the nonce in the ID token, as OpenID Connect requires. A sign-in that is in progress during the upgrade must start again.
+- An invalid MCP authorization request returns its error to the client when the client uses a loopback address or stands in the settings. Other clients still get `400` in the browser, so the panel is no open redirect.
+
+### Fixed
+- An upgrade request with a body reaches the upstream whole. Before, the upstream could read the first bytes of the new protocol as the body.
+- An upstream that switches the protocol without a request for it gets no connection to the client, and the client gets `502`.
+- A `426` answer keeps its `Upgrade` header, and an answer that closes the connection keeps the other options of `Connection`.
+- The `Bearer` scheme is accepted in any case, as RFC 9110 requires.
+- The MCP endpoint answers a refused token with `invalid_token`, and a request without a token with no error code.
+- The OAuth metadata names the client authentication and the bearer methods, and the document of the MCP endpoint is also at `/.well-known/oauth-protected-resource/api/mcp`.
+- A client registration with invalid metadata gets `400` with the error code of RFC 7591. Before, it got `422` without a code.
+- A refresh token works only for the client that received it.
+- A revoked MCP session loses its access at once, also when the database cannot delete its record. The panel then names the failure, and the session stays in the list for another try. Before, the panel reported success and the session returned after a restart.
+- A certificate chain from an ACME server that holds anything but certificates, for example a private key, is refused.
+- The callback of the Git connections refuses a code when the provider names another address than the one of the connection.
+- `r3` replaces its token file in one step with mode `0600`. Before, an interrupted write could lose the tokens, and an older file kept its wider mode.
+
 ## [3.11.2] - 2026-12-30
 
 ### Changed
