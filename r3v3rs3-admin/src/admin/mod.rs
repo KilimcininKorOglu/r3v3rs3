@@ -314,7 +314,9 @@ async fn init_mcp_auth(data: &mut Data, pool: Option<sqlx::SqlitePool>) {
         return;
     }
     if let Some(p) = pool
-        && let Ok(mcp) = oauth2::McpAuthorizations::from_pool(p).await
+        && let Ok(mcp) = oauth2::McpAuthorizations::from_pool(p)
+            .await
+            .inspect_err(warn_mcp_store)
     {
         data.mcp = mcp;
         return;
@@ -324,10 +326,16 @@ async fn init_mcp_auth(data: &mut Data, pool: Option<sqlx::SqlitePool>) {
         .config_path
         .join(crate::platform::DATABASE_FILE);
     if (data.config.mcp.enabled || data.config.platform.enabled || db_path.exists())
-        && let Ok(mcp) = oauth2::McpAuthorizations::open(&db_path).await
+        && let Ok(mcp) = oauth2::McpAuthorizations::open(&db_path)
+            .await
+            .inspect_err(warn_mcp_store)
     {
         data.mcp = mcp;
     }
+}
+
+fn warn_mcp_store(err: &anyhow::Error) {
+    warn!(%err, "failed to open the store of the MCP authorizations");
 }
 
 async fn handle_app_config_update(data: &Arc<Mutex<Data>>, config: AppConfig) {

@@ -292,6 +292,14 @@ async fn db_load_tokens(pool: &SqlitePool, now: i64) -> anyhow::Result<LoadedTok
     Ok((tokens, refresh, by_id))
 }
 
+/// The value of a database call. A failure goes to the log and gives the empty value.
+fn or_warn<T: Default>(result: anyhow::Result<T>, action: &str) -> T {
+    result.unwrap_or_else(|err| {
+        tracing::warn!(%err, action, "a database call of the MCP authorizations failed");
+        T::default()
+    })
+}
+
 const CONSENT_CSRF_LIFETIME: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
@@ -355,10 +363,10 @@ impl McpAuthorizations {
         sqlx::query(SCHEMA_CLIENTS).execute(&pool).await?;
         sqlx::query(SCHEMA_TOKENS).execute(&pool).await?;
         let now = unix_now() as i64;
-        let _ = db_purge_expired(&pool, now).await;
-        let clients = db_load_clients(&pool).await.unwrap_or_default();
+        or_warn(db_purge_expired(&pool, now).await, "purge expired tokens");
+        let clients = or_warn(db_load_clients(&pool).await, "load the clients");
         let client_seq = clients.len() as u64;
-        let (tokens, refresh, by_id) = db_load_tokens(&pool, now).await.unwrap_or_default();
+        let (tokens, refresh, by_id) = or_warn(db_load_tokens(&pool, now).await, "load the tokens");
         Ok(Self {
             pool: Some(pool),
             codes: HashMap::new(),
@@ -417,18 +425,26 @@ impl McpAuthorizations {
         sessions
     }
 
-    /// Revokes an active authorized MCP client session by id.
-    pub async fn revoke_session(&mut self, session_id: &str) -> bool {
-        let Some(access_token) = self.by_id.remove(session_id) else {
-            return false;
-        };
-        if let Some(grant) = self.tokens.remove(&access_token) {
-            self.refresh.remove(&grant.refresh_token);
+    /// Revokes an active authorized MCP client session by id. When the database keeps the session,
+    /// it stays active and the caller gets the error, because it would return at the next start.
+    pub async fn revoke_session(&mut self, session_id: &str) -> anyhow::Result<bool> {
+        if !self.by_id.contains_key(session_id) {
+            return Ok(false);
         }
         if let Some(pool) = &self.pool {
-            let _ = db_delete_session(pool, session_id).await;
+            db_delete_session(pool, session_id).await?;
         }
-        true
+        self.forget_session(session_id);
+        Ok(true)
+    }
+
+    /// Removes a session from the memory.
+    fn forget_session(&mut self, session_id: &str) {
+        if let Some(access_token) = self.by_id.remove(session_id)
+            && let Some(grant) = self.tokens.remove(&access_token)
+        {
+            self.refresh.remove(&grant.refresh_token);
+        }
     }
 
     /// Registers a client of the dynamic registration and returns its `client_id`.
@@ -500,7 +516,7 @@ impl McpAuthorizations {
         self.clients.remove(id);
         self.revoke_client_grants(id).await;
         if let Some(pool) = &self.pool {
-            let _ = db_delete_client(pool, id).await;
+            or_warn(db_delete_client(pool, id).await, "delete a client");
         }
     }
 
@@ -517,7 +533,7 @@ impl McpAuthorizations {
                 self.refresh.remove(&grant.refresh_token);
                 self.by_id.remove(&grant.id);
                 if let Some(pool) = &self.pool {
-                    let _ = db_delete_token(pool, &hash).await;
+                    or_warn(db_delete_token(pool, &hash).await, "delete a token");
                 }
             }
         }
@@ -633,7 +649,9 @@ impl McpAuthorizations {
                 "refresh token reuse detected; revoking compromised token family"
             );
             let sid = session_id.clone();
-            self.revoke_session(&sid).await;
+            or_warn(self.revoke_session(&sid).await, "delete a reused session");
+            // A stolen token must end now, also when the database failed.
+            self.forget_session(&sid);
             return Err(RefreshError::Reused);
         }
         Ok(())
@@ -795,7 +813,10 @@ impl McpAuthorizations {
         if let Some(pool) = &self.pool {
             let pool = pool.clone();
             tokio::spawn(async move {
-                let _ = db_purge_expired(&pool, now as i64).await;
+                or_warn(
+                    db_purge_expired(&pool, now as i64).await,
+                    "purge expired tokens",
+                );
             });
         }
     }
@@ -1670,7 +1691,7 @@ pub async fn revoke_mcp_session(
 ) -> Result<StatusCode, AppError> {
     caller.authorize(crate::accounts::Permission::Admin)?;
     let mut data = state.data.lock().await;
-    if data.mcp.revoke_session(&id).await {
+    if data.mcp.revoke_session(&id).await? {
         Ok(StatusCode::OK)
     } else {
         Err(AppError::NotFound)
@@ -2230,13 +2251,29 @@ mod tests {
     async fn refresh_retry_refuses_a_revoked_session() -> anyhow::Result<()> {
         let (dir, mut auth, t1, t2) = rotated_once("mcp-retry-revoked").await?;
         let session_id = auth.list_sessions(&[])[0].id.clone();
-        assert!(auth.revoke_session(&session_id).await);
+        assert!(auth.revoke_session(&session_id).await?);
 
         let result = auth.refresh_tokens(&t1.refresh_token, |_, _| true).await;
 
         assert!(result.is_err());
         assert!(auth.verify(&t2.access_token).is_none());
         assert_eq!(count_tokens(&dir).await?, 0);
+        Ok(())
+    }
+
+    // Requirement: a session that the database keeps is not reported as revoked, because the next
+    // start would load it again. It stays in the list, so the administrator can try again.
+    #[tokio::test]
+    async fn a_session_that_the_database_keeps_is_not_revoked() -> anyhow::Result<()> {
+        let (dir, mut auth, _, t2) = rotated_once("mcp-revoke-failed").await?;
+        let session_id = auth.list_sessions(&[])[0].id.clone();
+        auth.pool.as_ref().unwrap().close().await;
+
+        assert!(auth.revoke_session(&session_id).await.is_err());
+
+        assert_eq!(auth.list_sessions(&[])[0].id, session_id);
+        assert!(auth.verify(&t2.access_token).is_some());
+        assert_eq!(count_tokens(&dir).await?, 1);
         Ok(())
     }
 }
