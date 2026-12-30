@@ -198,10 +198,12 @@ impl Platform {
     }
 
     /// Trades the code of the callback for the tokens of the connection, or for a new GitHub App.
+    /// `issuer` is the address that the provider named in the callback.
     pub async fn finish_git_authorization(
         &self,
         state: &str,
         code: &str,
+        issuer: Option<&str>,
     ) -> anyhow::Result<Authorized> {
         let mut pending = self.pending.take(state).ok_or(Error::OauthStateInvalid)?;
         let purpose = std::mem::replace(
@@ -212,7 +214,8 @@ impl Platform {
         );
         match purpose {
             Purpose::Authorize { verifier } => {
-                self.finish_authorization(pending, &verifier, code).await
+                self.finish_authorization(pending, &verifier, code, issuer)
+                    .await
             }
             Purpose::CreateApp { name, url } => {
                 self.finish_github_app(pending, name, url, code).await
@@ -225,8 +228,10 @@ impl Platform {
         pending: Pending,
         verifier: &str,
         code: &str,
+        issuer: Option<&str>,
     ) -> anyhow::Result<Authorized> {
         let entry = self.git_connection(pending.connection).await?;
+        check_issuer(&entry, issuer)?;
         let (grant, account) = self.trade_code(&entry, &pending, verifier, code).await?;
         let tokens = self.seal_grant(entry.id, &grant, None)?;
         let redirect_uri = pending.redirect_uri.as_str();
@@ -430,6 +435,26 @@ impl Platform {
     }
 }
 
+/// Refuses the code of another provider. All connections share one callback, so a hostile provider
+/// could send the browser to an honest one and get the code of that provider (RFC 9700 section
+/// 4.4). A provider that names no issuer passes.
+fn check_issuer(entry: &GitConnectionEntry, issuer: Option<&str>) -> Result<(), Error> {
+    let Some(issuer) = issuer else {
+        return Ok(());
+    };
+    let parse = |address: &str| url::Url::parse(address.trim_end_matches('/'));
+    let own = entry.url.to_string();
+    if matches!((parse(issuer), parse(&own)), (Ok(issuer), Ok(own)) if issuer == own) {
+        return Ok(());
+    }
+    warn!(
+        connection = %entry.id,
+        issuer,
+        "another provider answered the authorization of the Git connection"
+    );
+    Err(Error::OauthStateInvalid)
+}
+
 /// The provider of a connection at its address.
 pub(super) fn site(entry: &GitConnectionEntry) -> Site<'_> {
     Site {
@@ -546,15 +571,16 @@ mod tests {
             .with_body(r#"{"login":"alice"}"#)
             .create_async()
             .await;
+        let issuer = setup.server.url();
         let authorized = setup
             .platform
-            .finish_git_authorization(&state, "the-code")
+            .finish_git_authorization(&state, "the-code", Some(&issuer))
             .await?;
         token.assert_async().await;
         user.assert_async().await;
         let again = setup
             .platform
-            .finish_git_authorization(&state, "the-code")
+            .finish_git_authorization(&state, "the-code", None)
             .await;
         assert!(matches!(
             again.unwrap_err().downcast::<Error>()?,
@@ -578,12 +604,46 @@ mod tests {
         Ok(())
     }
 
+    /// RFC 9207 section 2.4 and RFC 9700 section 4.4: the client compares the issuer of the answer
+    /// with the provider that it asked, and does not send the code of another one. The attack: a
+    /// hostile Git server sends the browser of the admin to the page of an honest one, so that the
+    /// code of the honest one arrives here for the hostile connection.
+    #[tokio::test]
+    async fn the_code_of_another_provider_is_not_sent() -> anyhow::Result<()> {
+        let mut setup = setup().await?;
+        let token = setup
+            .server
+            .mock("POST", "/login/oauth/access_token")
+            .expect(0)
+            .create_async()
+            .await;
+        let redirect: RedirectUri = CALLBACK.parse()?;
+        for issuer in ["https://git.example.com", "", "not a url"] {
+            let started = setup
+                .platform
+                .authorize_git_connection(setup.id, &redirect, "admin", None)
+                .await?;
+            let url = url::Url::parse(&started.url)?;
+            let query = url.query_pairs().collect::<HashMap<_, _>>();
+            let err = setup
+                .platform
+                .finish_git_authorization(&query["state"], "the-code", Some(issuer))
+                .await
+                .unwrap_err();
+            assert!(matches!(err.downcast::<Error>()?, Error::OauthStateInvalid));
+        }
+        token.assert_async().await;
+        let entry = setup.platform.git_connection(setup.id).await?;
+        assert_ne!(entry.status, ConnectionStatus::Connected);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn an_unknown_state_is_refused() -> anyhow::Result<()> {
         let setup = setup().await?;
         let err = setup
             .platform
-            .finish_git_authorization("forged", "code")
+            .finish_git_authorization("forged", "code", None)
             .await
             .unwrap_err();
         assert!(matches!(err.downcast::<Error>()?, Error::OauthStateInvalid));

@@ -29,6 +29,8 @@ pub struct CallbackQuery {
     state: Option<String>,
     /// The error of a refused authorization.
     error: Option<String>,
+    /// The address of the provider that sent the answer (RFC 9207), when it sends one.
+    iss: Option<String>,
 }
 
 /// Finishes the authorization of a Git provider connection, then sends the browser to the
@@ -83,7 +85,7 @@ async fn finish(
     verify_pending_admin(state, platform, &state_param).await?;
     let code = query.code.unwrap_or_default();
     platform
-        .finish_git_authorization(&state_param, &code)
+        .finish_git_authorization(&state_param, &code, query.iss.as_deref())
         .await
         .map_err(|err| error_code(&err))
 }

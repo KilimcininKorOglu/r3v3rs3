@@ -476,12 +476,12 @@ mod tests {
             .await;
         let created = setup
             .platform
-            .finish_git_authorization(&state, "the-code")
+            .finish_git_authorization(&state, "the-code", None)
             .await?;
         conversion.assert_async().await;
         let again = setup
             .platform
-            .finish_git_authorization(&state, "the-code")
+            .finish_git_authorization(&state, "the-code", None)
             .await;
         assert!(matches!(
             again.unwrap_err().downcast::<Error>()?,

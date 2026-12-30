@@ -640,7 +640,7 @@ Sağlayıcı bir client id ve bir client secret gösterir. İkisini de **Git Sa�
 
 ### Bağlanma
 
-Bir GitLab veya Gitea bağlantısının satırındaki **Bağlan** sağlayıcının yetkilendirme sayfasını açar. Hesap erişime izin verince sağlayıcı tarayıcıyı callback adresine geri gönderir ve r3v3rs3 kodu hesabın token'larıyla değiştirir. Yetkilendirme PKCE kullanır. State bir kez ve 10 dakika boyunca geçerlidir. Sayfa **Bağlı** durumunu ve hesabın adını gösterir.
+Bir GitLab veya Gitea bağlantısının satırındaki **Bağlan** sağlayıcının yetkilendirme sayfasını açar. Hesap erişime izin verince sağlayıcı tarayıcıyı callback adresine geri gönderir ve r3v3rs3 kodu hesabın token'larıyla değiştirir. Yetkilendirme PKCE kullanır. State bir kez ve 10 dakika boyunca geçerlidir. Sağlayıcı yanıtta kendi adresini (`iss`) bildirirse bu adres bağlantının adresiyle aynı olmalıdır, farklıysa r3v3rs3 kodu reddeder. Sayfa **Bağlı** durumunu ve hesabın adını gösterir.
 
 r3v3rs3, client secret'ı ve token'ları `r3v3rs3.key` ile şifreler. Yönetim API'si onları hiçbir zaman döndürmez. GitLab ve Gitea token'larının süresi dolar. Bu yüzden r3v3rs3 token'ı kullanmadan önce refresh token'ıyla yeniler. Sağlayıcı yenilemeyi reddederse bağlantı **Yeniden bağlanın** durumunu gösterir ve **Yeniden bağlan** bağlantıyı yeniden yetkilendirir. Bir bağlantının sağlayıcısını, adresini veya client id'sini değiştirmek de bağlantıyı koparır.
 

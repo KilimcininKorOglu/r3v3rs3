@@ -640,7 +640,7 @@ The provider shows a client id and a client secret. Add both on the **Git Provid
 
 ### Connect
 
-**Connect** on the row of a GitLab or Gitea connection opens the authorization page of the provider. After the account allows the access, the provider sends the browser back to the callback address, and r3v3rs3 exchanges the code for the tokens of the account. The authorization uses PKCE, and its state works once and for 10 minutes. The page shows **Connected** and the name of the account.
+**Connect** on the row of a GitLab or Gitea connection opens the authorization page of the provider. After the account allows the access, the provider sends the browser back to the callback address, and r3v3rs3 exchanges the code for the tokens of the account. The authorization uses PKCE, and its state works once and for 10 minutes. When the provider names its address in the answer (`iss`), it must be the address of the connection, else r3v3rs3 refuses the code. The page shows **Connected** and the name of the account.
 
 r3v3rs3 encrypts the client secret and the tokens with `r3v3rs3.key`, and the admin API never returns them. A GitLab or Gitea token expires, so r3v3rs3 renews it with its refresh token before it uses it. When the provider refuses the renewal, the connection shows **Connect again**, and **Connect again** authorizes it anew. A change of the provider, the address or the client id of a connection also disconnects it.
 
