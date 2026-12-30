@@ -50,3 +50,47 @@ async fn the_metadata_follows_its_rfcs() -> anyhow::Result<()> {
     })
     .await
 }
+
+/// RFC 9110 section 11.1: the name of the authentication scheme is case-insensitive. RFC 6750
+/// section 3.1: a refused token is `invalid_token`, and a request without one gets no error code.
+#[tokio::test]
+async fn the_bearer_scheme_has_no_case() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-rfc-bearer")?;
+    with_admin(&dir.0, |addr| async move {
+        let token = access_token(&addr).await?;
+        let get = |path: &str, value: String| {
+            let request = Client::new().get(format!("http://{addr}{path}"));
+            request.header("authorization", value).send()
+        };
+        for path in ["/api/ports", "/api/metrics", "/api/mcp"] {
+            let upper = get(path, format!("Bearer {token}")).await?.status();
+            let lower = get(path, format!("bearer {token}")).await?.status();
+            assert_ne!(upper, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(lower, upper, "{path}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// RFC 6750 section 3.1: a refused token is `invalid_token`, and a request without a token gets no
+/// error code.
+#[tokio::test]
+async fn a_refused_token_is_named_in_the_challenge() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-rfc-challenge")?;
+    with_admin(&dir.0, |addr| async move {
+        let url = format!("http://{addr}/api/mcp");
+        let anonymous = Client::new().post(&url).send().await?;
+        let challenge = anonymous.headers()[WWW_AUTHENTICATE].to_str()?;
+        assert!(!challenge.contains("error="), "{challenge}");
+        let refused = Client::new()
+            .post(&url)
+            .bearer_auth("unknown")
+            .send()
+            .await?;
+        let challenge = refused.headers()[WWW_AUTHENTICATE].to_str()?;
+        assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
+        Ok(())
+    })
+    .await
+}

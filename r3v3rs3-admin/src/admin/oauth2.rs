@@ -1712,8 +1712,14 @@ pub async fn revoke_mcp_session(
     }
 }
 
-/// The 401 response that points the client at the resource metadata, per RFC 9728.
-fn unauthorized(origin: &str) -> Response {
+/// The 401 response that points the client at the resource metadata, per RFC 9728. Only a request
+/// whose token was `refused` gets an error code (RFC 6750 section 3.1).
+fn unauthorized(origin: &str, refused: bool) -> Response {
+    let error = if refused {
+        "error=\"invalid_token\", "
+    } else {
+        ""
+    };
     let mut response = (
         StatusCode::UNAUTHORIZED,
         Json(json!({ "error": "unauthorized" })),
@@ -1723,7 +1729,7 @@ fn unauthorized(origin: &str) -> Response {
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,
         HeaderValue::from_str(&format!(
-            "Bearer resource_metadata=\"{escaped_origin}/.well-known/oauth-protected-resource\", scope=\"{}\"",
+            "Bearer {error}resource_metadata=\"{escaped_origin}/.well-known/oauth-protected-resource/api/mcp\", scope=\"{}\"",
             SCOPES.join(" ")
         ))
         .unwrap_or(HeaderValue::from_static("Bearer")),
@@ -1784,15 +1790,11 @@ pub async fn verify_bearer(
             .into_response();
     }
     let origin = origin_of(&state, &headers).await;
-    let Some(token) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    else {
-        return unauthorized(&origin);
+    let Some(token) = super::auth::bearer_token(&headers) else {
+        return unauthorized(&origin, false);
     };
     let Some((mut caller, scope)) = mcp_caller(&state, token).await else {
-        return unauthorized(&origin);
+        return unauthorized(&origin, true);
     };
     let proxied = request.extensions().get::<ProxiedClient>();
     caller.client = Some(super::auth::resolve_client_ip(&state, &addr, &headers, proxied).await);
@@ -1830,11 +1832,11 @@ mod tests {
 
     #[test]
     fn unauthorized_escapes_origin_quotes() {
-        let resp = unauthorized("http://evil.com\"inj");
+        let resp = unauthorized("http://evil.com\"inj", false);
         let header = resp.headers().get(header::WWW_AUTHENTICATE).unwrap();
         let val = header.to_str().unwrap();
         assert!(val.contains(
-            r#"resource_metadata="http://evil.com\"inj/.well-known/oauth-protected-resource""#
+            r#"resource_metadata="http://evil.com\"inj/.well-known/oauth-protected-resource/api/mcp""#
         ));
     }
 
