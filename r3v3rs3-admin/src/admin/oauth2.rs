@@ -695,6 +695,21 @@ impl McpAuthorizations {
         );
     }
 
+    /// The client that a refresh token belongs to, also for a token that was rotated.
+    fn refresh_client(&self, refresh_token: &str) -> Option<&str> {
+        let hash = hash_token(refresh_token);
+        let access = match self.refresh.get(&hash) {
+            Some(access) => access,
+            None => {
+                let (session, _) = self.rotated_refresh.get(&hash)?;
+                self.by_id.get(session)?
+            }
+        };
+        self.tokens
+            .get(access)
+            .map(|grant| grant.client_id.as_str())
+    }
+
     /// Rotates the tokens of a refresh token: both tokens get fresh values and keep the consent
     /// time. A retry of the same token inside `REFRESH_RETRY_WINDOW_SECS` gets the pair that the
     /// first use issued. Later, it revokes the entire token family as a reused token, as does an
@@ -1584,15 +1599,21 @@ pub async fn token(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     proxied: Option<Extension<ProxiedClient>>,
     headers: HeaderMap,
-    Form(form): Form<TokenForm>,
+    form: Result<Form<TokenForm>, FormRejection>,
 ) -> Response {
+    let form = match form {
+        Ok(Form(form)) => form,
+        // The body is over the limit or did not arrive.
+        Err(err @ FormRejection::BytesRejection(_)) => return err.into_response(),
+        // A missing `grant_type`, a repeated parameter or another content type.
+        Err(_) => return oauth_error("invalid_request", "the request is no valid token form"),
+    };
     let ip = r3v3rs3_api::client_ip::canonical_client_ip(
         super::auth::resolve_client_ip(&state, &peer, &headers, proxied.as_deref()).await,
     );
-    let now = Instant::now();
-    {
+    let config = {
         let data = state.data.lock().await;
-        if let Err(err) = data.ip_bans.check_banned(&ip, now) {
+        if let Err(err) = data.ip_bans.check_banned(&ip, Instant::now()) {
             let seconds = retry_after_seconds(ban_wait(&err));
             return (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1601,8 +1622,8 @@ pub async fn token(
             )
                 .into_response();
         }
-    }
-    let config = state.data.lock().await.config.mcp.clone();
+        data.config.mcp.clone()
+    };
     if !config.enabled {
         return (
             StatusCode::FORBIDDEN,
@@ -1611,67 +1632,97 @@ pub async fn token(
             .into_response();
     }
     match form.grant_type.as_str() {
-        "authorization_code" => {
-            let (Some(code), Some(redirect_uri), Some(client_id), Some(verifier)) = (
-                form.code.as_deref(),
-                form.redirect_uri.as_deref(),
-                form.client_id.as_deref(),
-                form.code_verifier.as_deref(),
-            ) else {
-                return oauth_error("invalid_request", "the code request misses a parameter");
-            };
-            let mut data = state.data.lock().await;
-            let known = McpClientConfig::find(&config.clients, client_id).is_some()
-                || data.mcp.dynamic_client(client_id).is_some();
-            if !known {
-                return oauth_error("invalid_client", "unknown client");
-            }
-            match data
-                .mcp
-                .exchange_code(code, client_id, redirect_uri, verifier)
-                .await
-            {
-                Ok((_username, issued)) => Json(issued).into_response(),
-                Err(_) => {
-                    drop(data);
-                    record_token_failure(&state, ip).await;
-                    oauth_error("invalid_grant", "the code is unknown, expired or used")
-                }
-            }
-        }
-        "refresh_token" => {
-            let Some(refresh_token) = form.refresh_token.as_deref() else {
-                return oauth_error("invalid_request", "the refresh request misses the token");
-            };
-            let accounts = state.accounts.clone();
-            let allowed = |username: &str, authorized_at: u64| {
-                let mut record = crate::sessions::SessionRecord::new(username);
-                record.started_at = authorized_at;
-                accounts.borrow().caller(&record).is_some()
-            };
-            let mut data = state.data.lock().await;
-            match data.mcp.refresh_tokens(refresh_token, allowed).await {
-                Ok(issued) => Json(issued).into_response(),
-                Err(RefreshError::Reused) => {
-                    drop(data);
-                    record_token_failure(&state, ip).await;
-                    oauth_error(
-                        "invalid_grant",
-                        "token reuse detected: the token family has been revoked",
-                    )
-                }
-                Err(RefreshError::Invalid) => {
-                    drop(data);
-                    record_token_failure(&state, ip).await;
-                    oauth_error("invalid_grant", "the refresh token is unknown or expired")
-                }
-            }
-        }
+        "" => oauth_error("invalid_request", "the request misses grant_type"),
+        "authorization_code" => trade_code(&state, &config, &form, ip).await,
+        "refresh_token" => trade_refresh_token(&state, &form, ip).await,
         _ => oauth_error(
             "unsupported_grant_type",
             "only authorization_code and refresh_token",
         ),
     }
+}
+
+/// A parameter of the token request. One without a value counts as omitted (RFC 6749 section 3.2).
+fn sent(parameter: &Option<String>) -> Option<&str> {
+    parameter.as_deref().filter(|value| !value.is_empty())
+}
+
+/// The answer with the issued tokens. The middleware of the API adds `Cache-Control: no-store`;
+/// RFC 6749 section 5.1 also requires `Pragma`.
+fn issued_answer(issued: IssuedTokens) -> Response {
+    (
+        [(header::PRAGMA, HeaderValue::from_static("no-cache"))],
+        Json(issued),
+    )
+        .into_response()
+}
+
+async fn trade_code(
+    state: &AppState,
+    config: &McpConfig,
+    form: &TokenForm,
+    ip: IpAddr,
+) -> Response {
+    let (Some(code), Some(redirect_uri), Some(client_id), Some(verifier)) = (
+        sent(&form.code),
+        sent(&form.redirect_uri),
+        sent(&form.client_id),
+        sent(&form.code_verifier),
+    ) else {
+        return oauth_error("invalid_request", "the code request misses a parameter");
+    };
+    let mut data = state.data.lock().await;
+    let known = McpClientConfig::find(&config.clients, client_id).is_some()
+        || data.mcp.dynamic_client(client_id).is_some();
+    if !known {
+        return oauth_error("invalid_client", "unknown client");
+    }
+    let traded = data
+        .mcp
+        .exchange_code(code, client_id, redirect_uri, verifier)
+        .await;
+    drop(data);
+    match traded {
+        Ok((_username, issued)) => issued_answer(issued),
+        Err(_) => {
+            record_token_failure(state, ip).await;
+            oauth_error("invalid_grant", "the code is unknown, expired or used")
+        }
+    }
+}
+
+async fn trade_refresh_token(state: &AppState, form: &TokenForm, ip: IpAddr) -> Response {
+    let Some(refresh_token) = sent(&form.refresh_token) else {
+        return oauth_error("invalid_request", "the refresh request misses the token");
+    };
+    let accounts = state.accounts.clone();
+    let allowed = |username: &str, authorized_at: u64| {
+        let mut record = crate::sessions::SessionRecord::new(username);
+        record.started_at = authorized_at;
+        accounts.borrow().caller(&record).is_some()
+    };
+    let mut data = state.data.lock().await;
+    // The token stays bound to its client (RFC 6749 section 10.4). The refusal leaves the grant.
+    let foreign = match (
+        sent(&form.client_id),
+        data.mcp.refresh_client(refresh_token),
+    ) {
+        (Some(client), Some(owner)) => client != owner,
+        _ => false,
+    };
+    let refreshed = if foreign {
+        Err(RefreshError::Invalid)
+    } else {
+        data.mcp.refresh_tokens(refresh_token, allowed).await
+    };
+    drop(data);
+    let description = match refreshed {
+        Ok(issued) => return issued_answer(issued),
+        Err(RefreshError::Reused) => "token reuse detected: the token family has been revoked",
+        Err(RefreshError::Invalid) => "the refresh token is unknown, expired or of another client",
+    };
+    record_token_failure(state, ip).await;
+    oauth_error("invalid_grant", description)
 }
 
 async fn record_token_failure(state: &AppState, ip: IpAddr) {

@@ -89,6 +89,81 @@ async fn a_registration_answer_follows_its_rfc() -> anyhow::Result<()> {
     .await
 }
 
+/// RFC 6749 section 10.4: a refresh token stays bound to its client. The refused request does not
+/// end the grant. Section 5.1: an answer with a token carries `Pragma: no-cache`.
+#[tokio::test]
+async fn a_refresh_token_works_only_for_its_client() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-rfc-refresh")?;
+    with_admin(&dir.0, |addr| async move {
+        let (_, refresh) = obtain_tokens_in_flow(addr).await?;
+        let form = |client| {
+            [
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh.as_str()),
+                ("client_id", client),
+            ]
+        };
+        let (status, _, body) = token_answer(addr, &form("another-client")).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], json!("invalid_grant"));
+
+        let (status, _, body) = token_answer(addr, &form(CLIENT_ID)).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    })
+    .await
+}
+
+/// RFC 6749 section 5.1.
+#[tokio::test]
+async fn a_token_answer_is_not_cached_by_an_old_cache() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-rfc-pragma")?;
+    with_admin(&dir.0, |addr| async move {
+        let (_, refresh) = obtain_tokens_in_flow(addr).await?;
+        let form = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+        ];
+        let (status, headers, body) = token_answer(addr, &form).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers.get(PRAGMA).context("no Pragma")?, "no-cache");
+        Ok(())
+    })
+    .await
+}
+
+/// RFC 6749 section 3.2: a parameter without a value counts as omitted and a parameter comes only
+/// once. Section 5.2: each refusal is `400` with an `error` code.
+#[tokio::test]
+async fn a_malformed_token_request_is_an_invalid_request() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-rfc-token")?;
+    with_admin(&dir.0, |addr| async move {
+        let code = ("grant_type", "authorization_code");
+        let cases: [&[(&str, &str)]; 4] = [
+            &[
+                code,
+                ("code", ""),
+                ("redirect_uri", REDIRECT_URI),
+                ("client_id", CLIENT_ID),
+                ("code_verifier", "x"),
+            ],
+            &[("grant_type", "refresh_token"), ("refresh_token", "")],
+            &[("code", "x")],
+            &[code, code],
+        ];
+        let mut failures = Vec::new();
+        for form in cases {
+            let (status, _, body) = token_answer(addr, form).await?;
+            if status != StatusCode::BAD_REQUEST || body["error"] != json!("invalid_request") {
+                failures.push(format!("{form:?}: {status} {body}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    })
+    .await
+}
+
 /// RFC 9110 section 11.1: the name of the authentication scheme is case-insensitive. RFC 6750
 /// section 3.1: a refused token is `invalid_token`, and a request without one gets no error code.
 #[tokio::test]
