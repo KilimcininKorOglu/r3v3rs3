@@ -77,11 +77,10 @@ config/
 /bin/
 target
 r3v3rs3/dist/webui/
-docs/public/
+docs/
 r3v3rs3-apps/
 reverse-proxy-deployment-test/
 minisign.key
 .r3v3rs3-minisign-password
 **/*.md
-!docs/content/**/*.md
 !.env.example
