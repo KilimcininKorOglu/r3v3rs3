@@ -168,9 +168,20 @@ where
     F: FnOnce(Panel) -> O,
     O: Future<Output = anyhow::Result<()>>,
 {
-    let dir = panel_dir().await?;
-    let (panel, storage) = new_panel(admin, username).await?;
+    run_panel(listen, new_panel(admin, username, true).await?, func).await
+}
 
+/// Runs the server and the admin API of a new panel until `func` ends.
+async fn run_panel<F, O>(
+    listen: bool,
+    (panel, storage): (Panel, TestStorage),
+    func: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(Panel) -> O,
+    O: Future<Output = anyhow::Result<()>>,
+{
+    let dir = panel_dir().await?;
     let (server, channels) = Server::new(new_appinfo(&dir.0, &dir.0), storage).await;
     let event = channels.event.clone();
     let task = tokio::spawn(server.start());
@@ -183,10 +194,11 @@ where
 }
 
 /// Allocates the HTTPS, HTTP and admin ports, creates the root certificate, and returns the
-/// panel with its storage.
+/// panel with its storage. The settings name the public URL only with `public_url`.
 async fn new_panel(
     admin_config: AdminConfig,
     username: &str,
+    public_url: bool,
 ) -> anyhow::Result<(Panel, TestStorage)> {
     let https = alloc_tcp_port().await?;
     let http = alloc_tcp_port().await?;
@@ -197,7 +209,16 @@ async fn new_panel(
         plain: format!("http://{PANEL_HOST}:{}", http.socket_addr().port()),
         root: Arc::new(Cert::new_ca()?),
     };
-    let storage = panel_storage(&panel, &https, &http, admin_config, username)?;
+    let config = AppConfig {
+        admin: admin_config,
+        public_url: public_url.then(|| panel.public.parse()).transpose()?,
+        mcp: McpConfig {
+            enabled: true,
+            clients: Vec::new(),
+        },
+        ..Default::default()
+    };
+    let storage = panel_storage(&panel, &https, &http, config, username)?;
     Ok((panel, storage))
 }
 
@@ -210,27 +231,18 @@ async fn panel_dir() -> anyhow::Result<TempDir> {
     Ok(dir)
 }
 
-/// Builds the storage of the panel: the public URL with MCP on, the admin account, the HTTPS
+/// Builds the storage of the panel: its settings, the admin account, the HTTPS
 /// and HTTP ports, the panel proxy and a certificate for the panel host from the panel root.
 fn panel_storage(
     panel: &Panel,
     https: &TestPort,
     http: &TestPort,
-    admin: AdminConfig,
+    config: AppConfig,
     username: &str,
 ) -> anyhow::Result<TestStorage> {
     let root = &panel.root;
     let cert = Arc::new(Cert::new_self_signed(&[PANEL_HOST.parse()?], root)?);
 
-    let config = AppConfig {
-        admin,
-        public_url: Some(panel.public.parse()?),
-        mcp: McpConfig {
-            enabled: true,
-            clients: Vec::new(),
-        },
-        ..Default::default()
-    };
     let mut proxy = http_proxy_entry("panel", "https", panel_proxy(panel.admin));
     proxy.proxy.ports.push("http".parse()?);
     Ok(TestStorage::builder()
@@ -979,6 +991,18 @@ async fn an_unbanned_address_signs_in_to_a_closed_account() -> anyhow::Result<()
         let other = panel_login(&panel, "203.0.113.67", user, PASSWORD).await?;
         assert_eq!(other, StatusCode::TOO_MANY_REQUESTS);
         Ok(())
+    })
+    .await
+}
+
+/// RFC 8414 section 3.3: a client refuses metadata whose `issuer` is not the address that it asked,
+/// so a panel without a public URL must name the HTTPS address of the request.
+#[tokio::test]
+async fn the_issuer_is_the_https_address_without_a_public_url() -> anyhow::Result<()> {
+    let panel = new_panel(AdminConfig::default(), "no-public-url", false).await?;
+    run_panel(true, panel, |panel| async move {
+        let browser = panel.browser("203.0.113.1")?;
+        check_metadata(&panel, &browser).await
     })
     .await
 }

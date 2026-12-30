@@ -221,6 +221,13 @@ async fn a_refresh_token_works_only_for_its_client() -> anyhow::Result<()> {
 
         let (status, _, body) = token_answer(addr, &form(CLIENT_ID)).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Section 6 does not list `client_id` in the refresh request, and `r3` up to 3.11.2 does
+        // not send it.
+        let refresh = body["refresh_token"].as_str().context("no refresh token")?;
+        let form = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
+        let (status, _, body) = token_answer(addr, &form).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
         Ok(())
     })
     .await
