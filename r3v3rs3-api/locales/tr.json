@@ -739,6 +739,7 @@
   "error.mcp_client_unknown": "Bilinmeyen MCP client: {id}. Client'ı config.toml içindeki [mcp] bölümüne ekleyin.",
   "error.mcp_redirect_invalid": "Redirect URI bu MCP client'a ait değil.",
   "error.mcp_grant_invalid": "Authorization isteği geçersiz veya daha önce kullanıldı. Girişi yeniden başlatın.",
+  "error.failed_to_delete_mcp_session": "Oturumun erişimi kesildi, ancak kaydı veritabanından silinemedi. Oturumu yeniden sonlandırın. Aksi hâlde sunucu yeniden başlayınca oturum geri gelir.",
   "error.agent_port_missing": "Agent portu ayarlı değil. config.toml dosyasının [platform] bölümüne agent_port ekleyin ve sunucuyu yeniden başlatın.",
   "error.target_name_exists": "{name} adında bir hedef zaten var.",
   "error.target_in_use": "Hedefte bir uygulama çalışıyor, bu yüzden hedef silinemez: {id}",

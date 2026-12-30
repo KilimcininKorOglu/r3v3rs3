@@ -339,6 +339,11 @@ pub enum Error {
     #[error("the MCP authorization request is invalid or was used already, start it again")]
     McpGrantInvalid,
 
+    #[error(
+        "the access of the MCP session ended, but the database keeps its record; revoke it again"
+    )]
+    FailedToDeleteMcpSession,
+
     #[error("the role of the account does not allow this action")]
     Forbidden,
 
@@ -749,6 +754,7 @@ impl Error {
             | Self::ReleaseVersionNotSet
             | Self::FailedToHashPassword
             | Self::FailedToLoadAccounts
+            | Self::FailedToDeleteMcpSession
             | Self::FailedToCreateAccount
             | Self::FailedToLoadDnsCredentials
             | Self::FailedToBuildDnsResolver { .. }

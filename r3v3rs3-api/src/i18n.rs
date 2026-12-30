@@ -330,6 +330,7 @@ mod tests {
             Error::McpClientUnknown { id: text() },
             Error::McpRedirectInvalid,
             Error::McpGrantInvalid,
+            Error::FailedToDeleteMcpSession,
             Error::Forbidden,
             Error::FailedToCreateAccount,
             Error::FailedToLoadAccounts,

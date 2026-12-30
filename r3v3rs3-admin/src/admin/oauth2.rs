@@ -92,6 +92,8 @@ pub struct AccessToken {
     /// When the account approved the consent of the token family, in Unix milliseconds (rows of
     /// earlier releases hold seconds). A refresh keeps it.
     created_at: u64,
+    /// A revoked grant gives no access. It stays only while the database keeps its row.
+    revoked: bool,
 }
 
 impl AccessToken {
@@ -270,6 +272,7 @@ fn row_to_token(
         scope: row.try_get("scope")?,
         refresh_token: refresh_hash.clone(),
         created_at: created_at as u64,
+        revoked: false,
     };
     Ok((access_hash, refresh_hash, grant))
 }
@@ -428,26 +431,23 @@ impl McpAuthorizations {
         sessions
     }
 
-    /// Revokes an active authorized MCP client session by id. When the database keeps the session,
-    /// it stays active and the caller gets the error, because it would return at the next start.
+    /// Revokes an active authorized MCP client session by id. Its access ends before the database
+    /// call. When the database keeps the session, the caller gets the error and the session stays in
+    /// the list for another try, because the next start would load it again.
     pub async fn revoke_session(&mut self, session_id: &str) -> anyhow::Result<bool> {
-        if !self.by_id.contains_key(session_id) {
+        let Some(access_token) = self.by_id.get(session_id).cloned() else {
             return Ok(false);
+        };
+        if let Some(grant) = self.tokens.get_mut(&access_token) {
+            grant.revoked = true;
+            self.refresh.remove(&grant.refresh_token);
         }
         if let Some(pool) = &self.pool {
             db_delete_session(pool, session_id).await?;
         }
-        self.forget_session(session_id);
+        self.tokens.remove(&access_token);
+        self.by_id.remove(session_id);
         Ok(true)
-    }
-
-    /// Removes a session from the memory.
-    fn forget_session(&mut self, session_id: &str) {
-        if let Some(access_token) = self.by_id.remove(session_id)
-            && let Some(grant) = self.tokens.remove(&access_token)
-        {
-            self.refresh.remove(&grant.refresh_token);
-        }
     }
 
     /// Registers a client of the dynamic registration and returns its `client_id`.
@@ -625,6 +625,7 @@ impl McpAuthorizations {
             scope: scope.to_string(),
             refresh_token: refresh_hash.clone(),
             created_at: authorized_at,
+            revoked: false,
         };
         if let Some(pool) = &self.pool
             && let Err(err) = db_save_token(pool, &grant, &access_hash).await
@@ -653,8 +654,6 @@ impl McpAuthorizations {
             );
             let sid = session_id.clone();
             or_warn(self.revoke_session(&sid).await, "delete a reused session");
-            // A stolen token must end now, also when the database failed.
-            self.forget_session(&sid);
             return Err(RefreshError::Reused);
         }
         Ok(())
@@ -765,7 +764,7 @@ impl McpAuthorizations {
         let hash = hash_token(token);
         self.tokens
             .get(&hash)
-            .filter(|grant| grant.expires_at > unix_now())
+            .filter(|grant| !grant.revoked && grant.expires_at > unix_now())
     }
 
     /// Issues an anti-CSRF token for the OAuth consent page, bound to the user session.
@@ -1807,10 +1806,13 @@ pub async fn revoke_mcp_session(
 ) -> Result<StatusCode, AppError> {
     caller.authorize(crate::accounts::Permission::Admin)?;
     let mut data = state.data.lock().await;
-    if data.mcp.revoke_session(&id).await? {
-        Ok(StatusCode::OK)
-    } else {
-        Err(AppError::NotFound)
+    match data.mcp.revoke_session(&id).await {
+        Ok(true) => Ok(StatusCode::OK),
+        Ok(false) => Err(AppError::NotFound),
+        Err(err) => {
+            tracing::error!(%err, session = %id, "failed to delete a revoked MCP session");
+            Err(Error::FailedToDeleteMcpSession.into())
+        }
     }
 }
 
@@ -2379,19 +2381,30 @@ mod tests {
         Ok(())
     }
 
-    // Requirement: a session that the database keeps is not reported as revoked, because the next
-    // start would load it again. It stays in the list, so the administrator can try again.
+    // Requirement: a revoked session loses its access at once, also when the database keeps it.
+    // The administrator gets the error, because the next start would load the session again, and
+    // finds it in the list to try again.
     #[tokio::test]
-    async fn a_session_that_the_database_keeps_is_not_revoked() -> anyhow::Result<()> {
-        let (dir, mut auth, _, t2) = rotated_once("mcp-revoke-failed").await?;
+    async fn a_session_that_the_database_keeps_has_no_access() -> anyhow::Result<()> {
+        let (dir, mut auth, t1, t2) = rotated_once("mcp-revoke-failed").await?;
         let session_id = auth.list_sessions(&[])[0].id.clone();
         auth.pool.as_ref().unwrap().close().await;
 
         assert!(auth.revoke_session(&session_id).await.is_err());
 
+        assert!(auth.verify(&t2.access_token).is_none());
+        for token in [&t2.refresh_token, &t1.refresh_token] {
+            assert!(auth.refresh_tokens(token, |_, _| true).await.is_err());
+        }
         assert_eq!(auth.list_sessions(&[])[0].id, session_id);
-        assert!(auth.verify(&t2.access_token).is_some());
         assert_eq!(count_tokens(&dir).await?, 1);
+
+        auth.pool = McpAuthorizations::open(&dir.0.join("tokens.db"))
+            .await?
+            .pool;
+        assert!(auth.revoke_session(&session_id).await?);
+        assert!(auth.list_sessions(&[]).is_empty());
+        assert_eq!(count_tokens(&dir).await?, 0);
         Ok(())
     }
 }
