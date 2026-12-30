@@ -135,6 +135,8 @@ r3 https://panel.example.com login
 
 `login` opens the consent page in the browser, waits for the approval and stores the tokens of this server in the config directory of your user (`r3v3rs3-cli/<host>.json`, readable only by you). `r3` refreshes the access token by itself, so you sign in once.
 
+When **Public address of r3v3rs3** has a value on the settings page, use exactly that address in the command. With another address, `r3` stops and prints the address to use.
+
 ```bash
 r3 https://panel.example.com platform get-app-info
 r3 https://panel.example.com proxy list

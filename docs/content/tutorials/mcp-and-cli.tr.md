@@ -135,6 +135,8 @@ r3 https://panel.example.com login
 
 `login` onay sayfasını tarayıcıda açar ve onayı bekler. Ardından bu sunucunun token'larını kullanıcınızın yapılandırma dizinine kaydeder (`r3v3rs3-cli/<host>.json`, yalnız sizin okuyabildiğiniz bir dosya). `r3` access token'ı kendisi yeniler. Bu yüzden bir kez giriş yapmanız yeterlidir.
 
+Ayarlar sayfasındaki **r3v3rs3'ün genel adresi** alanı doluysa komutta tam olarak o adresi kullanın. Başka bir adres yazarsanız `r3` durur ve kullanmanız gereken adresi gösterir.
+
 ```bash
 r3 https://panel.example.com platform get-app-info
 r3 https://panel.example.com proxy list
