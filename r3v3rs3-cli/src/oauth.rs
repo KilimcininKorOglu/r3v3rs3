@@ -63,21 +63,39 @@ pub fn save_tokens(tokens: &StoredTokens) -> anyhow::Result<()> {
     write_token_file(&path, tokens)
 }
 
+/// Writes the tokens to a new file beside `path` and renames it, so an interrupted write keeps the
+/// old tokens and the mode of an older file does not stay.
 fn write_token_file(path: &Path, tokens: &StoredTokens) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec(tokens)?;
+    let temporary = path.with_extension(format!("{}.tmp", new_token()));
+    let written =
+        write_new_file(&temporary, &bytes).and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(err) = written {
+        return match std::fs::remove_file(&temporary) {
+            Err(cleanup) if cleanup.kind() != std::io::ErrorKind::NotFound => {
+                Err(anyhow!("{err}; {} stays: {cleanup}", temporary.display()))
+            }
+            _ => Err(err.into()),
+        };
+    }
+    Ok(())
+}
+
+/// Creates a file that only its owner can read.
+fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    file.write_all(&bytes)?;
-    Ok(())
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn unix_now() -> u64 {
@@ -336,6 +354,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let test_path =
             std::env::temp_dir().join(format!("test_token_{}.json", std::process::id()));
+        std::fs::write(&test_path, "{}").unwrap();
+        std::fs::set_permissions(&test_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let tokens = StoredTokens {
             server: "https://example.com".into(),
             access_token: "secret_access".into(),
@@ -345,6 +365,6 @@ mod tests {
         write_token_file(&test_path, &tokens).unwrap();
         let meta = std::fs::metadata(&test_path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let _ = std::fs::remove_file(&test_path);
+        std::fs::remove_file(&test_path).unwrap();
     }
 }
