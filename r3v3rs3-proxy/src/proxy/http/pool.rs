@@ -257,72 +257,75 @@ impl ConnectionPool {
         }
         strip_panel_cookie(&mut req);
         let request_timeout = panel_timeout(&req).unwrap_or(request_timeout);
-        let is_ws = is_websocket_upgrade_request(&req);
-        let upgrading_req = if is_ws {
-            let mut cloned_req = Request::builder()
-                .method(req.method().clone())
-                .uri(req.uri())
-                .body(empty_body())
-                .map_err(SendError::other)?;
-            cloned_req.headers_mut().clone_from(req.headers());
-            Some(std::mem::replace(&mut req, cloned_req))
-        } else {
+        let upgrade = is_websocket_upgrade_request(&req).then(|| ClientUpgrade::take(&mut req));
+        if upgrade.is_none() {
             req.headers_mut().remove(UPGRADE);
             req.headers_mut().remove("http2-settings");
-            None
-        };
+        }
 
-        prepare_te(&mut req, upgrading_req.is_some());
+        prepare_te(&mut req, upgrade.is_some());
 
         // The connection decides the protocol. An HTTP/1 connection rejects an HTTP/2 request
         // version, and an HTTP/2 connection ignores the request version.
         *req.version_mut() = hyper::Version::HTTP_11;
 
         let (mut req, body) = BodyProgress::apply(req);
-        let pinned = upgrading_req
+        let pinned = upgrade
             .is_none()
             .then(|| self.pin_kept_host(&mut req))
             .flatten();
         let sending = match &pinned {
             Some(client) => client.request(req),
-            None => self.client_for(&req, upgrading_req.is_some()).request(req),
+            None => self.client_for(&req, upgrade.is_some()).request(req),
         };
         let res = response_headers(sending, request_timeout, &body)
             .await
             .map_err(|err| client_body_error(err, &body))?
             .map(|body| BoxBody::new(body.map_err(Into::into)));
 
-        match upgrading_req {
-            Some(upgrading_req) if res.status() == StatusCode::SWITCHING_PROTOCOLS => {
-                let mut cloned_res = Response::builder()
-                    .status(res.status())
-                    .body(empty_body())
-                    .map_err(SendError::other)?;
-                cloned_res.headers_mut().clone_from(res.headers());
-                let (guard_tx, guard_rx) = tokio::sync::oneshot::channel();
-                let (route_guard_tx, route_guard_rx) = tokio::sync::oneshot::channel();
-                cloned_res
-                    .extensions_mut()
-                    .insert(UpgradeGuardSender(Arc::new(std::sync::Mutex::new(Some(
-                        guard_tx,
-                    )))));
-                cloned_res
-                    .extensions_mut()
-                    .insert(UpgradeRouteGuardSender(Arc::new(std::sync::Mutex::new(
-                        Some(route_guard_tx),
-                    ))));
-                tokio::spawn(upgrade_connection(
-                    upgrading_req,
-                    res,
-                    guard_rx,
-                    route_guard_rx,
-                    request_timeout,
-                ));
-                Ok(cloned_res)
-            }
-            _ => Ok(res),
+        if res.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Ok(res);
         }
+        // A server must not switch to a protocol that the client did not name (RFC 9110 section
+        // 7.8), and HTTP/2 and HTTP/3 have no 101.
+        let upgrade = upgrade.ok_or_else(|| {
+            SendError::other(anyhow::anyhow!(
+                "the upstream server switched the protocol of a request without an upgrade"
+            ))
+        })?;
+        switch_protocol(upgrade, res, request_timeout)
     }
+}
+
+/// Connects the client with the upstream server that accepted its upgrade, and returns the answer
+/// for the client.
+fn switch_protocol(
+    upgrade: ClientUpgrade,
+    res: Response<ProxyBody>,
+    idle_timeout: Duration,
+) -> Result<Response<ProxyBody>, SendError> {
+    let mut answer = Response::builder()
+        .status(res.status())
+        .body(empty_body())
+        .map_err(SendError::other)?;
+    answer.headers_mut().clone_from(res.headers());
+    let (guard_tx, guard_rx) = tokio::sync::oneshot::channel();
+    let (route_guard_tx, route_guard_rx) = tokio::sync::oneshot::channel();
+    let extensions = answer.extensions_mut();
+    extensions.insert(UpgradeGuardSender(Arc::new(std::sync::Mutex::new(Some(
+        guard_tx,
+    )))));
+    extensions.insert(UpgradeRouteGuardSender(Arc::new(std::sync::Mutex::new(
+        Some(route_guard_tx),
+    ))));
+    tokio::spawn(upgrade_connection(
+        upgrade,
+        res,
+        guard_rx,
+        route_guard_rx,
+        idle_timeout,
+    ));
+    Ok(answer)
 }
 
 /// Names `TE` in the `Connection` header of an HTTP/1.1 request (RFC 9110 section 10.1.4). The TLS
@@ -1264,38 +1267,46 @@ fn full_body(data: Bytes) -> ProxyBody {
     BoxBody::new(Full::new(data).map_err(Into::into))
 }
 
+/// The client side of a WebSocket upgrade. The request itself goes on to the upstream server with
+/// its content, because the server reads the content before the first byte of the new protocol
+/// (RFC 9110 section 7.8).
+struct ClientUpgrade {
+    connection: hyper::upgrade::OnUpgrade,
+    client_addr: String,
+    upstream_addr: String,
+    proxy_id: Option<ShortId>,
+}
+
+impl ClientUpgrade {
+    fn take(req: &mut Request<ProxyBody>) -> Self {
+        Self {
+            connection: hyper::upgrade::on(&mut *req),
+            client_addr: req
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("unknown")
+                .to_string(),
+            upstream_addr: redact_uri(&req.uri().to_string()),
+            proxy_id: req
+                .extensions()
+                .get::<crate::proxy::connection_tracker::TrackedProxy>()
+                .map(|proxy| proxy.0),
+        }
+    }
+}
+
 async fn upgrade_connection(
-    req: Request<ProxyBody>,
+    client: ClientUpgrade,
     res: Response<ProxyBody>,
     mut guard_rx: tokio::sync::oneshot::Receiver<Option<ConnGuard>>,
     mut route_guard_rx: tokio::sync::oneshot::Receiver<Box<dyn std::any::Any + Send>>,
     idle_timeout: Duration,
 ) {
-    let is_ws = req
-        .headers()
-        .get(hyper::header::UPGRADE)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
-    let proto = if is_ws {
-        r3v3rs3_api::traffic::ConnectionProtocol::WebSocket
-    } else {
-        r3v3rs3_api::traffic::ConnectionProtocol::HttpUpgrade
-    };
-    let client_addr = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-    let upstream_addr = redact_uri(&req.uri().to_string());
-    let proxy_id = req
-        .extensions()
-        .get::<crate::proxy::connection_tracker::TrackedProxy>()
-        .map(|proxy| proxy.0);
-
     let early_guard = guard_rx.try_recv().ok().flatten();
     let early_route_guard = route_guard_rx.try_recv().ok();
 
-    match tokio::try_join!(hyper::upgrade::on(req), hyper::upgrade::on(res)) {
+    match tokio::try_join!(client.connection, hyper::upgrade::on(res)) {
         Ok((req, res)) => {
             let _conn_guard = match early_guard {
                 Some(g) => Some(g),
@@ -1309,11 +1320,11 @@ async fn upgrade_connection(
             let mut res = TokioIo::new(res);
 
             let (_id, _guard, cancel_rx, sent, recv) = crate::proxy::connection_tracker::register(
-                proxy_id,
-                if is_ws { "websocket" } else { "http-upgrade" },
-                proto,
-                client_addr,
-                upstream_addr,
+                client.proxy_id,
+                "websocket",
+                r3v3rs3_api::traffic::ConnectionProtocol::WebSocket,
+                client.client_addr,
+                client.upstream_addr,
             );
 
             if let Err(err) =
