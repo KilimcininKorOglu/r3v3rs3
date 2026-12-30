@@ -106,13 +106,11 @@ fn extract_direct_token(headers: &HeaderMap) -> Option<&str> {
         }
     }
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(token) = auth.strip_prefix("Bearer ") {
-            return Some(token.trim());
-        }
-        if let Some(token) = auth.strip_prefix("bearer ") {
-            return Some(token.trim());
-        }
-        return Some(auth.trim());
+        // The name of the scheme has no case (RFC 9110 section 11.1).
+        return match auth.split_once(' ') {
+            Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => Some(token.trim()),
+            _ => Some(auth.trim()),
+        };
     }
     None
 }

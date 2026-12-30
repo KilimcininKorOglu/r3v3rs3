@@ -74,11 +74,7 @@ pub async fn verify_metrics(
     mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if let Some(token) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    {
+    if let Some(token) = super::auth::bearer_token(&headers) {
         if let Some(caller) = super::auth::api_token_caller(&state, token) {
             request.extensions_mut().insert(caller);
             return next.run(request).await;

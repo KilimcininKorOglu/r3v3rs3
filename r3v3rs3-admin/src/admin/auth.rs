@@ -1166,6 +1166,16 @@ fn is_state_changing(method: &axum::http::Method) -> bool {
     )
 }
 
+/// The token of a `Bearer` authorization. The name of the scheme has no case (RFC 9110 section
+/// 11.1).
+pub(crate) fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let value = headers.get(axum::http::header::AUTHORIZATION)?;
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(token.trim())
+}
+
 /// Accepts a request with an active admin session, API token, or valid OAuth Bearer token and adds its `Caller` to the request.
 pub async fn verify(
     State(state): State<AppState>,
@@ -1173,11 +1183,7 @@ pub async fn verify(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let bearer = request
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|val| val.to_str().ok())
-        .and_then(|val| val.strip_prefix("Bearer "));
+    let bearer = bearer_token(request.headers());
     let cookie = jar.get(ADMIN_SESSION_COOKIE).map(|c| c.value());
     match resolve_caller(&state, bearer, cookie).await {
         Ok((mut caller, credential)) => {
