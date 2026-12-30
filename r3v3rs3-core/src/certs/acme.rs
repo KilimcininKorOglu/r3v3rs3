@@ -511,6 +511,7 @@ impl AcmeOrder {
         let deadline = Instant::now() + VALIDATION_TIMEOUT;
         loop {
             if let Some(cert_chain_pem) = self.order.certificate().await? {
+                ensure_only_certificates(&cert_chain_pem)?;
                 return Ok(cert_chain_pem);
             }
             if Instant::now() >= deadline {
@@ -580,6 +581,19 @@ async fn collect_challenges(
     Ok(challenges)
 }
 
+/// Refuses a downloaded chain with anything but certificates. A server that keeps the chain and its
+/// key in one file would take a private key of the ACME server from it (RFC 8555 section 11.4).
+fn ensure_only_certificates(chain: &str) -> anyhow::Result<()> {
+    let other = chain
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("-----BEGIN "))
+        .find(|label| label.trim_end() != "CERTIFICATE-----");
+    if let Some(label) = other {
+        bail!("the ACME server sent more than certificates: {label:?}");
+    }
+    Ok(())
+}
+
 /// The domain of a DNS identifier, without the wildcard label.
 fn dns_domain(identifier: &Identifier) -> anyhow::Result<String> {
     match identifier {
@@ -609,6 +623,24 @@ mod tests {
     use r3v3rs3_api::acme::{AcmeConfig, KeyedProvider, TokenApi, TokenProvider};
     use sha2::{Digest, Sha256};
     use std::sync::Mutex;
+
+    /// RFC 8555 section 11.4: the client must check that the file holds only certificates and
+    /// treat anything else as an error. The attack: the ACME server adds a private key of its own.
+    #[test]
+    fn a_chain_with_anything_but_certificates_is_refused() {
+        let block = |label: &str| format!("-----BEGIN {label}-----\nAA==\n-----END {label}-----\n");
+        let chain = block("CERTIFICATE").repeat(2);
+        assert!(ensure_only_certificates(&chain).is_ok());
+        assert!(ensure_only_certificates(&chain.replace('\n', "\r\n")).is_ok());
+        for label in ["PRIVATE KEY", "EC PRIVATE KEY", "CERTIFICATE REQUEST"] {
+            for mixed in [
+                format!("{chain}{}", block(label)),
+                format!("{}{chain}", block(label)),
+            ] {
+                assert!(ensure_only_certificates(&mixed).is_err(), "{mixed}");
+            }
+        }
+    }
 
     #[test]
     fn a_resolved_credential_reference_validates_and_keeps_the_order() {
