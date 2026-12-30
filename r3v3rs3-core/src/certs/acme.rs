@@ -584,11 +584,10 @@ async fn collect_challenges(
 /// Refuses a downloaded chain with anything but certificates. A server that keeps the chain and its
 /// key in one file would take a private key of the ACME server from it (RFC 8555 section 11.4).
 fn ensure_only_certificates(chain: &str) -> anyhow::Result<()> {
-    let other = chain
-        .lines()
-        .filter_map(|line| line.trim_start().strip_prefix("-----BEGIN "))
-        .find(|label| label.trim_end() != "CERTIFICATE-----");
-    if let Some(label) = other {
+    let mut blocks = chain.split("-----BEGIN ").skip(1);
+    if let Some(other) = blocks.find(|block| !block.starts_with("CERTIFICATE-----")) {
+        // Only the label goes into the message: the rest can be a key.
+        let label = other.split(['-', '\r', '\n']).next().unwrap_or_default();
         bail!("the ACME server sent more than certificates: {label:?}");
     }
     Ok(())
@@ -636,10 +635,20 @@ mod tests {
             for mixed in [
                 format!("{chain}{}", block(label)),
                 format!("{}{chain}", block(label)),
+                // A lenient reader also finds a block behind other text of its line.
+                format!("{chain}text\r{}", block(label)),
             ] {
                 assert!(ensure_only_certificates(&mixed).is_err(), "{mixed}");
             }
         }
+    }
+
+    /// The error goes to the log, so it must not hold the key of a malformed block.
+    #[test]
+    fn a_refused_chain_does_not_leak_its_key() {
+        let chain = "-----BEGIN PRIVATE KEY\rc2VjcmV0\r-----END PRIVATE KEY-----\r";
+        let err = ensure_only_certificates(chain).unwrap_err().to_string();
+        assert!(!err.contains("c2VjcmV0"), "{err}");
     }
 
     #[test]
