@@ -89,6 +89,118 @@ async fn a_registration_answer_follows_its_rfc() -> anyhow::Result<()> {
     .await
 }
 
+/// The authorization request of a client with one changed parameter. `None` leaves it out.
+fn authorize_url(addr: SocketAddr, client: (&str, &str), change: (&str, Option<&str>)) -> String {
+    let (_, challenge) = pkce();
+    let mut pairs = vec![
+        ("response_type", "code"),
+        ("client_id", client.0),
+        ("redirect_uri", client.1),
+        ("state", "st4te"),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("scope", "read"),
+    ];
+    pairs.retain(|(name, _)| *name != change.0);
+    pairs.extend(change.1.map(|value| (change.0, value)));
+    let query: Vec<String> = pairs
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    format!("http://{addr}/oauth/authorize?{}", query.join("&"))
+}
+
+/// Opens the authorization request in a browser that is signed in.
+async fn open(url: String, cookie: &str) -> anyhow::Result<reqwest::Response> {
+    Ok(no_redirect()
+        .get(url)
+        .header("cookie", cookie)
+        .send()
+        .await?)
+}
+
+/// RFC 6749 section 4.1.2.1 and RFC 7636 section 4.4.1: an invalid request of a known client goes
+/// back to its redirect URI with the error code and the `state`.
+#[tokio::test]
+async fn an_invalid_authorization_request_goes_back_to_the_client() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-rfc-authorize")?;
+    with_admin(&dir.0, |addr| async move {
+        let cookie = session(&Client::new(), &addr).await?;
+        let cases = [
+            (
+                ("response_type", Some("token")),
+                "unsupported_response_type",
+            ),
+            (("response_type", None), "invalid_request"),
+            (("code_challenge", None), "invalid_request"),
+            (("code_challenge_method", Some("plain")), "invalid_request"),
+            (("scope", Some("root")), "invalid_scope"),
+        ];
+        for (change, expected) in cases {
+            let url = authorize_url(addr, (CLIENT_ID, REDIRECT_URI), change);
+            let response = open(url, &cookie).await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{change:?}");
+            let location = response.headers()[LOCATION].to_str()?;
+            assert!(
+                location.starts_with(&format!("{REDIRECT_URI}?")),
+                "{location}"
+            );
+            let (_, query) = location.split_once('?').unwrap_or_default();
+            let pairs: Vec<&str> = query.split('&').collect();
+            assert!(
+                pairs.contains(&format!("error={expected}").as_str()),
+                "{location}"
+            );
+            assert!(pairs.contains(&"state=st4te"), "{location}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// RFC 6749 section 4.1.1: `state` is recommended, so a request without it is valid.
+#[tokio::test]
+async fn an_authorization_request_needs_no_state() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-rfc-state")?;
+    with_admin(&dir.0, |addr| async move {
+        let cookie = session(&Client::new(), &addr).await?;
+        let url = authorize_url(addr, (CLIENT_ID, REDIRECT_URI), ("state", None));
+        let response = open(url, &cookie).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        extract_csrf_token(&response.text().await?)?;
+        Ok(())
+    })
+    .await
+}
+
+/// RFC 6749 section 4.1.2.1 forbids the redirect to an unknown address. RFC 9700 section 4.11.2:
+/// anybody can register a client, so an error does not send the browser to a remote address that
+/// nobody approved.
+#[tokio::test]
+async fn an_authorization_error_is_no_open_redirect() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-rfc-open-redirect")?;
+    with_admin(&dir.0, |addr| async move {
+        let remote = "https://client.example.com/callback";
+        let registered: Value = Client::new()
+            .post(format!("http://{addr}/oauth/register"))
+            .json(&json!({ "redirect_uris": [remote] }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let id = registered["client_id"].as_str().context("no client_id")?;
+        let cookie = session(&Client::new(), &addr).await?;
+        for client in [(id, remote), (CLIENT_ID, remote), ("unknown", remote)] {
+            let url = authorize_url(addr, client, ("response_type", Some("token")));
+            let response = open(url, &cookie).await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{client:?}");
+            assert!(!response.headers().contains_key(LOCATION), "{client:?}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// RFC 6749 section 10.4: a refresh token stays bound to its client. The refused request does not
 /// end the grant. Section 5.1: an answer with a token carries `Pragma: no-cache`.
 #[tokio::test]

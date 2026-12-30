@@ -179,11 +179,12 @@ async fn the_metadata_documents_list_the_endpoints() -> anyhow::Result<()> {
     .await
 }
 
+/// RFC 7636 section 4.4.1: the client gets `invalid_request` at its redirect URI, and no code.
 #[tokio::test]
 async fn an_authorization_request_without_pkce_is_refused() -> anyhow::Result<()> {
     let dir = TempDir::new("mcp-pkce")?;
     with_admin(&dir.0, |addr| async move {
-        let client = Client::new();
+        let client = no_redirect();
         let cookie = session(&client, &addr).await?;
         let url = format!(
             "http://{addr}/oauth/authorize?response_type=code&client_id={CLIENT_ID}\
@@ -191,7 +192,10 @@ async fn an_authorization_request_without_pkce_is_refused() -> anyhow::Result<()
              &code_challenge_method=plain"
         );
         let response = client.get(&url).header("cookie", &cookie).send().await?;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response.headers()["location"].to_str()?;
+        assert!(location.contains("error=invalid_request"), "{location}");
+        assert!(!location.contains("code="), "{location}");
         Ok(())
     })
     .await

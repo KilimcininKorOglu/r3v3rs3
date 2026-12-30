@@ -856,11 +856,13 @@ struct IssuedTokens {
 pub struct AuthorizeQuery {
     pub client_id: String,
     pub redirect_uri: String,
-    pub response_type: String,
+    /// Required: `code`. A request without it goes back to the client with an error.
+    pub response_type: Option<String>,
     /// The opaque value that the response echoes back.
-    pub state: String,
-    /// The PKCE challenge of the client.
-    pub code_challenge: String,
+    pub state: Option<String>,
+    /// The PKCE challenge of the client. Required: a request without it goes back to the client
+    /// with an error.
+    pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
     /// The scopes of the token, separated by spaces. The default is `read`.
     pub scope: Option<String>,
@@ -871,6 +873,8 @@ pub struct AuthorizeQuery {
 pub struct ConsentForm {
     pub client_id: String,
     pub redirect_uri: String,
+    /// The `state` of the authorization request, empty when it had none.
+    #[serde(default)]
     pub state: String,
     pub code_challenge: String,
     pub scope: String,
@@ -984,36 +988,67 @@ fn is_valid_host_header(host: &str) -> bool {
     url::Url::parse(&format!("http://{host}")).is_ok()
 }
 
-/// Validates the authorization request and returns the registered client. A client lives in
-/// the `config` list or registered itself dynamically.
-fn validate_authorize(
+/// The registered client of an authorization request, when it may use the redirect URI. A client
+/// lives in the `config` list or registered itself dynamically.
+fn authorizing_client(
     config: &McpConfig,
     dynamic: Option<&McpClientConfig>,
-    query: &AuthorizeQuery,
+    id: &str,
+    redirect_uri: &str,
 ) -> Result<McpClientConfig, Error> {
-    validate_authorize_shape(query)?;
-    let client = find_client(config, dynamic, &query.client_id)?;
-    if !client.allows_redirect(&query.redirect_uri) {
+    let client = find_client(config, dynamic, id)?;
+    if !client.allows_redirect(redirect_uri) {
         return Err(Error::McpRedirectInvalid);
     }
     Ok(client)
 }
 
-/// The shape of the authorization request: the response type, the PKCE parameters and the
-/// scopes must be the ones that the server supports.
-fn validate_authorize_shape(query: &AuthorizeQuery) -> Result<(), Error> {
-    if query.response_type != "code"
-        || query.code_challenge_method.as_deref() != Some("S256")
-        || !(43..=128).contains(&query.code_challenge.len())
-        || query.state.is_empty()
-    {
-        return Err(Error::McpGrantInvalid);
+/// Checks that the response type, the PKCE parameters and the scopes are the ones that the server
+/// supports. The error is a code of RFC 6749 section 4.1.2.1.
+fn validate_authorize_shape(query: &AuthorizeQuery) -> Result<(), &'static str> {
+    match query.response_type.as_deref().unwrap_or_default() {
+        "code" => {}
+        "" => return Err("invalid_request"),
+        _ => return Err("unsupported_response_type"),
     }
-    let scopes = scopes_of(&query.scope);
-    if scopes.iter().any(|scope| !SCOPES.contains(&scope.as_str())) {
-        return Err(Error::McpGrantInvalid);
+    let challenge = query.code_challenge.as_deref().unwrap_or_default();
+    if query.code_challenge_method.as_deref() != Some("S256")
+        || !(43..=128).contains(&challenge.len())
+    {
+        return Err("invalid_request");
+    }
+    validate_scope(&query.scope)
+}
+
+fn validate_scope(scope: &Option<String>) -> Result<(), &'static str> {
+    if scopes_of(scope)
+        .iter()
+        .any(|scope| !SCOPES.contains(&scope.as_str()))
+    {
+        return Err("invalid_scope");
     }
     Ok(())
+}
+
+/// Sends the browser back to the client with the error of an invalid request. Anybody can register
+/// a client, so a remote address gets the redirect only when it belongs to a client of the
+/// settings; otherwise the address of the panel would lead to any site (RFC 9700 section 4.11.2).
+fn refuse_authorization(
+    config: &McpConfig,
+    query: &AuthorizeQuery,
+    code: &str,
+) -> Result<Response, AppError> {
+    let configured = McpClientConfig::find(&config.clients, &query.client_id).is_some();
+    if !configured && !is_loopback_uri(&query.redirect_uri) {
+        return Err(Error::McpGrantInvalid.into());
+    }
+    let state = query.state.as_deref().unwrap_or_default();
+    let target = consent_redirect_uri(&query.redirect_uri, state, "error", code);
+    Ok(Redirect::to(&target).into_response())
+}
+
+fn is_loopback_uri(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|url| url.host_str().is_some_and(is_loopback_host))
 }
 
 /// The client with this id from the configured list or from the dynamic registrations.
@@ -1125,7 +1160,7 @@ pub async fn protected_resource_metadata(
     params(AuthorizeQuery),
     responses(
         (status = 200, description = "The consent form.", content_type = "text/html"),
-        (status = 303, description = "The redirect to the sign-in page, when the browser has no session."),
+        (status = 303, description = "The redirect to the sign-in page, when the browser has no session, or to the client with the error of an invalid request."),
         ErrorResponses
     )
 )]
@@ -1150,7 +1185,15 @@ pub async fn authorize(
     let mut data = state.data.lock().await;
     let config = data.config.mcp.clone();
     let dynamic = data.mcp.dynamic_client(&query.client_id);
-    let client = validate_authorize(&config, dynamic.as_ref(), &query)?;
+    let client = authorizing_client(
+        &config,
+        dynamic.as_ref(),
+        &query.client_id,
+        &query.redirect_uri,
+    )?;
+    if let Err(code) = validate_authorize_shape(&query) {
+        return refuse_authorization(&config, &query, code);
+    }
     let csrf_token = data.mcp.issue_consent_csrf(&caller.username, session_token);
     drop(data);
     let scopes = scopes_of(&query.scope);
@@ -1248,8 +1291,8 @@ fn render_consent_page(
         scopes: consent_scopes(preferences.locale, scopes),
         scope: scopes.join(" "),
         csrf_token,
-        state: &query.state,
-        code_challenge: &query.code_challenge,
+        state: query.state.as_deref().unwrap_or_default(),
+        code_challenge: query.code_challenge.as_deref().unwrap_or_default(),
         preferences,
     }
     .render_once()
@@ -1271,21 +1314,15 @@ async fn public_url(state: &AppState) -> Option<String> {
     }
 }
 
-fn consent_redirect_uri(
-    redirect_uri: &str,
-    state: &str,
-    code: Option<&str>,
-    error: Option<&str>,
-) -> String {
+/// The redirect URI with the answer of the authorization: `code` or `error` as the `name`, and the
+/// `state` when the request had one.
+fn consent_redirect_uri(redirect_uri: &str, state: &str, name: &str, value: &str) -> String {
     let separator = if redirect_uri.contains('?') { '&' } else { '?' };
-    let mut query = format!("{}state={}", separator, percent::encode(state));
-    if let Some(code) = code {
-        query.push_str(&format!("&code={}", percent::encode(code)));
+    let mut target = format!("{redirect_uri}{separator}{name}={}", percent::encode(value));
+    if !state.is_empty() {
+        target.push_str(&format!("&state={}", percent::encode(state)));
     }
-    if let Some(error) = error {
-        query.push_str(&format!("&error={}", percent::encode(error)));
-    }
-    format!("{redirect_uri}{query}")
+    target
 }
 
 /// Issues the authorization code and sends the browser to the redirect URI.
@@ -1323,27 +1360,25 @@ pub async fn consent(
 
     let config = data.config.mcp.clone();
     let dynamic = data.mcp.dynamic_client(&form.client_id);
-    let client = validate_authorize(
+    let client = authorizing_client(
         &config,
         dynamic.as_ref(),
-        &AuthorizeQuery {
-            client_id: form.client_id.clone(),
-            redirect_uri: form.redirect_uri.clone(),
-            response_type: "code".to_string(),
-            state: form.state.clone(),
-            code_challenge: form.code_challenge.clone(),
-            code_challenge_method: Some("S256".to_string()),
-            scope: Some(form.scope.clone()),
-        },
+        &form.client_id,
+        &form.redirect_uri,
     )?;
     drop(data);
+    if !(43..=128).contains(&form.code_challenge.len())
+        || validate_scope(&Some(form.scope.clone())).is_err()
+    {
+        return Err(Error::McpGrantInvalid.into());
+    }
     let scope = form.granted_scope();
     if form.decision != "approve" || scope.is_empty() {
         return Ok(Redirect::to(&consent_redirect_uri(
             &form.redirect_uri,
             &form.state,
-            None,
-            Some("access_denied"),
+            "error",
+            "access_denied",
         ))
         .into_response());
     }
@@ -1369,8 +1404,8 @@ pub async fn consent(
     Ok(Redirect::to(&consent_redirect_uri(
         &form.redirect_uri,
         &form.state,
-        Some(&code),
-        None,
+        "code",
+        &code,
     ))
     .into_response())
 }
