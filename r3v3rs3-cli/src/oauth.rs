@@ -119,12 +119,21 @@ fn new_token() -> String {
 /// The endpoint addresses of an authorization server, per RFC 8414.
 #[derive(Debug, Deserialize)]
 struct AuthorizationServerMetadata {
+    issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
     #[serde(default)]
     code_challenge_methods_supported: Vec<String>,
 }
 
+/// Whether two server addresses are equal. A slash at the end does not count.
+fn same_address(one: &str, other: &str) -> bool {
+    let parse = |address: &str| Url::parse(address.trim_end_matches('/'));
+    matches!((parse(one), parse(other)), (Ok(one), Ok(other)) if one == other)
+}
+
+/// Reads the metadata of the server. The answer must name the address that was asked, else its
+/// endpoints must not be used (RFC 8414 section 3.3).
 async fn metadata(
     client: &reqwest::Client,
     server: &str,
@@ -136,6 +145,12 @@ async fn metadata(
         .error_for_status()?
         .json()
         .await?;
+    if !same_address(&metadata.issuer, server) {
+        bail!(
+            "the server at {server} has the address {:?}. Use that address in the command and sign in again with `login`.",
+            metadata.issuer
+        );
+    }
     if !metadata
         .code_challenge_methods_supported
         .iter()
@@ -301,6 +316,7 @@ pub async fn refresh(
         &[
             ("grant_type", "refresh_token"),
             ("refresh_token", stored.refresh_token.as_str()),
+            ("client_id", CLIENT_ID),
         ],
     )
     .await?;
@@ -317,7 +333,7 @@ pub async fn refresh(
 pub async fn valid_tokens(client: &reqwest::Client, server: &str) -> anyhow::Result<StoredTokens> {
     let Some(stored) = load_tokens(server)? else {
         bail!(
-            "no sign-in for {server}. Run `r3v3rs3-cli login {server}` first. The client id is {CLIENT_ID} and must be in the [mcp] section of config.toml."
+            "no sign-in for {server}. Run `r3 {server} login` first. The client id is {CLIENT_ID} and must be in the [mcp] section of config.toml."
         );
     };
     // One minute of margin, so the token outlives the following request.
@@ -348,6 +364,52 @@ mod tests {
         assert_eq!(code, "abc123xyz");
     }
 
+    /// Answers one metadata request with `issuer`, or with the own address when it is `None`, and
+    /// returns that address.
+    async fn metadata_server(issuer: Option<&str>) -> anyhow::Result<String> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let server = format!("http://{}", listener.local_addr()?);
+        let body = serde_json::json!({
+            "issuer": issuer.unwrap_or(&server),
+            "authorization_endpoint": format!("{server}/oauth/authorize"),
+            "token_endpoint": format!("{server}/oauth/token"),
+            "code_challenge_methods_supported": ["S256"],
+        })
+        .to_string();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        Ok(server)
+    }
+
+    /// RFC 8414 section 3.3: metadata whose issuer is not the address that was asked must not be
+    /// used. The attack: a server hands out the endpoints of another one. The message names the
+    /// address, because a server with a public URL answers under other names too.
+    #[tokio::test]
+    async fn metadata_of_another_issuer_is_refused() -> anyhow::Result<()> {
+        // Another test may have installed the provider already.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let client = reqwest::Client::new();
+        let own = metadata_server(None).await?;
+        metadata(&client, &own).await?;
+        let own = metadata_server(None).await?;
+        metadata(&client, &format!("{own}/")).await?;
+
+        let other = metadata_server(Some("https://panel.example.com")).await?;
+        let err = metadata(&client, &other).await.unwrap_err().to_string();
+        assert!(err.contains("https://panel.example.com"), "{err}");
+        Ok(())
+    }
+
+    /// The tokens open the server with the rights of the account, so only the owner may read the
+    /// file, also when an older file was readable by all.
     #[test]
     #[cfg(unix)]
     fn write_token_file_sets_mode_0600() {
