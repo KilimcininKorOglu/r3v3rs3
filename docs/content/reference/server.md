@@ -38,7 +38,7 @@ The new process reads the configuration from the same directory, so the upgrade 
 
 With `worker_mode = "workers"` the upgrade is not free of downtime. The worker holds the ports, so the server hands nothing over. It finishes the running requests as in [Stopping the Server](#stopping-the-server) and starts again with the new binary under the same process id. The ports are closed until the new version serves.
 
-With systemd, `install.sh` writes the service as `Type=notify` with `ExecReload=/bin/kill -USR2 $MAINPID`, so `systemctl reload r3-server` runs this upgrade. The server tells systemd when it is ready, and the handover moves the main process to the new one, so systemd keeps tracking the service while the old process drains.
+With systemd, `install.sh` writes the service as `Type=notify` with `ExecReload=/bin/kill -USR2 $MAINPID`, so `systemctl reload r3-server` runs this upgrade. The server tells systemd when it is ready, and the handover moves the main process to the new one, so systemd keeps tracking the service while the old process drains. Running `install.sh` again upgrades the server this way too, and restarts the service only when its service file or a drop-in changed or the handover failed.
 
 The handover works only inside one installation: the old process starts the new binary from the same machine and passes the descriptors to it. A Docker upgrade replaces the whole container with a new image, so it cannot hand anything over and always restarts the connections. For a restart-free upgrade in Docker, run two r3v3rs3 containers behind a load balancer and roll them one at a time. A container restart still closes the open connections gracefully, up to `shutdown_graceful_timeout`.
 

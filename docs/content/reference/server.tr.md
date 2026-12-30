@@ -38,7 +38,7 @@ Yeni süreç aynı dizinden yapılandırmayı okur, bu yüzden yükseltme `confi
 
 `worker_mode = "workers"` ile yükseltme kesintisiz değildir. Portları worker tuttuğu için sunucu hiçbir şey devretmez. Süren istekleri [Sunucuyu durdurma](#sunucuyu-durdurma) bölümündeki gibi bitirir ve aynı process id'siyle, yeni binary ile yeniden başlar. Yeni sürüm hizmete girene kadar portlar kapalı kalır.
 
-systemd ile `install.sh`, servisi `Type=notify` ve `ExecReload=/bin/kill -USR2 $MAINPID` olarak yazar; `systemctl reload r3-server` bu yükseltmeyi çalıştırır. Sunucu hazır olduğunda systemd'ye haber verir ve devir, ana süreci yeni sürece taşır, böylece eski süreç bağlantılarını boşaltırken systemd servisi takip etmeye devam eder.
+systemd ile `install.sh`, servisi `Type=notify` ve `ExecReload=/bin/kill -USR2 $MAINPID` olarak yazar; `systemctl reload r3-server` bu yükseltmeyi çalıştırır. Sunucu hazır olduğunda systemd'ye haber verir ve devir, ana süreci yeni sürece taşır, böylece eski süreç bağlantılarını boşaltırken systemd servisi takip etmeye devam eder. `install.sh` yeniden çalıştırıldığında da sunucuyu bu yolla yükseltir. Servisi yalnız servis dosyası veya bir drop-in değiştiyse ya da devir tamamlanmadıysa yeniden başlatır.
 
 Devir tek bir kurulumun içinde çalışır: eski süreç yeni binary'yi aynı makineden başlatır ve descriptor'ları ona geçirir. Docker yükseltmesi container'ın bütünüyle yeni image ile değiştirir, bu yüzden devredecek bir şey bulamaz ve bağlantılar her durumda yeniden başlar. Docker'da kesintisiz yükseltme için iki r3v3rs3 container'ını bir load balancer arkasında çalıştırın ve bunları sırayla güncelleyin. Container yeniden başlaması yine de açık bağlantıları `shutdown_graceful_timeout` süresince düzgün kapatır.
 

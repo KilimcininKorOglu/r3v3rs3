@@ -168,7 +168,11 @@ $ curl -fsSL https://raw.githubusercontent.com/KilimcininKorOglu/r3v3rs3/main/in
 - The script replaces the binary with a rename, because the running service holds the old file open.
 - It keeps the configuration and the accounts. It creates no second account.
 - The WebUI question offers the address of the installed service as its default, so pressing Enter keeps it.
-- It restarts the service and waits until the WebUI answers. When the WebUI stays silent for 30 seconds, it prints `systemctl status` and the last 50 journal lines, then stops.
+- It hands the open ports to the new version, so the sites stay up (see [Zero-Downtime Upgrade](@/reference/server.md#zero-downtime-upgrade)).
+- It restarts the service instead when the service file or a drop-in changed, because the new process inherits the environment and the limits of the old one. It also restarts the service when the new version does not take the ports over within 90 seconds. During a restart the sites are down until the open connections end, up to `shutdown_graceful_timeout` (30 seconds by default).
+- Then it waits until the WebUI answers. When the WebUI stays silent for 30 seconds, it prints `systemctl status` and the last 50 journal lines, then stops.
+
+The script does not see a drop-in change that `systemctl daemon-reload` already loaded. Run `sudo systemctl restart r3-server` to apply such a change.
 
 Without `--version`, the script installs the latest release. Pin a release with `--version X.Y.Z` when you upgrade a fleet in steps.
 

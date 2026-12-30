@@ -303,8 +303,10 @@ own_dir() {
 	find "$1" -ignore_readdir_race -path "$1/compose/*" -prune -o ! -user r3v3rs3 -exec chown -h r3v3rs3:r3v3rs3 {} +
 }
 
+# Writes the service file. An unchanged file stays untouched, because systemd reports a newer file as
+# a change, and start_server restarts a changed service.
 write_unit() {
-	cat >"$UNIT" <<EOF
+	cat >"$UNIT.new" <<EOF
 [Unit]
 Description=r3-server reverse proxy
 Documentation=https://r3v3rs3.keremgok.tr/
@@ -351,6 +353,46 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
+	if [ -f "$UNIT" ] && [ "$(<"$UNIT.new")" = "$(<"$UNIT")" ]; then
+		rm -f "$UNIT.new"
+	else
+		sync "$UNIT.new"
+		mv -f "$UNIT.new" "$UNIT"
+	fi
+}
+
+# Waits until the main process of the service runs the installed binary. The reload returns before
+# the handover ends, and the old process keeps answering until then, so an active service proves
+# nothing. The process id proves nothing either: in the workers mode the server keeps it. The server
+# gives a new process 60 seconds to get ready, so the limit here is longer.
+wait_for_handover() {
+	local attempt pid
+	for attempt in $(seq 1 90); do
+		pid=$(systemctl show -p MainPID r3-server)
+		if [ "/proc/${pid#MainPID=}/exe" -ef "$BIN" ] && systemctl is-active --quiet r3-server; then
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+# Starts the installed binary. A running server hands its ports to the new process, so its sites stay
+# up. The new process inherits the environment and the limits of the old one, so a changed service
+# file or drop-in needs a restart, which closes the ports until the open connections end.
+start_server() {
+	local stale
+	stale=$(systemctl show -p NeedDaemonReload r3-server)
+	systemctl daemon-reload
+	systemctl enable r3-server >/dev/null 2>&1
+	if [ "$stale" = "NeedDaemonReload=no" ] && systemctl is-active --quiet r3-server; then
+		info "Handing the ports over to the new process"
+		if systemctl reload r3-server && wait_for_handover; then
+			return
+		fi
+		warn "the new process did not take the ports over; restarting the service"
+	fi
+	systemctl restart r3-server
 }
 
 # True when a drop-in of the service sets R3V3RS3_WEBUI_LISTEN=false, so the WebUI has no
@@ -740,9 +782,7 @@ main() {
 	fi
 
 	write_unit
-	systemctl daemon-reload
-	systemctl enable r3-server >/dev/null 2>&1
-	systemctl restart r3-server
+	start_server
 	open_firewall
 	wait_for_webui
 	create_admin

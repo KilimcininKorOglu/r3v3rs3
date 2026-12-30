@@ -168,7 +168,11 @@ $ curl -fsSL https://raw.githubusercontent.com/KilimcininKorOglu/r3v3rs3/main/in
 - Script binary'yi yeniden adlandırarak değiştirir, çünkü çalışan servis eski dosyayı açık tutar.
 - Yapılandırmayı ve hesapları korur. İkinci bir hesap oluşturmaz.
 - WebUI sorusunda varsayılan olarak kurulu servisin adresini sunar, yani Enter adresi korur.
-- Servisi yeniden başlatır ve WebUI yanıt verene kadar bekler. WebUI 30 saniye sessiz kalırsa `systemctl status` çıktısını ve son 50 journal satırını yazar, sonra durur.
+- Açık portları yeni sürüme devreder, bu yüzden siteler kapanmaz (bkz. [Kesintisiz Yükseltme](@/reference/server.tr.md#kesintisiz-yukseltme)).
+- Servis dosyası veya bir drop-in değiştiyse servisi yeniden başlatır, çünkü yeni süreç ortam değişkenlerini ve sınırları eski süreçten alır. Yeni sürüm portları 90 saniye içinde devralmazsa da servisi yeniden başlatır. Yeniden başlatma sırasında siteler, açık bağlantılar bitene kadar kapalı kalır. Bu süre en çok `shutdown_graceful_timeout` kadardır (varsayılan 30 saniye).
+- Ardından WebUI yanıt verene kadar bekler. WebUI 30 saniye sessiz kalırsa `systemctl status` çıktısını ve son 50 journal satırını yazar, sonra durur.
+
+Script, `systemctl daemon-reload` ile önceden yüklenmiş bir drop-in değişikliğini görmez. Böyle bir değişikliği uygulamak için `sudo systemctl restart r3-server` çalıştırın.
 
 `--version` verilmezse script en son sürümü kurar. Bir filoyu adım adım yükseltirken sürümü `--version X.Y.Z` ile sabitleyin.
 
