@@ -14,7 +14,7 @@ Script şunları ister:
 
 - systemd çalışan bir Linux. Başka bir init sisteminde durur.
 - `x86_64` veya `aarch64` mimarisi. Başkası için release binary'si yoktur.
-- root ve şu komutlar: `curl`, `tar`, `xz`, `sha256sum`, `systemctl`.
+- root ve şu komutlar: `curl`, `tar`, `xz`, `sha256sum`, `find`, `systemctl`.
 
 ## Adım 1: Script'i çalıştırın
 

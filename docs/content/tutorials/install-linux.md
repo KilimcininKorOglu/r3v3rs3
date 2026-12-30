@@ -14,7 +14,7 @@ The script needs:
 
 - Linux with a running systemd. It stops on another init system.
 - The `x86_64` or the `aarch64` architecture. No release binary exists for another one.
-- root, and the commands `curl`, `tar`, `xz`, `sha256sum` and `systemctl`.
+- root, and the commands `curl`, `tar`, `xz`, `sha256sum`, `find` and `systemctl`.
 
 ## Step 1: Run the Script
 

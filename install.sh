@@ -129,7 +129,7 @@ check_system() {
 	[ "$(uname -s)" = "Linux" ] || die "r3v3rs3 supports only Linux"
 	[ -d /run/systemd/system ] || die "systemd is not running on this system"
 	local tool
-	for tool in curl tar xz sha256sum systemctl; do
+	for tool in curl tar xz sha256sum find systemctl; do
 		command -v "$tool" >/dev/null || die "$tool is required"
 	done
 }
