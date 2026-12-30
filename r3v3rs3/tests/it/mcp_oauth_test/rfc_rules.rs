@@ -51,6 +51,44 @@ async fn the_metadata_follows_its_rfcs() -> anyhow::Result<()> {
     .await
 }
 
+/// RFC 7591 section 3.2.1: the answer returns all registered metadata under the names of the
+/// request. Section 3.2.2: a refusal is `400` with an `error` code.
+#[tokio::test]
+async fn a_registration_answer_follows_its_rfc() -> anyhow::Result<()> {
+    let dir = TempDir::new("mcp-rfc-register")?;
+    with_admin(&dir.0, |addr| async move {
+        let url = format!("http://{addr}/oauth/register");
+        let client = Client::new();
+        let refused = [
+            (json!({ "client_name": "x" }), "invalid_redirect_uri"),
+            (
+                json!({ "redirect_uris": ["https://client.example.com/"], "client_name": 7 }),
+                "invalid_client_metadata",
+            ),
+        ];
+        for (body, expected) in refused {
+            let answer = client.post(&url).json(&body).send().await?;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{body}");
+            let answer: Value = answer.json().await?;
+            assert_eq!(answer["error"], json!(expected), "{body}: {answer}");
+        }
+
+        let request = json!({
+            "redirect_uris": ["https://client.example.com/callback"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        });
+        let answer = client.post(&url).json(&request).send().await?;
+        assert_eq!(answer.status(), StatusCode::CREATED);
+        let answer: Value = answer.json().await?;
+        for field in ["redirect_uris", "grant_types", "response_types"] {
+            assert_eq!(answer[field], request[field], "{field}: {answer}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// RFC 9110 section 11.1: the name of the authentication scheme is case-insensitive. RFC 6750
 /// section 3.1: a refused token is `invalid_token`, and a request without one gets no error code.
 #[tokio::test]

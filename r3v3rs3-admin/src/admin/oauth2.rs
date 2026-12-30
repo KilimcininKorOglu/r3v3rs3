@@ -18,7 +18,10 @@ use crate::security::login_attempts::retry_after_seconds;
 use crate::server::rpc::auth::GetPlatform;
 use axum::{
     Extension, Json,
-    extract::{ConnectInfo, Form, Query, RawQuery, State},
+    extract::{
+        ConnectInfo, Form, Query, RawQuery, State,
+        rejection::{FormRejection, JsonRejection},
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
@@ -1373,6 +1376,8 @@ pub struct RegistrationBody {
     pub client_name: Option<String>,
     /// The redirect URIs of the client. `http` stays allowed on the loopback addresses only,
     /// enforced at the authorization request like for the configured clients.
+    #[serde(default)]
+    #[schema(required = true)]
     pub redirect_uris: Vec<String>,
     pub grant_types: Option<Vec<String>>,
     pub response_types: Option<Vec<String>>,
@@ -1517,8 +1522,19 @@ fn validate_client_metadata(body: &RegistrationBody) -> Result<(), (&'static str
 )]
 pub async fn register(
     State(state): State<AppState>,
-    Json(body): Json<RegistrationBody>,
+    body: Result<Json<RegistrationBody>, JsonRejection>,
 ) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        // The body is over the limit or did not arrive.
+        Err(err @ JsonRejection::BytesRejection(_)) => return err.into_response(),
+        Err(_) => {
+            return oauth_error(
+                "invalid_client_metadata",
+                "the request is no JSON object with valid client metadata",
+            );
+        }
+    };
     let config = state.data.lock().await.config.mcp.clone();
     if !config.enabled {
         return (
@@ -1546,8 +1562,8 @@ pub async fn register(
             "client_name": client.name,
             "redirect_uris": client.redirect_uris,
             "token_endpoint_auth_method": "none",
-            "grant_types_supported": ["authorization_code", "refresh_token"],
-            "response_types_supported": ["code"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
         })),
     )
         .into_response()
